@@ -1,0 +1,10 @@
+# Must-run list (design 11.5). Every package here must run tests and pass
+# them with none skipped, on every CI system; a package that runs tests but
+# is missing here also fails the check. One import path per line.
+#
+# Checked by: go test -json ./... > test.json
+#             go run ./internal/tools/mustrun -list ci/must-run.txt test.json
+github.com/alexdimarco/cloudcrypt/internal/archtest
+github.com/alexdimarco/cloudcrypt/internal/plainout
+github.com/alexdimarco/cloudcrypt/internal/seal
+github.com/alexdimarco/cloudcrypt/internal/tools/mustrun

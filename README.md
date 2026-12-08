@@ -2,7 +2,7 @@
 
 CloudCrypt encrypts a folder before your sync service uploads it. You work with ordinary files on your own computers, and the design aims for the service (Nextcloud, Dropbox, OneDrive, iCloud Drive, Google Drive, Syncthing) to receive only encrypted files. That aim is untested, and it relies on the setup recognising which folders your sync client uploads (design section 13, claim C5).
 
-**Status: design stage. There is no code yet. Do not rely on it to protect real data.**
+**Status: pre-alpha. The first milestone (M1, foundations) has started: the package layout, the encryption calls and the rules the tests enforce exist, but nothing can create or open a vault yet. Do not rely on it to protect real data.**
 
 ## How it will work
 
@@ -14,7 +14,7 @@ CloudCrypt encrypts a folder before your sync service uploads it. You work with 
 
 ## What it does not protect
 
-- The ordinary folder is unencrypted on each of your computers, and the whole setup needs roughly twice the disk space of your files at the start. This trade-off still awaits the owner's decision (design section 0, item 7).
+- The ordinary folder is unencrypted on each of your computers, and the whole setup needs roughly twice the disk space of your files at the start. The owner accepted this trade-off on 2026-12-08 (design section 0, item 7, and section 14, decision 2).
 - The sync service can still see that a vault exists, roughly how much changed and when, and the sizes of the encrypted files. It cannot read your files' contents, names or folder structure (design sections 3 and 6.7).
 - Out of scope: a device that is compromised while unlocked, sharing between people, selective sync, and taking back data a lost device already holds (design section 3).
 
@@ -27,7 +27,17 @@ Both documents were drafted by AI agents (Claude) at the owner's direction, and 
 
 ## Plan
 
-First three short experiments and some owner decisions, then six milestones to a usable alpha (design section 12).
+Six milestones to a usable alpha (design section 12). The owner's rulings of 2026-12-08 and the results of the first platform experiments are recorded in the design and its review. Milestone M1 builds the file-format kit: the encryption calls, the byte layouts with their specification and test vectors, and continuous testing on Linux, macOS and Windows.
+
+## Build and test
+
+Go 1.26 or newer. The three allowed Go modules are vendored, so no download is needed.
+
+```sh
+go test ./...
+```
+
+How changes are made and reviewed: [CONTRIBUTING.md](CONTRIBUTING.md). Reporting a security flaw: [SECURITY.md](SECURITY.md).
 
 ## License
 

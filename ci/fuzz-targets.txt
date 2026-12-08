@@ -1,0 +1,9 @@
+# Fuzz targets (design 11.2): ci/fuzz.sh runs each one, for 30 seconds on
+# every change and 10 minutes nightly in CI ([judgement] in the design), and
+# for "make fuzz-smoke". TestArchFuzzTargetsListed in internal/archtest fails
+# when a fuzz target in the module is missing here.
+# One target per line: the package folder as ./path, a space, the fuzz
+# function's name.
+# Lines starting with "#" and blank lines are ignored. A listed target that
+# does not exist fails the smoke, so a renamed target cannot pass unseen.
+./internal/seal FuzzOpen

@@ -1,0 +1,3 @@
+# Keep line endings identical on every operating system, so parsers and
+# checksums see the same bytes on Linux, macOS and Windows.
+* text=auto eol=lf
