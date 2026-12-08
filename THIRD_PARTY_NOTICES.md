@@ -128,6 +128,14 @@ rights granted to you under this License for this implementation of Go
 shall terminate as of the date such litigation is filed.
 ```
 
-## Not vendored yet
+## golang.org/x/text v0.44.0
 
-`golang.org/x/text` is allowed (design decision 3) but nothing imports it yet, so it is not vendored. Its license text is added here in the commit that vendors it. Code ported under design section 9 that needs a notice of its own is added here in the commit that brings it in.
+Vendored packages: transform, unicode/norm.
+
+License: `vendor/golang.org/x/text/LICENSE` (SHA-256 `911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad`), the same bytes as the golang.org/x/sys license above.
+
+Patent grant: `vendor/golang.org/x/text/PATENTS` (SHA-256 `96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc`), the same bytes as the golang.org/x/sys patent grant above.
+
+## Ported code
+
+Code ported under design section 9 that needs a notice of its own is added here in the commit that brings it in; its provenance is recorded in `docs/provenance.md`.

@@ -7,3 +7,5 @@
 # Lines starting with "#" and blank lines are ignored. A listed target that
 # does not exist fails the smoke, so a renamed target cannot pass unseen.
 ./internal/seal FuzzOpen
+./internal/names FuzzCollisionKey
+./internal/names FuzzPortableForm

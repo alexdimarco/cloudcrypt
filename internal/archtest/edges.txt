@@ -33,6 +33,7 @@ internal/sim
 edges:
 internal/seal -> golang.org/x/crypto/argon2
 internal/seal -> golang.org/x/crypto/chacha20poly1305
+internal/names -> golang.org/x/text/unicode/norm
 
 # third-party: every third-party package allowed anywhere in the dependency
 # graph, on any operating system, tests included. It must equal the package
@@ -46,3 +47,5 @@ golang.org/x/crypto/chacha20poly1305
 golang.org/x/crypto/internal/alias
 golang.org/x/crypto/internal/poly1305
 golang.org/x/sys/cpu
+golang.org/x/text/transform
+golang.org/x/text/unicode/norm

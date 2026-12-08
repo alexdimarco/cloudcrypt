@@ -8,7 +8,7 @@ What CloudCrypt builds on beyond the Go standard library, why, and how each piec
 |---|---|---|---|---|---|
 | golang.org/x/crypto | v0.60.0 | required | argon2 and chacha20poly1305; blake2b, chacha20, internal/alias and internal/poly1305 come in as their imports | Argon2id for the password key and XChaCha20-Poly1305 for every seal (design 6.2, decision 3); the standard library has no public package for either | Argon2id: carry a copy of the Go project's own argon2 and blake2b code, with its vector tests, under its own license (decision 3, section 9); crypto code is not rewritten from scratch [judgement]. XChaCha20-Poly1305: no swap; leaving it is a format change under design 6.8, with a new format version, spec and test vectors (delta-check condition D4). D9 names the fallback cipher: AES-256-GCM from the standard library with a fresh random nonce per seal |
 | golang.org/x/sys | v0.50.0 | required (indirect) | cpu, imported by x/crypto (argon2, blake2b, chacha20poly1305) on amd64 and some other processors, to choose its assembly code | CloudCrypt imports none of it yet; design 11.5 allows it for the file lock, Windows calls and, later, file watchers | Today it leaves with x/crypto. Once CloudCrypt calls it, copy the few calls needed into internal/platform under the Go project's license [judgement] |
-| golang.org/x/text | none yet | allowed, not yet required | unicode/norm, for internal/names (NFC) | NFC normalisation of names; the standard library has no public package for it (decision 3) | Drop NFC and detect name collisions by simple case fold only (decision 3) |
+| golang.org/x/text | v0.44.0 | required | unicode/norm; transform comes in as its import | NFC normalisation of names; the standard library has no public package for it (decision 3) | Drop NFC and detect name collisions by simple case fold only (decision 3) |
 
 Status words. "required": `go.mod` requires the module, and the test demands that this row's version equal `go.mod`'s. "required (indirect)": `go.mod` lists it only because a required module imports it. "allowed, not yet required": the owner allowed it (decision 3, accepted 2026-12-08) but nothing imports it yet, so it is in neither `go.mod` nor `vendor/`; `go mod vendor` copies only packages that the module imports [recall]. It arrives with `internal/names`, and that commit changes this row's version and status, `vendor/`, the checksums below and `THIRD_PARTY_NOTICES.md`.
 
@@ -23,6 +23,8 @@ golang.org/x/crypto v0.60.0 h1:ZZMKc4TJTB73XU6H3cfAlI5bOWTnn47DUwAop52Vv/I=
 golang.org/x/crypto v0.60.0/go.mod h1:NhOHI5RBk/SM9yMD4GtHS6kNo+dnvAWYDXffMinM6+U=
 golang.org/x/sys v0.50.0 h1:dkKZEFTEKaLr1sjhs0WiKqoi8Jj5nHbS3Njmx1UoMJs=
 golang.org/x/sys v0.50.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=
+golang.org/x/text v0.44.0 h1:YItdp/mQNGnsmrgpcdA5yQ3bnRxCfo/Tj/iByGW9GGo=
+golang.org/x/text v0.44.0/go.mod h1:S4FR1waQ9LbjQTls97SyRjDaUUVkaM+cXwwuG/G+MwY=
 ```
 
 The go command checks `vendor/modules.txt` against `go.mod`, but when it builds from `vendor/` it does not check the vendored files' bytes against these hashes [recall]. So the CI job on Linux with the newest Go has a step, "Check vendor/ against go.sum", that runs `go mod vendor` with `GOFLAGS=-mod=mod`, which fetches the modules through the module proxy and checks each against `go.sum` [recall], and then fails if `git status` shows any change to `vendor/`, `go.mod` or `go.sum`. The same check by hand, in a fresh clone: `GOFLAGS=-mod=mod go mod vendor`, then `git status`.
@@ -49,7 +51,7 @@ The workflow has a read-only token (`contents: read`) and no secrets, and it run
 
 The maintainer is the repository owner (alexdimarco on GitHub). The duties come from design 5.4 and 11.5 and delta-check condition D6:
 
-- At every Go release and at least monthly, check the vendored modules (and `golang.org/x/text` once it is vendored) and each Go security release. A security release means a rebuild and a reinstall on every device (5.4).
+- At every Go release and at least monthly, check the three vendored modules and each Go security release. A security release means a rebuild and a reinstall on every device (5.4).
 - At each Go release, read the Go release page and move `go.mod` and the CI versions when the supported releases change (11.5), and refresh the pinned action commit ids and the runner labels (D6).
 - Monthly, check that the nightly jobs ran (D6). The workflow runs nightly at 06:17 UTC: the full test matrix and the job "Nightly fuzz, 10 minutes per target" (11.2, [judgement] there), which can also be started by hand from the Actions tab. GitHub turns off a public repository's scheduled workflows after 60 days without repository activity [recall], so a quiet month is a reason to look. The nightly benchmark (11.4) joins that job when the benchmark exists.
 - If a required operating-system job cannot run, merging waits. The must-run list is never waived (D6).

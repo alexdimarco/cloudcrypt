@@ -5,6 +5,8 @@
 # Checked by: go test -json ./... > test.json
 #             go run ./internal/tools/mustrun -list ci/must-run.txt test.json
 github.com/alexdimarco/cloudcrypt/internal/archtest
+github.com/alexdimarco/cloudcrypt/internal/names
 github.com/alexdimarco/cloudcrypt/internal/plainout
+github.com/alexdimarco/cloudcrypt/internal/platform
 github.com/alexdimarco/cloudcrypt/internal/seal
 github.com/alexdimarco/cloudcrypt/internal/tools/mustrun
