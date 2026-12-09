@@ -1,0 +1,124 @@
+// Copyright 2026 DiMarco Technology Solutions Inc
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+package platform
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"syscall"
+)
+
+// syncFile flushes a file's bytes and mode to stable storage. It is a
+// package var so a test can check that WriteFileAtomic flushes the temporary
+// file after setting its mode and before the rename, and can make it fail.
+var syncFile = (*os.File).Sync
+
+// SyncDir flushes a folder's entries to stable storage, so a file renamed or
+// created in it survives a crash (design 6.1 principle 1). On Windows it does
+// nothing and returns nil; fsync_windows.go says what that leaves open.
+func SyncDir(dir string) error { return fsyncDir(dir) }
+
+// errFolderPath is returned for a path that names a folder, not a file.
+var errFolderPath = errors.New("the path names a folder, not a file")
+
+// FlushUnsupported reports whether a folder-flush error only says that the
+// file system cannot flush a folder (EINVAL, ENOTSUP or EOPNOTSUPP, as some
+// FUSE or network mounts return). A caller ignores such an error, since
+// nothing better can be done there; any other error, such as EIO, means the
+// folder's entries may not be on disk and is returned.
+func FlushUnsupported(err error) bool {
+	return errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.EOPNOTSUPP)
+}
+
+// WriteFileAtomic writes data to path so that a reader, or the disk after a
+// crash, sees either the old file or the whole new one (design 6.1 principle
+// 1 and 8.6 "Versions"). It writes a temporary file in the same folder,
+// sets the permission bits of perm (setuid, setgid and sticky are dropped),
+// flushes it, renames it into place with RenameWithRetry and then flushes the
+// folder. Missing parent folders are created with mode 0700, and the parent
+// of each folder it creates is flushed too, so the new folder entries survive
+// a crash. A folder flush that fails is an error, unless the file system says
+// it cannot flush a folder at all (FlushUnsupported). A path whose last
+// element is empty, "." or ".." is refused before anything is created.
+func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
+	if path == "" || os.IsPathSeparator(path[len(path)-1]) {
+		return errFolderPath
+	}
+	if base := filepath.Base(path); base == "." || base == ".." {
+		return errFolderPath
+	}
+	dir := filepath.Dir(path)
+	created := missingDirs(dir)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	// Flush the parent of each newly created folder, outermost first, so the
+	// new entries are on disk before the file is published inside them.
+	for i := len(created) - 1; i >= 0; i-- {
+		if err := fsyncDir(filepath.Dir(created[i])); err != nil && !FlushUnsupported(err) {
+			return err
+		}
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	ok := false
+	defer func() {
+		tmp.Close()
+		if !ok {
+			os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		return err
+	}
+	if err := tmp.Chmod(perm & os.ModePerm); err != nil {
+		return err
+	}
+	if err := syncFile(tmp); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := RenameWithRetry(tmpName, path); err != nil {
+		return err
+	}
+	ok = true
+	// The rename is not durable until the folder is flushed: on Linux and
+	// macOS a crash before the flush can undo it (design 6.1 principle 1). So
+	// a flush error is returned. Only a file system that cannot flush a
+	// folder at all (some FUSE or network mounts return EINVAL or ENOTSUP) is
+	// let through, since there is nothing more to do there and every write
+	// would otherwise fail.
+	if err := fsyncDir(dir); err != nil && !FlushUnsupported(err) {
+		return err
+	}
+	return nil
+}
+
+// missingDirs returns dir and each of its ancestors that does not exist yet,
+// innermost first, stopping at the first one that exists or cannot be checked
+// (os.MkdirAll then reports any real problem). A folder created by someone
+// else between this check and os.MkdirAll only costs one extra flush.
+func missingDirs(dir string) []string {
+	var missing []string
+	for {
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			return missing
+		}
+		missing = append(missing, dir)
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return missing
+		}
+		dir = parent
+	}
+}

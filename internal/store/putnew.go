@@ -1,0 +1,245 @@
+// Copyright 2026 DiMarco Technology Solutions Inc
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+package store
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"runtime"
+	"syscall"
+
+	"github.com/alexdimarco/cloudcrypt/internal/platform"
+)
+
+// tempPrefix begins every temporary file's name; readers skip it (F-016).
+const tempPrefix = ".cc-tmp-"
+
+// errNoExclusiveRename is what sysRenameExclusive returns when the system or
+// the file system has no exclusive rename.
+var errNoExclusiveRename = errors.New("the file system has no exclusive rename")
+
+// The system calls PutNew makes, as package vars so tests can stand in for a
+// file system without an exclusive rename or without hard links, and record
+// the file and folder flushes.
+var (
+	renameExclusive = sysRenameExclusive
+	linkFile        = os.Link
+	flushDir        = platform.SyncDir
+	syncFile        = (*os.File).Sync
+)
+
+// linkFallback says whether a hard link replaces a missing exclusive rename.
+// Windows has no fallback (F-157, section 10's table).
+const linkFallback = runtime.GOOS != "windows"
+
+// PutNew creates the file name with the bytes of r, only if no file of that
+// name exists (F-154). It writes a temporary file in the final folder,
+// flushes it, moves it to the final name with an exclusive rename, or a hard
+// link where the file system has none, and then flushes the folder (F-155,
+// F-182). It creates the kind and shard folders it needs, flushing the
+// parent of each (F-183), but never the vault folder itself.
+//
+// If the name exists with the same bytes, the write has already happened and
+// PutNew succeeds; with other bytes it returns ErrNameTaken and leaves the
+// existing file as it is (F-156). A file system with neither an exclusive
+// rename nor hard links gives ErrCreateOnlyUnsupported (F-157). No temporary
+// file is left behind when PutNew fails.
+func (f *Folder) PutNew(ctx context.Context, kind Kind, name string, r io.Reader) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	final, err := f.path(kind, name)
+	if err != nil {
+		return err
+	}
+	if err := f.makeFolders(filepath.Dir(final)); err != nil {
+		return fmt.Errorf("store: put %v %s: %w", kind, name, err)
+	}
+	if err := f.putNew(ctx, final, r); err != nil {
+		return fmt.Errorf("store: put %v %s: %w", kind, name, err)
+	}
+	return nil
+}
+
+// putNew writes and publishes the file; PutNew has checked the name and made
+// the folders.
+func (f *Folder) putNew(ctx context.Context, final string, r io.Reader) (err error) {
+	dir := filepath.Dir(final)
+	tmp, err := os.CreateTemp(dir, tempPrefix+"*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	renamed := false
+	defer func() {
+		tmp.Close()
+		if !renamed {
+			// Best effort: a removal that fails leaves a dot file every
+			// reader skips (F-016).
+			platform.RemoveWithRetry(tmpName)
+		}
+	}()
+	if _, err := io.Copy(tmp, ctxReader{ctx, r}); err != nil {
+		return err
+	}
+	if err := syncFile(tmp); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	renamed, err = publish(tmpName, final)
+	if errors.Is(err, fs.ErrExist) {
+		same, cmpErr := sameContent(tmpName, final)
+		if cmpErr != nil {
+			return cmpErr
+		}
+		if !same {
+			return ErrNameTaken
+		}
+		// A retry after a crash: the earlier write may not have reached
+		// its folder flush, so flush now.
+	} else if err != nil {
+		return err
+	}
+	return flushFolder(dir)
+}
+
+// publish moves tmp to final only if final does not exist, by an exclusive
+// rename or, where the file system has none, a hard link. It reports whether
+// tmp was renamed away (after a hard link, tmp is still there for the caller
+// to remove). A taken name gives an error that satisfies errors.Is(err,
+// fs.ErrExist).
+func publish(tmp, final string) (renamed bool, err error) {
+	err = renameExclusive(tmp, final)
+	if !errors.Is(err, errNoExclusiveRename) {
+		return err == nil, err
+	}
+	if !linkFallback {
+		return false, ErrCreateOnlyUnsupported
+	}
+	err = linkFile(tmp, final)
+	if linkUnsupported(err) {
+		return false, ErrCreateOnlyUnsupported
+	}
+	return false, err
+}
+
+// linkUnsupported reports whether a hard-link error says that the file system
+// cannot make hard links (as FAT and some network and FUSE file systems
+// answer [recall]), not that the name is taken or the disk failed.
+func linkUnsupported(err error) bool {
+	return errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.ENOTSUP) ||
+		errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.ENOSYS)
+}
+
+// makeFolders creates dir and, for a shard folder, the kind's folder above
+// it, one level at a time. Before a file is published inside it, each of
+// these folders' entries is on disk (F-183): makeFolders flushes the parent
+// of every folder on the path that this Folder has not yet flushed into its
+// parent, whether it created the folder now, an earlier flush of it failed,
+// or another process made it. Each folder costs this extra flush once per
+// Folder. It never creates the vault folder: if that has gone, the first
+// Mkdir fails.
+func (f *Folder) makeFolders(dir string) error {
+	var missing []string
+	for d := dir; d != f.root && filepath.Dir(d) != d; d = filepath.Dir(d) {
+		missing = append(missing, d)
+	}
+	for i := len(missing) - 1; i >= 0; i-- {
+		d := missing[i]
+		err := os.Mkdir(d, 0o700)
+		if errors.Is(err, fs.ErrExist) {
+			if fi, statErr := os.Stat(d); statErr != nil || !fi.IsDir() {
+				return fmt.Errorf("%s exists and is not a folder", d)
+			}
+		} else if err != nil {
+			return err
+		}
+		if _, done := f.flushed.Load(d); done {
+			continue
+		}
+		if err := flushFolder(filepath.Dir(d)); err != nil {
+			return err
+		}
+		f.flushed.Store(d, true)
+	}
+	return nil
+}
+
+// flushFolder flushes a folder's entries (platform.SyncDir, which does nothing
+// on Windows). An error that says only that the file system cannot flush a
+// folder (platform.FlushUnsupported) is ignored; any other error is
+// returned, since the new entry may not be on disk (F-182).
+func flushFolder(dir string) error {
+	if err := flushDir(dir); err != nil && !platform.FlushUnsupported(err) {
+		return err
+	}
+	return nil
+}
+
+// sameContent reports whether the regular files a and b hold the same bytes.
+// A b that is not a regular file is not the same.
+func sameContent(a, b string) (bool, error) {
+	fb, fib, err := openRegular(b)
+	if errors.Is(err, ErrNotRegular) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer fb.Close()
+	fa, fia, err := openRegular(a)
+	if err != nil {
+		return false, err
+	}
+	defer fa.Close()
+	if fia.Size() != fib.Size() {
+		return false, nil
+	}
+	const chunk = 64 << 10
+	bufA, bufB := make([]byte, chunk), make([]byte, chunk)
+	for {
+		na, errA := io.ReadFull(fa, bufA)
+		nb, errB := io.ReadFull(fb, bufB)
+		if !bytes.Equal(bufA[:na], bufB[:nb]) {
+			return false, nil
+		}
+		endA := errors.Is(errA, io.EOF) || errors.Is(errA, io.ErrUnexpectedEOF)
+		endB := errors.Is(errB, io.EOF) || errors.Is(errB, io.ErrUnexpectedEOF)
+		switch {
+		case errA != nil && !endA:
+			return false, errA
+		case errB != nil && !endB:
+			return false, errB
+		case endA || endB:
+			return endA && endB, nil
+		}
+	}
+}
+
+// ctxReader stops a copy when its context ends.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
+}

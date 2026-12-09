@@ -1,0 +1,33 @@
+# Rules of docs/format-spec.md whose tests come in a later change (design
+# 11.1). TestRuleCoverage in internal/archtest fails when a rule is cited by
+# no test and is not listed here, and when a listed rule already has a test,
+# so the change that adds a rule's test also removes its line.
+#
+# One rule per line: the rule number, the milestone whose work brings its
+# test, and the reason. Lines starting with "#" and blank lines are ignored.
+# List only a rule whose behaviour that milestone builds: a rule that M1 code
+# implements but no test checks is a gap to close, not a line here.
+
+# Device-local state, the reader's merge and the commit path (M2).
+F-081 M2 The recorded fileGen and key generation are device-local state, the anchors M2 builds in internal/state (design 12, M2; Condition 7).
+F-082 M2 The Locked state needs the fileGen F-081 records and the set-aside of doctor --accept-folder (SC-35), both M2's.
+F-096 M2 Reusing a chunk already in a pack is the commit path of internal/engine, M2's; M1's PackBuilder only dedups inside one pack.
+F-109 M2 Choosing inline chunks or packs for a commit's new chunks is the commit path of internal/engine, M2's; M1's EncodeSegment enforces only F-110's caps, and only the vector helper makes the choice.
+F-114 M2 Reusing an inline chunk of another segment is the commit path with inline small chunks, M2's.
+F-162 M2 What a reader remembers about refused files is local state, M2's (format-spec section 11).
+F-165 M2 Stopping writes after a key file of another minor uses the device's anchors and the set-aside of doctor --accept-folder (SC-35), both M2's; the status text is the agent's (M4).
+F-171 M2 The recorded vault id is device-local state beside the vault-folder sentinel (design 6.6), M2's; M1's unlock functions take the key files their caller gives, and doctor only shows each key file's vault id.
+F-185 M2 The acceptance filter for segments under retired keys is M2's (design 12, M2, condition R7-26), with M7's key-file side.
+F-187 M2 Treating a pack or segment as waiting for its key is the engine's reader, M2's; M1's decoders take the key their caller gives.
+F-188 M2 Retrying a file that is not delivered, and the 24 hours before it is reported, need the time a device first saw the file, local state M2 builds.
+F-189 M2 The effective minWriter needs the merged raise-min-writer records and the device's authenticated key files, M2's merge and anchors; its status text is the agent's (M4).
+F-197 M2 What a writer puts in a seen-list entry comes from its merge state, M2's commit path; no reader can check it from the bytes.
+
+# The agent, the command line and unlock (M4).
+F-084 M4 Setup is the setup command (design 5.1), M4's; M1 has no setup.
+F-164 M4 Refusing the whole vault needs the open and unlock flow over every key file a device considers (design 5.6), M4's; M1's ParseKeyFile refuses each such file (F-027), and doctor's offline refusal is F-186.
+F-190 M4 Choosing the key files whose cutoff blocks a new key file copies is the work of the commands that write one: password and recover in M4, replace-key in M7; M1's EncodeKeyFile copies the blocks its caller gives.
+F-191 M4 The Locked status text and the offer of the recovery key are the agent's and the command line's (design 5.1), M4's.
+
+# Key replacement and key forks (M7).
+F-071 M7 Chaining a key fork's losing key is M7's fork handling (design 12, M7); M1's EncodeKeyFile seals a cutoff block its caller builds and decides nothing about forks.

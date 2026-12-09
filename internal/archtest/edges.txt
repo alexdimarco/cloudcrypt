@@ -1,0 +1,67 @@
+# Allowed edges of the import graph (design 5.2, 11.5). Read by
+# archtest_test.go. Lines starting with # and text after # are comments.
+#
+# Our packages are written relative to the module
+# (github.com/alexdimarco/cloudcrypt); third-party packages are written in
+# full. The standard library is not listed: it is free except for the rules
+# the tests name (net/http, os/exec, "C").
+
+# order: the layers of design 5.2, top to bottom. A package may import only
+# packages lower in this list, so every edge between two of our packages
+# below must go downward.
+order:
+cmd/cloudcrypt
+cmd/cloudcrypt-ui
+internal/agent
+internal/mirror
+internal/engine
+internal/store
+internal/tree
+internal/format
+internal/wire
+internal/seal
+internal/names
+internal/plainout
+internal/state
+internal/platform
+internal/platform/spawn
+internal/sim
+
+# edges: every import, by a non-test file of one of our packages, of another
+# of our packages or of a third-party package. An edge no package uses any
+# more fails the test, so this list stays exact.
+edges:
+cmd/cloudcrypt -> internal/seal
+cmd/cloudcrypt -> internal/store
+internal/engine -> internal/format
+internal/store -> internal/format
+internal/store -> internal/names
+internal/store -> internal/seal
+internal/store -> internal/wire
+internal/store -> internal/platform
+internal/format -> internal/wire
+internal/format -> internal/seal
+internal/format -> internal/names
+internal/seal -> golang.org/x/crypto/argon2
+internal/seal -> golang.org/x/crypto/chacha20poly1305
+internal/names -> golang.org/x/text/unicode/norm
+internal/store -> golang.org/x/sys/unix
+internal/store -> golang.org/x/sys/windows
+internal/platform -> golang.org/x/sys/windows
+
+# third-party: every third-party package allowed anywhere in the dependency
+# graph, on any operating system, tests included. It must equal the package
+# lines of vendor/modules.txt. golang.org/x/sys/cpu is reached on Linux and
+# Windows but not on macOS (arm64).
+third-party:
+golang.org/x/crypto/argon2
+golang.org/x/crypto/blake2b
+golang.org/x/crypto/chacha20
+golang.org/x/crypto/chacha20poly1305
+golang.org/x/crypto/internal/alias
+golang.org/x/crypto/internal/poly1305
+golang.org/x/sys/cpu
+golang.org/x/sys/unix
+golang.org/x/sys/windows
+golang.org/x/text/transform
+golang.org/x/text/unicode/norm
