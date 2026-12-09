@@ -1,0 +1,626 @@
+# CloudCrypt format specification
+
+This document is CloudCrypt's storage format specification: the exact bytes of every file in a vault folder, how a reader decodes and checks them, and what a reader does when they are wrong. It is "format 0": unstable until the owner freezes it at beta (design decision 10). Until then breaking changes are free, but each one updates this document, the golden test vectors and the independent decoder in the same change (design 6.8, 6.9). The encoders, the decoders, the golden vectors of `make vectors` and the independent second decoder are all built from this document, so a programmer who has never seen the Go code should be able to write a compatible decoder from it alone. Date: 2026-12-08. Draft 2, drafted by an agent for the main Claude session, from [the design](design-alpha-architecture.md) at revision 7 with its dated notes, and from part B of addendum 4 of [the pre-code review](review-alpha-architecture-predesign.md). Draft 2 applies the findings of a review of draft 1 (section 13). The owner has not reviewed it.
+
+## How to read this document
+
+- **Rules.** Every normative rule has a number, F-001 and up. One rule is one testable statement. Each rule will get at least one test that cites its number, and a test fails when a rule has no test or a test cites no rule (design 11.1). Text outside a numbered rule explains; it does not add requirements. Numbers are stable: a rule added after draft 1 takes the next free number and sits where it belongs, so numbers are not always in order. A retired number is never reused (section 13 lists them).
+- **Words.** "Must" and "never" bind writers and readers. "Refuse" is defined in F-008. A "reader" is any code that decodes a vault file; a "writer" or "encoder" is any code that creates one. "Build level" is the format level a build reads and writes (F-026).
+- **Labels.** [judgement] marks a number or choice that is this draft's estimate or opinion, open to change before the freeze. [recall] marks a platform or library fact stated from memory and not checked here. "Design 6.3" means section 6.3 of the design; "R7-4" and "RC-5" are conditions from part B of review addendum 4; "D8" and the like are the design's delta-check conditions.
+- **Byte layouts.** Tables give each field in order. "Offset" counts from the start of the structure. `u8`, `u16`, `u32` and `u64` are unsigned integers of 1, 2, 4 and 8 bytes; `i64` is a signed 8-byte integer; `varint` is defined in F-002; `bytes[n]` is n raw bytes. `||` means concatenation.
+- **Decisions for review.** Choices this draft makes that the design left open, or where it departs from the design's wording, are collected in section 12. Each also has [judgement] where it appears.
+
+## 1. Conventions
+
+### Integers
+
+- **F-001** Every fixed-width integer is big-endian. Unsigned unless its table says signed; a signed integer is two's complement.
+- **F-002** A varint is an unsigned integer in LEB128 form: seven bits per byte, least significant group first, with the high bit (0x80) set on every byte except the last. A varint is at most 9 bytes long and its value is below 2^63.
+- **F-003** A varint must be minimal: its last byte is not 0x00 unless the whole varint is the single byte 0x00. A reader refuses a non-minimal varint as malformed. (Go's `encoding/binary.Uvarint` accepts non-minimal forms [recall], so a Go reader must check this itself.)
+- **F-004** A varint that is longer than 9 bytes, has a value of 2^63 or more, or runs past the end of the bytes that contain it is malformed.
+
+### Strings
+
+- **F-005** A string is a run of bytes with no terminator; its length comes from the structure around it. Feature names are ASCII (F-033). The device label is UTF-8 (F-107). Stored names follow F-131 to F-134. Every string field states its cap in bytes.
+
+### Bounds and refusal
+
+- **F-006** Before it allocates memory for, or reads, any length-prefixed value or counted list, a decoder checks the length against both the bytes that remain in the enclosing structure and the cap stated for that field. For a counted list it multiplies the count by the smallest possible entry size for this check.
+- **F-007** Before reading a file, a decoder checks the file's size against the cap for its type (key file F-086, pack F-098, segment F-117), and it reads at most cap + 1 bytes, so a file that grows during the read is noticed and refused as too large.
+- **F-008** To "refuse" means the decoder returns a typed error of exactly one of the classes below and returns no partial result.
+- **F-159** A decoder never panics, on any input (design 11.2).
+- **F-160** A decoder never allocates more memory than the caps of this document allow for the structure it decodes (design 11.2).
+
+| Error class | Meaning | What happens next |
+|---|---|---|
+| malformed | The bytes break a rule of this document, including a file that is not a vault file of its folder's type (F-020). | The file is not used. `doctor` lists it. |
+| too large | A size or count is above its cap. | As malformed. |
+| unsupported | A version, required feature or must-understand item this build does not know. | Section 2 says per case: refuse the vault, refuse the file, stop writing, or go read-only. |
+| not authentic | A sealed value did not authenticate. | The file is not used. One generic error (F-009). |
+| not delivered | Empty, truncated, a short read, or bytes that do not hash to the file's name. | Retried later; never an error to the person (F-018). |
+| password cost refused | The key file's Argon2id numbers are out of range or below this build's floor. | Only the password slot is refused (F-076). |
+| waiting | A referent (a key, a pack, a predecessor segment) has not arrived. | Retried later; never corruption (F-023). |
+
+- **F-009** A failed authentication says nothing about its cause. The same "not authentic" error is returned whether the key, the associated data, the nonce, the ciphertext or the tag was wrong.
+- **F-010** Every structure in this document has an exact end. Bytes after the last field of a structure, inside the length that contains it, make it malformed.
+- **F-161** A reader classifies each file it considers in this order, and the first step that fails gives the class: (1) the size cap (F-007), "too large"; (2) only for a file whose name fits its pattern (F-018), the SHA-256 of its bytes against its name, where a mismatch, including a file under 4 bytes or a short read, is "not delivered"; (3) the magic (F-020), "malformed"; (4) decoding and authentication by the rest of this document.
+- **F-162** A reader never remembers a refusal of a misnamed file (F-019) by its name. It may remember it only by the file's object id, so a misnamed file whose bytes change (for example a conflict copy that was still arriving) is read again.
+- **F-177** An encoder checks every rule and cap of this document that applies to a structure before it seals any part of it, and refuses with a named error instead of writing a structure that a reader would refuse. Nothing is sealed under a new key, and no file is created, for a structure that fails.
+
+### The vault folder and file names
+
+- **F-011** A vault folder holds three folders: `keys/` for key files, `packs/<xx>/` for packs and `log/<xx>/` for segments, where `<xx>` is a shard folder (F-013, F-014). Readers ignore anything else in the vault folder and never delete it.
+- **F-012** A file's **object id** is the first 16 bytes (128 bits) of the SHA-256 of the file's exact bytes. Its written form, "hash32", is those 16 bytes as 32 lower-case hexadecimal characters.
+- **F-013** A pack is named `packs/<xx>/<hash32>.ccp`, where `<xx>` is the first two characters of its hash32.
+- **F-014** A segment is named `log/<xx>/<hash32>.ccj`, where `<xx>` is the first two characters of its hash32.
+- **F-015** A key file is named `keys/<fileGen>-<hash32>.cck`. `<fileGen>` is the header's `fileGen` (F-051) in decimal with no leading zeros ("0" for zero).
+- **F-016** A writer creates every file first under a temporary name in the same folder as its final name. A temporary name begins with `.cc-tmp-`. Readers skip every name that begins with `.`; such a file is never read as a vault object.
+- **F-017** A reader considers every regular file in a type's folder (all of `keys/`, every shard folder under `packs/` or `log/`) whose name does not begin with `.`. It looks for each file type only in that type's folder.
+- **F-018** If a file's name fits its pattern exactly (F-013 to F-015, including the right shard folder, lower-case hex and the right extension) and the file's bytes do not hash to that name, the file is "not delivered": it may be empty, truncated or still arriving. The reader retries it with back-off and does not report it as an error. After 24 hours [judgement, design 6.6] `doctor` reports it.
+- **F-019** If a file's name does not fit its pattern (a sync client's conflict suffix, any other name, a wrong shard folder, upper-case hex, another extension, or a `fileGen` in the name that differs from the header), the reader reads it by content: its object id is the hash of its bytes, and if it decodes, it is used exactly as if it were correctly named. `doctor` lists it as misnamed.
+- **F-020** A file that is shorter than 4 bytes, or whose first four bytes are not the magic of its folder's type (F-024), is malformed. For a correctly named file this step comes only after its bytes hash to its name (F-161), so a file that is still arriving is "not delivered", not malformed.
+- **F-021** Several files with the same object id are one object. A reader uses any one of them. `doctor` lists the extra copies. No reader deletes a copy.
+- **F-022** No build of format 0 changes, renames or deletes an existing file in the vault folder. Writers only create new files (and remove their own temporary files). Removal of segments and packs is left to M8's garbage collection, which this draft does not define (section 11).
+- **F-023** A referent that is missing (a pack named by a chunk-list entry, a key id named by a header, a predecessor segment) means "not here yet". The reader reports "waiting" and retries; it never treats a missing referent as corruption (design 6.1, principle 6).
+
+## 2. Common header, versioning and refusal
+
+Every vault file begins with the same 10 bytes.
+
+| Offset | Size | Field | Value in this draft |
+|---|---|---|---|
+| 0 | 4 | magic | `CCKY` (key file), `CCPK` (pack) or `CCLG` (segment), as ASCII |
+| 4 | 2 | format major, u16 | 0 |
+| 6 | 2 | format minor, u16 | 1 |
+| 8 | 2 | `minReader`, u16 | 1 |
+
+- **F-024** The magic values are the ASCII bytes `CCKY` (0x43 0x43 0x4B 0x59) for a key file, `CCPK` (0x43 0x43 0x50 0x4B) for a pack and `CCLG` (0x43 0x43 0x4C 0x47) for a segment.
+- **F-025** Format 0 has format major 0. A file whose format major is not 0 is refused as unsupported.
+- **F-026** Within major 0, a build's **build level** equals the format minor it writes. This draft is format minor 1 [judgement: level 0 is never valid, so a zeroed header is caught]. Writers of this draft write minor 1, `minReader` 1, and in key files `minWriter` 1.
+- **F-027** Before the freeze, a key file whose format minor differs from the build level is refused as unsupported, and is not decoded past its common header [judgement: design 6.8 says a build "refuses a vault of a different format minor"; this draft refuses the file, and F-164 and F-165 say what that means for the vault, so a planted file cannot stop reading].
+- **F-164** Before the freeze, a build refuses the whole vault, with the message "This vault was made by a different CloudCrypt build. Update CloudCrypt or make a new vault.", when it has authenticated no key file of the vault and every key file it considers has a format minor different from its build level. It does not guess (design 6.8).
+- **F-165** A device that has authenticated a key file of the vault and then finds a key file with a different format minor stops writing and keeps reading, as F-082 does. Status says "Locked: this vault has a key file from a different CloudCrypt build. Update CloudCrypt or run doctor." `doctor --accept-folder` sets the file aside (design 6.3 "Limits stated now", SC-35) [judgement].
+- **F-028** Before the freeze, a pack or segment whose format minor differs from the build level is refused as unsupported, and `doctor` lists it [judgement: the design refuses "a vault" of another minor; this draft refuses the file].
+- **F-029** `minReader` must be at least 1 and at most the file's format minor; otherwise the file is malformed.
+- **F-030** A file whose `minReader` is above the build level is refused as unsupported, with the message "Update CloudCrypt to read this vault."
+- **F-031** A key file's `minWriter` (F-051) must be at least 1. A build whose level is below the **effective minWriter** reads the vault but writes nothing to it, and status says "Update CloudCrypt to make changes in this vault." The effective minWriter is the larger of the highest `minWriter` among the device's authenticated key files of its vault (F-171) that are not superseded (F-167), and the `level` of every merged `raise-min-writer` record (F-136).
+- **F-032** Only key files carry feature lists: a **required** list and an **optional** list (F-051). A reader that does not know a required feature refuses the key file as unsupported. A reader that does not know an optional feature ignores it.
+- **F-033** A feature name is 1 to 32 bytes of lower-case ASCII letters, digits and `-`. Each list holds at most 16 names, in ascending byte order, with no duplicates, and no name appears in both lists. Anything else makes the key file malformed.
+- **F-034** Format 0 defines one feature, `cutoff`. It is required: a key file lists `cutoff` in its required list if and only if it holds at least one `cutoff` block (F-066). No optional feature is defined.
+- **F-035** Records, record fields and key-file blocks carry a **must-understand** bit: the high bit (0x80) of the record's kind byte (F-118), the field's tag byte (F-120) or the block's type byte (F-056) [judgement: design 6.5 gives the bit to record kinds only, and design 6.3 handles unknown key-file content through the required feature list; this draft adds the bit to fields and blocks, and the `cutoff` block has both].
+- **F-036** A reader that meets a record kind it does not know, or a field tag it does not know inside a known record, with the must-understand bit set, does not merge that segment at all and stops writing to the vault (read-only), subject to F-185. Status says "This vault holds changes from a newer CloudCrypt. Update to keep syncing." [judgement: the design says only "goes read-only"; holding the whole segment keeps the commit all-or-nothing (design 6.5). Later segments whose versions name a held one see a missing referent, which F-023 already handles.]
+- **F-037** A reader skips a record kind it does not know with the must-understand bit clear, and skips a field it does not know with the bit clear. A skipped field stays part of the record's bytes, so it is covered by the version id (F-129). The body of an unknown record kind and the value of an unknown field are opaque: the reader checks only the kind or tag byte, the minimal varint length (F-003), the record cap (F-119) and that the bytes fit inside their container, and never parses or checks them further.
+- **F-038** A reader that meets a key-file block type it does not know with the must-understand bit set refuses the key file as unsupported. One with the bit clear is skipped; its bytes are still covered by the `keycheck` block (F-072).
+- **F-185** F-036, F-102 and F-123 apply only to a segment that the acceptance filter admits: one under a key that no `cutoff` block of the device's authenticated, not superseded key files (F-167) retires, or one the cutoff accepts (M2, M7). A segment the cutoff refuses is inert: none of its records or seen-list entries trigger the read-only rule, a fresh device tag, or the fork and withholding checks (design 8.5 correction, R7-21).
+
+## 3. Keys, labels and associated data
+
+### Keys
+
+- **F-039** A **vault key** is 32 random bytes from the operating system's secure random source. Each vault key has a **key id** of 16 random bytes, not all zero, and a **key generation** number used only for display order (design 5.3).
+- **F-040** HKDF in this document is HKDF-SHA256 (RFC 5869) with a 32-byte output. The info string is the ASCII bytes of the label, with no terminator. An empty salt means HKDF's default, a string of 32 zero bytes [recall: RFC 5869 section 2.2].
+- **F-041** The vault key itself never seals anything. Every sealed value uses one of the derived or wrapping keys in the table below.
+
+| Key | Secret | Salt | Info (label) | Used for | In `internal/seal` today |
+|---|---|---|---|---|---|
+| pack key | vault key | pack's 16-byte salt | `cc0/pack` | pack frames | yes |
+| footer key | vault key | pack's 16-byte salt | `cc0/footer` | pack footer | yes |
+| log key | vault key | segment's 16-byte salt | `cc0/log` | segment's sealed block | yes |
+| history key | vault key | key file's 16-byte file salt | `cc0/history` | key file `history` block | yes |
+| keycheck key | vault key | key file's 16-byte file salt | `cc0/keycheck` | key file `keycheck` block | yes |
+| cutoff key | the vault key named by the block's sealing key id | the block's own 16-byte salt | `cc0/cutoff` | key file `cutoff` block | **no: new purpose** |
+| chunk-id key | vault key | none (empty) | `cc0/chunkid` | chunk ids | yes |
+| recovery wrapping key | the 32-byte recovery key | the recovery slot's 16-byte salt | `cc0/recovery` | recovery slot | **no: new derivation** |
+| password wrapping key | Argon2id of the password (F-043) | — | — | password slot | yes (`PasswordKey`) |
+| (reserved) | vault key | file salt | `cc0/snap` | checkpoints, M8; no use in format 0 | yes |
+
+- **F-042** The vault key a pack, segment or `cutoff` block uses is the one whose key id its header names. A device that does not hold a key with that id treats the file as "waiting" (F-023) until a key file that holds it is unlocked.
+- **F-043** The password wrapping key is Argon2id version 0x13 (RFC 9106 [recall: the RFC number, and that version 0x13 is what Go's `argon2.IDKey` implements]) with: the password bytes as the message P; the password slot's 16-byte salt as the nonce S; an empty secret K; empty associated data X; a tag length T of 32 bytes; and the key file's Argon2id numbers as memory m (in KiB), passes t and lanes p. It is used directly as the slot's key, with no HKDF step [judgement].
+- **F-044** The password bytes are the UTF-8 encoding of the typed password after Unicode NFC normalisation (`names.NFC`), with nothing trimmed or added [judgement: so a password typed on macOS, Windows and Linux gives the same bytes; the design does not say]. Residual: `names.NFC` uses the Unicode tables of the Go version a build was made with, so a password holding characters assigned after the oldest table in use may normalise differently on two builds and fail on one of them; the recovery key still works.
+- **F-045** A chunk id is HMAC-SHA256 of the plaintext chunk under the chunk-id key of the vault key that seals the chunk: the key named by the pack's header for a pack frame, or by the segment's header for an inline chunk. It is 32 bytes. Equal chunks have equal ids only inside one vault and under one key.
+
+### Sealing
+
+- **F-046** Every sealed value is XChaCha20-Poly1305 (the construction of draft-irtf-cfrg-xchacha-03, built on the ChaCha20-Poly1305 of RFC 8439 [recall: both references]) with a 32-byte key and a 24-byte nonce drawn fresh from the secure random source for that one seal. The sealed form is nonce (24 bytes) || ciphertext || tag (16 bytes), so a sealed value is exactly 40 bytes longer than its plaintext. Every sealed length in this document counts those 40 bytes.
+- **F-047** No nonce comes from a counter, an offset or the content, and no structure in format 0 carries a nonce, counter or frame number outside the 24 bytes in front of each sealed value. Nothing relies on the order of frames (design D10): a pack frame is found by its recorded offset and bound to its chunk id by its associated data (F-048), and every other sealed value is a single seal.
+- **F-048** Each sealed value authenticates exactly the associated data in this table, and nothing else:
+
+| Sealed value | Key | Associated data (exact bytes) |
+|---|---|---|
+| password slot | password wrapping key | `cc0/ad/password` \|\| SHA-256(key file header) |
+| recovery slot | recovery wrapping key | `cc0/ad/recovery` \|\| SHA-256(magic \|\| format major \|\| vault id \|\| key id) |
+| `history` block | history key | `cc0/ad/history` \|\| SHA-256(key file header) |
+| `cutoff` block | cutoff key | `cc0/ad/cutoff` \|\| vault id \|\| sealing key id |
+| `keycheck` block | keycheck key | `cc0/ad/keycheck` \|\| SHA-256(every byte of the key file before the `keycheck` block's type byte) |
+| pack frame | pack key | `cc0/ad/frame` \|\| chunk id |
+| pack footer | footer key | `cc0/ad/footer` \|\| SHA-256(the pack's 42-byte header) |
+| segment block | log key | `cc0/ad/segment` \|\| SHA-256(the segment's 42-byte header) |
+
+"Key file header" is the exact stored header bytes defined in F-052. In the recovery slot's row, the four fields are taken exactly as stored at offsets 0, 4, 12 and 52 of the key file (4 + 2 + 16 + 16 = 38 bytes). Labels are ASCII with no terminator. Every hash is the full 32-byte SHA-256; the vault id and key ids are 16 bytes; a chunk id is 32 bytes. The rows for the `history` block, the pack footer and the segment block bind the header's hash [judgement: the design states no associated data for these three].
+- **F-049** Every associated-data value is a label followed by bindings of fixed length, and no label in the table of F-048 is a prefix of another, so sealed values of different types never have equal associated data. Sealed values of one type can have equal associated data (the same chunk stored again in another pack, or two `cutoff` blocks with the same sealing key id); they are always sealed under different keys, because each such key is derived with a fresh per-file or per-block salt.
+- **F-050** A pack frame's associated data adds the label `cc0/ad/frame` in front of the chunk id that design 6.4 names [judgement, for uniformity with the other rows; the per-purpose key already separates frames from other values].
+
+### Changes this needs in `internal/seal`
+
+`internal/seal` today knows the purposes `pack`, `log`, `footer`, `snap`, `history` and `keycheck`, and `FileKey` takes a vault key. This draft needs the following changes; none is made here.
+
+1. **A `cutoff` purpose.** Add `cutoff` to the closed set of purposes, giving the info string `cc0/cutoff`. The salt is the block's own 16-byte salt, not the key file's, because a `cutoff` block is copied byte for byte into later key files (F-069).
+2. **A recovery wrapping key.** Add a derivation from the 32-byte recovery key and the recovery slot's 16-byte salt with the info string `cc0/recovery`, with no Argon2id (design D5, D8). Make it a function of its own that takes the recovery key, so `FileKey` (whose secret is a vault key) never accepts the `recovery` label and the recovery function never accepts a vault-key purpose [judgement].
+3. **A random-source seam for test vectors** (section 9, decision 9 in section 12): every draw of randomness (nonces, salts, key ids, node ids, device tags, vault keys and recovery keys) goes through one source type; production code can obtain only the operating system's source, and a deterministic source exists only under a name that begins with `TestOnly`. Times are not drawn from this source: encoders take them as parameters (F-179).
+4. **The package comment** in `internal/seal/doc.go` says the vector source "is decided later, together with docs/format-spec.md"; it would point here once the seam is chosen.
+5. **The comment on `Seal`** in `internal/seal/aead.go` says its key "must be a per-file key from FileKey, never the vault key itself". The password slot is sealed under `PasswordKey`'s output (F-043) and the recovery slot under the new recovery derivation, so the comment would say the key is one of the derived or wrapping keys of F-041's table, never the vault key itself.
+
+## 4. The key file
+
+A key file holds the vault key wrapped twice (under the password and under the recovery key), the older keys, the cutoff of retired keys, and a check that the key is right. Files live in `keys/` and are never edited; every change writes a new file (design 6.3).
+
+### Header
+
+| Offset | Size | Field | Rule |
+|---|---|---|---|
+| 0 | 4 | magic `CCKY` | F-024 |
+| 4 | 2 | format major, u16 | F-025 |
+| 6 | 2 | format minor, u16 | F-026, F-027 |
+| 8 | 2 | `minReader`, u16 | F-029, F-030 |
+| 10 | 2 | `minWriter`, u16 | F-031 |
+| 12 | 16 | vault id | F-053 |
+| 28 | 16 | file salt | F-053 |
+| 44 | 8 | `fileGen`, u64 | F-054, F-166 |
+| 52 | 16 | key id | F-053 |
+| 68 | 4 | key generation, u32 | display order only |
+| 72 | 2 | names profile id, u16 | F-055 |
+| 74 | 4 | Argon2id memory in KiB, u32 | F-075 |
+| 78 | 4 | Argon2id passes, u32 | F-075 |
+| 82 | 1 | Argon2id lanes, u8 | F-075 |
+| 83 | 1 | required feature count, u8 | F-033 |
+| 84 | … | required features: each a u8 length then that many ASCII bytes | F-033, F-034 |
+| … | 1 | optional feature count, u8 | F-033 |
+| … | … | optional features, same form | F-033 |
+
+The fixed fields come first so their offsets are fixed; the feature lists end the header [judgement: the design lists the feature lists earlier; the order is free before the freeze].
+
+- **F-051** A key file begins with the header in the table above, field by field, with no padding.
+- **F-052** The **key file header** is the exact stored bytes from offset 0 to the end of the optional feature list. SHA-256 of these bytes is what the password slot and the `history` block bind (F-048), so any change to any header field makes both fail.
+- **F-053** The vault id and the key id are 16 random bytes each and are not all zero. The file salt is 16 random bytes, fresh for every key file.
+- **F-054** `fileGen` is 0 for the vault's first key file [judgement] and one more than the highest `fileGen` the writing device has recorded (F-081) for every later one (design 6.3, 8.3).
+- **F-166** `fileGen` is below 2^63. A key file whose `fileGen` is 2^63 or more is malformed, and a writer that would need such a `fileGen` refuses with a named error instead of wrapping.
+- **F-055** The names profile id is at least 1; this draft writes 1 (`names.ProfileID`). A reader accepts any value of 1 or more. When the value differs from its own, `doctor` says that names can render differently on this device; data is not affected (design 6.5).
+
+### Blocks
+
+After the header come blocks. Each block is framed the same way:
+
+| Size | Field |
+|---|---|
+| 1 | block type, u8; high bit = must-understand |
+| 4 | body length, u32 |
+| n | body |
+
+| Type byte | Block | Count | Body |
+|---|---|---|---|
+| 0x01 | password slot | exactly 1 | F-060 |
+| 0x02 | recovery slot | exactly 1 | F-061 |
+| 0x03 | `history` | exactly 1 | F-064 |
+| 0x84 | `cutoff` (must-understand) | 0 to 256 | F-066 |
+| 0x05 | `keycheck` | exactly 1, last | F-072 |
+
+- **F-056** Every block is framed as a type byte, a u32 body length and the body. A body length above the bytes that remain is malformed.
+- **F-057** The blocks appear in this order: the password slot, the recovery slot, the `history` block, then zero or more `cutoff` blocks and blocks of unknown optional types in any order, then the `keycheck` block. The file ends where the `keycheck` block ends.
+- **F-058** A missing required block, a second password slot, recovery slot, `history` or `keycheck` block, a block out of the order of F-057, or more than 256 `cutoff` blocks makes the key file malformed.
+- **F-059** Type bytes 0x00 and 0x80 are invalid. Type numbers not in the table are reserved for later formats; F-038 says how a reader treats them.
+- **F-174** A block type byte whose low seven bits are a known block number (1 to 5) but whose must-understand bit differs from the table (0x81, 0x82, 0x83, 0x04 or 0x85) makes the key file malformed. A type byte is known only when it equals a row of the table exactly.
+
+### The slots
+
+- **F-060** The password slot's body is exactly 88 bytes: a 16-byte password salt, fresh for this slot, then the sealed vault key (32 bytes of plaintext, so 72 sealed bytes), sealed under the password wrapping key with the associated data of F-048.
+- **F-061** The recovery slot's body is exactly 88 bytes: a 16-byte recovery salt, then the sealed vault key (72 bytes), sealed under the recovery wrapping key with the associated data of F-048. [judgement: design 6.3 lists the recovery slot as "nonce, wrapped key". A salt of its own is needed because the slot is copied unchanged into later key files, whose file salts differ.]
+- **F-062** The recovery slot binds only the immutable header fields (magic, format major, vault id, key id), not `fileGen`, `minWriter`, the file salt or the Argon2id numbers. So a password change copies the recovery slot into the new key file byte for byte and needs no recovery key (design 6.3, 8.3; Condition 11). The header fields it does not bind are checked by the `keycheck` block (F-072).
+- **F-063** The plaintext of both slots is the 32-byte vault key whose id is the header's key id.
+
+### The `history` block
+
+- **F-064** The `history` block's body is one sealed value under the history key, with the associated data of F-048. Its plaintext is a u16 count (0 to 1,024 [judgement]) followed by that many 52-byte entries: key id (16 bytes), key generation (u32), vault key (32 bytes).
+- **F-065** History entries are in ascending order of (key generation, key id), compared as unsigned numbers and then bytewise; key ids are unique, none is all zero and none equals the header's key id. A vault's first key file has a `history` block with count 0. Each old key's id is stored beside it, so a reader maps the key id in a pack or segment header to its key without trial decryption (design 6.3, Condition 9).
+
+### Which key files count
+
+Design 8.5 (the R7-6 note) says: "A key id found in the `history` block of any authenticated key file is never the newest key." This draft makes that a rule, and adds one check so that a history entry with a made-up key cannot retire a real one.
+
+- **F-167** An authenticated key file G is **superseded** when some authenticated key file of the same vault lists G's header key id in its `history` block with a vault key under which G's `keycheck` block authenticates (F-073). A superseded key file is never the newest key: it is never a source for copying `cutoff` blocks (F-069), never a party to a key fork (F-085), never raises the marks a device records (F-081), and never counts toward the effective minWriter (F-031) [judgement: the check of the entry's key against G is this draft's addition to R7-6; without it, a holder of an old key could list a newer key id with junk key bytes and make the newer key's files superseded].
+- **F-171** A device records the vault id of the first key file it authenticates. From then on it ignores key files with any other vault id for unlocking, for F-031, F-081, F-082 and F-085, and `doctor` lists them as foreign.
+
+### The `cutoff` block
+
+The `cutoff` block records key replacement's cutoff: which keys are retired, and which runs of segments sealed under them stay accepted (design 8.5 as corrected, R7-2, R7-4 to R7-7, R7-20). There is no `rekey` segment record and no key-file hash field.
+
+| Body offset | Size | Field |
+|---|---|---|
+| 0 | 16 | sealing key id |
+| 16 | 16 | block salt |
+| 32 | rest | sealed plaintext, under the cutoff key with the associated data of F-048 |
+
+Plaintext:
+
+| Size | Field |
+|---|---|
+| 2 | retired key count, u16 (1 to 1,024 [judgement]) |
+| 16 each | retired key ids |
+| 4 | run count, u32 (0 to 16,384 [judgement]) |
+| 60 each | runs: device tag (16), segment count in the run (u32), newest sequence number (u64), SHA-256 of the newest segment's exact bytes (32) |
+
+- **F-066** A `cutoff` block's body is the sealing key id, a 16-byte block salt and the sealed plaintext, as in the tables above. The cutoff key is derived from the vault key named by the sealing key id, the block salt and the label `cc0/cutoff`.
+- **F-067** The sealing key id is the header's key id or a key id in the same file's `history` block. Any other value makes the key file malformed.
+- **F-068** In the plaintext, retired key ids are unique, in ascending byte order, not all zero, and none equals the header's key id. Runs are in ascending order of (device tag, newest sequence number) with no two equal. In each run the segment count is at least 1 and the newest sequence number is at least the segment count, since the run's oldest segment has sequence number newest − count + 1 ≥ 1.
+- **F-168** In a `cutoff` block, no retired key id equals the block's sealing key id, every retired key id is in the same file's `history` block, and no retired key has a higher key generation than the sealing key (the header's key generation when the sealing key is the header's key, otherwise its `history` entry's). Anything else makes the key file malformed [judgement: equal generations are allowed because the block that retires a key fork's losing key (F-071) can be sealed under the winning key of the same generation].
+- **F-169** The `cutoff` blocks of one key file are in strictly ascending order of the SHA-256 of their bodies, so no two are byte-equal. Anything else makes the key file malformed [judgement].
+- **F-069** A key file that a device writes after earlier key files (a password change, a recovery-key change or a key replacement) copies into itself, byte for byte and without re-sealing it, every distinct `cutoff` block of its **sources**. Its sources are every authenticated key file of the device's vault (F-171) that is not superseded (F-167) and whose header key id is the device's **current key** (the key of those files; both keys during an unresolved key fork), and, for a key file that chains a key fork's losing key (F-071), also every such file of that losing key. Byte-equal blocks are copied once (design 6.3, R7-5, R7-7).
+- **F-170** Before it copies a block, the writer checks it against F-067, F-068 and F-168 as they will apply in the new file, using the source file's opened reading of it (F-080). A block that fails refuses the write with a named error.
+- **F-070** A key replacement writes one new `cutoff` block sealed under the new key. Its retired key ids are the key being replaced and every key in the replaced file's `history` block that no `cutoff` block of that file already retires. Its runs are one entry per run of segments the replacing device has merged under any of those keys: a forked tag, or a tag with a gap, gets one entry per run (design 8.5 correction, R7-2, R7-3).
+- **F-071** A key file that chains a key fork's losing key into its `history` block also writes a `cutoff` block retiring that key, with one run entry per run the writing device has merged under it, so data written under the losing key stays readable (design 8.5 follow-up, R7-7, R7-18).
+
+How readers use the cutoff (which segments under a retired key are merged, refused or waiting, the hold while a newer key file is unread, and the reversal rows) is merge behaviour, left to M2 and M7 (section 11). This document fixes only the bytes, F-080, F-167 and F-185.
+
+### The `keycheck` block
+
+- **F-072** The `keycheck` block's body is one sealed value under the keycheck key. Its associated data binds the SHA-256 of every byte of the key file before the `keycheck` block's type byte: the header, both slots, the `history` block, every `cutoff` block and every skipped optional block (F-048). Its plaintext is exactly 32 bytes: the vault id followed by the key id, equal to the header's. [judgement: design 6.3 binds the keycheck to the header only. Binding every earlier byte stops anyone from adding, removing or swapping a `cutoff` block in a copy of a key file, which a header-only binding would allow, since a file's name is public.]
+- **F-073** A key file is **authenticated** when its `keycheck` block opens under a key derived from the vault key it names and its plaintext equals the header's vault id and key id.
+
+### Decoding order
+
+- **F-074** A reader decodes a key file in this order and does no key derivation before step 4: (1) check the file size (F-086); (2) parse the common header, the rest of the header and the feature lists, and apply F-025 to F-034 and F-166; (3) parse the block framing and apply F-056 to F-059 and F-174; (4) only then derive any key. The key-file fuzz target covers steps 1 to 3 without deriving a password key (design 11.2, RC-6).
+- **F-075** The Argon2id numbers are range-checked before any Argon2id work or allocation, by the rules of `seal.Floor.Check`: lanes 1 to 16; memory at most 1 GiB (1,048,576 KiB) and at least 8 KiB per lane; passes at most 10; and memory and passes at or above this build's floor, which is 256 MiB (262,144 KiB) and 3 passes in production (design 6.2 revision 6 note, D2).
+- **F-076** Numbers that fail F-075 refuse **only the password slot**, before any Argon2id work. The rest of the file is still decoded, and its recovery slot can still be opened with the recovery key (design D8 as corrected, RC-1). `doctor` lists the file with the reason "below this version's minimum password-hashing cost" or "password-hashing numbers out of range".
+- **F-077** To unlock with a password, a reader tries key files in descending `fileGen` order, and every file of an equal `fileGen`. It tries at most 8 files and at most 4 distinct sets of Argon2id numbers per attempt; files whose password slot F-076 refused, and files F-027 refused, do not count toward either cap. Files beyond the caps are listed by `doctor` and not tried (design 6.2, Condition 15, D8).
+- **F-078** A password that opens no tried password slot gives one generic error, the same whichever files were tried and however each failed (design 8.2, SC-26).
+- **F-079** To unlock with a recovery key, a reader checks the key's form and fingerprint (section 8, F-181) first, then derives the recovery wrapping key and opens the recovery slot. A device that already holds a vault key with the header's key id skips both slots and opens the `keycheck` block directly.
+- **F-080** After the `keycheck` block authenticates, the reader opens the `history` block and every `cutoff` block. If any of them fails to open or breaks a rule of this section, the whole key file is refused as malformed, though its `keycheck` authenticated.
+
+### What a device records
+
+- **F-081** A device records the highest `fileGen` and the highest key generation it has seen only from key files of its vault (F-171) that it has authenticated (F-073) and that are not superseded (F-167). A number read from a header is never stored before that file's `keycheck` authenticates (design 6.3, Condition 7).
+- **F-082** A key file with a higher `fileGen` than the device has recorded, which the device cannot authenticate, is not recorded. The device shows "Locked: new vault key, enter password" and stops writing; reading continues (design 6.3). `doctor --accept-folder` sets it aside (SC-35).
+- **F-083** If such a file's password slot was refused by F-076, the device instead shows "Locked: a key file uses weaker password settings than this CloudCrypt allows; run doctor" and offers the recovery key (design D8 re-check, RC-4). Once the recovery key authenticates that file, F-081 applies to it like any other (RC-2).
+- **F-084** Setup refuses a vault folder whose `keys/` folder already holds any file a reader would consider (F-017), and offers to join instead. Files whose names begin with `.`, such as `.DS_Store`, do not count. Creating a vault's first key file is create-only (design 6.3; F-154).
+- **F-085** When two authenticated key files of the device's vault, neither superseded (F-167), are of different keys with the same key generation (a key fork), the **winner** is the file with the highest `fileGen`; ties are broken by the larger full SHA-256 of the file's bytes, compared bytewise as unsigned numbers. Every device that holds both files derives the same winner (design 8.5).
+
+### Caps
+
+- **F-086** A key file is at most 4 MiB (4,194,304 bytes) [judgement: 256 `cutoff` blocks of 1,024 retired ids or about 16,000 runs could exceed it; a writer that would exceed it refuses by F-177 until M7 decides how cutoffs are compacted].
+
+## 5. Packs
+
+A pack holds many encrypted chunks of file content, then an encrypted index of them (design 6.4).
+
+| Part | Size | Content |
+|---|---|---|
+| header | 42 | magic `CCPK`, format major (u16), format minor (u16), `minReader` (u16), key id (16), pack salt (16) |
+| frames | Σ (plain length + 40) | one sealed frame per chunk, back to back |
+| footer | n | the sealed footer index |
+| trailer | 4 | n, the footer's sealed length, u32 |
+
+- **F-087** A pack begins with the 42-byte header above: the common 10 bytes (section 2), the 16-byte key id of the vault key that seals it, and a 16-byte pack salt, random and fresh for every pack.
+- **F-088** Frames start at offset 42 and follow each other with no gap. Each frame is the sealed plaintext chunk under the pack key, with the associated data `cc0/ad/frame` || chunk id (F-048).
+- **F-089** The sealed footer starts right after the last frame. The trailer is the last 4 bytes of the file and holds the footer's sealed length. The file's length is 42 + the sum of the frames' sealed lengths + the footer's sealed length + 4; any other length is malformed.
+- **F-090** The footer's plaintext is a u32 count (1 to 65,536 [judgement]) then that many 48-byte entries: chunk id (32 bytes), offset (u64), sealed length (u32), plain length (u32). The footer is sealed under the footer key with the associated data `cc0/ad/footer` || SHA-256 of the 42-byte header.
+- **F-091** Footer entries are in ascending order of offset. The first entry's offset is 42; each next offset is the previous offset plus the previous sealed length; each sealed length is the plain length + 40. Chunk ids in one pack are unique.
+- **F-092** A chunk's plain length is 1 to 16 MiB (16,777,216 bytes) [judgement: the chunker's maximum is provisionally 4 MiB (F-158); the cap leaves room for the measurement M1 owes]. A pack holds at least one chunk.
+- **F-093** The only bytes of a pack outside sealed values are its 42-byte header and its 4-byte trailer, so frame boundaries appear only in the sealed footer and in sealed records.
+- **F-094** A reader reads a chunk from a pack by the offset and sealed length in the chunk-list entry (F-126); it does not need the footer. The footer is for verification, dedup and recovery.
+- **F-163** A reader that reads a chunk by offset (F-094) from a pack whose bytes it has not checked against the pack's name classes a short read, or a frame that does not authenticate, as "not delivered". Once the pack's bytes hash to its name, the same failure refuses that chunk as F-095 does.
+- **F-095** After opening a chunk, the reader recomputes its chunk id (F-045) and compares it with the one it expected. A mismatch refuses that chunk as malformed (design 6.4, review strength 15). Such a refusal makes only the content of the versions that name that chunk unreadable; it never makes the segment that names it malformed.
+- **F-096** A writer reuses a chunk already in a pack only if all of these hold: the pack is present and its bytes hash to the pack id the entry names; its footer authenticates; the footer lists that chunk id with the same offset, sealed length and plain length; and the pack's key id is the key under which the writer computed the chunk id. Otherwise the writer stores the chunk again (verified dedup, design 6.4).
+- **F-097** A writer closes a pack before it would pass the size cap of F-098 or the 65,536-entry footer cap of F-090.
+- **F-098** A pack is at most 32 MiB (33,554,432 bytes) (design 6.4).
+
+Writers aim for about 16 MiB per pack [judgement, design 6.4]; this is a target, not a rule.
+
+## 6. Segments
+
+A segment is one whole commit from one device: all of it is merged or none of it is (design 6.5). It holds one sealed block.
+
+### Layout
+
+| Part | Size | Content |
+|---|---|---|
+| header | 42 | magic `CCLG`, format major (u16), format minor (u16), `minReader` (u16), key id (16), segment salt (16) |
+| sealed block | rest of the file | the segment body, sealed under the log key with the associated data `cc0/ad/segment` \|\| SHA-256 of the 42-byte header |
+
+The segment body (the plaintext of the sealed block):
+
+| Body offset | Size | Field | Rule |
+|---|---|---|---|
+| 0 | 2 | writer format level, u16 | F-101 |
+| 2 | 16 | device tag | F-102 |
+| 18 | 8 | sequence number, u64 | F-103 |
+| 26 | 32 | previous-segment hash | F-104 |
+| 58 | 8 | time, i64, nanoseconds since 1970-01-01T00:00:00Z | F-106 |
+| 66 | 1 | device label length, u8 | F-107 |
+| 67 | L | device label, UTF-8 | F-107 |
+| … | 2 | seen-list count, u16 | F-108 |
+| … | 24 each | seen-list entries: device tag (16), sequence number (u64) | F-108 |
+| … | 2 | inline chunk count, u16 | F-110 |
+| … | each | inline chunks: chunk id (32), plain length (u32), that many plaintext bytes | F-110 |
+| … | rest | records, one after another, to the end of the body | F-115 |
+
+- **F-099** A segment begins with the 42-byte header above, with a 16-byte segment salt that is random and fresh for every segment. The rest of the file is one sealed value, sealed as in the table.
+- **F-100** The only bytes of a segment outside its sealed block are its 42-byte header, which holds no device tag, sequence number or other field that identifies the writing device (design 6.5).
+- **F-101** The writer format level is the build level of the writer (F-026), at least 1 and at most the segment header's format minor. It lets a reader tell which `minWriter` a segment was written under (Condition 11).
+- **F-102** The device tag is 16 random bytes, not all zero. A device adopts a fresh tag when it finds a segment of its own tag that it did not write, with its next sequence number or more (design 6.6), subject to F-185.
+- **F-103** Sequence numbers of one device tag start at 1 and go up by 1 with each segment.
+- **F-104** The previous-segment hash is the full 32-byte SHA-256 of the exact bytes of the same device tag's previous segment file, and 32 zero bytes when the sequence number is 1. A segment whose sequence number is 1 with a non-zero hash, or above 1 with an all-zero hash, is malformed (design 6.5 revision 7 note, kept by the 7a correction).
+- **F-105** A reader does not need a segment's predecessor to decode it. Walking the chain back by previous-segment hashes is part of the cutoff rule (M2, M7), where a predecessor that has not arrived means "waiting" (F-023).
+- **F-106** The time is the time the writer gives the encoder (F-179) when it seals the segment, normally its clock, as signed nanoseconds since the Unix epoch in UTC, ignoring leap seconds. It is for display; merge order uses each record's written time (F-128).
+- **F-107** The device label is 0 to 64 bytes [judgement]. Writers write valid UTF-8. A reader that finds invalid UTF-8 shows each invalid byte as U+FFFD and still merges the segment; the label is display only, and it passes the one sanitiser of design 7.6 before it is shown.
+- **F-108** The seen list holds at most 1,024 entries [judgement], in ascending byte order of device tag, with no tag twice and not the writer's own tag. Each entry's sequence number is at least 1 and is the newest segment of that tag the writer had merged (design 6.6).
+- **F-109** A writer writes a commit's new chunks inline when they total at most 1 MiB of plain bytes [judgement, design 6.4] and number at most 4,096 (F-110); otherwise it writes them to packs.
+- **F-110** The inline chunk table holds at most 4,096 entries [judgement]. Each plain length is 1 to 1 MiB, and the sum of all plain lengths in one segment is at most 1 MiB (1,048,576 bytes). Chunk ids in one table are unique.
+- **F-111** After opening a segment, the reader recomputes the chunk id of every inline chunk under the chunk-id key of the segment's key (F-045). A mismatch makes the segment malformed.
+- **F-113** Every inline chunk is named by at least one chunk-list entry in the same segment. A reader does not refuse a segment that breaks this; `doctor` reports it.
+- **F-114** A writer reuses an inline chunk of another segment only if that segment is present, its bytes hash to the segment id the entry names, it authenticates, and its inline table holds that chunk id with the same plain length, under the key the writer computed the chunk id with (verified dedup, as F-096).
+- **F-115** The records fill the rest of the body; a segment holds at least one record. A record that runs past the end of the body makes the segment malformed.
+- **F-116** A segment is all or nothing. If any part of it is malformed, too large or not authentic, the reader merges none of its records, and `doctor` lists it.
+- **F-117** A segment file is at most 16 MiB + 42 bytes: the sealed block is at most 16 MiB (16,777,216 bytes) (design 6.4).
+
+An inline chunk is sealed once, by the segment's own seal; it has no frame and no nonce of its own. (This was F-112 in draft 1; it describes the layout and is no longer a numbered rule.) A commit too large for one segment (F-117) is not yet defined: M2 decides how it is split (section 11), and until then an encoder refuses it by F-177.
+
+## 7. Records
+
+### Encoding
+
+A record is a kind byte, a varint body length and a body. The body is a list of fields; a field is a tag byte, a varint value length and a value (design 6.5).
+
+| Part | Size |
+|---|---|
+| kind byte (high bit = must-understand) | 1 |
+| body length | varint |
+| body: fields, each a tag byte (high bit = must-understand), a varint value length and the value | body length |
+
+- **F-118** A record is a kind byte, a minimal varint body length (F-003) and the body. The kind byte's high bit is the must-understand bit; its low seven bits are the kind number.
+- **F-119** An encoded record (kind byte, length and body) is at most 1 MiB (1,048,576 bytes) (design 6.4).
+- **F-120** A field is a tag byte, a minimal varint value length and the value. The tag byte's high bit is the field's must-understand bit.
+- **F-121** Within one record of a known kind, fields appear in strictly ascending order of the whole tag byte, so no tag appears twice. Any other order makes the segment malformed. Field tags 0x00 and 0x80 are invalid.
+- **F-173** In a record of a known kind, a field tag byte whose low seven bits are a defined field number (1 to 12) but whose must-understand bit is set (0x81 to 0x8C) makes the segment malformed.
+- **F-122** A known kind number written with the wrong must-understand bit (for example `put` as 0x81) is malformed. Kind bytes 0x00 and 0x80 are invalid.
+
+### Record kinds
+
+| Kind byte | Number | Name | Must-understand | Status in format 0 |
+|---|---|---|---|---|
+| 0x01 | 1 | `put` | no | defined |
+| 0x02 | 2 | `move` | no | defined |
+| 0x03 | 3 | `delete` | no | defined |
+| 0x04 | 4 | `discard` | no | defined |
+| 0x85 | 5 | `raise-min-writer` | yes | defined |
+| 0x86 | 6 | `intent` | yes | reserved for garbage collection (M8) |
+| 0x07 | 7 | `checkpoint` reference | no | reserved (M8); optional only while no segment is ever pruned |
+| 0x08 or 0x88 | 8 | sharing slot | decided when defined | reserved |
+| — | 9 to 127 | unassigned | — | — |
+
+- **F-123** Writers of format 0 write only the kinds marked "defined". A reader of this draft treats the reserved kinds as unknown, by their must-understand bit (F-036, F-037), subject to F-185: `intent` (0x86) holds its segment and makes the vault read-only, and a `checkpoint` reference (0x07) is skipped. Neither 0x08 nor 0x88 is written in format 0.
+- **F-124** There is no `rekey` record. The cutoff is the key file's `cutoff` block (section 4; design 8.5 correction, R7-4, R7-20). No kind number is assigned to `rekey`.
+
+### Field tags
+
+Field tags mean the same thing in every record kind that uses them [judgement].
+
+| Tag | Name | Value | Value length |
+|---|---|---|---|
+| 0x01 | node id | 16 bytes (F-125) | 16 |
+| 0x02 | parent id | 16 bytes | 16 |
+| 0x03 | name | name bytes (F-131 to F-134) | 1 to 1,024 [judgement] |
+| 0x04 | node kind | u8: 0x01 file, 0x02 folder | 1 |
+| 0x05 | size | one minimal varint filling the whole value | 1 to 9 |
+| 0x06 | modified time | i64 nanoseconds since the Unix epoch | 8 |
+| 0x07 | executable | u8: 0x00 or 0x01 | 1 |
+| 0x08 | chunk list | chunk-list entries back to back (F-126) | 0 or more |
+| 0x09 | base | version ids, 32 bytes each, ascending, unique | a multiple of 32, from 32 to 8,192 (1 to 256 ids [judgement]) |
+| 0x0A | written time | i64 nanoseconds since the Unix epoch | 8 |
+| 0x0B | target version | one version id | 32 |
+| 0x0C | level | u16 | 2 |
+| 0x7F | author signature | reserved; not written in format 0 | — |
+
+Which fields each kind takes (R required, O optional, — forbidden):
+
+| Field | `put` file | `put` folder | `move` | `delete` | `discard` | `raise-min-writer` |
+|---|---|---|---|---|---|---|
+| 0x01 node id | R | R | R | R | R [judgement] | — |
+| 0x02 parent id | R | R | R | — | — | — |
+| 0x03 name | R | R | R | — | — | — |
+| 0x04 node kind | R (0x01) | R (0x02) | — | — | — | — |
+| 0x05 size | R | — | — | — | — | — |
+| 0x06 modified time | R | R | — | — | — | — |
+| 0x07 executable | R | — | — | — | — | — |
+| 0x08 chunk list | R | — | — | — | — | — |
+| 0x09 base | O | O | R (exactly 1 id) | R | — | — |
+| 0x0A written time | R | R | R | R | R | — |
+| 0x0B target version | — | — | — | — | R | — |
+| 0x0C level | — | — | — | — | — | R |
+
+A `put` is a file or a folder by its node kind field. `discard`'s node id is this draft's addition [judgement: design 6.5 says only "a version id the user resolved away"; the node id lets a reader find the node without searching every version].
+
+- **F-172** A field of a record of a known kind is **known** when its whole tag byte is one of 0x01 to 0x0C. A record of a known kind carries every known field marked R for it in the table above and no known field marked —, and each known field's value has a length and a value that the field table allows, together with F-125 to F-136. Anything else makes the segment malformed.
+- **F-175** In format 0, tag 0x7F (the reserved author signature) is an unknown optional field (F-037), and tag 0xFF is an unknown must-understand field (F-036).
+- **F-125** A node id is 16 random bytes. The root folder's fixed id is 16 zero bytes [judgement: the design does not fix the root's id]. No record's node id is the root id; a parent id may be. A node id other than the root's is not all zero.
+- **F-126** A chunk-list entry starts with a location byte:
+
+| Location byte | Meaning | Then |
+|---|---|---|
+| 0x01 | in a pack | chunk id (32), pack id (16), offset (varint), sealed length (varint), plain length (varint) |
+| 0x02 | inline in this segment | chunk id (32), plain length (varint) |
+| 0x03 | inline in another segment | chunk id (32), segment id (16), plain length (varint) |
+
+A pack id and a segment id are object ids (F-012). An entry of location 0x02 names a chunk in the inline table of the segment that holds the record; a segment cannot name itself by its id, because its id is a hash of its own bytes. Any other location byte is malformed.
+- **F-127** In a chunk-list entry, the plain length is 1 to 16 MiB; for location 0x01 the offset is at least 42, the sealed length is the plain length + 40, and the offset plus the sealed length is at most 33,554,336 (the pack cap of F-098, less the 4-byte trailer and the smallest sealed footer of 92 bytes); for location 0x02 the chunk id and plain length match an entry of this segment's inline table. Entries are in file order, and their plain lengths sum to the record's size. Anything else makes the segment malformed.
+- **F-176** An entry of location 0x03 resolves only in the named segment once that segment is present, its bytes hash to the segment id, and it authenticated and decoded fully. While that segment is missing, not delivered, or held under F-036, the chunk is "waiting". If the segment was refused, or its inline table has no entry with that chunk id and plain length, or the chunk id does not match under that segment's key (F-045), the chunk is refused as F-095 does: only the content of the versions that name it is unreadable, and the segment that holds the entry is not made malformed.
+- **F-128** The written time is the time the writer gives the encoder (F-179) when it makes the record, normally its clock. It is part of the record's bytes, so every device sees the same time for the same version; conflict order uses (written time, version id) (design 7.1) [judgement: the design does not say where "writer's time" is stored; storing it in the record keeps the version id and the order together].
+- **F-129** A record's **version id** is the SHA-256 of the record's exact encoded bytes as they appear in the segment body, from its kind byte through the last byte of its body. [judgement: design 6.5 says "the record body"; including the kind byte and length keeps a `put` and a `move` with equal bodies apart.] Unknown optional fields are included (F-037).
+- **F-131** A name is not empty, is not `.` or `..`, and holds no `/` and no NUL byte (`names.ValidSegment`). Anything else makes the segment malformed.
+- **F-132** A writer stores each name in NFC (`names.NFC`). A name that is not valid UTF-8 is stored with its invalid bytes unchanged and its valid stretches in NFC, so a valid Linux name is never refused at write time [judgement: design 6.5 says "UTF-8"; this follows `internal/names` and the rule that valid Linux names are never refused].
+- **F-133** A reader uses a name's stored bytes as they are, without normalising them again, so every device renders the same name. A name that is not NFC, or not valid UTF-8, is accepted; `doctor` reports it. How it is shown or materialized is the sanitiser's job (design 7.6, M3).
+- **F-134** A name is at most 1,024 bytes [judgement: above every file system name limit this draft knows of].
+- **F-135** A `put` of a folder has no size, executable bit or chunk list. A `put` of a file whose size does not equal the sum of its chunk-list entries' plain lengths is malformed. An empty file has a chunk list of length 0 and size 0.
+- **F-136** A `raise-min-writer` record's level is a u16 of at least 1. Merged `raise-min-writer` records only raise the effective minWriter, never lower it.
+- **F-184** A `raise-min-writer` record whose level is above its own segment's writer format level (F-101) makes the segment malformed.
+
+### What the kinds mean
+
+This is explanation, not a rule (it was F-130 in draft 1); M2 defines how records combine. `put` makes a new version of a node: a new node if it has no `base`, otherwise a version that replaces the versions its `base` lists. `move` makes a new version with a new parent or name that inherits the content, size, modified time and executable bit of its single base [judgement: design 6.5 says it "inherits the chunk list of its base"; this draft inherits the other file attributes too]. `delete` is a version that ends the node and replaces its `base`. `discard` names a version the person resolved away (design 7.1, J5). `raise-min-writer` raises the effective minWriter to its `level` (F-031); it needs only the vault key (design 6.5).
+
+## 8. The recovery key's displayed form
+
+The recovery key is 256 random bits shown to a person to write down (design 6.2, Condition 11).
+
+### Character set
+
+The characters are Crockford's base 32 [recall: the alphabet as Douglas Crockford published it], chosen for people typing by hand:
+
+| Value | 0–9 | 10–17 | 18–19 | 20–21 | 22–26 | 27–31 |
+|---|---|---|---|---|---|---|
+| Character | `0`–`9` | `A`–`H` | `J` `K` | `M` `N` | `P` `Q` `R` `S` `T` | `V` `W` `X` `Y` `Z` |
+
+So the 32 characters in value order are `0123456789ABCDEFGHJKMNPQRSTVWXYZ`. The letters I, L, O and U are not used.
+
+- **F-137** The displayed form is 58 characters: the version character `1`, four fingerprint characters, 52 key characters and one check character, all from the alphabet above.
+- **F-138** The 52 key characters carry the 256 bits: the 32-byte recovery key as a bit string, most significant bit of byte 0 first, followed by four zero bits, cut into 52 groups of 5 bits, each written as the character of that value.
+- **F-139** The four fingerprint characters are the first 20 bits of the vault id, most significant bit first, cut into 4 groups of 5 bits [judgement: the vault id is random and already public in every key file, so its own bits serve; no hash is needed].
+- **F-140** The check character is computed with the Luhn mod N algorithm for N = 32 [recall: the algorithm's name and its detection of every single-character error] over the 57 values before it (version, fingerprint and key characters): starting from the rightmost of the 57 values and moving left, with a factor that starts at 2 and alternates 2, 1, 2, 1, …, each value is multiplied by the factor, the product is reduced to (product div 32) + (product mod 32), and the results are summed. The check value is (32 − (sum mod 32)) mod 32.
+- **F-141** A displayed key is valid when the same sum taken over all 58 values, starting from the check character with a factor of 1 and alternating 1, 2, 1, 2, …, is a multiple of 32.
+- **F-142** A recovery key is shown as 15 groups separated by `-`: the version character and the four fingerprint characters as one group of 5, the 52 key characters as 13 groups of 4, and the check character alone. For example: `1XXXX-XXXX-…-XXXX-C` (the X's and C stand for real characters).
+- **F-143** When reading a typed key, the reader ignores `-`, spaces and tabs, reads letters in either case, reads `O` and `o` as `0`, and reads `I`, `i`, `L` and `l` as `1`. Any other character, including `U`, refuses the input with "This is not a CloudCrypt recovery key."
+- **F-181** A reader checks a typed recovery key in this order and gives the message of the first check that fails: F-143 (characters), F-145 (version character), F-144 (length, check character and padding bits), then F-146 (fingerprint).
+- **F-144** After reading, a key whose length is not 58, whose check fails, or whose last key character's four low bits are not zero is refused with "This recovery key has a typing mistake; check it and try again."
+- **F-145** A first character other than `1` is refused with "This recovery key was made by a newer CloudCrypt."
+- **F-146** The reader tries a recovery key only on key files whose own vault id's first 20 bits match its fingerprint. A key whose fingerprint matches no key file the reader would try (after F-171) is refused before any key work with "This recovery key belongs to a different vault."
+- **F-147** The recovery slot's wrapping key is HKDF-SHA256 with the 32 recovered bytes as the secret, the recovery slot's 16-byte salt as the salt, and the info `cc0/recovery` (F-041 table), with no Argon2id (design D5, D8).
+
+## 9. Test vectors
+
+- **F-148** `make vectors` runs the Go test `TestVectors` with an update flag, which writes the vectors into `testdata/vectors/<name>/` from the reference code. Without the flag, `TestVectors` regenerates every vector in memory and fails on any byte that differs from the file (design 6.9, D2).
+- **F-149** The vector set is exactly the vectors named in the table below. Each vector's folder holds `inputs.txt`, one `name = value` line per input with the names of the second table, and its output files [judgement].
+- **F-150** The key-file and vault vectors use the test-only Argon2id numbers, 64 KiB of memory, 1 pass and 1 lane [judgement], and the vector inputs state them (RC-5). A reader at the production floor refuses their password slots by design (F-076) and reads them through the recovery slot or with the test floor.
+- **F-151** The vectors' bytes come from a deterministic source: for vector name v, the seed is SHA-256 of the ASCII bytes `cc0/test-vectors/` || v, and the byte stream is SHA-256(seed || 0) || SHA-256(seed || 1) || …, with each counter a u64. Every nonce, salt, id, tag, vault key and recovery key the reference code draws for that vector comes from this stream, in the order the reference code draws them [judgement]. Only the reference code needs this to regenerate a vector; `inputs.txt` states every drawn value a decoder needs, so a decoder never does.
+- **F-179** Every encoder takes the times it writes (a segment's time, a record's written time) as parameters and never reads a clock itself. In the vectors, the n-th time the reference code asks for, counting from 0, is `clock_start` + n × `clock_step` nanoseconds, with both numbers in the vector's inputs [judgement].
+- **F-152** Production code never obtains a deterministic source. The only way to make one is an exported name that begins with `TestOnly`, which the repository rule in `internal/archtest` already forbids in non-test files (design D2).
+- **F-153** The independent decoder, written from this document alone with no imports from `internal/format`, reads the golden vault of vector `vault-small` with the test floor and the recovery key in its inputs, and writes the listing of F-180; the listing equals the vector's `expected.txt` byte for byte (design 6.9, 11.1). Building a tree from the records is M2's (section 11).
+- **F-180** The decoder's listing is ASCII text, one line per item, each field separated by one space and each line ended by a line feed (0x0A), with the lines in ascending byte order and no line twice. It has one line per segment that authenticated and decoded fully, `segment <object id, 32 hex> <device tag, 32 hex> <sequence number, decimal>`; one line per record, unknown kinds included, `record <version id, 64 hex> <segment object id, 32 hex> <index of the record in its segment from 0, decimal> <kind byte, 2 hex>`; one line per field of a record of a known kind, unknown fields included, `field <version id, 64 hex> <tag byte, 2 hex> <value in hex, or - when empty>`; and one line per distinct chunk named by any chunk-list entry, `chunk <chunk id, 64 hex> <plain length, decimal> <SHA-256 of the plaintext, 64 hex>`. All hex is lower-case [judgement].
+- **F-178** Every plaintext layout of sections 4 to 8 has a decoder that takes the plaintext bytes, and each has a fuzz target that calls it directly or seals the fuzzed plaintext under a fixed key: the key file outside its sealed values (F-074 steps 1 to 3), the `history` plaintext, the `cutoff` plaintext, the `keycheck` plaintext, the pack outside its sealed values, the footer plaintext, the segment outside its sealed block, the segment body, a record, a chunk-list entry, and the typed recovery-key reader (F-143) (design 11.2, RC-6).
+
+The vectors (F-149):
+
+| Name | Content | Inputs |
+|---|---|---|
+| `hkdf` | the 32-byte key for every label of F-041's table, one `label = value` line each in `keys.txt` | `vault_key`, `salt`, `recovery_key` |
+| `chunk-id` | a chunk id | `vault_key`, `chunk` |
+| `argon2id` | a password wrapping key with the test numbers | `password`, `salt`, `argon2_memory_kib`, `argon2_passes`, `argon2_lanes` |
+| `slot` | a sealed password slot | as `argon2id`, plus `vault_key`, and the key file header in `header` |
+| `key-file` | a vault's first key file | `vault_key`, `vault_id`, `key_id`, `key_generation`, `file_gen`, `password`, Argon2id numbers, `recovery_key` |
+| `key-file-cutoff` | a key file with a `cutoff` block | as `key-file`, for each key, with suffixes |
+| `pack` | a pack of several chunks | `vault_key`, `key_id`, `chunk` (several) |
+| `segment` | a segment with inline chunks and every defined record kind | `vault_key`, `key_id`, `device_tag`, `device_label`, `clock_start`, `clock_step`, `chunk` (several) |
+| `vault-small` | a small vault folder and its listing (F-180) | as `key-file`, plus `device_tag`, `clock_start`, `clock_step` |
+| `vault-conflict` | a vault in which two devices edited one file, and its listing | as `vault-small`, for two devices |
+| `vault-replaced-key` | a vault after a key replacement, and its listing | as `vault-small`, for each key |
+| `recovery-key` | a displayed recovery key, its fingerprint, check character and slot wrapping key (Condition 11) | `recovery_key`, `vault_id`, `salt` |
+| `recovery-key-refusals` | one typed input per refusal of F-143 to F-146, each with its expected message | `recovery_text` (several), `vault_id` |
+
+The input names: `vault_key` (32 bytes), `vault_id` (16), `key_id` (16), `key_generation` (decimal), `file_gen` (decimal), `salt` (16), `header` (bytes), `password` (the UTF-8 bytes after NFC), `argon2_memory_kib`, `argon2_passes` and `argon2_lanes` (decimal), `recovery_key` (32), `recovery_text` (the typed text, as written, not hex), `device_tag` (16), `device_label` (bytes), `clock_start` and `clock_step` (decimal nanoseconds), and `chunk` (plaintext bytes). Byte values are lower-case hex; numbers are decimal. When a vector has several values of one name, the names take the suffixes `.1`, `.2`, … in the order the reference code uses them [judgement].
+
+The seam this proposes (decision 9 in section 12): `internal/seal` gains one source type through which every random draw goes (nonces, salts, ids, vault keys, recovery keys); production code obtains it only from a constructor that reads the operating system's random source; a second constructor, whose name begins with `TestOnly`, takes a seed and gives the stream of F-151. The encoders in `internal/format` take the source and the times (F-179) as parameters. `sealWithNonce` stays unexported. This keeps the rule of the `seal` package comment, that nothing outside the package can choose a nonce, true for production code.
+
+## 10. The M1 decisions
+
+M1's design fixes four things before code (design section 12, "Decisions that M1's design fixes before code").
+
+1. **The binary field tags.** Fixed in section 7: the kind numbers, the field tags and which kinds take them.
+2. **The key file byte layout.** Fixed in section 4: the header, the block framing and order, each block's body, and the `cutoff` block (M1 item 10 as corrected by R7-4 and R7-20).
+3. **How `store.PutNew` makes a file create-only.** Below.
+4. **Chunk sizes.** Below.
+
+### Create-only writes
+
+- **F-154** `PutNew` creates a file at its final name only if no file of that name exists, and never replaces an existing file, on every operating system.
+- **F-155** `PutNew` writes the bytes to a temporary file (F-016) in the final folder, flushes the file to disk, then moves it to the final name with a create-only rename.
+- **F-182** After the rename, on Linux and macOS `PutNew` flushes the final folder, and a flush error fails the write, except an error that says only that the file system cannot flush a folder (EINVAL, ENOTSUP or EOPNOTSUPP), which is ignored as `platform.SyncDir` does. On Windows it does not flush the folder and relies on `MOVEFILE_WRITE_THROUGH` [recall], as `platform.SyncDir` does nothing there.
+- **F-183** When `PutNew` has just created a shard folder, it also flushes that folder's parent, under the same rule as F-182 (design 6.1, principle 1).
+- **F-156** If the final name already exists, `PutNew` reads that file. If its bytes equal the new bytes, the write has already happened (a retry after a crash) and `PutNew` succeeds. Otherwise the existing file is left as it is, `doctor` reports it, and the writer seals its content again with a fresh salt, which gives new bytes and so a new name. Because names are hashes of ciphertext with fresh random salts, two different writes never want the same name except by such a retry or a damaged file.
+- **F-157** If the vault folder's file system supports neither a create-only rename nor a hard link, the writer refuses to write to that vault with "This folder's file system cannot make create-only writes", and reading continues [judgement].
+
+How each operating system gives a create-only rename [recall for every row; each needs a check on the hosted CI runners before M1 exits, including the Windows folder-flush fact of F-182]:
+
+| System | First choice | Fallback | Notes |
+|---|---|---|---|
+| Linux | `renameat2` with `RENAME_NOREPLACE`; fails with "exists" if the name exists | `link` to the final name, then remove the temporary name; `link` fails with "exists" if the name exists | `RENAME_NOREPLACE` needs kernel 3.15 or later and support from the file system; others answer "invalid argument", which selects the fallback. Some FUSE and network file systems support neither. |
+| macOS | `renamex_np` with `RENAME_EXCL` | `link`, then remove the temporary name | `renamex_np` exists from macOS 10.12. |
+| Windows | `MoveFileEx` without `MOVEFILE_REPLACE_EXISTING`, with `MOVEFILE_WRITE_THROUGH`; fails with "already exists" if the name exists | none | Go's `os.Rename` passes `MOVEFILE_REPLACE_EXISTING`, so it cannot be used. Sharing-violation errors are retried as `platform.RenameWithRetry` does. Go's `os.File.Sync` on a folder handle fails on Windows [recall], which is why F-182 skips the folder flush there. |
+
+The temporary prefix: `platform.WriteFileAtomic` today names its temporary files `.tmp-…`, while F-016 asks for `.cc-tmp-`. Both begin with `.`, so readers skip either, but `store`'s `PutNew` uses `.cc-tmp-`.
+
+The system calls: the Linux and macOS calls are in `golang.org/x/sys/unix` and the Windows call in `golang.org/x/sys/windows`. The repository requires `golang.org/x/sys` today only indirectly (for `x/sys/cpu`), and `docs/dependencies.md` says its exit plan is to "copy the few calls needed into internal/platform" once CloudCrypt calls it. This draft recommends importing `x/sys/unix` and `x/sys/windows` directly at the version already pinned, instead of copying [judgement: on macOS, `renamex_np` is a C-library call that `x/sys/unix` reaches through small assembly stubs [recall], so copying it means copying assembly; a direct import keeps that code reviewed upstream]. That changes the exit plan, so the same change would update `docs/dependencies.md` and add lines to `internal/archtest/edges.txt` (design 11.5 allows `golang.org/x/sys`). Neither file is changed here. This answers the design's question "hard link or exclusive rename": exclusive rename first on every system, and a hard link as the fallback on Linux and macOS.
+
+### Chunk sizes
+
+- **F-158** Chunk boundaries are not part of the format. A reader accepts any chunk of 1 byte to 16 MiB (F-092). The chunker's sizes change only how well content dedups, not whether vaults can be read.
+
+The chunker's sizes stay provisional at 256 KiB minimum, 1 MiB average and 4 MiB maximum [judgement, design 6.4] until M1 measures them; the gear-hash splitter needs a power-of-two average (design 6.4, [repo] in the design). Equal chunker numbers on every device give the best dedup, so the measured numbers are fixed before the freeze.
+
+## 11. What this specification leaves to later milestones
+
+- **Merge, heads and conflicts (M2).** How records combine into a tree: heads, collapsing equal heads, the conflict winner by (written time, version id), orphans and `Recovered`, cycles, collision keys and suffixes (design 6.5, 7.1). The independent decoder's check in M1 is therefore the record listing of F-180, not a tree.
+- **Commits too large for one segment (M2).** How a commit whose records or inline chunks would pass F-117 is split across segments while staying all or nothing. Until M2 decides, an encoder refuses it (F-177).
+- **Acceptance of segments under retired keys (M2 and M7).** Which segments a `cutoff` block accepts, refuses or leaves waiting; the hold while a newer key file is unread and reading `keys/` before segments in each refresh (R7-4, R7-10); the reversal rows 24 to 27. This acceptance filter runs before the read-only rule, the fresh-tag rule and the fork and withholding checks, and the segments it refuses are inert (F-185, R7-21). Which key files' `cutoff` blocks count is fixed here by F-167 and F-069; M7's design restates the whole mechanism under R7-1 and on, and closes the older gap R7-6 names, a key file for an old key with a very high `fileGen` that arrives before the device has seen the newer key file.
+- **Local state (M2, M3).** The seen-segment set, the vault-folder sentinel, the merged-tree cache, the list of segments this device sealed, and what is kept about refused segments. They are device-local files with their own schema versions (design 8.6), not vault format.
+- **Garbage collection and checkpoints (M8).** The `intent` and `checkpoint` records, how a deliberate removal is recorded so the sentinel accepts it, the sweeper, and keeping cutoff chains checkable when pruning (R7-33).
+- **Reserved items.** The sharing slot kind and the author signature field (design 6.5). Chunk-list indirection for files whose list would not fit in one record (design 6.4). Padding: none in the alpha (design 6.7; see the residual in section 12).
+- **The upgrade rule after the freeze.** Who may write after a format step, using `raise-min-writer`, is a freeze gate (design 6.8, decision 10).
+- **Measurements (M1, M2).** Chunk sizes; the segment budget and start-up time (design 6.4, Condition 13).
+
+## 12. Decisions for review
+
+These are this draft's own choices where the design was silent or worded otherwise. Each is open until the main session or the owner accepts it.
+
+1. **The `keycheck` block binds every earlier byte of the key file**, not only the header (F-072). Without it, anyone could add or remove a `cutoff` block in a copy of a key file.
+2. **The recovery slot has its own 16-byte salt** (F-061), since it is copied unchanged between files with different file salts.
+3. **`cutoff` blocks carry their own sealing key id and salt** and are copied byte for byte (F-066, F-069); their associated data binds the vault id and the sealing key id, not a header.
+4. **Associated data is always a label then fixed-length bindings**, and the pack frame's gains the label `cc0/ad/frame` in front of the chunk id (F-048 to F-050).
+5. **The password is NFC-normalised UTF-8** before Argon2id, and the Argon2id output is the slot key with no HKDF step (F-043, F-044), with the Unicode-table residual stated in F-044.
+6. **Names may hold invalid UTF-8 bytes** (F-132, F-133), following `internal/names`.
+7. **A segment with an unknown must-understand item is held whole**, not partly merged (F-036).
+8. **The version id hashes the whole encoded record**, and each record carries its own written time (F-128, F-129).
+9. **The test-vector seam**: one random-source type in `seal`, with a `TestOnly` deterministic constructor, covering recovery keys too; times passed to encoders as parameters (section 9, F-151, F-179).
+10. **The recovery key's details**: Crockford base 32, the raw first 20 bits of the vault id as fingerprint, Luhn mod 32 as the check, and the check order of F-181 (section 8).
+11. **Version numbers**: format major 0, minor 1, levels start at 1; `fileGen` starts at 0 and stays below 2^63 (F-026, F-054, F-166).
+12. **`PutNew`**: exclusive rename first, hard link as the Unix fallback, refuse otherwise; no folder flush on Windows (F-154 to F-157, F-182, F-183).
+13. **Caps not in the design**: key file 4 MiB, 1,024 history entries and retired ids, 16,384 runs, 256 `cutoff` blocks, 65,536 footer entries, 16 MiB per chunk, 1,024-byte names, 64-byte labels, 1,024 seen entries, 4,096 inline chunks, 256 base ids, 16 features of 32 bytes each.
+14. **Field order in the key file header**: fixed fields first, feature lists last.
+15. **Must-understand bits on fields and key-file blocks**, not only on record kinds (F-035), with a known number written with the wrong bit made malformed (F-173, F-174).
+16. **The associated data of the `history` block, the pack footer and the segment block bind the header's hash** (F-048); the design states none for them.
+17. **The root folder's id is 16 zero bytes** (F-125).
+18. **`discard` carries a node id**, and **`move` inherits the size, modified time and executable bit** as well as the chunk list (section 7).
+19. **A key file of another format minor refuses that file, not the vault**, unless no key file of the build's minor can be authenticated (F-027, F-164, F-165); packs and segments of another minor are refused one by one (F-028). Design 6.8 says a build refuses "a vault" of another minor; this draft narrows that so a planted file stops writing, not reading, as design 6.3 states for planted key files.
+20. **Which key files count**: R7-6's sentence is made a rule, with the check that a history entry's key really authenticates the key file it supersedes (F-167); copy-forward takes its sources from the current key's files only, copies each distinct block once, and keeps blocks in hash order (F-069, F-169, F-170); a retired key is in the same file's history and no newer than the sealing key (F-168).
+21. **The independent decoder's M1 output is a record listing** (F-180), not a tree, because tree building is M2's.
+22. **`golang.org/x/sys` imported directly** for the create-only rename, not copied, which changes the exit plan in `docs/dependencies.md` (section 10).
+
+### Residuals this draft states
+
+- **A `cutoff` block's length reveals counts.** Its sealed length is 2 + 16r + 4 + 60n + 40 bytes for r retired keys and n runs, so a key file's size tells the storage provider how many runs it holds, which is about the number of device tags the replacing device had merged, and how many keys are retired. A segment's seen list (24 bytes per entry) shows the same count, with more noise, through segment sizes. Design 6.7 says the format "does not reveal how many devices there are"; that sentence needs this residual beside it once a key has been replaced. This draft does not pad, as design 6.7 chose for the alpha; padding to a fixed bucket (for example the next power of two in entries, with padding readers check is zero) is the option if the owner wants the claim to hold.
+- **Passwords and Unicode tables.** Stated in F-044.
+
+## 13. Change log
+
+- **2026-12-08, draft 1.** First draft, drafted by an agent for the main Claude session. Covers conventions, versioning, keys and associated data, the key file with the `cutoff` block (no `rekey` record), packs, segments with inline chunks, records, the recovery key's displayed form, test vectors and M1's four decisions. Not yet re-checked; the re-check of the 2026-12-08 correction notes that the design says runs with M1's format spec has not run.
+- **2026-12-08, draft 2.** By the same agent, applying the findings that reviewers and a skeptic confirmed against draft 1:
+  - **Cutoff copy-forward.** R7-6's sentence made a rule, F-167 (superseded key files), with a check of the history entry's key; F-069 rewritten to name its sources and copy each distinct block once; new F-168 (retired-key limits), F-169 (block order, no duplicates), F-170 (the writer checks blocks before copying), F-166 (`fileGen` below 2^63); F-031, F-054, F-081 and F-085 now exclude superseded files.
+  - **Versioning.** F-027 now refuses the key file, not the vault; new F-164 (when the whole vault is refused) and F-165 (another minor stops writing); F-027 and F-028 marked [judgement].
+  - **Refusal and delivery.** F-008 split: new F-159 (no panic) and F-160 (bounded memory). New F-161 (the order of classification), F-162 (misnamed files remembered only by object id), F-163 (a short read in a pack is "not delivered"); F-020 rewritten, and "ignored" folded into "malformed".
+  - **Records.** F-037 extended: unknown bodies and values are opaque. New F-172 (required and forbidden fields, value lengths and values), F-173 and F-174 (known numbers with the wrong must-understand bit), F-175 (tags 0x7F and 0xFF), F-176 (location 0x03), F-184 (`raise-min-writer` level at most the writer level), F-185 (refused segments are inert). F-121 limited to known kinds; F-127 bounds the offset; F-101 bounds the writer level by the header's minor.
+  - **Writers.** New F-177 (encoders refuse what readers would refuse); F-097 and F-109 now respect the count caps.
+  - **Vectors.** New F-179 (times are parameters), F-180 (the listing format), F-178 (fuzz targets); F-149 and F-153 rewritten with named vectors and input names; F-151 covers recovery keys.
+  - **Other.** F-043 and F-046 cite their constructions and list Argon2id's inputs; F-044 states the Unicode residual; F-049 reworded so it is true; F-084 counts only files a reader would consider; new F-171 (foreign vault ids), F-181 (recovery-key check order); F-146 rewritten per key file; F-155 split, with new F-182 (folder flush per system) and F-183 (shard-folder parent); F-093 and F-100 restated as checkable conditions; F-097's 16 MiB target moved to text; unmarked additions marked [judgement] and listed as decisions 15 to 22; the `cutoff` length residual stated; the `Seal` comment and the `x/sys` choice added to sections 3 and 10.
+  - **Retired numbers.** F-112 (inline chunks have no frame) and F-130 (the meaning of each kind) are no longer rules; their text is kept as explanation in sections 6 and 7. Their numbers are not reused. No other rule was renumbered.
+
+## Sources and limits
+
+- **Read for draft 1:** the design's sections 0, 5.3, 6.1 to 6.9, 7.1, 8.1 to 8.5 (with the revision 7 notes, the correction beside 8.5 and its follow-ups), 11.1 to 11.5 and 12 (M1 in detail), with every note beside them; part B of review addendum 4 (R7-1 to R7-36, RC-1 to RC-8); `internal/seal` (`doc.go`, `aead.go`, `derive.go`, `password.go`); `internal/names` (`doc.go`, `names.go`); the `TestOnly` rule's comment in `internal/archtest`; `internal/archtest/edges.txt`; the `Makefile`'s `vectors` target.
+- **Read again for draft 2:** the reviewers' confirmed findings; the design's R7-6 note beside 8.5 and the "Refused segments are inert" note; the comment on `Seal` in `internal/seal/aead.go`; `platform.SyncDir` and the temporary prefix in `internal/platform/atomic.go`; the `golang.org/x/sys` row of `docs/dependencies.md`.
+- **Not checked:** every [recall] fact, in particular RFC 5869's empty-salt default, RFC 9106 and Argon2id's version number in Go, draft-irtf-cfrg-xchacha-03 and RFC 8439 as the references for XChaCha20-Poly1305, Crockford's alphabet as published, the Luhn mod N properties, Go's `binary.Uvarint` on non-minimal input, each operating system's create-only rename, Go's folder `Sync` on Windows, and how `x/sys/unix` reaches `renamex_np`. None of the rules has a test yet, and no vector has been computed, so no rule has been shown to be implementable exactly as written.
