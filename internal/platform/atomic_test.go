@@ -11,6 +11,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"syscall"
 	"testing"
@@ -193,7 +194,13 @@ func TestWriteFileAtomicSyncsBeforeRename(t *testing.T) {
 	if err := WriteFileAtomic(p, []byte("x"), 0o640); err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{"sync -rw-r-----", "rename"}; !slices.Equal(events, want) {
+	// Windows keeps no Unix permission bits: a file that is not read-only
+	// always shows -rw-rw-rw- there, so only the order is checked on Windows.
+	mode := "-rw-r-----"
+	if runtime.GOOS == "windows" {
+		mode = "-rw-rw-rw-"
+	}
+	if want := []string{"sync " + mode, "rename"}; !slices.Equal(events, want) {
 		t.Fatalf("events = %q, want %q", events, want)
 	}
 
