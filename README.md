@@ -2,7 +2,7 @@
 
 CloudCrypt encrypts a folder before your sync service uploads it. You work with ordinary files on your own computers, and the design aims for the service (Nextcloud, Dropbox, OneDrive, iCloud Drive, Google Drive, Syncthing) to receive only encrypted files. That aim is untested, and it relies on the setup recognising which folders your sync client uploads (design section 13, claim C5).
 
-**Status: pre-alpha. The first milestone (M1, foundations) has started: the package layout, the encryption calls and the rules the tests enforce exist, but nothing can create or open a vault yet. Do not rely on it to protect real data.**
+**Status: pre-alpha. The first milestone (M1, foundations and format kit) is built: the [format specification](docs/format-spec.md), the code that writes and reads every vault file, test vectors, a second decoder written from the specification alone, and `cloudcrypt doctor`, which checks a vault folder without changing it. Nothing can yet set up a vault for use or keep a folder in sync. Do not rely on it to protect real data.**
 
 ## How it will work
 
@@ -27,7 +27,7 @@ Both documents were drafted by AI agents (Claude) at the owner's direction, and 
 
 ## Plan
 
-Six milestones to a usable alpha (design section 12). The owner's rulings of 2026-12-08 and the results of the first platform experiments are recorded in the design and its review. Milestone M1 builds the file-format kit: the encryption calls, the byte layouts with their specification and test vectors, and continuous testing on Linux, macOS and Windows.
+Six milestones to a usable alpha (design section 12). The owner's rulings of 2026-12-08 and the results of the first platform experiments are recorded in the design and its review. Milestone M1 built the file-format kit: the encryption calls, the byte layouts with their specification and test vectors, and continuous testing on Linux, macOS and Windows; its adversarial review is in [docs/review-m1-adversarial.md](docs/review-m1-adversarial.md). Milestone M2, next, builds the tree of files from the records and the commit path.
 
 ## Build and test
 
