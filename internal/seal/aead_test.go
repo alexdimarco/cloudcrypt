@@ -277,6 +277,7 @@ func TestOpenTooShort(t *testing.T) {
 
 // TestNilKeyRefused checks that a nil key is an error, not a panic, in every
 // function that takes a *Key, and that ChunkID gives a zero id with it.
+// Rules: F-193, F-194.
 // Break it by: remove the nil check from Open, ChunkID or RecoveryWrappingKey.
 func TestNilKeyRefused(t *testing.T) {
 	salt := make([]byte, SaltSize)
@@ -303,6 +304,7 @@ func TestNilKeyRefused(t *testing.T) {
 }
 
 // TestKeyWipe checks that Wipe zeroes every byte of the key.
+// Rules: F-193.
 // Break it by: make Wipe return without clearing the array.
 func TestKeyWipe(t *testing.T) {
 	k := testKey(10)
@@ -315,6 +317,7 @@ func TestKeyWipe(t *testing.T) {
 // TestEqual checks Equal on equal, different and different-length inputs.
 // It cannot show that Equal runs in constant time: that Equal calls
 // subtle.ConstantTimeCompare is checked by review only.
+// Rules: F-192.
 // Break it by: make Equal return true when the lengths match.
 func TestEqual(t *testing.T) {
 	cases := []struct {

@@ -146,7 +146,7 @@ func recTestStrip(r Record) Record {
 // the bytes framed from the specification's tables, with chunk-list
 // entries in all three locations, and that the version id is the SHA-256
 // of the record's bytes.
-// Rules: F-118, F-120, F-121, F-125, F-126, F-127, F-128, F-129, F-135, F-136, F-172.
+// Rules: F-005, F-118, F-120, F-121, F-125, F-126, F-127, F-128, F-129, F-135, F-136, F-172.
 // Break it by: in EncodeRecord, write the written-time field before the
 // base field.
 func TestRecordRoundTrip(t *testing.T) {

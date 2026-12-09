@@ -31,7 +31,13 @@ internal/sim
 # of our packages or of a third-party package. An edge no package uses any
 # more fails the test, so this list stays exact.
 edges:
+cmd/cloudcrypt -> internal/seal
+cmd/cloudcrypt -> internal/store
 internal/engine -> internal/format
+internal/store -> internal/format
+internal/store -> internal/names
+internal/store -> internal/seal
+internal/store -> internal/wire
 internal/store -> internal/platform
 internal/format -> internal/wire
 internal/format -> internal/seal

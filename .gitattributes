@@ -1,3 +1,16 @@
 # Keep line endings identical on every operating system, so parsers and
 # checksums see the same bytes on Linux, macOS and Windows.
 * text=auto eol=lf
+
+# The golden test vectors (format specification, section 9). Their text
+# files stay text with LF endings.
+testdata/vectors/**/*.txt text eol=lf
+
+# Vault files and the vectors' other binary files are binary, so no
+# line-ending rule can ever change one of their bytes. These lines come
+# after the text rule, so everything in a vector's vault folder is binary.
+*.cck binary
+*.ccp binary
+*.ccj binary
+testdata/vectors/**/*.bin binary
+testdata/vectors/*/vault/** binary

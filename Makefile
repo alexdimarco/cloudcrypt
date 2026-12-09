@@ -35,9 +35,16 @@ race:
 fuzz-smoke:
 	bash ci/fuzz.sh $(FUZZTIME)
 
-# vectors: the test vectors of design 6.9 arrive with internal/format. This
-# target will then regenerate testdata/vectors through a Go test with an
-# update flag (delta-check condition D2). Until then it runs the TestVectors
-# tests, of which there are none yet, so it checks nothing.
+# vectors rewrites the golden test vectors in testdata/vectors from the
+# reference code: it runs TestVectors in internal/format with its
+# -update-vectors flag, which deletes the folder, writes every vector of the
+# format specification's table again (F-148; design 6.9, condition D2) and
+# then checks the files it wrote. Doctor's report on the golden vault of
+# vault-small names that vault's files, so it then rewrites
+# cmd/cloudcrypt/testdata/doctor-vault-small.txt through
+# TestRunDoctorGoldenVault's -update-golden flag. Run it only when the
+# format changes, and say why in the commit; a plain go test checks the
+# vectors and the report without rewriting them.
 vectors:
-	go test ./... -run TestVectors
+	go test ./internal/format -run '^TestVectors$$' -count=1 -args -update-vectors
+	go test ./cmd/cloudcrypt -run '^TestRunDoctorGoldenVault$$' -count=1 -args -update-golden

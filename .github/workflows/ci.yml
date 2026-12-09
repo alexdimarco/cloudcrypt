@@ -96,6 +96,49 @@ jobs:
         if: ${{ !cancelled() && (steps.test.outcome == 'success' || steps.test.outcome == 'failure') }}
         run: go run ./internal/tools/mustrun -list ci/must-run.txt test.json
 
+      # The built command on the golden vault of vector vault-small (design
+      # 12, M1 item 7), on a copy, so the checked-out vector is never touched.
+      # On the copy as written, doctor must exit 0 and print exactly the
+      # checked-in report. With one byte appended to a copied pack, that pack
+      # no longer hashes to its name, so it is "not delivered yet" (F-018) and
+      # doctor must exit 5, needs attention (design 5.1). The report is
+      # rewritten only by its Go test: go test ./cmd/cloudcrypt -run
+      # TestRunDoctorGoldenVault -args -update-golden.
+      - name: Doctor on the golden vault
+        run: |
+          work=$(mktemp -d)
+          bin="$work/cloudcrypt$(go env GOEXE)"
+          go build -o "$bin" ./cmd/cloudcrypt
+          cp -R testdata/vectors/vault-small/vault "$work/vault"
+          code=0
+          "$bin" doctor "$work/vault" > "$work/clean.txt" || code=$?
+          if [ "$code" -ne 0 ]; then
+            echo "doctor exited $code on the golden vault, want 0:" >&2
+            cat "$work/clean.txt" >&2
+            exit 1
+          fi
+          diff -u cmd/cloudcrypt/testdata/doctor-vault-small.txt "$work/clean.txt"
+          pack=
+          for p in "$work"/vault/packs/*/*.ccp; do
+            if [ -f "$p" ]; then
+              pack=$p
+              break
+            fi
+          done
+          if [ -z "$pack" ]; then
+            echo "the golden vault holds no pack to damage" >&2
+            exit 1
+          fi
+          printf 'x' >> "$pack"
+          code=0
+          "$bin" doctor "$work/vault" > "$work/damaged.txt" || code=$?
+          if [ "$code" -ne 5 ]; then
+            echo "doctor exited $code with a damaged pack, want 5:" >&2
+            cat "$work/damaged.txt" >&2
+            exit 1
+          fi
+          grep -Fx -- "${pack#"$work/vault/"} not delivered yet: its bytes do not hash to its name" "$work/damaged.txt"
+
       - name: Test with the race detector
         if: matrix.newest && runner.os == 'Linux'
         run: CGO_ENABLED=1 go test -race -count=1 ./...

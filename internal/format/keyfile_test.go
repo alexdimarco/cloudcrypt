@@ -276,6 +276,7 @@ func kfTestWithArgon(t *testing.T, b []byte, vk *seal.Key, p seal.ArgonParams) [
 // range or below the floor refuse only the password slot, with no Argon2id
 // work, while the rest of the file decodes and the recovery key still opens
 // it; and that such files do not count toward the unlock caps.
+// Scenario: SC-04 (partial).
 // Rules: F-074, F-075, F-076, F-077.
 // Break it by: in UnlockPassword, drop the early return on kf.passwordErr.
 func TestKeyFileArgonRefusedBeforeWork(t *testing.T) {
@@ -456,6 +457,9 @@ func TestParseKeyFileRefusals(t *testing.T) {
 		{"keycheck as 0x85", kfTestJoin(header, pw, rec, hist, cut, kfTestBlock{0x85, kc.body}), wire.Malformed, errKFBlockType},
 		{"unknown must-understand", kfTestJoin(header, pw, rec, hist, kfTestBlock{0x86, nil}, cut, kc), wire.Unsupported, errKFUnknown},
 		{"unknown before history", kfTestJoin(header, pw, rec, kfTestBlock{0x06, nil}, hist, cut, kc), wire.Malformed, errKFBlockOrder},
+		// F-058: a block is classed by its type byte before its place.
+		{"unknown must-understand before the password slot", kfTestJoin(header, kfTestBlock{0x86, nil}, pw, rec, hist, cut, kc), wire.Unsupported, errKFUnknown},
+		{"wrong must-understand bit out of place", kfTestJoin(header, pw, kfTestBlock{0x85, kc.body}, rec, hist, cut, kc), wire.Malformed, errKFBlockType},
 		{"no keycheck", kfTestJoin(header, pw, rec, hist, cut), wire.Malformed, errKFBlockOrder},
 		{"no password slot", kfTestJoin(header, rec, hist, cut, kc), wire.Malformed, errKFBlockOrder},
 		{"second password slot", kfTestJoin(header, pw, pw, rec, hist, cut, kc), wire.Malformed, errKFBlockOrder},
@@ -486,7 +490,7 @@ func TestParseKeyFileRefusals(t *testing.T) {
 // TestKeyFileOpenedBlocksChecked checks that a history or cutoff block that
 // breaks a rule refuses the whole file as malformed even though its keycheck
 // block authenticates.
-// Rules: F-064, F-065, F-066, F-067, F-068, F-080, F-168.
+// Rules: F-042, F-064, F-065, F-066, F-067, F-068, F-080, F-168.
 // Break it by: in openCutoff, skip checkCutoff.
 func TestKeyFileOpenedBlocksChecked(t *testing.T) {
 	r := newKFTestReplaced(t)
@@ -515,6 +519,8 @@ func TestKeyFileOpenedBlocksChecked(t *testing.T) {
 	badRun.Count = 0
 	shortRun := run
 	shortRun.NewestSeq = 2
+	zeroTagRun := run
+	zeroTagRun.DeviceTag = [16]byte{}
 
 	cases := map[string][]byte{
 		"history entry with zero key id":      withHistory(zeroEntry),
@@ -529,6 +535,7 @@ func TestKeyFileOpenedBlocksChecked(t *testing.T) {
 		"cutoff run of zero segments":         withCutoff(cur.keyID, &cur.vk, kfTestCutoffPlain(retire(old.keyID), []CutoffRun{badRun})),
 		"cutoff run newer than its sequence":  withCutoff(cur.keyID, &cur.vk, kfTestCutoffPlain(retire(old.keyID), []CutoffRun{shortRun})),
 		"cutoff runs repeated":                withCutoff(cur.keyID, &cur.vk, kfTestCutoffPlain(retire(old.keyID), []CutoffRun{run, run})),
+		"cutoff run of the all-zero tag":      withCutoff(cur.keyID, &cur.vk, kfTestCutoffPlain(retire(old.keyID), []CutoffRun{zeroTagRun})),
 		"cutoff with a trailing byte":         withCutoff(cur.keyID, &cur.vk, append(kfTestCutoffPlain(retire(old.keyID), nil), 0)),
 		"cutoff under the wrong key":          withCutoff(cur.keyID, &old.vk, kfTestCutoffPlain(retire(old.keyID), nil)),
 	}
@@ -853,9 +860,53 @@ func TestEncodeKeyFileRefuses(t *testing.T) {
 	}
 }
 
+// TestUnlockWithPasswordOrder checks the order of F-077 among key files of
+// equal fileGen: they are tried in ascending order of object id, whatever
+// order the caller gives them in, and copies of one object (F-021) are
+// tried once, so the 8-file cap cuts the same files on every device and in
+// doctor. Nine files of one fileGen, each with its own password, are given
+// in descending order of object id, with a copy of the lowest: the lowest
+// opens, and the highest, ninth in the order, is not tried.
+// Rules: F-021, F-077.
+// Break it by: in kfByFileGen, keep the caller's order among equal
+// fileGens.
+func TestUnlockWithPasswordOrder(t *testing.T) {
+	v := newKFTestVault(t)
+	type file struct {
+		kf       *KeyFile
+		password []byte
+		id       wire.ObjectID
+	}
+	var files []file
+	for i := range 9 {
+		w := *v
+		w.password = []byte("password " + string(rune('a'+i)))
+		b := kfTestEncode(t, w.spec(5))
+		files = append(files, file{kfTestParse(t, b), w.password, wire.ObjectIDOf(b)})
+	}
+	slices.SortFunc(files, func(a, b file) int { return bytes.Compare(b.id[:], a.id[:]) })
+	lowest, highest := files[len(files)-1], files[0]
+	copyOfLowest, err := ParseKeyFile(lowest.kf.raw, kfTestFloor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var given []*KeyFile
+	for _, f := range files {
+		given = append(given, f.kf)
+	}
+	given = append(given, copyOfLowest)
+	if _, err := UnlockWithPassword(given, lowest.password); err != nil {
+		t.Errorf("the file of the lowest object id, given last and twice: %v, want it tried and opened", err)
+	}
+	if _, err := UnlockWithPassword(given, highest.password); !errors.Is(err, ErrUnlock) {
+		t.Errorf("the file of the highest object id, given first: %v, want it not tried (ErrUnlock)", err)
+	}
+}
+
 // TestUnlockWithPasswordCaps checks that a password is tried on at most 8
 // files and 4 distinct sets of Argon2id numbers, newest fileGen first, and
 // that files whose password slot is refused do not count.
+// Scenario: SC-04 (partial).
 // Rules: F-077, F-078.
 // Break it by: in UnlockWithPassword, remove the check that stops after
 // kfMaxTriedFiles files.

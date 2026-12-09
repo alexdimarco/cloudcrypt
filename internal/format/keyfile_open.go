@@ -363,6 +363,9 @@ func checkCutoffPlain(retired [][seal.IDSize]byte, runs []CutoffRun) error {
 		}
 	}
 	for i, run := range runs {
+		if kfZero(run.DeviceTag) {
+			return kfPlainErr(errKFCutoff, fmt.Errorf("run %d: all-zero device tag", i))
+		}
 		if run.Count < 1 || run.NewestSeq < uint64(run.Count) {
 			return kfPlainErr(errKFCutoff, fmt.Errorf("run %d: bad count", i))
 		}
@@ -460,14 +463,32 @@ func UnlockWithRecoveryKey(files []*KeyFile, rk *RecoveryKey) (*OpenedKeyFile, e
 	return nil, kfUnlockErr()
 }
 
-// kfByFileGen returns files in descending fileGen order, keeping the given
-// order among equal fileGens.
+// kfByFileGen returns files in the order of F-077: descending fileGen, and
+// among equal fileGens ascending object id, whatever order they were given
+// in, with each object once however many copies were given (F-021).
 func kfByFileGen(files []*KeyFile) []*KeyFile {
-	sorted := slices.DeleteFunc(slices.Clone(files), func(kf *KeyFile) bool { return !kf.parsed() })
-	slices.SortStableFunc(sorted, func(a, b *KeyFile) int {
-		return cmp.Compare(b.Unverified.FileGen, a.Unverified.FileGen)
+	type byID struct {
+		kf *KeyFile
+		id wire.ObjectID
+	}
+	var sorted []byID
+	for _, kf := range files {
+		if kf.parsed() {
+			sorted = append(sorted, byID{kf, wire.ObjectIDOf(kf.raw)})
+		}
+	}
+	slices.SortFunc(sorted, func(a, b byID) int {
+		if c := cmp.Compare(b.kf.Unverified.FileGen, a.kf.Unverified.FileGen); c != 0 {
+			return c
+		}
+		return bytes.Compare(a.id[:], b.id[:])
 	})
-	return sorted
+	sorted = slices.CompactFunc(sorted, func(a, b byID) bool { return a.id == b.id })
+	out := make([]*KeyFile, len(sorted))
+	for i, f := range sorted {
+		out[i] = f.kf
+	}
+	return out
 }
 
 // Supersedes reports whether the authenticated key file o supersedes g

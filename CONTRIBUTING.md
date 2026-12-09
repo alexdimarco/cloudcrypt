@@ -45,7 +45,7 @@ In CI, `go test -json` writes every test event to a file, and `internal/tools/mu
 ## Scenarios and format rules
 
 - The scenario catalogue, `docs/scenarios.md`, has rows SC-01 and up. Each row gives the situation, the expected result, the test name, whether it runs on real files or the simulator, and a "break it by" note (design 11.3). A test parses the file and fails on a partial or built row with no test, a test that cites a row that does not exist or is still planned, and a test that cites a row whose Tests cell does not name it. A planned row may have no test yet; when you write its first test, mark the row partial or built in the same change.
-- The format specification, `docs/format-spec.md` (written during M1), numbers its rules F-001 and up. Each rule has a test that cites its number, and a test fails when a rule has no test or a test cites no rule (11.1).
+- The format specification, `docs/format-spec.md` (written during M1), numbers its rules F-001 and up. A test cites the rules it checks on a line `Rules: F-nnn, F-nnn.` of its doc comment. A rule whose test belongs to a later milestone is listed in `ci/rules-later.txt` as `F-nnn <milestone> <reason>`, and the change that adds its test removes the line. `TestRuleCoverage` in `internal/archtest` fails when a rule has neither a test nor a line, and when a test of a package that implements the specification cites no rule (11.1).
 
 ## Review gates
 
@@ -97,7 +97,7 @@ You need Go 1.26 or newer. The modules are vendored, so nothing is downloaded.
 - `make fmt-check` fails, naming the files, if gofmt would change any Go file outside `vendor/`.
 - `make race` runs the tests under the race detector, which needs cgo and a C compiler.
 - `make fuzz-smoke` runs each target in `ci/fuzz-targets.txt` for 30 seconds through `ci/fuzz.sh`, the script CI runs; `make fuzz-smoke FUZZTIME=5m` runs longer.
-- `make vectors` runs the vector tests, which arrive with `internal/format`.
+- `make vectors` rewrites the golden test vectors in `testdata/vectors` from the reference code (`TestVectors` with `-update-vectors`) and checks them, then rewrites `doctor`'s report on the golden vault in `cmd/cloudcrypt/testdata`. A plain `go test` checks both without rewriting them. Run it only when the format changes, and say why in the commit.
 
 CI, in `.github/workflows/ci.yml`, runs on every pull request, every push to main and nightly, on GitHub's hosted Linux, macOS and Windows runners with Go 1.26.x and 1.27.x. Every job runs go vet, the tests without cgo and the must-run check. With the newest Go, each of the three systems also runs the gofmt check and the fuzz smoke, and Linux also runs the race detector and the check of `vendor/` against `go.sum`. The nightly run adds ten minutes of fuzzing per target, on Linux.
 

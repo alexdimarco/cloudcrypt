@@ -186,6 +186,7 @@ func TestDrawIDSkipsZero(t *testing.T) {
 
 // TestNilSourceRefused checks that a nil source is an error, not a panic,
 // for every draw and for Seal.
+// Rules: F-194.
 // Break it by: remove the nil check from Source.read.
 func TestNilSourceRefused(t *testing.T) {
 	var src *Source

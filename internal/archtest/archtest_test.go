@@ -813,6 +813,39 @@ func TestArchSimOnlyInTests(t *testing.T) {
 	archReport(t, "design 5.2 (internal/sim is test-only)", v)
 }
 
+// TestArchSpecDecoderIndependent fails when any .go file of
+// internal/specdecoder, the independent decoder, imports a package of this
+// module: it is written from docs/format-spec.md alone, so it shares no code
+// with the reference decoder it checks (F-153; design 6.9). Its imports
+// allowed by the third-party list, such as golang.org/x/crypto, are not
+// this module's. It also fails when the folder holds no Go file, so a
+// renamed decoder cannot pass unseen.
+// Rules: F-153.
+// Break it by: adding `_ "github.com/alexdimarco/cloudcrypt/internal/format"`
+// to an import block of internal/specdecoder/decoder_test.go.
+func TestArchSpecDecoderIndependent(t *testing.T) {
+	root := archRoot(t)
+	module := archLoadGoMod(t, root).module
+	files, _ := archScan(t, root)
+	var v []string
+	seen := 0
+	for _, f := range files {
+		if !archUnder(f.dir, "internal/specdecoder") {
+			continue
+		}
+		seen++
+		for _, imp := range f.imports {
+			if archUnder(imp, module) {
+				v = append(v, fmt.Sprintf("%s imports %s; the independent decoder may import nothing from this module", f.rel, imp))
+			}
+		}
+	}
+	if seen == 0 {
+		v = append(v, "internal/specdecoder holds no .go file; the independent decoder is missing")
+	}
+	archReport(t, "F-153 (the independent decoder imports nothing from this module)", v)
+}
+
 // TestArchTestOnlyIdentifiers fails when a non-test .go file uses an
 // identifier whose name starts with "TestOnly", including the file that
 // declares it; only the declaration itself is allowed (design D2: only tests

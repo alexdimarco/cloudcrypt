@@ -8,6 +8,10 @@
 
 package store
 
-// openFlags adds nothing outside Unix: openRegular's check of the file's
-// identity before and after the open does the work there.
+// openFlags adds nothing outside Unix: the check of a file's identity
+// before and after its open does the work there. Windows keeps named pipes
+// out of the file system's folders, so none can be swapped in.
 const openFlags = 0
+
+// dirFlags adds nothing outside Unix, for the same reason.
+const dirFlags = 0

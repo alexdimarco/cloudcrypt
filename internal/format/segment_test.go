@@ -174,7 +174,7 @@ func segTestValidBody(t testing.TB) segTestBody {
 // opened with the labels written out in the test, is the layout of the
 // body table, and that OpenSegment reads back every field, inline chunk
 // and record, with each version id the hash of the record's bytes.
-// Rules: F-024, F-026, F-041, F-048, F-099, F-100, F-101, F-102, F-103, F-104, F-105, F-106, F-107, F-108, F-110, F-111, F-115, F-129, F-179.
+// Rules: F-005, F-024, F-026, F-041, F-048, F-099, F-100, F-101, F-102, F-103, F-104, F-105, F-106, F-107, F-108, F-110, F-111, F-115, F-129, F-179.
 // Break it by: in EncodeSegment, write the seen list after the inline
 // chunk table.
 func TestSegmentRoundTrip(t *testing.T) {
@@ -187,6 +187,9 @@ func TestSegmentRoundTrip(t *testing.T) {
 	}
 	if !bytes.Equal(file[10:26], objTestKeyID[:]) {
 		t.Fatalf("key id = %x", file[10:26])
+	}
+	if bytes.Contains(file[:42], in.DeviceTag[:]) {
+		t.Fatalf("the header %x holds the device tag %x, which F-100 keeps out of it", file[:42], in.DeviceTag)
 	}
 
 	lk, err := seal.FileKey(vk, file[26:42], seal.PurposeLog)
@@ -471,7 +474,7 @@ func TestSegmentCapsBeforeAllocation(t *testing.T) {
 // TestEncodeSegmentRefuses checks that the encoder refuses, with
 // ErrWouldBeRefused, every segment a reader would refuse, and that it draws
 // nothing from the random source for one it refuses, so nothing is sealed.
-// Rules: F-104, F-107, F-108, F-109, F-110, F-113, F-115, F-117, F-177, F-184.
+// Rules: F-104, F-107, F-108, F-110, F-113, F-115, F-117, F-177, F-184.
 // Break it by: in EncodeSegment, draw the salt before checking the body.
 func TestEncodeSegmentRefuses(t *testing.T) {
 	recs := segTestRecords(t)
