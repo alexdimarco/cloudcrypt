@@ -7,7 +7,6 @@
 package seal
 
 import (
-	"crypto/rand"
 	"crypto/subtle"
 	"errors"
 	"fmt"
@@ -19,8 +18,11 @@ import (
 const (
 	// KeySize is the size of every symmetric key.
 	KeySize = 32
-	// SaltSize is the size of a file salt and of a password salt.
+	// SaltSize is the size of every salt: a key file's, pack's, segment's,
+	// slot's or cutoff block's.
 	SaltSize = 16
+	// IDSize is the size of a vault id, key id, device tag or node id.
+	IDSize = 16
 	// NonceSize is the size of the random XChaCha20-Poly1305 nonce stored in
 	// front of every sealed output.
 	NonceSize = chacha20poly1305.NonceSizeX
@@ -55,6 +57,8 @@ var (
 	ErrParamsOutOfRange = errors.New("seal: password-hashing numbers out of range")
 	// ErrNilKey means a nil key was passed.
 	ErrNilKey = errors.New("seal: nil key")
+	// ErrNilSource means a nil random source was passed.
+	ErrNilSource = errors.New("seal: nil random source")
 )
 
 // Key is a 32-byte symmetric key.
@@ -71,21 +75,25 @@ func (k *Key) Wipe() {
 
 // Seal encrypts and authenticates plaintext and binds ad (associated data,
 // which may be nil) with XChaCha20-Poly1305. Every call draws a fresh 24-byte
-// nonce from crypto/rand. The output is nonce || ciphertext || tag, which is
-// len(plaintext)+Overhead bytes. key must be a per-file key from FileKey,
-// never the vault key itself (design 6.2); the type does not enforce this.
-func Seal(key *Key, plaintext, ad []byte) ([]byte, error) {
+// nonce from src (F-046). The output is nonce || ciphertext || tag, which is
+// len(plaintext)+Overhead bytes. key must be one of the derived or wrapping
+// keys of the key table of docs/format-spec.md (F-041): from FileKey,
+// RecoveryWrappingKey or PasswordKey, never the vault key itself; the type
+// does not enforce this.
+func Seal(src *Source, key *Key, plaintext, ad []byte) ([]byte, error) {
+	if key == nil {
+		return nil, ErrNilKey
+	}
 	var nonce [NonceSize]byte
-	// crypto/rand.Read never returns an error in Go 1.24 and later; the check
-	// stays in case that changes.
-	if _, err := rand.Read(nonce[:]); err != nil {
-		return nil, fmt.Errorf("seal: reading a random nonce: %w", err)
+	if err := src.read(nonce[:]); err != nil {
+		return nil, fmt.Errorf("seal: drawing a nonce: %w", err)
 	}
 	return sealWithNonce(key, nonce[:], plaintext, ad)
 }
 
 // sealWithNonce is Seal with the nonce given. Only Seal and this package's
-// tests call it; nothing outside the package can choose a nonce.
+// tests call it. Outside this package, only a Source decides a nonce, and
+// production code obtains only the operating system's.
 func sealWithNonce(key *Key, nonce, plaintext, ad []byte) ([]byte, error) {
 	if key == nil {
 		return nil, ErrNilKey

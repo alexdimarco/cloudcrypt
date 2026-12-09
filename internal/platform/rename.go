@@ -26,7 +26,7 @@ import (
 // sharing violation for the first N-1 attempts, a renameSleep that records the
 // backoff without waiting, and a renameRetryable that recognises the fake error.
 var (
-	renameFn        = os.Rename
+	renameFn        = renameReplace
 	removeFn        = os.Remove
 	renameSleep     = time.Sleep
 	renameRetryable = isRetryableRenameError
@@ -39,9 +39,10 @@ const (
 )
 
 // RenameWithRetry renames oldpath to newpath, replacing newpath if it exists.
-// On Windows it retries a transient sharing violation up to 10 times, with a
-// backoff from 25 ms doubling to a cap of 400 ms (about 2.4 seconds in all);
-// on other systems it is one os.Rename. It returns the last error.
+// On Windows it renames with MOVEFILE_WRITE_THROUGH (renameReplace) and
+// retries a transient sharing violation up to 10 times, with a backoff from
+// 25 ms doubling to a cap of 400 ms (about 2.4 seconds in all); on other
+// systems it is one os.Rename. It returns the last error.
 func RenameWithRetry(oldpath, newpath string) error {
 	backoff := renameBackoffStart
 	var err error

@@ -1,0 +1,119 @@
+// Copyright 2026 DiMarco Technology Solutions Inc
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+package store
+
+import (
+	"context"
+	"errors"
+	"io"
+	"strconv"
+)
+
+// Store is the seam between the engine and the place a vault's files live
+// (design 5.2): a folder today, another backend later. It needs only "list",
+// "read" and "create a file that does not exist yet".
+//
+// A name is relative to the kind's folder and uses "/" as its separator:
+// "<fileGen>-<hash32>.cck" for a key file, "<xx>/<hash32>.ccp" for a pack and
+// "<xx>/<hash32>.ccj" for a segment, where <xx> is the shard folder. No part
+// of a name may be empty or begin with "." (F-016).
+//
+// A missing file gives an error for which errors.Is(err, fs.ErrNotExist)
+// holds: the caller reads it as "not here yet" (F-023).
+type Store interface {
+	// List returns the regular files of a kind's folder whose names do not
+	// begin with ".", sorted by name. For a key file shard must be "". For a
+	// pack or a segment, shard names one shard folder, or "" for every
+	// shard folder. A folder that does not exist yet lists as empty.
+	List(ctx context.Context, kind Kind, shard string) ([]Item, error)
+
+	// Get opens a file for reading. Classifying its bytes (size cap, hash
+	// against the name, magic) is the decoder's work (F-161), not the
+	// store's.
+	Get(ctx context.Context, kind Kind, name string) (io.ReadCloser, error)
+
+	// GetRange opens n bytes of a file from offset off. A file too short to
+	// hold them, or one that shrinks while it is read, gives ErrNotDelivered
+	// (F-163).
+	GetRange(ctx context.Context, kind Kind, name string, off, n int64) (io.ReadCloser, error)
+
+	// PutNew creates a file with the bytes of r, only if no file of that
+	// name exists, and never replaces one (F-154). An existing file with
+	// the same bytes is success (F-156); one with other bytes gives
+	// ErrNameTaken and is left as it is.
+	PutNew(ctx context.Context, kind Kind, name string, r io.Reader) error
+}
+
+// Kind names one of the three file types of a vault folder (F-011).
+type Kind uint8
+
+// The kinds of file in a vault folder.
+const (
+	KindKey     Kind = iota + 1 // key files, in keys/ (F-015)
+	KindPack                    // packs, in packs/<xx>/ (F-013)
+	KindSegment                 // segments, in log/<xx>/ (F-014)
+)
+
+// String returns the kind's folder name, or "kind(n)" for an unknown kind.
+func (k Kind) String() string {
+	if dir, _, ok := k.folder(); ok {
+		return dir
+	}
+	return "kind(" + strconv.Itoa(int(k)) + ")"
+}
+
+// folder returns the kind's folder name and whether its files sit in shard
+// folders below it.
+func (k Kind) folder() (dir string, sharded, ok bool) {
+	switch k {
+	case KindKey:
+		return "keys", false, true
+	case KindPack:
+		return "packs", true, true
+	case KindSegment:
+		return "log", true, true
+	}
+	return "", false, false
+}
+
+// Item is one file that List found.
+type Item struct {
+	Name string // relative to the kind's folder, as Store's names are
+	Size int64  // in bytes, when listed
+}
+
+// Errors the store returns. Callers test them with errors.Is.
+var (
+	// ErrNameTaken says that a file of the name PutNew was asked to create
+	// already exists with other bytes. The existing file is left as it is;
+	// the writer seals its content again with a fresh salt, which gives new
+	// bytes and so a new name (F-156).
+	ErrNameTaken = errors.New("a different file already has this name: seal the content again with a fresh salt")
+
+	// ErrCreateOnlyUnsupported says that the vault folder's file system
+	// supports neither a create-only rename nor a hard link, so this build
+	// refuses to write to it; reading continues (F-157).
+	ErrCreateOnlyUnsupported = errors.New("This folder's file system cannot make create-only writes")
+
+	// ErrNotDelivered says that a file is too short for the bytes asked
+	// of it: it is empty, truncated or still arriving, and is retried later
+	// (F-163).
+	ErrNotDelivered = errors.New("the file is not fully delivered yet")
+
+	// ErrNotRegular says that a name is a folder, a link, a pipe or another
+	// thing that is not a regular file, which a reader never reads (F-017).
+	ErrNotRegular = errors.New("not a regular file")
+
+	// ErrBadName says that a kind, shard or name is not one the store
+	// accepts, for example one with an empty part, a part that begins with
+	// "." or the wrong number of parts for its kind.
+	ErrBadName = errors.New("not a valid vault file name")
+
+	// ErrBadRange says that GetRange was given a negative offset or length,
+	// or a range past the largest file offset.
+	ErrBadRange = errors.New("not a valid byte range")
+)

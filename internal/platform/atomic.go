@@ -26,12 +26,12 @@ func SyncDir(dir string) error { return fsyncDir(dir) }
 // errFolderPath is returned for a path that names a folder, not a file.
 var errFolderPath = errors.New("the path names a folder, not a file")
 
-// flushUnsupported reports whether a folder-flush error only says that the
+// FlushUnsupported reports whether a folder-flush error only says that the
 // file system cannot flush a folder (EINVAL, ENOTSUP or EOPNOTSUPP, as some
-// FUSE or network mounts return). Such an error is ignored, since nothing
-// better can be done there; any other error, such as EIO, means the folder's
-// entries may not be on disk and is returned.
-func flushUnsupported(err error) bool {
+// FUSE or network mounts return). A caller ignores such an error, since
+// nothing better can be done there; any other error, such as EIO, means the
+// folder's entries may not be on disk and is returned.
+func FlushUnsupported(err error) bool {
 	return errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.EOPNOTSUPP)
 }
 
@@ -43,7 +43,7 @@ func flushUnsupported(err error) bool {
 // folder. Missing parent folders are created with mode 0700, and the parent
 // of each folder it creates is flushed too, so the new folder entries survive
 // a crash. A folder flush that fails is an error, unless the file system says
-// it cannot flush a folder at all (flushUnsupported). A path whose last
+// it cannot flush a folder at all (FlushUnsupported). A path whose last
 // element is empty, "." or ".." is refused before anything is created.
 func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 	if path == "" || os.IsPathSeparator(path[len(path)-1]) {
@@ -60,7 +60,7 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 	// Flush the parent of each newly created folder, outermost first, so the
 	// new entries are on disk before the file is published inside them.
 	for i := len(created) - 1; i >= 0; i-- {
-		if err := fsyncDir(filepath.Dir(created[i])); err != nil && !flushUnsupported(err) {
+		if err := fsyncDir(filepath.Dir(created[i])); err != nil && !FlushUnsupported(err) {
 			return err
 		}
 	}
@@ -98,7 +98,7 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 	// folder at all (some FUSE or network mounts return EINVAL or ENOTSUP) is
 	// let through, since there is nothing more to do there and every write
 	// would otherwise fail.
-	if err := fsyncDir(dir); err != nil && !flushUnsupported(err) {
+	if err := fsyncDir(dir); err != nil && !FlushUnsupported(err) {
 		return err
 	}
 	return nil

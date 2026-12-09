@@ -8,15 +8,27 @@
 
 package platform
 
-// fsyncDir does nothing on Windows, as ported: the standard library offers
-// no folder flush there. This leaves a known gap against design 6.1
-// principle 1, the folder flush after the rename; closing it is an open M1
-// item that needs a test on Windows. os.Rename calls MoveFileEx with MOVEFILE_REPLACE_EXISTING only,
-// without MOVEFILE_WRITE_THROUGH, so WriteFileAtomic can return before the
-// rename is on disk, and a crash can then lose it [recall, not checked on a
-// machine: NTFS writes its journal lazily, and MOVEFILE_WRITE_THROUGH is the
-// flag that makes the call wait until the move is on disk]. The proposed fix
-// is to rename with MoveFileExW and MOVEFILE_WRITE_THROUGH in
-// rename_windows.go, tested on Windows. It stays a package var so the tests
-// can wrap it.
+// fsyncDir does nothing on Windows: the standard library offers no folder
+// flush there (os.File.Sync on a folder handle fails [recall]). On Windows
+// the rename itself is made to wait for the disk instead, with
+// MOVEFILE_WRITE_THROUGH (design 6.1 principle 1; docs/format-spec.md
+// F-182).
+//
+// What is in place (rename_windows.go): RenameNoReplace, which store.PutNew
+// uses, and renameReplace, which RenameWithRetry and so WriteFileAtomic use
+// through renameFn, both call MoveFileExW with MOVEFILE_WRITE_THROUGH; tests
+// check the flags each passes, and the renames themselves are tested on a
+// Windows machine.
+//
+// What is not yet: a folder that PutNew or WriteFileAtomic creates is made
+// with os.Mkdir, which has no write-through, and nothing flushes its entry
+// in its parent on Windows (docs/format-spec.md F-183).
+//
+// What the flag guarantees is not checked here [recall, unchecked]:
+// Microsoft documents that with MOVEFILE_WRITE_THROUGH the call does not
+// return until the file is moved on the disk, and states it plainly only for
+// a move done as a copy and delete (across volumes). For a rename within one
+// NTFS volume, whether the folder entry is on disk when the call returns
+// rests on that documentation and on NTFS's journal; no power-cut test has
+// checked it. It stays a package var so the tests can wrap it.
 var fsyncDir = func(dir string) error { return nil }

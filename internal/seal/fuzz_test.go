@@ -16,6 +16,7 @@ import (
 // did not seal. The valid seeds are sealed with fixed nonces through
 // sealWithNonce, so the set of genuine inputs is the same on every run and a
 // saved corpus entry is judged the same way later.
+// Rules: F-009, F-159.
 // Break it by: in Open, return sealed[NonceSize:len(sealed)-TagSize] instead of calling the cipher's Open.
 func FuzzOpen(f *testing.F) {
 	key := testKey(0x40)

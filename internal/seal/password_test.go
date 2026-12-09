@@ -21,6 +21,7 @@ var atFloor = ArgonParams{MemoryKiB: 262144, Passes: 3, Lanes: 1}
 
 // TestProductionFloorPinned pins the production floor at 256 MiB (262144
 // KiB) and 3 passes (design 6.2, revision 6 note).
+// Rules: F-075.
 // Break it by: change ProductionFloor's memory to 65536 KiB.
 func TestProductionFloorPinned(t *testing.T) {
 	f := ProductionFloor()
@@ -33,6 +34,7 @@ func TestProductionFloorPinned(t *testing.T) {
 // below the floor, at the floor, at 1 GiB and above; passes 0, 2, 3, 10 and
 // 11; lanes 0, 1, 16 and 17; and memory below 8 KiB per lane.
 // Scenario: SC-04 (partial).
+// Rules: F-075.
 // Break it by: in Floor.Check, compare passes with MaxPasses using > MaxPasses+1.
 func TestFloorCheckBoundaries(t *testing.T) {
 	prod, small := ProductionFloor(), TestOnlyFloor(8, 1)
@@ -75,6 +77,7 @@ func TestFloorCheckBoundaries(t *testing.T) {
 
 // TestZeroFloorIsProduction checks that a Floor made by neither constructor
 // (its zero value) enforces the production floor rather than none.
+// Rules: F-075.
 // Break it by: remove the zero-value case from Floor.Check.
 func TestZeroFloorIsProduction(t *testing.T) {
 	var zero Floor
@@ -88,6 +91,7 @@ func TestZeroFloorIsProduction(t *testing.T) {
 
 // TestCheckErrorNamesValue checks that a refusal carries the offending value,
 // so doctor and the status line can say which number was refused.
+// Rules: F-075, F-076.
 // Break it by: in Floor.Check, return ErrParamsOutOfRange without wrapping it.
 func TestCheckErrorNamesValue(t *testing.T) {
 	err := ProductionFloor().Check(ArgonParams{MemoryKiB: 1<<20 + 1, Passes: 3, Lanes: 1})
@@ -119,6 +123,7 @@ func bytesPerRun(runs int, f func()) uint64 {
 // hashing, so a regression fails here at once instead of making argon2
 // allocate 1 TiB on the test machine.
 // Scenario: SC-04 (partial).
+// Rules: F-075, F-076.
 // Break it by: in PasswordKey, run argon2.IDKey before f.Check, or drop the f.Check call.
 func TestRefusalDoesNoWork(t *testing.T) {
 	prod := ProductionFloor()
@@ -168,6 +173,7 @@ func TestRefusalDoesNoWork(t *testing.T) {
 // same key for the same inputs, equals argon2.IDKey with the parameters in
 // the documented order, and changes when the password, the salt or any
 // parameter changes. It uses a small test floor so it is fast.
+// Rules: F-043.
 // Break it by: in PasswordKey, pass p.Passes where p.MemoryKiB goes.
 func TestPasswordKeyDeterministicAndBound(t *testing.T) {
 	floor := TestOnlyFloor(8, 1)
@@ -209,6 +215,7 @@ func TestPasswordKeyDeterministicAndBound(t *testing.T) {
 
 // TestPasswordKeySaltAndOrder checks that a salt that is not 16 bytes is
 // refused, and that the floor is checked before the salt.
+// Rules: F-043, F-075.
 // Break it by: remove the salt length check from PasswordKey.
 func TestPasswordKeySaltAndOrder(t *testing.T) {
 	floor := TestOnlyFloor(8, 1)
@@ -228,6 +235,7 @@ func TestPasswordKeySaltAndOrder(t *testing.T) {
 // floor (256 MiB, 3 passes, 1 lane). It is skipped only under -short, for
 // quick local runs: CI runs without -short, and the must-run list of design
 // 11.5 forbids skips there.
+// Rules: F-043, F-075.
 // Break it by: make PasswordKey refuse memory of 262144 KiB.
 func TestPasswordKeyAtProductionFloor(t *testing.T) {
 	if testing.Short() {

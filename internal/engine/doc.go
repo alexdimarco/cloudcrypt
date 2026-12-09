@@ -6,5 +6,6 @@
 
 // Package engine opens a vault session and owns Snapshot, Read, Commit and
 // the merge, and writes packs and segments through store (design 5.2).
-// Milestone M2.
+// Milestone M2. The content-defined chunker that splits file content into
+// chunks, ForEachChunk, comes first, in M1 (design 6.4).
 package engine

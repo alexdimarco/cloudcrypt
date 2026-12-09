@@ -8,6 +8,12 @@
 
 package platform
 
+import "os"
+
+// renameReplace is os.Rename: a POSIX rename replaces the destination
+// atomically, and the caller flushes the folder after it.
+func renameReplace(oldpath, newpath string) error { return os.Rename(oldpath, newpath) }
+
 // isRetryableRenameError reports whether a failed rename should be retried.
 // POSIX rename(2) does not raise the transient sharing-violation errors that
 // Windows does, so no rename error is worth retrying here: RenameWithRetry runs

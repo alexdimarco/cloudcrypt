@@ -33,10 +33,11 @@ func testKey(start byte) *Key {
 	return &k
 }
 
-// sealT seals and fails the test on error.
+// sealT seals with the operating system's source and fails the test on
+// error.
 func sealT(t testing.TB, key *Key, plaintext, ad []byte) []byte {
 	t.Helper()
-	sealed, err := Seal(key, plaintext, ad)
+	sealed, err := Seal(SystemSource(), key, plaintext, ad)
 	if err != nil {
 		t.Fatalf("Seal: %v", err)
 	}
@@ -46,14 +47,15 @@ func sealT(t testing.TB, key *Key, plaintext, ad []byte) []byte {
 	return sealed
 }
 
-// TestSealTwiceDiffers checks that every seal draws a fresh, fully random
-// 24-byte nonce (delta-check conditions D2 and D8, design 6.2 revision 6).
-// It seals the same bytes 64 times under one key and associated data and
-// checks that all 64 nonces and outputs differ and that each of the 24 nonce
-// byte positions takes at least 2 values. With a uniform random nonce, one
-// position keeps the same value in all 64 seals with probability 256^-63, so
-// the test does not fail by chance.
-// Break it by: in Seal, read only nonce[:4] from crypto/rand, or use a zero nonce.
+// TestSealTwiceDiffers checks that every seal with the operating system's
+// source draws a fresh, fully random 24-byte nonce (delta-check conditions D2
+// and D8, design 6.2 revision 6). It seals the same bytes 64 times under one
+// key and associated data and checks that all 64 nonces and outputs differ
+// and that each of the 24 nonce byte positions takes at least 2 values. With
+// a uniform random nonce, one position keeps the same value in all 64 seals
+// with probability 256^-63, so the test does not fail by chance.
+// Rules: F-046, F-047.
+// Break it by: in Seal, read only nonce[:4] from src, or use a zero nonce.
 func TestSealTwiceDiffers(t *testing.T) {
 	const seals = 64
 	key := testKey(1)
@@ -80,7 +82,7 @@ func TestSealTwiceDiffers(t *testing.T) {
 	}
 	for i, v := range values {
 		if len(v) < 2 {
-			t.Errorf("nonce byte %d took one value in %d seals: not drawn from crypto/rand", i, seals)
+			t.Errorf("nonce byte %d took one value in %d seals: not drawn from the system source", i, seals)
 		}
 	}
 }
@@ -88,6 +90,7 @@ func TestSealTwiceDiffers(t *testing.T) {
 // TestSealOpenRoundTrip checks that Open returns what Seal sealed, for an
 // empty plaintext, nil associated data and 1 MiB, and that the sealed length
 // is the plaintext length plus Overhead.
+// Rules: F-046.
 // Break it by: in Open, start the ciphertext at sealed[NonceSize-1:] instead of sealed[NonceSize:].
 func TestSealOpenRoundTrip(t *testing.T) {
 	big := make([]byte, 1<<20)
@@ -128,6 +131,7 @@ func TestSealOpenRoundTrip(t *testing.T) {
 // AEAD_XChaCha20_Poly1305", January 2020), copied from
 // https://www.ietf.org/archive/id/draft-irtf-cfrg-xchacha-03.txt as fetched
 // on 2026-12-08, not typed from memory.
+// Rules: F-046.
 // Break it by: in sealWithNonce, append the nonce after the ciphertext instead of before it.
 func TestSealKnownAnswer(t *testing.T) {
 	plaintext := mustHex(t,
@@ -167,6 +171,7 @@ func TestSealKnownAnswer(t *testing.T) {
 
 // TestSealWithNonceRefusesBadNonce checks that a nonce of the wrong length is
 // an error, not a panic inside the cipher.
+// Rules: F-046.
 // Break it by: remove the nonce length check from sealWithNonce.
 func TestSealWithNonceRefusesBadNonce(t *testing.T) {
 	for _, n := range []int{0, 12, NonceSize - 1, NonceSize + 1} {
@@ -179,6 +184,7 @@ func TestSealWithNonceRefusesBadNonce(t *testing.T) {
 // TestOpenRejectsEveryFlippedByte flips each byte of a sealed output in
 // turn (nonce, ciphertext and tag) and checks that Open refuses every one
 // with exactly ErrAuth and returns no plaintext.
+// Rules: F-009, F-046.
 // Break it by: in Open, return sealed[NonceSize:len(sealed)-TagSize] instead of calling the cipher's Open.
 func TestOpenRejectsEveryFlippedByte(t *testing.T) {
 	key, ad := testKey(4), []byte("ad")
@@ -198,6 +204,7 @@ func TestOpenRejectsEveryFlippedByte(t *testing.T) {
 // TestOpenWrongKey checks that a wrong key gives the same ErrAuth as any
 // tamper, so the error says nothing about why it failed.
 // Scenario: SC-26 (partial).
+// Rules: F-009.
 // Break it by: in Open, return the cipher's own error wrapped instead of ErrAuth.
 func TestOpenWrongKey(t *testing.T) {
 	sealed := sealT(t, testKey(5), []byte("secret"), nil)
@@ -209,6 +216,7 @@ func TestOpenWrongKey(t *testing.T) {
 
 // TestOpenWrongAssociatedData checks that the associated data is bound:
 // different, missing or added associated data is refused with ErrAuth.
+// Rules: F-009, F-048.
 // Break it by: in Open, pass nil associated data to the cipher instead of ad.
 func TestOpenWrongAssociatedData(t *testing.T) {
 	key := testKey(7)
@@ -233,6 +241,7 @@ func TestOpenWrongAssociatedData(t *testing.T) {
 
 // TestOpenRejectsChangedLength checks that extra bytes appended to a sealed
 // output, or a byte removed from its end, are refused with ErrAuth.
+// Rules: F-009, F-046.
 // Break it by: in Open, when the full value fails, retry without its last byte.
 func TestOpenRejectsChangedLength(t *testing.T) {
 	key := testKey(8)
@@ -251,6 +260,7 @@ func TestOpenRejectsChangedLength(t *testing.T) {
 
 // TestOpenTooShort checks that every length below Overhead, including nil,
 // is refused with ErrSealedTooShort and does not panic.
+// Rules: F-046.
 // Break it by: remove the length check at the top of Open.
 func TestOpenTooShort(t *testing.T) {
 	key := testKey(9)
@@ -267,10 +277,10 @@ func TestOpenTooShort(t *testing.T) {
 
 // TestNilKeyRefused checks that a nil key is an error, not a panic, in every
 // function that takes a *Key, and that ChunkID gives a zero id with it.
-// Break it by: remove the nil check from Open, or from ChunkID.
+// Break it by: remove the nil check from Open, ChunkID or RecoveryWrappingKey.
 func TestNilKeyRefused(t *testing.T) {
 	salt := make([]byte, SaltSize)
-	if _, err := Seal(nil, []byte("x"), nil); !errors.Is(err, ErrNilKey) {
+	if _, err := Seal(SystemSource(), nil, []byte("x"), nil); !errors.Is(err, ErrNilKey) {
 		t.Errorf("Seal: got %v, want ErrNilKey", err)
 	}
 	if _, err := Open(nil, make([]byte, Overhead), nil); !errors.Is(err, ErrNilKey) {
@@ -281,6 +291,9 @@ func TestNilKeyRefused(t *testing.T) {
 	}
 	if _, err := ChunkIDKey(nil); !errors.Is(err, ErrNilKey) {
 		t.Errorf("ChunkIDKey: got %v, want ErrNilKey", err)
+	}
+	if _, err := RecoveryWrappingKey(nil, salt); !errors.Is(err, ErrNilKey) {
+		t.Errorf("RecoveryWrappingKey: got %v, want ErrNilKey", err)
 	}
 	if id, err := ChunkID(nil, []byte("x")); !errors.Is(err, ErrNilKey) || id != ([32]byte{}) {
 		t.Errorf("ChunkID: got (%x, %v), want (zero id, ErrNilKey)", id, err)

@@ -51,8 +51,9 @@ func refKey(salt, secret []byte, info string) Key {
 	return k
 }
 
-// allPurposes is the closed set of purposes in design 6.2.
-var allPurposes = []Purpose{PurposePack, PurposeLog, PurposeFooter, PurposeSnap, PurposeHistory, PurposeKeycheck}
+// allPurposes is the closed set of purposes of the format specification's
+// key table (F-041).
+var allPurposes = []Purpose{PurposePack, PurposeLog, PurposeFooter, PurposeSnap, PurposeHistory, PurposeKeycheck, PurposeCutoff}
 
 // testSalt returns a 16-byte salt whose bytes are start, start+1, ....
 func testSalt(start byte) []byte {
@@ -67,6 +68,7 @@ func testSalt(start byte) []byte {
 // 5869 Appendix A.1 (Test Case 1, SHA-256), copied from
 // https://www.rfc-editor.org/rfc/rfc5869.txt as fetched on 2026-12-08, not
 // typed from memory.
+// Rules: F-040.
 // Break it by: in refExpand, leave the counter byte out of the HMAC input.
 func TestRefHKDFMatchesRFC5869Case1(t *testing.T) {
 	ikm := mustHex(t, "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b")
@@ -90,11 +92,12 @@ func TestRefHKDFMatchesRFC5869Case1(t *testing.T) {
 }
 
 // TestFileKeyKnownAnswer checks FileKey against the reference HKDF for every
-// purpose: secret = vault key, salt = the file salt, info = the literal info
-// string of design 6.2. The info strings are written out here rather than
-// built from the Purpose constants, so renaming or swapping a purpose, which
-// would change the on-disk format, fails this test.
-// Break it by: in derive.go, change PurposeLog to "logs", or swap the strings of PurposePack and PurposeLog.
+// purpose: secret = vault key, salt = the file's or block's salt, info = the
+// literal label of the specification's key table. The labels are written out
+// here rather than built from the Purpose constants, so renaming or swapping
+// a purpose, which would change the on-disk format, fails this test.
+// Rules: F-040, F-041, F-066.
+// Break it by: in derive.go, change PurposeCutoff to "cutoffs", or swap the strings of PurposePack and PurposeLog.
 func TestFileKeyKnownAnswer(t *testing.T) {
 	vk, salt := testKey(0x20), testSalt(0xa0)
 	cases := []struct {
@@ -107,6 +110,7 @@ func TestFileKeyKnownAnswer(t *testing.T) {
 		{PurposeSnap, "cc0/snap"},
 		{PurposeHistory, "cc0/history"},
 		{PurposeKeycheck, "cc0/keycheck"},
+		{PurposeCutoff, "cc0/cutoff"},
 	}
 	if len(cases) != len(allPurposes) {
 		t.Fatalf("%d literal info strings for %d purposes", len(cases), len(allPurposes))
@@ -124,7 +128,9 @@ func TestFileKeyKnownAnswer(t *testing.T) {
 
 // TestFileKeyDistinct checks that distinct purposes, distinct salts and
 // distinct vault keys all give distinct file keys, and that none equals the
-// chunk-id key.
+// chunk-id key or the recovery wrapping key made from the same 32 bytes and
+// salt.
+// Rules: F-041, F-049.
 // Break it by: in FileKey, pass the info string "cc0/" without the purpose.
 func TestFileKeyDistinct(t *testing.T) {
 	seen := map[Key]string{}
@@ -143,6 +149,8 @@ func TestFileKeyDistinct(t *testing.T) {
 		k, err := ChunkIDKey(vk)
 		add(fmt.Sprintf("chunkid, vault key %#x", vkStart), k, err)
 		for _, saltStart := range []byte{0xa0, 0xa1} {
+			k, err := RecoveryWrappingKey(vk, testSalt(saltStart))
+			add(fmt.Sprintf("recovery, salt %#x, secret %#x", saltStart, vkStart), k, err)
 			for _, p := range allPurposes {
 				k, err := FileKey(vk, testSalt(saltStart), p)
 				add(fmt.Sprintf("%s, salt %#x, vault key %#x", p, saltStart, vkStart), k, err)
@@ -153,7 +161,10 @@ func TestFileKeyDistinct(t *testing.T) {
 
 // TestFileKeyRefusesBadSaltAndPurpose checks that a salt that is not 16
 // bytes and a purpose outside the closed set are refused, including
-// "chunkid", whose label belongs to ChunkIDKey.
+// "chunkid", whose label belongs to ChunkIDKey, and "recovery", whose label
+// belongs to RecoveryWrappingKey: FileKey's secret is a vault key, and the
+// recovery label must never be derived from one.
+// Rules: F-041.
 // Break it by: make the purpose check in FileKey accept any non-empty string.
 func TestFileKeyRefusesBadSaltAndPurpose(t *testing.T) {
 	vk := testKey(0x20)
@@ -166,7 +177,7 @@ func TestFileKeyRefusesBadSaltAndPurpose(t *testing.T) {
 	if _, err := FileKey(vk, nil, PurposePack); !errors.Is(err, ErrSaltSize) {
 		t.Errorf("nil salt: got %v, want ErrSaltSize", err)
 	}
-	for _, p := range []Purpose{"", "chunkid", "PACK", "pack ", "cc0/pack", "packs"} {
+	for _, p := range []Purpose{"", "chunkid", "recovery", "PACK", "pack ", "cc0/pack", "packs", "cutoff/"} {
 		k, err := FileKey(vk, testSalt(0xa0), p)
 		if !errors.Is(err, ErrUnknownPurpose) || k != (Key{}) {
 			t.Errorf("purpose %q: got (%x, %v), want ErrUnknownPurpose", p, k[:], err)
@@ -176,6 +187,7 @@ func TestFileKeyRefusesBadSaltAndPurpose(t *testing.T) {
 
 // TestChunkIDKeyKnownAnswer checks ChunkIDKey against the reference HKDF
 // with no salt (HashLen zero bytes, RFC 5869) and info "cc0/chunkid".
+// Rules: F-040, F-041, F-045.
 // Break it by: in ChunkIDKey, pass the info string "cc0/chunk".
 func TestChunkIDKeyKnownAnswer(t *testing.T) {
 	vk := testKey(0x20)
@@ -191,6 +203,7 @@ func TestChunkIDKeyKnownAnswer(t *testing.T) {
 // TestChunkID checks that a chunk id is HMAC-SHA256 of the plaintext chunk
 // under the chunk-id key, is the same for the same chunk, and differs
 // between two vault keys.
+// Rules: F-045.
 // Break it by: in ChunkID, use a nil HMAC key instead of idKey.
 func TestChunkID(t *testing.T) {
 	chunk := []byte("some chunk of a file")
@@ -223,5 +236,43 @@ func TestChunkID(t *testing.T) {
 	}
 	if id(&idKeyA, chunk) == id(&idKeyB, chunk) {
 		t.Fatal("same chunk under two vault keys has the same id")
+	}
+}
+
+// TestRecoveryWrappingKeyKnownAnswer checks RecoveryWrappingKey against the
+// reference HKDF: secret = the 32-byte recovery key, salt = the recovery
+// slot's own salt, info = the literal label "cc0/recovery", with no Argon2id.
+// It also checks that a different salt or recovery key gives a different key.
+// Rules: F-041, F-147.
+// Break it by: in RecoveryWrappingKey, pass the info string "cc0/recover".
+func TestRecoveryWrappingKeyKnownAnswer(t *testing.T) {
+	rk, salt := testKey(0x60), testSalt(0xb0)
+	got, err := RecoveryWrappingKey(rk, salt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := refKey(salt, rk[:], "cc0/recovery"); got != want {
+		t.Fatalf("\n got %x\nwant %x", got[:], want[:])
+	}
+	other, err := RecoveryWrappingKey(rk, testSalt(0xb1))
+	if err != nil || other == got {
+		t.Fatalf("another salt: (%x, %v), want a different key", other[:], err)
+	}
+	other, err = RecoveryWrappingKey(testKey(0x61), salt)
+	if err != nil || other == got {
+		t.Fatalf("another recovery key: (%x, %v), want a different key", other[:], err)
+	}
+}
+
+// TestRecoveryWrappingKeyRefusesBadSalt checks that a recovery slot salt
+// that is not 16 bytes is refused with ErrSaltSize and a zero key.
+// Rules: F-061, F-147.
+// Break it by: remove the salt length check from RecoveryWrappingKey.
+func TestRecoveryWrappingKeyRefusesBadSalt(t *testing.T) {
+	for _, salt := range [][]byte{nil, {}, make([]byte, 15), make([]byte, 17), make([]byte, 32)} {
+		k, err := RecoveryWrappingKey(testKey(0x60), salt)
+		if !errors.Is(err, ErrSaltSize) || k != (Key{}) {
+			t.Errorf("salt of %d bytes: got (%x, %v), want ErrSaltSize", len(salt), k[:], err)
+		}
 	}
 }
