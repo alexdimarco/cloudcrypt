@@ -27,7 +27,8 @@ type Outcome uint8
 // The outcomes, from best to worst.
 const (
 	// OutcomeHealthy means that nothing needs attention. Notes may still be
-	// listed: temporary and hidden files, which readers skip, and key files
+	// listed: temporary and hidden files, and files that macOS or Windows
+	// writes into folders (F-236), all of which readers skip, and key files
 	// whose password slot is refused or that a password attempt would not
 	// try.
 	OutcomeHealthy Outcome = iota + 1
@@ -80,6 +81,7 @@ const (
 	vNotTried
 	vTemporary
 	vHidden
+	vSystem // a file that macOS or Windows writes into folders (F-236)
 	verdictCount
 )
 
@@ -100,6 +102,7 @@ var verdictNames = [verdictCount]string{
 	vNotTried:        "not tried",
 	vTemporary:       "temporary",
 	vHidden:          "hidden",
+	vSystem:          "system",
 }
 
 // String returns the verdict as a report line writes it.

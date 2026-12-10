@@ -27,10 +27,12 @@ import (
 // holds: the caller reads it as "not here yet" (F-023).
 type Store interface {
 	// List returns the regular files of a kind's folder whose names do not
-	// begin with ".", sorted by name, each with its size and modification
-	// time. For a key file shard must be "". For a pack or a segment, shard
-	// names one shard folder, or "" for every shard folder. A folder that
-	// does not exist yet lists as empty.
+	// begin with "." and are not "Icon" followed by a carriage return,
+	// "desktop.ini" or "Thumbs.db" in any ASCII letter case, which macOS and
+	// Windows write into folders (F-236), sorted by name, each with its size
+	// and modification time. For a key file shard must be "". For a pack or
+	// a segment, shard names one shard folder, or "" for every shard folder.
+	// A folder that does not exist yet lists as empty.
 	List(ctx context.Context, kind Kind, shard string) ([]Item, error)
 
 	// Get opens a file for reading. Classifying its bytes (size cap, hash

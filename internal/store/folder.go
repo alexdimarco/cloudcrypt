@@ -62,19 +62,21 @@ func OpenFolder(root string) (*Folder, error) {
 func (f *Folder) Root() string { return f.root }
 
 // List returns the files of a kind's folder that a reader considers: regular
-// files whose names do not begin with "." (F-016, F-017), each with its size
-// and modification time. Temporary files, sub-folders other than shard
-// folders, links and anything else are left out. The kind's folder is only
-// the entry of the vault folder named exactly keys, packs or log that is a
-// folder and not a link (proposed F-198, lookKind). Where the vault folder
-// holds no such folder, because none exists yet or because a case variant
-// or a link stands in its place, the kind lists as empty, as a shard folder
-// that does not exist yet or is a link does. A missing vault folder is an
-// error, as is an entry of the kind folder's exact name that is neither a
-// folder nor a link, such as a file or a named pipe. List looks at a folder
-// by name and then reads it by path, so a folder swapped for a link between
-// the two is read through once; one swapped for a named pipe fails at once
-// (F-195). Both are stated residuals (M2 design 13.1).
+// files whose names do not begin with "." (F-016, F-017) and are not names
+// that macOS or Windows writes into folders (F-236, systemName), each with
+// its size and modification time. Temporary files, those system files,
+// sub-folders other than shard folders, links and anything else are left
+// out. The kind's folder is only the entry of the vault folder named exactly
+// keys, packs or log that is a folder and not a link (proposed F-198,
+// lookKind). Where the vault folder holds no such folder, because none
+// exists yet or because a case variant or a link stands in its place, the
+// kind lists as empty, as a shard folder that does not exist yet or is a
+// link does. A missing vault folder is an error, as is an entry of the kind
+// folder's exact name that is neither a folder nor a link, such as a file or
+// a named pipe. List looks at a folder by name and then reads it by path, so
+// a folder swapped for a link between the two is read through once; one
+// swapped for a named pipe fails at once (F-195). Both are stated residuals
+// (M2 design 13.1).
 func (f *Folder) List(ctx context.Context, kind Kind, shard string) ([]Item, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -128,15 +130,16 @@ func (f *Folder) List(ctx context.Context, kind Kind, shard string) ([]Item, err
 	return items, nil
 }
 
-// listFiles appends the regular files of dir to items, each named prefix
-// followed by the file's name.
+// listFiles appends the regular files of dir, keys/ or a shard folder, to
+// items, each named prefix followed by the file's name. It skips the names
+// that macOS or Windows writes into folders (F-236).
 func (f *Folder) listFiles(dir, prefix string, items []Item) ([]Item, error) {
 	entries, err := f.readDir(dir)
 	if err != nil {
 		return nil, err
 	}
 	for _, e := range entries {
-		if !e.Type().IsRegular() || !validPart(e.Name()) {
+		if !e.Type().IsRegular() || !validPart(e.Name()) || systemName(e.Name()) {
 			continue
 		}
 		fi, err := e.Info()
@@ -514,4 +517,38 @@ func validPart(s string) bool {
 		return false
 	}
 	return filepath.IsLocal(s)
+}
+
+// systemName reports whether name is one that macOS or Windows writes into
+// folders, so that a reader skips a file of that name in keys/ and in every
+// shard folder and never reads it as a vault object (F-236): "Icon"
+// followed by a carriage return, byte for byte, which macOS writes for a
+// folder's custom icon, and "desktop.ini" and "Thumbs.db" in any ASCII
+// letter case, which Windows writes. Only ASCII letters match without
+// regard to case, so a name that Unicode case folding alone makes equal,
+// such as one with a long s (U+017F) for its s, is not one of them, and a
+// reader reads it by content (F-019). The rule is about files: a shard
+// folder of such a name is still a shard folder (F-017).
+func systemName(name string) bool {
+	return name == "Icon\r" || asciiEqualFold(name, "desktop.ini") || asciiEqualFold(name, "thumbs.db")
+}
+
+// asciiEqualFold reports whether s equals lower, which is written in lower
+// case, when the ASCII letters A to Z of s are taken as a to z. No other
+// byte changes, so the comparison is the same on every system and in every
+// Unicode version.
+func asciiEqualFold(s, lower string) bool {
+	if len(s) != len(lower) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if 'A' <= c && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lower[i] {
+			return false
+		}
+	}
+	return true
 }

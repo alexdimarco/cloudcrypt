@@ -29,27 +29,29 @@ F-197 M2 What a writer puts in a seen-list entry comes from its merge state, M2'
 # the slice of M2 design section 12 whose tests bring the rule. As the M2R-15
 # note there says, a rule whose Commit-refusal half is slice 5's, or whose
 # hold half is slice 6's, keeps its line until the slice that completes it.
-# F-198 has no line: the store's tests in slice 1 cite it.
+# F-198 has no line: the store's tests in slice 1 cite it. F-236, added in
+# draft 6 after the owner's answer to the M2 design's question 4, has none
+# either: the store's tests cite it.
 F-200 M2 The merge's counted bases, a refused base replaced only within its node (draft 6), are tested in internal/tree (TestMergeCountedBases); the line stays until a test shows doctor listing a record whose base names another node's version, the rule's last clause, which layout decision L-4 gives doctor's own pass (M4); the main session places that test.
 F-202 M2 A move's inherited content, and its waiting and no-version cases (draft 6), are tested in internal/tree (TestMergeMoves, TestMergeMoveBaseOtherNode); the line stays until a test shows doctor listing a move whose chain reaches a delete, which layout decision L-4 gives doctor's own pass (M4); the main session places that test.
 F-203 M2 Discards, void nodes and the version that ends one are tested in internal/tree (TestMergeDiscards, TestMergeOppositeDiscardsResolvable); the line stays until a test shows doctor listing a discard whose target is another node's version or all zero bytes; the main session places that test.
 F-207 M2 Placement by parent id, Recovered at once, orphan roots, their release by the release set, and each conflict copy's own placement are tested in internal/tree (TestMergeParentCases, TestMergeOrphans); the line stays until the engine's orphan clock (M2 design 5.3.1, slice 4) releases a root once 1 hour and a full listing have passed, and a test shows doctor listing a record placed by its own node or by a file; the main session places that test.
 F-212 M2 Reading keys/ before any segment in each refresh, with the hold recorded first, is the engine's acceptance work, M2's slice 6 (TestRefreshKeysFirst).
-F-213 M2 Supersession, current keys and refusing an older key are the engine's key-file processing, M2's slice 4 (TestOpenRefusesOlderKey); the rule's text waits for the owner's answer to the M2 design's question 3.
-F-214 M2 Retired keys are the engine's acceptance work, M2's slice 6 (TestRetirementSparesCurrentKey); the rule's text waits for the owner's answer to the M2 design's question 3.
-F-215 M2 Counting blocks and runs are the engine's acceptance work, M2's slice 6 (TestCountingBlocksFollowNewestKeyFiles); the rule's text waits for the owner's answer to question 3.
-F-216 M2 The walk of a run is the acceptance filter, M2's slice 6 (TestAcceptanceFilterCases); the rule's text waits for the owner's answer to question 3.
-F-217 M2 Waiting under a retired key, and its report, are the acceptance filter, M2's slice 6; the rule's text waits for the owner's answer to question 3.
-F-218 M2 Refusal and the refused facts are the acceptance filter, M2's slice 6 (TestRefusedFactsSurviveRemoval, TestReadRefusedVersion); the rule's text waits for the owner's answer to question 3.
-F-219 M2 Judging again, and reversal, are the acceptance filter, M2's slice 6 (TestReversalAfterUnlock, TestReversalAfterSegmentLeft); the rule's text waits for the owner's answer to question 3.
-F-220 M2 The merge hold is M2's slice 6 (TestHoldEnds, TestHoldWhileKeyFileArrives); the rule's text waits for the owner's answer to question 3.
+F-213 M2 Supersession, current keys and refusing an older key are the engine's key-file processing, M2's slice 4 (TestOpenRefusesOlderKey); the owner accepted the rule's text on 2026-12-09 (the M2 design's question 3).
+F-214 M2 Retired keys are the engine's acceptance work, M2's slice 6 (TestRetirementSparesCurrentKey); the owner accepted the rule's text on 2026-12-09 (the M2 design's question 3).
+F-215 M2 Counting blocks and runs are the engine's acceptance work, M2's slice 6 (TestCountingBlocksFollowNewestKeyFiles); the owner accepted the rule's text on 2026-12-09 (question 3).
+F-216 M2 The walk of a run is the acceptance filter, M2's slice 6 (TestAcceptanceFilterCases); the owner accepted the rule's text on 2026-12-09 (question 3).
+F-217 M2 Waiting under a retired key, and its report, are the acceptance filter, M2's slice 6; the owner accepted the rule's text on 2026-12-09 (question 3).
+F-218 M2 Refusal and the refused facts are the acceptance filter, M2's slice 6 (TestRefusedFactsSurviveRemoval, TestReadRefusedVersion); the owner accepted the rule's text on 2026-12-09 (question 3).
+F-219 M2 Judging again, and reversal, are the acceptance filter, M2's slice 6 (TestReversalAfterUnlock, TestReversalAfterSegmentLeft); the owner accepted the rule's text on 2026-12-09 (question 3).
+F-220 M2 The merge hold is M2's slice 6 (TestHoldEnds, TestHoldWhileKeyFileArrives); the owner accepted the rule's text on 2026-12-09 (question 3).
 F-221 M2 The current key generation is the engine's key-file processing, M2's slice 4, whose tests show Locked by a higher key generation.
 # The slice-4 tests named on the lines of F-222 to F-226 add their "Rules:"
 # citation of that rule only in the slice that removes its line, since
 # TestRuleCoverage fails when a rule listed here is cited by a test.
-F-222 M2 The seen set, the sentinel and report-only are the engine's reading, M2's slice 4; the line stays until slice 5 shows that Commit then writes nothing (M2R-15). The 24-hour grace waits for the owner's answer to the M2 design's question 5.
+F-222 M2 The seen set, the sentinel and report-only are the engine's reading, M2's slice 4; the line stays until slice 5 shows that Commit then writes nothing (M2R-15). The owner accepted the 24-hour grace on 2026-12-09 (the M2 design's question 5).
 F-223 M2 An older vault is the engine's reading, M2's slice 4 (TestOlderVaultUndeliveredKeyFile, TestOpenCurrentKeyFileGone); the line stays until slice 5 shows that Commit then writes nothing (M2R-15).
-F-224 M2 Locked by a higher key generation is M2's slice 4, its Commit refusal slice 5's and its hold half slice 6's (TestHoldEnds), so the line stays until slice 6 (M2R-15); the rule's text waits for the owner's answer to question 3.
+F-224 M2 Locked by a higher key generation is M2's slice 4, its Commit refusal slice 5's and its hold half slice 6's (TestHoldEnds), so the line stays until slice 6 (M2R-15); the owner accepted the rule's text on 2026-12-09 (question 3).
 F-225 M2 Setting aside is the engine's reading, M2's slice 4; that writes then resume is slice 5's, and the lapse of an absent trigger's entry is slice 6's (TestHoldEnds), so the line stays until slice 6 (M2R-15).
 F-226 M2 Accepting the folder is M2's slice 4 (the write-back and the rebuild), slice 5 (nothing sealed under a key no key file holds) and slice 6 (vanished hold triggers, TestHoldEnds), so the line stays until slice 6 (M2R-15).
 F-227 M2 Packs before the segment, each found at its full size, is the engine's commit path, M2's slice 5 (TestCommitWriteOrder).

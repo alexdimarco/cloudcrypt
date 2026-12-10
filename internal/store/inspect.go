@@ -51,8 +51,10 @@ var kindFolders = map[string]Kind{"keys": KindKey, "packs": KindPack, "log": Kin
 // Inspect reads the vault folder at root offline, as cloudcrypt doctor does
 // (design 5.1 and 12, M1 item 7), and reports on everything in it: each key
 // file, pack and segment; anything misnamed, damaged, not delivered yet or
-// made by another build; temporary files an interrupted write left; and
-// anything that is not part of the layout (F-011, F-016 to F-021, F-161).
+// made by another build; temporary files an interrupted write left; files
+// that macOS or Windows writes into keys/ and the shard folders, which
+// readers skip; and anything that is not part of the layout (F-011, F-016
+// to F-021, F-161, F-236).
 //
 // It has no key, so it authenticates nothing: it checks each file's size
 // against its type's cap, its bytes against its name, and the layout a
@@ -117,11 +119,12 @@ type inspector struct {
 	// path relative to the vault folder.
 	vault *os.Root
 	// items are the lines of everything found but the regular files of
-	// keys/ and the shard folders, which are in files.
+	// keys/ and the shard folders that a reader considers, which are in
+	// files.
 	items []item
 	files []*vaultFile
 	// counts holds, by kind, the regular files of each type's folders,
-	// every file a reader considers (F-017).
+	// every file a reader considers (F-017, F-236).
 	counts [KindSegment + 1]int
 	// keysBad is set when keys/ is something other than a folder, or a
 	// folder that could not be read, which its own item reports.
@@ -187,6 +190,8 @@ func (in *inspector) walkKind(name string, fi fs.FileInfo, kind Kind) error {
 		switch {
 		case hiddenName(e):
 			in.hidden(rel, efi)
+		case kind == KindKey && efi.Mode().IsRegular() && systemName(e):
+			in.system(rel)
 		case kind == KindKey && efi.Mode().IsRegular():
 			in.readFile(rel, efi, kind)
 		case kind == KindKey && plainFolder(efi):
@@ -224,6 +229,8 @@ func (in *inspector) walkShard(rel string, fi fs.FileInfo, kind Kind) error {
 		switch {
 		case hiddenName(e):
 			in.hidden(frel, efi)
+		case efi.Mode().IsRegular() && systemName(e):
+			in.system(frel)
 		case efi.Mode().IsRegular():
 			in.readFile(frel, efi, kind)
 		case plainFolder(efi):
@@ -243,6 +250,14 @@ func (in *inspector) hidden(rel string, fi fs.FileInfo) {
 		return
 	}
 	in.add(folderPath(rel, fi), vHidden, kindPhrase(fi)+"; readers skip names that begin with a dot")
+}
+
+// system records a regular file of keys/ or of a shard folder whose name is
+// one that macOS or Windows writes into folders (systemName), which readers
+// skip (F-236): a note that needs no attention. doctor neither reads nor
+// counts it, so it changes neither the outcome nor F-186's refusal.
+func (in *inspector) system(rel string) {
+	in.add(rel, vSystem, "a file that macOS or Windows writes into folders; readers skip it")
 }
 
 // lstat returns what the entry rel of the vault folder is, without
