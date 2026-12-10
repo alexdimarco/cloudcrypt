@@ -10,6 +10,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/rand/v2"
+	"slices"
+	"testing"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
 	"github.com/alexdimarco/cloudcrypt/internal/wire"
@@ -27,15 +29,25 @@ import (
 //     in segments of 50 records.
 //   - One file is autosaved every minute (A versions); each version names
 //     the one before, which its writer must already hold (design 4.2), so
-//     each is a segment of its own.
-//   - Office edits (E) and renames (M) fill the other segments: 2.5
-//     records each in the year's own mix ("one or a few", design 9.3), or
-//     as many as a stated segment count leaves for them. 80% of the edits
-//     go to 2,000 files that are worked on, the others to any file; one
-//     edit in 100 has a concurrent twin, a version with the same base in a
-//     later segment, so the file has a conflict head until its next edit
-//     names both, and one such conflict in 4 also gets a discard of the
-//     twin; half the renames move the file to another folder.
+//     no two of them share a segment.
+//   - Office edits (E) and renames (M) fill the other segments. 80% of the
+//     edits go to 2,000 files that are worked on, the others to any file;
+//     one edit in 100 has a concurrent twin, a version with the same base
+//     in a later segment, so the file has a conflict head until its next
+//     edit names both, and one such conflict in 4 also gets a discard of
+//     the twin; half the renames move the file to another folder.
+//   - How segments are cut depends on whether the year states its segment
+//     count. Without one, the year is design 9.3's mix without M3's quiet
+//     window: each autosave is a segment of its own, and edits and renames
+//     come 2.5 records to a segment ("one or a few"). With one, the year
+//     runs at the design's segment rate, which M3's window keeps by
+//     coalescing the saves of a few minutes into one segment (design 6.4,
+//     9.3; the first of LR-24's two ways to make the figures agree): the
+//     segments left after the imports and the temporary files are segments
+//     of edits; the autosaves ride in them, one to a segment, written on
+//     the device that runs the autosaving application; and the edits and
+//     renames are shared evenly among them, so that each segment holds a
+//     record. After the year, segments go on at the year's own rates.
 //   - Contents: 60% of files hold one inline chunk of at most 4 KiB, 30%
 //     one chunk in a pack, 10% two to four; packs come from 20,000.
 //   - Three devices; segment times spread over 365 days.
@@ -53,13 +65,36 @@ type benchYear struct {
 	autosaves int // A
 	edits     int // E
 	renames   int // M
-	// segments is the year's segment count; 0 takes the mix's own, 2.5
-	// records to each segment of edits and renames.
+	// segments is the year's segment count at the design's rate, with M3's
+	// window; 0 takes the mix's own count, without it.
 	segments int
 	// full runs the whole sequence of section 8 after Open (catch-up,
-	// session, spill, rebuild); a point of the segment curve only measures
-	// the snapshot after Open.
+	// session, spill, a held snapshot, a rebuild); a point of the segment
+	// curve may measure only the snapshot after Open.
 	full bool
+	// checked: the benchmark fails when the case is over M2's share. A case
+	// that is not checked is reported only.
+	checked bool
+}
+
+// agrees returns why the year's figures disagree with each other, or nil
+// (condition LR-24). With a stated segment count, the imports and the
+// temporary files must leave a segment of edits for each autosave, and a
+// record of edits or renames for each segment of edits that holds no
+// autosave.
+func (y benchYear) agrees() error {
+	if y.segments == 0 {
+		return nil
+	}
+	p := y.plan()
+	if p.ordinarySegs < y.autosaves {
+		return fmt.Errorf("its %d autosaves need a segment each, and its %d segments leave %d besides %d of imports and %d of temporary files",
+			y.autosaves, y.segments, p.ordinarySegs, p.importSegs, p.tempSegs)
+	}
+	if bare := p.ordinarySegs - y.autosaves; p.ordinaryRecords < bare {
+		return fmt.Errorf("%d segments of edits hold no autosave, and only %d records of edits and renames are left for them", bare, p.ordinaryRecords)
+	}
+	return nil
 }
 
 // The table's rates [judgement].
@@ -77,23 +112,31 @@ const (
 	benchStartUnixNano = int64(1_767_225_600) * 1e9 // 2026-01-01
 )
 
-// benchYears are the benchmark's cases: the two version counts of layout
-// section 8, each with the segment count its mix gives (LR-24), and the
-// segment curve of LR-14 at 200,000 and 360,000 segments, holding the
-// records of the 1.2 million year and changing only how many segments
-// carry its edits and renames.
+// benchYears are the benchmark's cases; BenchmarkTreeMemoryAt200k gives
+// the design's figures behind them. It fails on the first two, a year of
+// 100,000 segments at about 0.5 and 1.2 million versions; the others hold
+// the 1.2 million year's records over 120,000, 200,000 and 360,000
+// segments, the segment curve of LR-14, and are reported only. Each takes
+// 90,000 autosaves, as many as a year of 100,000 segments leaves room for
+// with a few segments to spare (about 93 and 95% of its segments of edits)
+// [judgement]: the layout's 125,000 (section 1) would need more segments
+// than the year has (LR-24).
 var benchYears = []benchYear{
-	{name: "versions=0.5M", folders: 20000, files: 200000, deleted: 50000, autosaves: 30000, edits: 146000, renames: 4000, full: true},
-	{name: "versions=1.2M", folders: 20000, files: 200000, deleted: 120000, autosaves: 125000, edits: 600000, renames: 15000, full: true},
-	{name: "segments=200k", folders: 20000, files: 200000, deleted: 120000, autosaves: 125000, edits: 600000, renames: 15000, segments: 200000},
-	{name: "segments=360k", folders: 20000, files: 200000, deleted: 120000, autosaves: 125000, edits: 600000, renames: 15000, segments: 360000},
+	{name: "versions=0.5M", folders: 20000, files: 200000, deleted: 50000, autosaves: 90000, edits: 85000, renames: 4000, segments: 100000, full: true, checked: true},
+	{name: "versions=1.2M", folders: 20000, files: 200000, deleted: 120000, autosaves: 90000, edits: 628000, renames: 15000, segments: 100000, full: true, checked: true},
+	{name: "segments=120k", folders: 20000, files: 200000, deleted: 120000, autosaves: 90000, edits: 628000, renames: 15000, segments: 120000},
+	{name: "segments=200k", folders: 20000, files: 200000, deleted: 120000, autosaves: 90000, edits: 628000, renames: 15000, segments: 200000},
+	{name: "segments=360k", folders: 20000, files: 200000, deleted: 120000, autosaves: 90000, edits: 628000, renames: 15000, segments: 360000, full: true},
 }
 
 // benchPlan is the year's arithmetic.
 type benchPlan struct {
-	importSegs, tempSegs, ordinarySegs, segments int
-	ordinaryRecords                              int // edits, renames, twins and discards
-	versions                                     int // puts, moves and deletes
+	importSegs, tempSegs int
+	autoSegs             int // segments of an autosave alone
+	ordinarySegs         int // segments of edits, in which autosaves may ride
+	segments             int
+	ordinaryRecords      int // edits, renames, twins and discards
+	versions             int // puts, moves and deletes
 }
 
 // plan derives the year's segment and version counts from its table.
@@ -106,11 +149,12 @@ func (y benchYear) plan() benchPlan {
 	discards := twins / benchDiscardEvery
 	p.ordinaryRecords = y.edits + twins + discards + y.renames
 	if y.segments == 0 {
+		p.autoSegs = y.autosaves
 		p.ordinarySegs = int(float64(p.ordinaryRecords)/benchOrdinaryRate + 0.5)
 	} else {
-		p.ordinarySegs = y.segments - p.importSegs - p.tempSegs - y.autosaves
+		p.ordinarySegs = y.segments - p.importSegs - p.tempSegs
 	}
-	p.segments = p.importSegs + p.tempSegs + y.autosaves + p.ordinarySegs
+	p.segments = p.importSegs + p.tempSegs + p.autoSegs + p.ordinarySegs
 	p.versions = initial + 2*y.deleted + y.autosaves + y.edits + twins + y.renames
 	return p
 }
@@ -134,7 +178,7 @@ type benchGen struct {
 	imported  int // records of the imports generated
 	tempPut   int // temporary files put
 	tempDel   int // temporary files deleted
-	autosaved int
+	autosaved int // segments of an autosave alone generated
 	ordinary  int // segments of edits and renames generated
 	queued    []benchQueued
 	afterYear bool
@@ -318,9 +362,9 @@ func (g *benchGen) next() ([]Entry, bool) {
 	// left of each kind; after the year, edits, renames and autosaves.
 	per := benchTempPerSeg
 	tempLeft := (y.deleted-g.tempPut+per-1)/per + (y.deleted-g.tempDel+per-1)/per
-	autoLeft, ordLeft := y.autosaves-g.autosaved, p.ordinarySegs-g.ordinary
+	autoLeft, ordLeft := p.autoSegs-g.autosaved, p.ordinarySegs-g.ordinary
 	if g.afterYear {
-		tempLeft, autoLeft, ordLeft = 0, y.autosaves, p.ordinarySegs
+		tempLeft, autoLeft, ordLeft = 0, p.autoSegs, p.ordinarySegs
 	}
 	switch k := g.r.IntN(max(1, tempLeft+autoLeft+ordLeft)); {
 	case k < tempLeft:
@@ -368,16 +412,27 @@ type benchQueued struct {
 }
 
 // ordinarySegment returns a segment of edits and renames, led by the twins
-// and discards that wait for it.
+// and discards that wait for it; at the design's segment rate, it may also
+// carry an autosave.
 func (g *benchGen) ordinarySegment(n int) []Entry {
 	y, p := g.y, g.plan
 	g.ordinary++
 	want := 2 + g.r.IntN(2) // the mix's 2.5
-	if y.segments != 0 && !g.afterYear {
-		// As many as a stated segment count leaves: an even share.
-		want = p.ordinaryRecords*g.ordinary/p.ordinarySegs - p.ordinaryRecords*(g.ordinary-1)/p.ordinarySegs
-	}
 	device := g.r.IntN(benchDevices)
+	ride := false
+	if y.segments != 0 {
+		// At the design's rate: the autosaves one to a segment, spread
+		// evenly; an even share of the edits and renames, with one more
+		// in each segment that carries no autosave; after the year, the
+		// same rates go on.
+		k, o, a := g.ordinary, p.ordinarySegs, y.autosaves
+		ride = a*k/o > a*(k-1)/o
+		r := p.ordinaryRecords - (o - a)
+		want = r*k/o - r*(k-1)/o
+		if !ride {
+			want++
+		}
+	}
 	w := g.timeOf(n)
 	var out []Entry
 	used := make(map[int]bool)
@@ -431,8 +486,125 @@ func (g *benchGen) ordinarySegment(n int) []Entry {
 			g.queued = append(g.queued, benchQueued{node: node, e: d, after: 1})
 		}
 	}
+	if ride {
+		device = 0 // the device that runs the autosaving application
+		out = append(out, g.put(y.folders, w))
+	}
 	for i := range out {
 		out[i].Home = g.home(n, i, device)
 	}
 	return out
+}
+
+// TestBenchYearsAgree checks the memory benchmark's cases against the
+// design's scale and against themselves (layout condition LR-24). The cases
+// it fails on are 200,000 files in 20,000 folders with a year of 100,000
+// segments (the main design's 6.4; M2 design 9.2 and M2-D48), at about 0.5
+// and 1.2 million versions (M2 design 3.7); the curve holds the 1.2 million
+// year's records over 120,000, 200,000 and 360,000 segments (design 9.2,
+// condition LR-14) and fails on nothing. Every year must agree with itself:
+// a record names only versions its writer already holds, from earlier
+// segments (design 4.2), so the autosaved file's versions need a segment
+// each, and every segment holds a record. A small year's stream, during and
+// after its year, is read record by record for both.
+// Break it by: give the 1.2 million year the layout's 125,000 autosaves,
+// which need more segments than its year of 100,000 has.
+func TestBenchYearsAgree(t *testing.T) {
+	var checked, curve []benchYear
+	var heavy benchYear
+	for _, y := range benchYears {
+		if err := y.agrees(); err != nil {
+			t.Errorf("%s: %v", y.name, err)
+		}
+		if p := y.plan(); y.segments != 0 && p.segments != y.segments {
+			t.Errorf("%s: its plan gives %d segments, and the year states %d", y.name, p.segments, y.segments)
+		}
+		if y.checked {
+			checked = append(checked, y)
+		} else {
+			curve = append(curve, y)
+		}
+		if y.name == "versions=1.2M" {
+			heavy = y
+		}
+	}
+	want := []struct {
+		name     string
+		versions int
+	}{{"versions=0.5M", 500000}, {"versions=1.2M", 1200000}}
+	if len(checked) != len(want) {
+		t.Errorf("%d checked cases, want %d", len(checked), len(want))
+	}
+	for i, w := range want[:min(len(want), len(checked))] {
+		y := checked[i]
+		p := y.plan()
+		if y.name != w.name || y.folders != 20000 || y.files != 200000 || p.segments != 100000 || !y.full {
+			t.Errorf("checked case %d: %s with %d folders, %d files and %d segments, full %v; want %s with 20000 folders, 200000 files and 100000 segments, full",
+				i, y.name, y.folders, y.files, p.segments, y.full, w.name)
+		}
+		if d := p.versions - w.versions; d < -w.versions/100 || d > w.versions/100 {
+			t.Errorf("%s: %d versions, want within 1%% of %d", y.name, p.versions, w.versions)
+		}
+	}
+	var counts []int
+	for _, y := range curve {
+		c := heavy
+		c.name, c.segments, c.full, c.checked = y.name, y.segments, y.full, false
+		if y != c {
+			t.Errorf("%s: not the records of the 1.2 million year over another segment count", y.name)
+		}
+		counts = append(counts, y.segments)
+	}
+	if !slices.Equal(counts, []int{120000, 200000, 360000}) {
+		t.Errorf("the curve's segment counts are %v, want [120000 200000 360000]", counts)
+	}
+
+	small := benchYear{name: "small", folders: 100, files: 4000, deleted: 1000, autosaves: 900, edits: 2000, renames: 100, segments: 1200}
+	if err := small.agrees(); err != nil {
+		t.Fatalf("the small year: %v", err)
+	}
+	p := small.plan()
+	gen := newBenchGen(small, 7)
+	auto := benchNodeID(small.folders)
+	held := make(map[format.VersionID]int) // each version, by the segment that holds it
+	autos := 0
+	for n := 0; n < p.segments+300; n++ {
+		if n == p.segments {
+			if _, ok := gen.next(); ok {
+				t.Fatalf("the small year's stream goes on past its %d segments", p.segments)
+			}
+			gen.afterYear = true
+			// Its first put, in the import, and one per autosave.
+			if autos != 1+small.autosaves {
+				t.Errorf("the small year holds %d versions of the autosaved file, want %d", autos, 1+small.autosaves)
+			}
+		}
+		seg, ok := gen.next()
+		if !ok {
+			t.Fatalf("the small year's stream ended after %d segments, want %d", n, p.segments)
+		}
+		if len(seg) == 0 {
+			t.Fatalf("segment %d holds no record", n)
+		}
+		nodes := make(map[format.NodeID]bool)
+		for _, e := range seg {
+			if nodes[e.Node] {
+				t.Fatalf("segment %d holds two records of node %x", n, e.Node[:4])
+			}
+			nodes[e.Node] = true
+			names := e.Base
+			if e.Kind == format.KindDiscard {
+				names = append(names[:len(names):len(names)], e.Target)
+			}
+			for _, id := range names {
+				if at, ok := held[id]; !ok || at >= n {
+					t.Fatalf("segment %d: a record of node %x names %x, which its writer does not hold yet", n, e.Node[:4], id[:4])
+				}
+			}
+			held[e.Version] = n
+			if e.Node == auto {
+				autos++
+			}
+		}
+	}
 }

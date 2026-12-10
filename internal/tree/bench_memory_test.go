@@ -10,15 +10,19 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/alexdimarco/cloudcrypt/internal/format"
 	"github.com/alexdimarco/cloudcrypt/internal/wire"
 )
 
@@ -49,19 +53,52 @@ const (
 	benchSampleEvery = 10 * time.Millisecond
 )
 
+// The environment variables with which BenchmarkTreeMemoryAt200k runs one
+// case in a process of its own: the case's name, and the file that process
+// writes its report to.
+const (
+	memCaseEnv   = "CLOUDCRYPT_TREE_MEMORY_CASE"
+	memReportEnv = "CLOUDCRYPT_TREE_MEMORY_REPORT"
+)
+
 // memRun is one run of BenchmarkTreeMemoryAt200k: what it measured, and
 // the checks that failed.
 type memRun struct {
-	b        *testing.B
-	y        benchYear
-	plan     benchPlan
-	base     memPoint
-	seen     uint64 // the seen set's arithmetic
-	rec      *peakRecorder
-	steady   []steadyPoint
-	failing  map[string]bool // the phases whose peaks the run fails on
-	lines    []string        // the report
-	failures []string
+	b       *testing.B
+	y       benchYear
+	plan    benchPlan
+	base    memPoint
+	seen    uint64 // the seen set's arithmetic
+	rec     *peakRecorder
+	steady  []steadyPoint
+	failing map[string]bool // the phases of the kind whose peaks a checked case fails on
+	rep     memReport
+}
+
+// memReport is what one case reports: its lines, its metrics and the
+// checks that failed. A case run in a process of its own hands it to the
+// process that started it as JSON.
+type memReport struct {
+	Lines    []string
+	Metrics  []memMetric
+	Failures []string
+}
+
+// memMetric is one of b.ReportMetric's pairs.
+type memMetric struct {
+	Value float64
+	Unit  string
+}
+
+// finish reports rep through b, and fails b when a check failed.
+func (rep *memReport) finish(b *testing.B) {
+	for _, m := range rep.Metrics {
+		b.ReportMetric(m.Value, m.Unit)
+	}
+	b.Log("\n" + strings.Join(rep.Lines, "\n"))
+	if len(rep.Failures) > 0 {
+		b.Errorf("over M2's share:\n%s", strings.Join(rep.Failures, "\n"))
+	}
 }
 
 // steadyPoint is the memory at a moment with one snapshot alive.
@@ -69,11 +106,11 @@ type steadyPoint struct {
 	label  string
 	m      memPoint
 	tables []tableBytes
-	check  bool // the run fails when it is over the share
+	check  bool // of the kind a checked case fails on when it is over the share
 }
 
 func (r *memRun) logf(format string, args ...any) {
-	r.lines = append(r.lines, fmt.Sprintf(format, args...))
+	r.rep.Lines = append(r.rep.Lines, fmt.Sprintf(format, args...))
 }
 
 // mib writes n bytes in MiB.
@@ -92,61 +129,166 @@ func (r *memRun) steadyAt(label string, s *Snapshot, check bool) {
 	r.steady = append(r.steady, p)
 }
 
-// m2 returns M2's memory for a live heap: the heap less the baseline, plus
-// the seen set and item 11 as arithmetic.
-func (r *memRun) m2(live uint64) int64 {
-	return int64(live) - int64(r.base.live) + int64(r.seen) + benchItem11
+// m2 returns M2's memory at p, the quantity the run fails on (M2 design
+// 13.2, question 6): the process's memory less the baseline's, plus the
+// seen set and item 11 as arithmetic.
+func (r *memRun) m2(p memPoint) int64 {
+	return int64(p.proc) - int64(r.base.proc) + int64(r.seen) + benchItem11
+}
+
+// m2live returns M2's memory at p by the live heap, which the run reports
+// beside m2: the live heap less the baseline's, plus the same arithmetic.
+func (r *memRun) m2live(p memPoint) int64 {
+	return int64(p.live) - int64(r.base.live) + int64(r.seen) + benchItem11
 }
 
 // BenchmarkTreeMemoryAt200k is the tree's part of design 9.5's memory
-// benchmark (layout section 8, decision L-14, with conditions LR-4,
-// LR-13 to LR-15 and LR-21 to LR-24). For each case of benchYears it
-// streams a year of records from the workload generator into a Builder
-// over a temporary-file store (Open without a cache), encodes the snapshot
-// and decodes it again (Open with the cache), and reports the live heap
-// less a baseline taken before the build, with the seen set and item 11
-// of layout 2.3 added as arithmetic, beside the sum over the snapshot's
-// tables and the process's memory after debug.FreeOSMemory. A full case
-// then runs Open's catch-up of 10,000 records in steps of 16; one older
-// snapshot held through a 10,000-record arrival merged in one call; a
-// session of merges, with late arrivals, until the overlay reaches its 4
-// MiB cap; a spill while the published snapshot is held; and a rebuild
-// while the published snapshot is held. Peaks are sampled while their
-// transients are alive: inside the Store's calls, between the tree's calls
-// with the snapshot before them and their input held, and every 10 ms by a
-// goroutine; a sample brackets the live heap between a floor and its
-// highest value (see peak). It fails when M2 after either Open, after the
-// catch-up, after the session or after the spill, or the floor of the peak
-// of the Builder, the catch-up, the session or the spill, passes 98 MiB
-// less the margin it measures outside the live heap; the held snapshot and
-// the rebuild in a session are reported only. Run it with -run '^$' -bench
-// BenchmarkTreeMemoryAt200k -benchtime 1x -timeout 0 -v.
+// benchmark (layout section 8, decision L-14, with conditions LR-4, LR-13
+// to LR-15 and LR-21 to LR-24).
+//
+// What it fails on is the owner's answer to question 6 (M2 design 13.2):
+// the memory the operating system shows for the process after it hands
+// back what it no longer uses, with its live data also reported. The run
+// reads it as the runtime's own count after debug.FreeOSMemory: every byte
+// the runtime has mapped read-write from the system less what it has handed
+// back (/memory/classes/total:bytes less /memory/classes/heap/released:bytes
+// [checked: go doc runtime/metrics, Go 1.26.0]). That count is read inside
+// the process in microseconds, the same way on Linux, macOS and Windows, so
+// a peak can be sampled while its transient is alive (LR-15); on macOS the
+// system's own figure needs cgo, which decision 4 forbids, or another
+// program. It leaves out the program's code and the system's libraries,
+// which stay at the baseline, and it can read low on macOS: in one run of
+// each failing case on an Apple M4 Max with macOS 26.7.3 [measured], the
+// physical footprint that Activity Monitor shows, read with footprint(1),
+// rose 0 to 15 MiB more than this count from the baseline to a steady
+// point, most after Open's catch-up, while the resident size ps(1) shows
+// rose 12 to 71 MiB more. In a scratch program, macOS went on counting
+// pages the runtime handed back for the first time, and stopped once they
+// had been used and handed back again [measured once].
+//
+// M2's memory is that count less the same count of a baseline taken before
+// the tree is built, with the generator's state allocated, plus the seen
+// set at 96 bytes per segment (item 10 of layout 2.3, arithmetic until
+// slice 4 builds it) and item 11's 1.5 MiB (LR-23). The live heap less its
+// baseline, with the same arithmetic, is reported beside it, as is the sum
+// over the snapshot's tables. The limit is M2's share of 98 MiB less the
+// margin LR-21 asks for: the most memory measured outside the live heap at
+// a steady point of the case.
+//
+// The cases it fails on are the design's own scale: 200,000 files in
+// 20,000 folders (design 11.4; layout section 1) with one year of 100,000
+// segments from three devices (the main design's 6.4, "one year of heavy
+// use"; M2 design 9.2 and M2-D48, the target point), at 0.5 and at 1.2
+// million versions, 3 and 10 records to a segment (M2 design 3.7, as
+// corrected by M2R-11). Their workload agrees with itself (LR-24): at that
+// segment rate M3's quiet window coalesces saves (design 6.4, 9.3), so each
+// of the year's 90,000 autosaves rides in a segment of edits. The segment
+// curve holds the 1.2 million year's records over 120,000 segments (one
+// device at its budget, design 9.2), 200,000 and 360,000 (three devices at
+// budget, M2-D48), runs the whole sequence at 360,000, and is reported
+// only (LR-14). bench_gen_test.go states the workload.
+//
+// Each case runs in a process of its own, this test binary started again
+// for it alone, since a process keeps what an earlier case left (the
+// runtime's bookkeeping for its largest heap, free pages it could not hand
+// back), which a baseline taken in the same process would hide. A case
+// streams its year into a Builder over a temporary-file store (Open
+// without a cache), encodes the snapshot and decodes it again (Open with
+// the cache). A full case then runs Open's catch-up of 10,000 records in
+// steps of 16; a session of merges, with late arrivals, until the overlay
+// reaches its 4 MiB cap; a spill while the published snapshot is held; one
+// older snapshot held through a 10,000-record arrival merged in one call;
+// and a rebuild while the published snapshot is held. The last two are
+// reported only, and run last, so that what they leave in the process
+// counts against no check.
+//
+// Peaks are sampled while their transients are alive: inside the Store's
+// calls, between the tree's calls with the snapshot before them and their
+// input held, and every 10 ms by a goroutine. A sample hands memory back
+// first and brackets the process's memory between a floor and its highest
+// value (see peak). A checked case fails when M2 after either Open, after
+// the catch-up, after the session or after the spill, or the floor of the
+// peak of the Builder, the catch-up, the session or the spill, passes the
+// limit. Run it with -run '^$' -bench BenchmarkTreeMemoryAt200k -benchtime
+// 1x -timeout 0 -v.
 // Break it by: in runMemory, keep every segment the generator gives in a
-// slice that lives to the end of the case; the case of 0.5 million
-// versions then passes the share at every measure.
+// slice that lives to the end of the case; the case of 0.5 million versions
+// then passes the share at every measure.
 func BenchmarkTreeMemoryAt200k(b *testing.B) {
 	for _, y := range benchYears {
 		b.Run(y.name, func(b *testing.B) {
 			for range b.N {
-				runMemory(b, y)
+				var rep *memReport
+				if os.Getenv(memCaseEnv) == y.name {
+					rep = runMemory(b, y)
+					saveReport(b, rep)
+				} else {
+					rep = runAlone(b, y)
+				}
+				rep.finish(b)
 			}
 		})
 	}
 }
 
-// runMemory runs one case once.
-func runMemory(b *testing.B, y benchYear) {
+// runAlone runs case y in a new process of this test binary and returns
+// what it reported.
+func runAlone(b *testing.B, y benchYear) *memReport {
+	b.Helper()
+	path := filepath.Join(b.TempDir(), "report.json")
+	cmd := exec.Command(os.Args[0], "-test.run=^$",
+		"-test.bench=^BenchmarkTreeMemoryAt200k$/^"+regexp.QuoteMeta(y.name)+"$",
+		"-test.benchtime=1x", "-test.timeout=0")
+	cmd.Env = append(os.Environ(), memCaseEnv+"="+y.name, memReportEnv+"="+path)
+	out, err := cmd.CombinedOutput()
+	data, rerr := os.ReadFile(path)
+	if rerr != nil {
+		b.Fatalf("case %s ended without a report (%v):\n%s", y.name, err, out)
+	}
+	rep := new(memReport)
+	if err := json.Unmarshal(data, rep); err != nil {
+		b.Fatalf("case %s: its report does not decode: %v", y.name, err)
+	}
+	return rep
+}
+
+// saveReport writes rep where the process that started this one asked, if
+// one did.
+func saveReport(b *testing.B, rep *memReport) {
+	b.Helper()
+	path := os.Getenv(memReportEnv)
+	if path == "" {
+		return
+	}
+	data, err := json.Marshal(rep)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		b.Fatal(err)
+	}
+}
+
+// runMemory runs one case once, in this process, and returns its report.
+func runMemory(b *testing.B, y benchYear) *memReport {
+	if err := y.agrees(); err != nil {
+		b.Fatalf("case %s: %v", y.name, err)
+	}
 	dir := b.TempDir()
-	rec := newPeakRecorder()
+	rec := newPeakRecorder(true)
 	r := &memRun{b: b, y: y, plan: y.plan(), rec: rec, failing: make(map[string]bool)}
 	st := createFileStore(b, filepath.Join(dir, "tree.store-1"))
 	st.samp = &storeSampler{rec: rec, longChain: 16}
 	gen := newBenchGen(y, 1)
 	r.base = measure()
 	r.seen = uint64(r.plan.segments) * benchSeenRow
-	r.logf("case %s: %d folders, %d live files, %d deleted, %d autosaves, %d edits, %d renames; %d segments (%d imports, %d of temporary files, %d autosaves, %d of edits and renames); %d versions",
-		y.name, y.folders, y.files, y.deleted, y.autosaves, y.edits, y.renames, r.plan.segments, r.plan.importSegs, r.plan.tempSegs, y.autosaves, r.plan.ordinarySegs, r.plan.versions)
-	r.logf("baseline before the build, the generator's state allocated: live heap %s, process %s", mib(r.base.live), mib(r.base.proc))
+	role := "checked"
+	if !y.checked {
+		role = "reported only"
+	}
+	r.logf("case %s (%s): %d folders, %d live files, %d deleted, %d autosaves, %d edits, %d renames; %d segments (%d imports, %d of temporary files, %d of an autosave alone, %d of edits and renames, %d of them carrying an autosave); %d versions",
+		y.name, role, y.folders, y.files, y.deleted, y.autosaves, y.edits, y.renames, r.plan.segments, r.plan.importSegs, r.plan.tempSegs, r.plan.autoSegs, r.plan.ordinarySegs, y.autosaves-r.plan.autoSegs, r.plan.versions)
+	r.logf("baseline before the build, the generator's state allocated: process %s, live heap %s; outside the live heap: %s", mib(r.base.proc), mib(r.base.live), r.base.outside)
 
 	// Open without a cache: the Builder (layout section 5).
 	start := time.Now()
@@ -200,6 +342,7 @@ func runMemory(b *testing.B, y benchYear) {
 	r.report(st)
 	runtime.KeepAlive(s)
 	runtime.KeepAlive(gen)
+	return &r.rep
 }
 
 // writeCache encodes s under key to path and returns its size.
@@ -253,6 +396,11 @@ func records(gen *benchGen, n int) [][]Entry {
 	return segs
 }
 
+// holds reports whether seg has a record of node n.
+func holds(seg []Entry, n format.NodeID) bool {
+	return slices.ContainsFunc(seg, func(e Entry) bool { return e.Node == n })
+}
+
 // session runs the full sequence after Open and returns the snapshot it
 // ends with.
 func (r *memRun) session(gen *benchGen, st *fileStore, s *Snapshot) *Snapshot {
@@ -298,31 +446,18 @@ func (r *memRun) session(gen *benchGen, st *fileStore, s *Snapshot) *Snapshot {
 	r.logf("Open's catch-up: %d steps of at most %d records in %v", steps, benchStep, time.Since(start).Round(time.Millisecond))
 	r.steadyAt("after Open's catch-up of 10,000 records", s, true)
 
-	// One older snapshot held through a 10,000-record arrival merged in
-	// one call (section 8; condition LR-22), reported only.
-	rec.setPhase("held: a 10,000-record arrival in one call")
-	var arrival []Entry
-	for _, seg := range records(gen, benchCatchUp) {
-		arrival = append(arrival, seg...)
-	}
-	held := s
-	s = merge(held, arrival)
-	rec.sample("both snapshots alive")
-	both := measure()
-	runtime.KeepAlive(held)
-	held, arrival = nil, nil
-	alone := measure()
-	r.logf("an older snapshot held through a 10,000-record arrival merged in one call adds %s (live heap %s with both, %s without the older one; reported only)",
-		smib(int64(both.live)-int64(alone.live)), mib(both.live), mib(alone.live))
-
 	// A session: merges, with late arrivals, until the overlay is at its
-	// cap (LR-4, LR-23), sampled every 200 merges and by the sampler.
+	// cap (LR-4, LR-23), sampled every 200 merges and by the sampler. A
+	// late segment that holds a version of the autosaved file sends that
+	// node down the slow path, which reads its whole chain (layout 3.1,
+	// 3.2).
 	start = time.Now()
 	r.failing["session merges"] = true
 	rec.setPhase("session merges")
 	stop = rec.every(benchSampleEvery)
 	reads0 := st.reads.Load()
-	merges, late := 0, 0
+	auto := benchNodeID(r.y.folders)
+	merges, late, lateAuto := 0, 0, 0
 	deliver := func(seg []Entry) {
 		prev := s
 		s = merge(prev, seg)
@@ -337,12 +472,11 @@ func (r *memRun) session(gen *benchGen, st *fileStore, s *Snapshot) *Snapshot {
 	autoLate := false
 	for s.OverlayBytes() < benchOverlayCap {
 		seg, _ := gen.next()
-		isAuto := len(seg) == 1 && seg[0].Node == benchNodeID(r.y.folders)
+		isAuto := holds(seg, auto)
 		switch {
 		case isAuto && !autoLate && s.OverlayBytes() > benchOverlayCap/2:
 			// One version of the autosaved file arrives after the next one,
-			// which names it: when it arrives, its node takes the slow path
-			// and reads its whole chain (layout 3.1, 3.2).
+			// which names it, once the overlay is half full.
 			heldAuto, autoLate = seg, true
 		case isAuto && heldAuto != nil:
 			deliver(seg)
@@ -353,6 +487,9 @@ func (r *memRun) session(gen *benchGen, st *fileStore, s *Snapshot) *Snapshot {
 		case heldSeg != nil:
 			deliver(seg)
 			deliver(heldSeg)
+			if holds(heldSeg, auto) && isAuto {
+				lateAuto++
+			}
 			heldSeg = nil
 			late++
 		default:
@@ -366,8 +503,8 @@ func (r *memRun) session(gen *benchGen, st *fileStore, s *Snapshot) *Snapshot {
 	}
 	stop()
 	reads := st.reads.Load() - reads0
-	r.logf("session: %d merges (%d late segments and one late version of the autosaved file) in %v; overlay %d bytes; %d Store reads, %.2f per merge",
-		merges, late, time.Since(start).Round(time.Millisecond), s.OverlayBytes(), reads, float64(reads)/float64(merges))
+	r.logf("session: %d merges (%d late segments, %d of them after a newer version of the autosaved file, and one late version of the autosaved file held on purpose) in %v; overlay %d bytes; %d Store reads, %.2f per merge",
+		merges, late, lateAuto, time.Since(start).Round(time.Millisecond), s.OverlayBytes(), reads, float64(reads)/float64(merges))
 	r.steadyAt("after a long session, the overlay at its cap, no decode since Open", s, true)
 
 	// A spill while the published snapshot is held (LR-4), sampled inside
@@ -388,8 +525,26 @@ func (r *memRun) session(gen *benchGen, st *fileStore, s *Snapshot) *Snapshot {
 	r.logf("spill: %v; store %d bytes", time.Since(start).Round(time.Millisecond), st.length())
 	r.steadyAt("after the spill", s, true)
 
-	// A rebuild while the published snapshot is held (LR-13), reported
-	// only: a Builder of the same records over a new store generation.
+	// Reported only, from here on. One older snapshot held through a
+	// 10,000-record arrival merged in one call (section 8; condition
+	// LR-22).
+	rec.setPhase("held: a 10,000-record arrival in one call")
+	var arrival []Entry
+	for _, seg := range records(gen, benchCatchUp) {
+		arrival = append(arrival, seg...)
+	}
+	held := s
+	s = merge(held, arrival)
+	rec.sample("both snapshots alive")
+	both := measure()
+	runtime.KeepAlive(held)
+	held, arrival = nil, nil
+	alone := measure()
+	r.logf("an older snapshot held through a 10,000-record arrival merged in one call adds %s of the process's memory (%s with both, %s without the older one) and %s of live heap (%s, %s); reported only",
+		smib(int64(both.proc)-int64(alone.proc)), mib(both.proc), mib(alone.proc), smib(int64(both.live)-int64(alone.live)), mib(both.live), mib(alone.live))
+
+	// A rebuild while the published snapshot is held (LR-13): a Builder of
+	// the same records over a new store generation.
 	start = time.Now()
 	rec.setPhase("rebuild while the published snapshot is held")
 	stop = rec.every(benchSampleEvery)
@@ -430,9 +585,9 @@ func canonicalDigest(b *testing.B, s *Snapshot) [32]byte {
 	return [32]byte(h.Sum(nil))
 }
 
-// report writes what the run measured and fails it where a check is over.
+// report writes what the run measured into its report, with the checks
+// that failed.
 func (r *memRun) report(st *fileStore) {
-	b := r.b
 	// The margin: the most memory measured outside the live heap at a
 	// steady point (LR-21) [judgement: the largest].
 	var margin uint64
@@ -443,54 +598,63 @@ func (r *memRun) report(st *fileStore) {
 	}
 	limit := int64(benchShare) - int64(margin)
 	r.logf("seen set as arithmetic: %d segments x %d bytes = %s; item 11: %s", r.plan.segments, benchSeenRow, mib(r.seen), mib(benchItem11))
-	r.logf("margin, the process's memory outside the live heap at its largest: %s; limit 98 MiB less it: %s", mib(margin), smib(limit))
-	var worst int64
-	for _, p := range r.steady {
-		m := r.m2(p.m.live)
-		var sum uint64
-		var parts []string
-		for _, t := range p.tables {
-			sum += t.bytes
-			parts = append(parts, fmt.Sprintf("%s %s", t.name, mib(t.bytes)))
+	r.logf("margin, the process's memory outside the live heap at its largest at a steady point: %s; limit 98 MiB less it: %s", mib(margin), smib(limit))
+	checked := func(kind bool) string {
+		if kind && r.y.checked {
+			return "checked"
 		}
-		r.logf("%s: M2 %s (live heap %s, %s above the baseline); process %s, %s above its baseline; outside the live heap: %s",
-			p.label, smib(m), mib(p.m.live), smib(int64(p.m.live)-int64(r.base.live)), mib(p.m.proc), smib(int64(p.m.proc)-int64(r.base.proc)), p.m.outside)
+		return "reported only"
+	}
+	var worst, worstLive int64
+	for _, p := range r.steady {
+		m, ml := r.m2(p.m), r.m2live(p.m)
+		r.logf("%s: M2 %s by the process's memory (%s, %s above its baseline); %s by the live heap (%s, %s above its baseline); outside the live heap: %s; %s",
+			p.label, smib(m), mib(p.m.proc), smib(int64(p.m.proc)-int64(r.base.proc)), smib(ml), mib(p.m.live), smib(int64(p.m.live)-int64(r.base.live)), p.m.outside, checked(p.check))
 		if len(p.tables) > 0 {
+			var sum uint64
+			var parts []string
+			for _, t := range p.tables {
+				sum += t.bytes
+				parts = append(parts, fmt.Sprintf("%s %s", t.name, mib(t.bytes)))
+			}
 			gap := int64(p.m.live) - int64(r.base.live) - int64(sum)
-			r.logf("    tables %s, gap %s that no table holds: %s", mib(sum), smib(gap), strings.Join(parts, ", "))
+			r.logf("    tables %s, gap %s of live heap that no table holds: %s", mib(sum), smib(gap), strings.Join(parts, ", "))
 		}
 		if p.check {
-			worst = max(worst, m)
-			if m > limit {
-				r.failures = append(r.failures, fmt.Sprintf("%s: M2 %s is over %s", p.label, smib(m), smib(limit)))
+			worst, worstLive = max(worst, m), max(worstLive, ml)
+			if r.y.checked && m > limit {
+				r.rep.Failures = append(r.rep.Failures, fmt.Sprintf("%s: M2 %s is over %s", p.label, smib(m), smib(limit)))
 			}
 		}
 	}
 	var worstPeak int64
 	for _, name := range r.rec.order {
 		pk := r.rec.peaks[name]
-		high, low := r.m2(pk.live), r.m2(pk.floor)
-		check := "reported only"
+		high, low := int64(pk.proc)-int64(r.base.proc), int64(pk.procFloor)-int64(r.base.proc)
+		liveHigh, liveLow := int64(pk.live)-int64(r.base.live), int64(pk.floor)-int64(r.base.live)
+		add := int64(r.seen) + benchItem11
+		check := checked(r.failing[name])
 		if r.failing[name] {
-			check = "checked"
-			worstPeak = max(worstPeak, low)
-			switch {
-			case low > limit:
-				r.failures = append(r.failures, fmt.Sprintf("peak of %s: M2 at least %s, over %s", name, smib(low), smib(limit)))
-			case high > limit:
-				check = "checked; the floor is under the limit, the highest sample over it"
+			worstPeak = max(worstPeak, low+add)
+			if r.y.checked {
+				switch {
+				case low+add > limit:
+					r.rep.Failures = append(r.rep.Failures, fmt.Sprintf("peak of %s: M2 at least %s, over %s", name, smib(low+add), smib(limit)))
+				case high+add > limit:
+					check = "checked; the floor is under the limit, the highest sample over it"
+				}
 			}
 		}
-		r.logf("peak of %s: M2 between %s and %s (heap objects after a collection: floor %s, at %s; highest %s, at %s; %d samples; %s)",
-			name, smib(low), smib(high), mib(pk.floor), pk.floorLabel, mib(pk.live), pk.liveLabel, pk.samples, check)
+		r.logf("peak of %s: M2 between %s and %s by the process's memory (floor %s, at %s; highest %s, at %s); between %s and %s by the live heap (heap objects after a collection: floor %s; highest %s); %d samples; %s",
+			name, smib(low+add), smib(high+add), mib(pk.procFloor), pk.procFloorLabel, mib(pk.proc), pk.procLabel,
+			smib(liveLow+add), smib(liveHigh+add), mib(pk.floor), mib(pk.live), pk.samples, check)
 	}
-	b.ReportMetric(float64(worst)/(1<<20), "M2-MiB")
-	b.ReportMetric(float64(worstPeak)/(1<<20), "M2peak-MiB")
-	b.ReportMetric(float64(limit)/(1<<20), "limit-MiB")
-	b.ReportMetric(float64(st.length())/1e6, "store-MB")
-	b.ReportMetric(float64(r.plan.segments), "segments")
-	b.Log("\n" + strings.Join(r.lines, "\n"))
-	if len(r.failures) > 0 {
-		b.Errorf("over M2's share:\n%s", strings.Join(r.failures, "\n"))
+	r.rep.Metrics = []memMetric{
+		{float64(worst) / (1 << 20), "M2-MiB"},
+		{float64(worstPeak) / (1 << 20), "M2peak-MiB"},
+		{float64(worstLive) / (1 << 20), "M2live-MiB"},
+		{float64(limit) / (1 << 20), "limit-MiB"},
+		{float64(st.length()) / 1e6, "store-MB"},
+		{float64(r.plan.segments), "segments"},
 	}
 }

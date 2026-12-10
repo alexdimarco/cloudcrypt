@@ -262,27 +262,36 @@ func measure() memPoint {
 // collection ran is a floor under what was live when it began: a sample
 // brackets the live heap [judgement: the bracket a sample can give without
 // a hook inside the tree]. A sample taken inside a Store call runs while
-// the tree waits for it, so its two values agree.
+// the tree waits for it, so its two values agree. A recorder that releases
+// also reads, after debug.FreeOSMemory, the process's memory as memPoint's
+// proc counts it, bracketed the same way by what was allocated during the
+// sample: the memory benchmark fails on procFloor (M2 design 13.2, question
+// 6) and reports the heap's objects beside it.
 type peak struct {
-	live, floor           uint64
-	liveLabel, floorLabel string
-	samples               int
+	proc, procFloor           uint64 // the process's memory, when the recorder releases
+	procLabel, procFloorLabel string
+	live, floor               uint64 // the heap's objects
+	liveLabel, floorLabel     string
+	samples                   int
 }
 
-// peakRecorder keeps, per phase, the largest live heap sampled: by the
-// Store's calls inside the tree's calls, by the benchmark between calls
-// while the previous snapshot and the input stay reachable, and by a
-// goroutine that collects and samples every few milliseconds, which
-// catches what no Store call sees, such as a node's derivation or the
-// placement steps (condition LR-15).
+// peakRecorder keeps, per phase, the largest heap's objects sampled, and
+// the largest process's memory when it releases: by the Store's calls
+// inside the tree's calls, by the benchmark between calls while the
+// previous snapshot and the input stay reachable, and by a goroutine that
+// samples every few milliseconds, which catches what no Store call sees,
+// such as a node's derivation or the placement steps (condition LR-15).
 type peakRecorder struct {
-	mu    sync.Mutex
-	phase string
-	order []string
-	peaks map[string]*peak
+	release bool
+	mu      sync.Mutex
+	phase   string
+	order   []string
+	peaks   map[string]*peak
 }
 
-func newPeakRecorder() *peakRecorder { return &peakRecorder{peaks: make(map[string]*peak)} }
+func newPeakRecorder(release bool) *peakRecorder {
+	return &peakRecorder{release: release, peaks: make(map[string]*peak)}
+}
 
 // setPhase names the phase the next samples count for.
 func (p *peakRecorder) setPhase(name string) {
@@ -303,14 +312,21 @@ const (
 	metricObjects = "/memory/classes/heap/objects:bytes"
 )
 
-// sample collects, samples the heap's objects and records them for the
-// phase, with the floor under them.
+// sample collects and records for the phase the heap's objects, with the
+// floor under them; a recorder that releases first hands back to the system
+// every page it can (debug.FreeOSMemory, which collects too) and also
+// records the process's memory, with the floor under it.
 func (p *peakRecorder) sample(label string) {
 	a0 := readMetrics(metricAllocs)[0]
-	runtime.GC()
-	m := readMetrics(metricObjects, metricAllocs)
-	live, during := m[0], m[1]-a0
+	if p.release {
+		debug.FreeOSMemory()
+	} else {
+		runtime.GC()
+	}
+	m := readMetrics(metricObjects, metricAllocs, metricTotal, metricReleased)
+	live, during, proc := m[0], m[1]-a0, m[2]-m[3]
 	floor := live - min(live, during)
+	procFloor := proc - min(proc, during)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	pk := p.peaks[p.phase]
@@ -323,6 +339,14 @@ func (p *peakRecorder) sample(label string) {
 	}
 	if floor > pk.floor {
 		pk.floor, pk.floorLabel = floor, label
+	}
+	if p.release {
+		if proc > pk.proc {
+			pk.proc, pk.procLabel = proc, label
+		}
+		if procFloor > pk.procFloor {
+			pk.procFloor, pk.procFloorLabel = procFloor, label
+		}
 	}
 }
 
@@ -476,4 +500,54 @@ func smallTablesBytes(t *smallTables) uint64 {
 		return 0
 	}
 	return after - before
+}
+
+// TestMemoryMeasureCountsTheProcess checks that the memory benchmark fails
+// on the measure the owner chose (M2 design 13.2, question 6): the memory
+// the operating system shows for the process after it hands back what it
+// no longer uses, not only the live heap. A goroutine's stack is memory of
+// the process outside the live heap, so a stack of about 30 MiB, alive
+// while the benchmark measures, must raise the quantity it checks, at a
+// steady point and in a peak sample, by at least 24 MiB, while the live
+// heap rises by less than 4 MiB.
+// Break it by: make memRun.m2 count the live heap above its baseline, as
+// the benchmark did before the owner's answer; or make peakRecorder.sample
+// keep the heap's objects as the value the run fails on.
+func TestMemoryMeasureCountsTheProcess(t *testing.T) {
+	r := &memRun{base: measure()}
+	rec := newPeakRecorder(true)
+	rec.setPhase("a deep stack")
+	ready, done, finished := make(chan struct{}), make(chan struct{}), make(chan byte)
+	go func() { finished <- deepStack(480, ready, done) }()
+	<-ready
+	p := measure()
+	rec.sample("the stack alive")
+	close(done)
+	<-finished
+	const atLeast, under = 24 << 20, 4 << 20
+	if rise := r.m2(p) - r.m2(r.base); rise < atLeast {
+		t.Errorf("at a steady point the checked quantity rose %s with a 30 MiB stack alive, want at least %s", smib(rise), mib(atLeast))
+	}
+	pk := rec.peaks["a deep stack"]
+	if rise := int64(pk.procFloor) - int64(r.base.proc); rise < atLeast {
+		t.Errorf("in a peak sample the checked floor rose %s above the baseline with a 30 MiB stack alive, want at least %s", smib(rise), mib(atLeast))
+	}
+	if rise := int64(p.live) - int64(r.base.live); rise >= under {
+		t.Errorf("the live heap rose %s, want less than %s: a stack is not live heap", smib(rise), mib(under))
+	}
+}
+
+// deepStack recurses through n frames of 64 KiB each, then closes ready and
+// waits for done, so that its goroutine's stack holds about n times 64 KiB.
+//
+//go:noinline
+func deepStack(n int, ready, done chan struct{}) byte {
+	var pad [64 << 10]byte
+	pad[n%len(pad)] = byte(n)
+	if n == 0 {
+		close(ready)
+		<-done
+		return pad[0]
+	}
+	return deepStack(n-1, ready, done) + pad[len(pad)-1-n%len(pad)]
 }

@@ -26,8 +26,11 @@ import (
 const benchGapVersion = 10
 
 // historyYear is the year the history benchmarks read: 1.2 million
-// versions.
-var historyYear = benchYears[1]
+// versions in design 9.3's mix without M3's window (379,680 segments), so
+// that the autosaved file has the layout's 125,000 versions (section 1)
+// and a Descends can reach 100,000 versions back (section 8). The memory
+// benchmark's year at the design's rate leaves room for only 90,000.
+var historyYear = benchYear{name: "history", folders: 20000, files: 200000, deleted: 120000, autosaves: 125000, edits: 600000, renames: 15000}
 
 // historyFixture is the year of 1.2 million versions that the history
 // benchmarks read, built once.
@@ -119,7 +122,7 @@ func newHistoryFixture(b *testing.B, dir string) *historyFixture {
 // LR-17): the highest sample, and the highest floor (peak).
 func workingSet(fn func()) (high, floor uint64) {
 	base := liveAfterGC()
-	rec := newPeakRecorder()
+	rec := newPeakRecorder(false)
 	rec.setPhase("call")
 	stop := rec.every(time.Millisecond)
 	fn()
