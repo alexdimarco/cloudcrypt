@@ -54,3 +54,52 @@ M2 is built in eight slices (design `docs/design-m2-tree-and-commit.md`, section
 **After the fixes.** The full check ran with exit 0 (`go vet` for macOS, Linux and Windows; every test; the must-run list: 12 packages, 629 tests, none skipped or failed). Neither design document has a removed word (`git diff --word-diff`). In the specification, the only lines at the previous commit that changed are the four amended rules, the opening paragraph and the "Labels" bullet.
 
 **Not checked.** Nothing ran on Windows: the junction test and the Windows branches of the layout tests were compiled only. CI's Linux and Windows runs come when the branch is pushed. The case-sensitive branches ran only on a case-sensitive disk image made by a builder and a reviewer, not on this repository's CI. Fuzzing ran 20 to 40 seconds per changed target. The Unicode 17 tables were not checked.
+
+## Slice 3, device-local state
+
+**Date:** 2026-12-09. **Register:** a record of findings and of the changes made for them. **Reviewed:** the uncommitted working tree on top of commit `43615f1`: `internal/state` (every file kind of design 6.1 to 6.4 with its notes, the manifest of M2R-25, the write-once facts files of M2R-9 and M2R-12, `accepted`, the streamed cache, and `state.Log`, the tree's history file of the memory layout's decision L-6), and one line each in `internal/archtest/edges.txt`, `ci/must-run.txt` and `ci/fuzz-targets.txt`.
+
+**How it was built.** One builder agent. It wrote the tests beside the code, not before it, so their first runs passed; it then showed each of the 40 tests red by applying the change its "Break it by" line names to the real file, running the test alone, and restoring the file, checked by SHA-256. That is CONTRIBUTING's step 2 ("neutralise it for a moment, see the right red, then restore it"), not its step 1 ("Write the test first"); the departure is recorded here. The planted-bug signal of design 11.5: with the build tag `cloudcrypt_plant_state_bug`, which drops one length check, `FuzzDecode` found the bug in 1.19 seconds from an empty corpus.
+
+**How it was reviewed.** Four lenses in parallel, read-only in the repository, each running code only in its own scratch copy: durability and crash safety; decoding safety; fitness to the design; and mutation. Then a skeptic tried to refute every finding. All agents were Opus 5.5.
+
+**Counts.** Filed: 30 (MAJOR 6, MINOR 15, NOTE 9). Confirmed by the skeptic: 29 (MAJOR 4, MINOR 14, NOTE 11). Refuted: 1. Three of the four MAJOR findings are one defect seen by three lenses.
+
+**The review's fixes.** One fixer agent, each fix red first: the test written first and run against the old code, or, where the code was already right, red under its break in a scratch copy. Logs of the red runs: kept outside the repository with the session's scratch files.
+
+| Finding | Severity | What was done |
+|---|---|---|
+| durability/manifest-written-mark-lost | MAJOR | Fixed. A crash after a durable file's first save wrote both copies, but before the manifest marked it written, left it "being written" for good, so a later loss of both copies loaded as empty: the silent reset M2R-25 forbids. A Load that finds the file now marks it written (a failed mark fails the Load; a read-only Dir writes nothing), and after any failed manifest write the manifest is read back from disk, or marked unknown so that every durable Load and Save fails until it can be read. Four tests in `manifest_test.go`, red on the old code for all eight durable kinds. |
+| fitness/manifest-being-written-survives-load | MAJOR | The same defect; fixed with it. |
+| mutation/being-written-never-upgraded | MAJOR | The same defect; fixed with it. |
+| fitness/retired-key-holder-fills-capped-files | MAJOR | Partly settled. A holder of a retired key can push `refused`, `anchors` or `keyfiles` past state's caps, and a Save over a cap stops the refresh. Budgets for the engine, which decides what to record, are written as dated notes beside design 6.2's rows; state keeps its caps as a backstop and gains a "versions unknown" flag for refused segments. Two budgets do not yet fit the caps: 16 key files of the largest size (4 MiB, F-086) come to 67,108,932 bytes, over `keyfiles`' 64 MiB cap, and `refused`'s cap of 65,536 segments is reached at about 12.8 MB, before its 32 MiB step. Both are marked "Residual, not yet decided" in the notes; the main session decides them before the code of slices 4 and 6, which write those files, with a note beside F-218. |
+| fitness/caps-reached-in-long-legitimate-use | MINOR | Budgets written as dated notes: `accepted` records an overflow per segment as "versions unknown" instead of failing; at most the 16 most recent abandoned lines are kept per sequence number (beside design 4.9). The engine enforces them (slices 4 and 5). |
+| durability/unreadable-copy-reported-damaged | MINOR | Fixed: a copy that cannot be opened or read returns that error, wrapped so `errors.Is` sees it, instead of `ErrDamaged`; an unreadable manifest fails Open with its cause. |
+| decoding/io-error-reads-as-damaged | MINOR | Fixed with it, for facts files too. |
+| decoding/fuzz-bound-summed | MINOR | Fixed: each decode in `FuzzDecode` is held to its own bound; the reviewer's break, red only now. |
+| decoding/cache-early-stop-unpinned | MINOR | Fixed: a damaged cache read that stops early must give `ErrNoCache`. |
+| mutation/cache-early-stop-hash-unverified | MINOR | The same as the previous one. |
+| fitness/no-api-to-list-or-remove-facts | MINOR | Fixed: `Dir.FactsIDs` and `Dir.RemoveFacts` (refused on a read-only Dir; never removes a file of a newer schema). |
+| fitness/refused-put-bases-unknown-unrepresentable | MINOR | Fixed: `BaseKnown` on refused versions, with notes beside design 7.5 and 5.1. |
+| fitness/seen-entry-has-no-modtime | MINOR | Fixed: `ModTime` on seen entries, with a note beside design 6.2's seen row. |
+| mutation/damaged-manifest-uncaught | MINOR (filed MAJOR) | Fixed: a test damages both manifest copies. |
+| mutation/own-folder-scan-uncaught | MINOR (filed MAJOR) | Fixed: a test of a manifest lost beside `own/` files only. |
+| mutation/facts-second-copy-repair-uncaught | MINOR | Fixed: a test of the second copy's repair. |
+| mutation/facts-write-once-clause-uncaught | MINOR | Fixed: a test of the write-once check beside a damaged first copy. |
+| mutation/closed-claim-broader-than-checked | MINOR | Fixed: the test calls every Dir method after Close. |
+| durability/caps-and-names-belong-to-schema-1 | NOTE | Fixed: comments say that changing a cap or the durable names needs a schema version bump. |
+| durability/stray-relative-folder-from-red-step | NOTE | Fixed: the empty folders a red run left in the source tree are removed, and the test now runs in a temporary folder. |
+| decoding/leftover-relative-folder | NOTE | The same as the previous one. |
+| fitness/stray-folder-from-red-run | NOTE | The same as the previous one. |
+| mutation/red-run-leftover-in-tree | NOTE | The same as the previous one. |
+| decoding/loadfacts-decodes-both | NOTE | Fixed: the second copy is decoded only when it differs. |
+| fitness/seen-tags-has-no-recency | NOTE | Fixed: the order of last merge is documented and tested. |
+| mutation/production-writer-unpinned | NOTE (filed MINOR) | Fixed: a test that a Save replaces the file rather than writing in place. |
+| mutation/rebuildable-doc-lists-untested-case | NOTE (filed MINOR) | Fixed: the test's doc. |
+| mutation/copy-order-unpinned | NOTE | Fixed: a test of the write order (manifest before a new file, `<name>` before `<name>.2`). |
+| mutation/crc-length-coverage-unpinned | NOTE | Fixed: a golden test of the history file's frame and its CRC-32C. |
+| fitness/log-scan-reuses-block-buffer | MINOR | Refuted: `Log.Scan` states that a block is valid only until its callback returns, which the layout's API allows. |
+
+**After the fixes.** The full check ran with exit 0 (`go vet` for macOS, Linux and Windows; every test; the must-run list: 13 packages, 725 tests, none skipped or failed); `go test -race` of `internal/state` passed; `FuzzDecode` ran 30 seconds over 1,198,784 inputs without a failure.
+
+**Not checked.** Nothing ran on Linux or Windows; the Windows test build was compiled only. The tests of unreadable copies skip when the process can read a mode-0 file, as root can. The two budgets above are open until slices 4 and 6.

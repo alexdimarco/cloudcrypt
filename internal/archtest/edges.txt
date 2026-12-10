@@ -45,6 +45,7 @@ internal/tree -> internal/names
 internal/format -> internal/wire
 internal/format -> internal/seal
 internal/format -> internal/names
+internal/state -> internal/platform
 internal/seal -> golang.org/x/crypto/argon2
 internal/seal -> golang.org/x/crypto/chacha20poly1305
 internal/names -> golang.org/x/text/unicode/norm
