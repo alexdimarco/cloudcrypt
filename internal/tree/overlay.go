@@ -153,7 +153,7 @@ func (s *Snapshot) Spill() (*Snapshot, error) {
 		}
 	}
 	slices.Sort(nodes)
-	ap := appender{s: t}
+	ap := appender{s: t, spill: true}
 	var rs rowSet
 	enc := newBlockEncoder(&rs)
 	for _, r := range nodes {
@@ -266,6 +266,17 @@ type appender struct {
 	batch [][]byte
 	nodes []uint32
 	size  int
+	// spill marks Spill's appender, which calls peakHook whenever blocks it
+	// has built are about to go to the Store (condition LR-15).
+	spill bool
+}
+
+// built calls peakHook, for Spill's appender, with the blocks about to go
+// to the Store alive.
+func (a *appender) built() {
+	if a.spill && peakHook != nil {
+		peakHook(peakSpill)
+	}
 }
 
 // add appends blocks of node row r, each naming the one before it. A node
@@ -276,6 +287,7 @@ func (a *appender) add(r uint32, blocks [][]byte) error {
 		if err := a.send(); err != nil {
 			return err
 		}
+		a.built()
 		for _, blk := range blocks {
 			if err := a.s.appendBlocks([][]byte{blk}, []uint32{r}); err != nil {
 				return err
@@ -299,6 +311,7 @@ func (a *appender) send() error {
 	if len(a.batch) == 0 {
 		return nil
 	}
+	a.built()
 	err := a.s.appendBlocks(a.batch, a.nodes)
 	a.batch, a.nodes, a.size = a.batch[:0], a.nodes[:0], 0
 	return err

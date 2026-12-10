@@ -41,6 +41,27 @@ var forceSlow bool
 // finds such a bug.
 var plantTreeBug bool
 
+// peakHook, when not nil, is called at the places layout condition LR-15
+// names, each while a transient of the tree's own is alive: in the slow
+// path once a node's chain is decoded and derived from; in Finish once the
+// largest node is derived; in Merge before it returns; and in Spill
+// whenever blocks it built are about to go to the Store, a batch of them or
+// the blocks of a node that go one at a time. Only tests set it, to sample
+// memory where no sample taken between calls can; it is nil in production,
+// where each place only tests it.
+var peakHook func(peakPoint)
+
+// peakPoint names a place where the tree calls peakHook.
+type peakPoint int
+
+const (
+	peakSlowPath peakPoint = iota // the slow path, a node's chain decoded and derived from
+	peakFinish                    // Finish, the largest node derived
+	peakMerge                     // Merge, before it returns
+	peakSpill                     // Spill, blocks built for the Store
+	peakPoints                    // how many places there are
+)
+
 // errNilSnapshot refuses Merge of no snapshot.
 var errNilSnapshot = errors.New("tree: Merge needs a snapshot; Empty gives the one of no records")
 
@@ -78,7 +99,13 @@ func Merge(prev *Snapshot, in Input) (*Snapshot, Changes, error) {
 	if err := m.run(&in); err != nil {
 		return nil, Changes{}, err
 	}
-	return m.s, m.changes(), nil
+	ch := m.changes()
+	if peakHook != nil {
+		// The merger is alive, with its tables and its encoder, beside prev
+		// and the new snapshot (condition LR-15).
+		peakHook(peakMerge)
+	}
+	return m.s, ch, nil
 }
 
 // merger is the working state of one Merge call.
@@ -326,6 +353,11 @@ func (m *merger) node(r uint32, adds []added) error {
 	d, err := deriveNode(&rs, refused, s.segID)
 	if err != nil {
 		return err
+	}
+	if peakHook != nil {
+		// The chain's rows and what is derived from them are alive
+		// (condition LR-15).
+		peakHook(peakSlowPath)
 	}
 	s.storeNode(r, d, &rs, s.release(r, false), false)
 	m.slow++

@@ -14,6 +14,7 @@ import (
 	"io"
 	"maps"
 	"os"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"runtime/debug"
@@ -249,25 +250,26 @@ func measure() memPoint {
 	return p
 }
 
-// peak is what one phase's samples saw. A sample collects, then reads the
-// heap's objects (/memory/classes/heap/objects:bytes): once runtime.GC
-// returns, its sweep is done, so they are the objects the collection
-// marked and those allocated since. The live heap the collection reports
-// (/gc/heap/live:bytes) is no measure here: while the tree allocated
-// during a collection, it read up to 20 MiB above the heap's objects
-// [measured on this machine with Go 1.26.0; gctrace showed lines such as
-// "67->67->89 MB", a marked heap above the whole heap]. What the tree
-// allocates while the collection runs counts too, though some of it is
-// garbage by then, so the heap's objects less what was allocated while the
-// collection ran is a floor under what was live when it began: a sample
-// brackets the live heap [judgement: the bracket a sample can give without
-// a hook inside the tree]. A sample taken inside a Store call runs while
-// the tree waits for it, so its two values agree. A recorder that releases
-// also reads, after debug.FreeOSMemory, the process's memory as memPoint's
-// proc counts it, bracketed the same way by what was allocated during the
+// peakValues is what some samples of one phase saw. A sample collects,
+// then reads the heap's objects (/memory/classes/heap/objects:bytes): once
+// runtime.GC returns, its sweep is done, so they are the objects the
+// collection marked and those allocated since. The live heap the
+// collection reports (/gc/heap/live:bytes) is no measure here: while the
+// tree allocated during a collection, it read up to 20 MiB above the heap's
+// objects [measured on this machine with Go 1.26.0; gctrace showed lines
+// such as "67->67->89 MB", a marked heap above the whole heap]. What the
+// tree allocates while the collection runs counts too, though some of it
+// is garbage by then, so the heap's objects less what was allocated while
+// the collection ran is a floor under what was live when it began: a
+// sample brackets the live heap [judgement: the bracket a sample taken
+// beside the tree, by another goroutine, can give]. A sample taken inside a
+// Store call, or by the tree's own hook (peakHook), runs while the tree
+// waits for it, so its two values agree. A recorder that releases also
+// reads, after debug.FreeOSMemory, the process's memory as memPoint's proc
+// counts it, bracketed the same way by what was allocated during the
 // sample: the memory benchmark fails on procFloor (M2 design 13.2, question
 // 6) and reports the heap's objects beside it.
-type peak struct {
+type peakValues struct {
 	proc, procFloor           uint64 // the process's memory, when the recorder releases
 	procLabel, procFloorLabel string
 	live, floor               uint64 // the heap's objects
@@ -275,18 +277,67 @@ type peak struct {
 	samples                   int
 }
 
+// add counts one sample, labelled label, in v.
+func (v *peakValues) add(label string, live, floor, proc, procFloor uint64, release bool) {
+	v.samples++
+	if live > v.live {
+		v.live, v.liveLabel = live, label
+	}
+	if floor > v.floor {
+		v.floor, v.floorLabel = floor, label
+	}
+	if release {
+		if proc > v.proc {
+			v.proc, v.procLabel = proc, label
+		}
+		if procFloor > v.procFloor {
+			v.procFloor, v.procFloorLabel = procFloor, label
+		}
+	}
+}
+
+// peak is what one phase's samples saw: all of them, and apart, those the
+// tree's hook took (condition LR-15) and the others, so a report can say
+// whether the hook raised the phase's peak.
+type peak struct {
+	peakValues
+	hook, other peakValues
+	calls       [peakPoints]int // the hook's calls at each of its places
+	points      [peakPoints]int // the hook's samples at each of its places
+}
+
+// String names a place where the tree calls peakHook, as a sample's label.
+func (at peakPoint) String() string {
+	switch at {
+	case peakSlowPath:
+		return "the slow path, a chain decoded and derived from"
+	case peakFinish:
+		return "Finish, the largest node derived"
+	case peakMerge:
+		return "Merge, before it returns"
+	case peakSpill:
+		return "Spill, blocks built for the Store"
+	}
+	return fmt.Sprintf("peakPoint(%d)", int(at))
+}
+
 // peakRecorder keeps, per phase, the largest heap's objects sampled, and
 // the largest process's memory when it releases: by the Store's calls
 // inside the tree's calls, by the benchmark between calls while the
-// previous snapshot and the input stay reachable, and by a goroutine that
+// previous snapshot and the input stay reachable, by a goroutine that
 // samples every few milliseconds, which catches what no Store call sees,
-// such as a node's derivation or the placement steps (condition LR-15).
+// such as a node's derivation or the placement steps, and by the tree
+// itself through peakHook, while its own transients are alive (condition
+// LR-15).
 type peakRecorder struct {
 	release bool
 	mu      sync.Mutex
 	phase   string
 	order   []string
 	peaks   map[string]*peak
+	// mergeEvery: the hook samples at Merge's place only at every
+	// mergeEvery-th call of the phase (hookMergesEvery).
+	mergeEvery int
 }
 
 func newPeakRecorder(release bool) *peakRecorder {
@@ -297,7 +348,7 @@ func newPeakRecorder(release bool) *peakRecorder {
 func (p *peakRecorder) setPhase(name string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.phase = name
+	p.phase, p.mergeEvery = name, 1
 	if p.peaks[name] == nil {
 		p.peaks[name] = &peak{}
 		p.order = append(p.order, name)
@@ -316,7 +367,49 @@ const (
 // floor under them; a recorder that releases first hands back to the system
 // every page it can (debug.FreeOSMemory, which collects too) and also
 // records the process's memory, with the floor under it.
-func (p *peakRecorder) sample(label string) {
+func (p *peakRecorder) sample(label string) { p.record(label, -1) }
+
+// hookSample counts a call of the tree's hook at place at and samples as
+// sample does, at Merge's place only at every mergeEvery-th call of the
+// phase.
+func (p *peakRecorder) hookSample(at peakPoint) {
+	p.mu.Lock()
+	pk := p.peaks[p.phase]
+	skip := pk == nil
+	if pk != nil {
+		pk.calls[at]++
+		skip = at == peakMerge && p.mergeEvery > 1 && pk.calls[at]%p.mergeEvery != 0
+	}
+	p.mu.Unlock()
+	if !skip {
+		p.record("inside the tree: "+at.String(), at)
+	}
+}
+
+// hookTree sets peakHook to sample on p at each place the tree calls it
+// (condition LR-15), and returns the function that unsets it. The tree
+// calls it on the goroutine that called the tree, which waits while the
+// sample is taken, with the transient of that place alive.
+func (p *peakRecorder) hookTree() (stop func()) {
+	peakHook = p.hookSample
+	return func() { peakHook = nil }
+}
+
+// hookMergesEvery makes the hook sample at Merge's place only at every n-th
+// call of the phase, until the next setPhase, which samples every call
+// again. A sample collects and hands memory back to the system, and one at
+// each of thousands of merges leaves the process with fewer free pages than
+// one that collects as the agent does, which lowers the steady points and,
+// through the margin, raises the limit (BenchmarkTreeMemoryAt200k).
+func (p *peakRecorder) hookMergesEvery(n int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.mergeEvery = n
+}
+
+// record takes one sample, the hook's at place at, or another's when at is
+// negative.
+func (p *peakRecorder) record(label string, at peakPoint) {
 	a0 := readMetrics(metricAllocs)[0]
 	if p.release {
 		debug.FreeOSMemory()
@@ -333,20 +426,12 @@ func (p *peakRecorder) sample(label string) {
 	if pk == nil {
 		return
 	}
-	pk.samples++
-	if live > pk.live {
-		pk.live, pk.liveLabel = live, label
-	}
-	if floor > pk.floor {
-		pk.floor, pk.floorLabel = floor, label
-	}
-	if p.release {
-		if proc > pk.proc {
-			pk.proc, pk.procLabel = proc, label
-		}
-		if procFloor > pk.procFloor {
-			pk.procFloor, pk.procFloorLabel = procFloor, label
-		}
+	pk.add(label, live, floor, proc, procFloor, p.release)
+	if at >= 0 {
+		pk.hook.add(label, live, floor, proc, procFloor, p.release)
+		pk.points[at]++
+	} else {
+		pk.other.add(label, live, floor, proc, procFloor, p.release)
 	}
 }
 
@@ -511,7 +596,7 @@ func smallTablesBytes(t *smallTables) uint64 {
 // steady point and in a peak sample, by at least 24 MiB, while the live
 // heap rises by less than 4 MiB.
 // Break it by: make memRun.m2 count the live heap above its baseline, as
-// the benchmark did before the owner's answer; or make peakRecorder.sample
+// the benchmark did before the owner's answer; or make peakRecorder.record
 // keep the heap's objects as the value the run fails on.
 func TestMemoryMeasureCountsTheProcess(t *testing.T) {
 	r := &memRun{base: measure()}
@@ -534,6 +619,56 @@ func TestMemoryMeasureCountsTheProcess(t *testing.T) {
 	}
 	if rise := int64(p.live) - int64(r.base.live); rise >= under {
 		t.Errorf("the live heap rose %s, want less than %s: a stack is not live heap", smib(rise), mib(under))
+	}
+}
+
+// TestMemoryPeakHookIsChecked checks that the memory benchmark samples
+// inside the tree's own calls through peakHook, on the measure it fails on,
+// and checks those samples as it checks its other peaks (condition LR-15).
+// With a file's 100,000 versions in the Store, a version that arrives late
+// sends the node down the slow path, whose rows, and what is derived from
+// them, about 16 MiB, are alive only inside Merge, where no sample taken
+// between calls can see them: the phase's peak must stand at least 8 MiB
+// above the process's memory once Merge has returned, and with the seen
+// set's arithmetic set so that a peak 4 MiB above that point is over the
+// limit, the run's check must fail on the phase.
+// Break it by: in peakRecorder.hookTree, leave peakHook nil.
+func TestMemoryPeakHookIsChecked(t *testing.T) {
+	year, late := autosaved(nid(0x61), 100000, 10)
+	st := createFileStore(t, filepath.Join(t.TempDir(), "tree.store-1"))
+	bld := NewBuilder(st)
+	if err := bld.Add(year); err != nil {
+		t.Fatal(err)
+	}
+	s, err := bld.Finish(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	year = nil
+	const phase = "a late version of a file of 100,000 versions"
+	r := &memRun{y: benchYear{name: "hook", checked: true}, rec: newPeakRecorder(true), failing: map[string]bool{phase: true}}
+	stop := r.rec.hookTree()
+	t.Cleanup(stop)
+	r.rec.setPhase(phase)
+	next, _, err := Merge(s, Input{Add: []Entry{late}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop()
+	r.base = measure()
+	runtime.KeepAlive(s)
+	runtime.KeepAlive(next)
+	pk := r.rec.peaks[phase]
+	const atLeast, over = 8 << 20, 4 << 20
+	rise := int64(pk.procFloor) - int64(r.base.proc)
+	t.Logf("the phase's peak stands %s above the process's memory once Merge has returned, at %s; the hook's samples by place: %v", smib(rise), pk.procFloorLabel, pk.points)
+	if rise < atLeast {
+		t.Fatalf("the phase's peak, from %d samples, stands %s above the process's memory once Merge has returned, want at least %s", pk.samples, smib(rise), mib(atLeast))
+	}
+	r.seen = benchShare - benchItem11 - over
+	r.report(st)
+	if !slices.ContainsFunc(r.rep.Failures, func(f string) bool { return strings.HasPrefix(f, "peak of "+phase+":") }) {
+		t.Fatalf("the run's check did not fail on the phase's peak, over its limit; it failed on %q", r.rep.Failures)
 	}
 }
 

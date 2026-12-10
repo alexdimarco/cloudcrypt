@@ -202,6 +202,11 @@ func (b *Builder) Finish(refused map[format.VersionID]Refused, release map[forma
 		if err != nil {
 			return nil, err
 		}
+		if r == order[0] && peakHook != nil {
+			// The largest node's rows and what is derived from them are
+			// alive (condition LR-15).
+			peakHook(peakFinish)
+		}
 		s.storeNode(r, d, &rs, nil, false)
 	}
 	s.maxRaise = 0

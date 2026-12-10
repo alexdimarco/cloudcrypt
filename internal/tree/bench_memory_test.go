@@ -33,9 +33,19 @@ const (
 	// MiB and the inline-table cache's 8 MiB [judgement there].
 	benchShare = 98 << 20
 	// benchSeenRow is the seen set's row and index entry per merged
-	// segment, counted as arithmetic until slice 4 measures it: the 88-byte
-	// row LR-16 asks of slice 4 and 8 bytes of index.
-	benchSeenRow = 96
+	// segment, counted as arithmetic until slice 4 builds and measures it:
+	// 40 bytes of row and 8 of index [judgement]. The main Claude session's
+	// decision D2 of 2026-12-10, answering LR-14's question, makes cut 2 of
+	// layout section 8 slice 4's plan, so a seen row keeps in memory the
+	// object id (the SHA-256's first 16 bytes, F-012) and the rest of LR-16's
+	// 88-byte row without the other 16 bytes of the SHA-256 and the 32-byte
+	// previous hash, which walks and the fork rule read from the seen/xx
+	// files.
+	benchSeenRow = 48
+	// benchSeenRowLR16 is the row and index entry before decision D2: the
+	// whole 88-byte row LR-16 asks of slice 4 and 8 bytes of index. The
+	// report says what it would add.
+	benchSeenRowLR16 = 96
 	// benchItem11 is item 11 of layout 2.3 (refused facts, anchors, key
 	// files, timers, own segment ids), counted as arithmetic (LR-23).
 	benchItem11 = 3 << 19 // 1.5 MiB
@@ -51,6 +61,12 @@ const (
 	benchLateEvery = 50
 	// benchSampleEvery is the sampler goroutine's period [judgement].
 	benchSampleEvery = 10 * time.Millisecond
+	// benchStepEvery and benchMergeEvery: the run samples between calls
+	// once every benchStepEvery steps of the catch-up and once every
+	// benchMergeEvery merges of the session, and the tree's hook samples
+	// inside Merge at the same rate [judgement].
+	benchStepEvery  = 25
+	benchMergeEvery = 200
 )
 
 // The environment variables with which BenchmarkTreeMemoryAt200k runs one
@@ -168,12 +184,16 @@ func (r *memRun) m2live(p memPoint) int64 {
 //
 // M2's memory is that count less the same count of a baseline taken before
 // the tree is built, with the generator's state allocated, plus the seen
-// set at 96 bytes per segment (item 10 of layout 2.3, arithmetic until
-// slice 4 builds it) and item 11's 1.5 MiB (LR-23). The live heap less its
-// baseline, with the same arithmetic, is reported beside it, as is the sum
-// over the snapshot's tables. The limit is M2's share of 98 MiB less the
-// margin LR-21 asks for: the most memory measured outside the live heap at
-// a steady point of the case.
+// set at 48 bytes per segment and item 11's 1.5 MiB (LR-23). The seen set
+// is item 10 of layout 2.3 as the main Claude session's decision D2 of
+// 2026-12-10 shrinks it: answering LR-14, D2 makes cut 2 of layout section
+// 8 slice 4's plan, which keeps the seen rows' hashes in the seen/xx files
+// (benchSeenRow). It stays arithmetic until slice 4 builds and measures it,
+// and the report says what the 96 bytes before D2 would add. The live heap
+// less its baseline, with the same arithmetic, is reported beside it, as is
+// the sum over the snapshot's tables. The limit is M2's share of 98 MiB
+// less the margin LR-21 asks for: the most memory measured outside the
+// live heap at a steady point of the case.
 //
 // The cases it fails on are the design's own scale: 200,000 files in
 // 20,000 folders (design 11.4; layout section 1) with one year of 100,000
@@ -202,15 +222,30 @@ func (r *memRun) m2live(p memPoint) int64 {
 // reported only, and run last, so that what they leave in the process
 // counts against no check.
 //
-// Peaks are sampled while their transients are alive: inside the Store's
-// calls, between the tree's calls with the snapshot before them and their
-// input held, and every 10 ms by a goroutine. A sample hands memory back
-// first and brackets the process's memory between a floor and its highest
-// value (see peak). A checked case fails when M2 after either Open, after
-// the catch-up, after the session or after the spill, or the floor of the
-// peak of the Builder, the catch-up, the session or the spill, passes the
-// limit. Run it with -run '^$' -bench BenchmarkTreeMemoryAt200k -benchtime
-// 1x -timeout 0 -v.
+// Peaks are sampled while their transients are alive (LR-15): inside the
+// tree's own calls, through its test-only hook (peakHook: in the slow path
+// once a chain is decoded and derived from, in Finish once the largest node
+// is derived, in Merge before it returns, and in Spill whenever blocks it
+// built are about to go to the Store); inside the Store's calls; between
+// the tree's calls with the snapshot before them and their input held; and
+// every 10 ms by a goroutine. The hook samples at every call but Merge's,
+// which it samples only in the 25th, 50th, ... step of the catch-up and the
+// 200th, 400th, ... merge of the session, the rate at which the run
+// samples between calls: in one run that sampled inside every merge
+// [measured once, against one run without the hook, Apple M4 Max], the
+// heap's free and unused pages at the steady points after the catch-up,
+// the session and the spill fell by 4.1 to 8.5 MiB, and the margin by 6.1
+// to 7.0 MiB, which raised the limit as much: a process that collects
+// after every merge does not keep the memory one that collects as the
+// agent does keeps. A sample hands memory back first and brackets the
+// process's memory between a floor and its highest value (see
+// peakValues). A checked case fails when M2 after either Open, after the
+// catch-up, after the session or after the spill, or the floor of the peak
+// of the Builder, the catch-up, the session or the spill, the hook's
+// samples among the others, passes the limit; the report says what the
+// hook's samples saw in each phase, and whether they raised its peak. Run
+// it with -run '^$' -bench BenchmarkTreeMemoryAt200k -benchtime 1x
+// -timeout 0 -v.
 // Break it by: in runMemory, keep every segment the generator gives in a
 // slice that lives to the end of the case; the case of 0.5 million versions
 // then passes the share at every measure.
@@ -276,6 +311,8 @@ func runMemory(b *testing.B, y benchYear) *memReport {
 	}
 	dir := b.TempDir()
 	rec := newPeakRecorder(true)
+	stopHook := rec.hookTree()
+	defer stopHook()
 	r := &memRun{b: b, y: y, plan: y.plan(), rec: rec, failing: make(map[string]bool)}
 	st := createFileStore(b, filepath.Join(dir, "tree.store-1"))
 	st.samp = &storeSampler{rec: rec, longChain: 16}
@@ -415,10 +452,12 @@ func (r *memRun) session(gen *benchGen, st *fileStore, s *Snapshot) *Snapshot {
 	}
 
 	// Open's catch-up: 10,000 records in steps of 16, each sampled with
-	// the snapshot before it and its input alive (LR-15).
+	// the snapshot before it and its input alive (LR-15), and by the tree's
+	// hook inside those steps' Merge.
 	start := time.Now()
 	r.failing["Open's catch-up, steps of 16"] = true
 	rec.setPhase("Open's catch-up, steps of 16")
+	rec.hookMergesEvery(benchStepEvery)
 	stop := rec.every(benchSampleEvery)
 	// The records come a segment at a time, as Open reads them, so only
 	// the segment being merged is held besides the step.
@@ -435,7 +474,7 @@ func (r *memRun) session(gen *benchGen, st *fileStore, s *Snapshot) *Snapshot {
 		prev := s
 		s = merge(prev, step)
 		merged += k
-		if steps%25 == 0 {
+		if steps%benchStepEvery == 0 {
 			rec.sample("after a step, the snapshot before it and its input alive")
 		}
 		steps++
@@ -447,13 +486,14 @@ func (r *memRun) session(gen *benchGen, st *fileStore, s *Snapshot) *Snapshot {
 	r.steadyAt("after Open's catch-up of 10,000 records", s, true)
 
 	// A session: merges, with late arrivals, until the overlay is at its
-	// cap (LR-4, LR-23), sampled every 200 merges and by the sampler. A
-	// late segment that holds a version of the autosaved file sends that
-	// node down the slow path, which reads its whole chain (layout 3.1,
-	// 3.2).
+	// cap (LR-4, LR-23), sampled every 200 merges, by the tree's hook inside
+	// those merges and inside every slow path, and by the sampler. A late
+	// segment that holds a version of the autosaved file sends that node
+	// down the slow path, which reads its whole chain (layout 3.1, 3.2).
 	start = time.Now()
 	r.failing["session merges"] = true
 	rec.setPhase("session merges")
+	rec.hookMergesEvery(benchMergeEvery)
 	stop = rec.every(benchSampleEvery)
 	reads0 := st.reads.Load()
 	auto := benchNodeID(r.y.folders)
@@ -462,7 +502,7 @@ func (r *memRun) session(gen *benchGen, st *fileStore, s *Snapshot) *Snapshot {
 		prev := s
 		s = merge(prev, seg)
 		merges++
-		if merges%200 == 0 {
+		if merges%benchMergeEvery == 0 {
 			rec.sample("after a merge, the snapshot before it and its input alive")
 		}
 		runtime.KeepAlive(prev)
@@ -597,7 +637,9 @@ func (r *memRun) report(st *fileStore) {
 		}
 	}
 	limit := int64(benchShare) - int64(margin)
-	r.logf("seen set as arithmetic: %d segments x %d bytes = %s; item 11: %s", r.plan.segments, benchSeenRow, mib(r.seen), mib(benchItem11))
+	r.logf("seen set as arithmetic: %d segments x %d bytes = %s (decision D2: its hashes in the seen/xx files, cut 2 as slice 4's plan); item 11: %s", r.plan.segments, benchSeenRow, mib(r.seen), mib(benchItem11))
+	seen96 := uint64(r.plan.segments) * benchSeenRowLR16
+	r.logf("    at the %d bytes a segment before D2 (LR-16's whole row and its index), the seen set would be %s, adding %s to every figure of M2 below", benchSeenRowLR16, mib(seen96), smib(int64(seen96)-int64(r.seen)))
 	r.logf("margin, the process's memory outside the live heap at its largest at a steady point: %s; limit 98 MiB less it: %s", mib(margin), smib(limit))
 	checked := func(kind bool) string {
 		if kind && r.y.checked {
@@ -648,6 +690,29 @@ func (r *memRun) report(st *fileStore) {
 		r.logf("peak of %s: M2 between %s and %s by the process's memory (floor %s, at %s; highest %s, at %s); between %s and %s by the live heap (heap objects after a collection: floor %s; highest %s); %d samples; %s",
 			name, smib(low+add), smib(high+add), mib(pk.procFloor), pk.procFloorLabel, mib(pk.proc), pk.procLabel,
 			smib(liveLow+add), smib(liveHigh+add), mib(pk.floor), mib(pk.live), pk.samples, check)
+		if h := &pk.hook; h.samples > 0 {
+			hookLow := int64(h.procFloor) - int64(r.base.proc) + add
+			verdict := "the phase's only samples"
+			if pk.other.samples > 0 {
+				otherLow := int64(pk.other.procFloor) - int64(r.base.proc) + add
+				switch {
+				case h.procFloor > pk.other.procFloor:
+					verdict = fmt.Sprintf("raising the floor by %s above the other samples' (M2 at least %s)", smib(hookLow-otherLow), smib(otherLow))
+				case h.procFloor == pk.other.procFloor:
+					verdict = "level with the other samples' floor"
+				default:
+					verdict = fmt.Sprintf("%s under the other samples' floor (M2 at least %s)", smib(otherLow-hookLow), smib(otherLow))
+				}
+			}
+			var places []string
+			for at := range peakPoints {
+				if pk.calls[at] > 0 {
+					places = append(places, fmt.Sprintf("%s: %d of %d calls", at, pk.points[at], pk.calls[at]))
+				}
+			}
+			r.logf("    the tree's hook (LR-15): %d of the samples (%s); their floor M2 at least %s, at %s; %s",
+				h.samples, strings.Join(places, "; "), smib(hookLow), h.procFloorLabel, verdict)
+		}
 	}
 	r.rep.Metrics = []memMetric{
 		{float64(worst) / (1 << 20), "M2-MiB"},
