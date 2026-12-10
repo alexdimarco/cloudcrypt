@@ -127,8 +127,14 @@ func (s *Snapshot) addOverlay(r uint32, block []byte) {
 	*s.hist.mut(r) = ovTag(i)
 }
 
+// OverlayCap is the overlay's cap (layout 2.2): once OverlayBytes reaches
+// it after a merge, the engine spills. It is 1 MiB since cut 4 of layout
+// section 8, which spills about four times as often as the 4 MiB the
+// layout first gave it, to hold about 3 MiB less at the cap.
+const OverlayCap = 1 << 20
+
 // OverlayBytes is the size of the rows s holds that are not in its Store
-// yet, which the engine spills above a cap (4 MiB, layout 2.2).
+// yet, which the engine spills once it reaches OverlayCap.
 func (s *Snapshot) OverlayBytes() int { return int(s.ov.log.n) }
 
 // Spill returns a snapshot that answers every query as s does, with the

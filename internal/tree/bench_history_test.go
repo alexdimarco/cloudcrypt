@@ -39,7 +39,7 @@ type historyFixture struct {
 	st      *fileStore
 	store   *Snapshot // every row in the store
 	overlay *Snapshot // the newest versions of the autosaved file in the overlay
-	full    *Snapshot // the overlay at its 4 MiB cap
+	full    *Snapshot // the overlay at its cap, OverlayCap
 	cache   []byte    // store, encoded
 	key     CacheKey
 	auto    format.NodeID
@@ -395,6 +395,7 @@ func BenchmarkTreeHistory(b *testing.B) {
 				b.Fatalf("Spill: %v", err)
 			}
 		})
+		b.ReportMetric(float64(fx.full.OverlayBytes()), "rows-B")
 	})
 	runtime.KeepAlive(fx)
 }

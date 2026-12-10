@@ -49,9 +49,15 @@ const (
 	// benchItem11 is item 11 of layout 2.3 (refused facts, anchors, key
 	// files, timers, own segment ids), counted as arithmetic (LR-23).
 	benchItem11 = 3 << 19 // 1.5 MiB
-	// benchOverlayCap is the overlay's cap, above which the engine spills
-	// (layout 2.2).
-	benchOverlayCap = 4 << 20
+	// benchOverlayCap is the overlay's cap, which the engine spills at once
+	// a merge reaches it (layout 2.2; 1 MiB since cut 4 of layout section
+	// 8).
+	benchOverlayCap = OverlayCap
+	// benchSessionBytes ends the session: Open's catch-up and the session
+	// merge until the rows merged since Open, spilled or not, come to 4
+	// MiB, the overlay's cap before cut 4, so that they merge the records
+	// they merged before it, and the spills are the difference [judgement].
+	benchSessionBytes = 4 << 20
 	// benchCatchUp is Open's catch-up and the held snapshot's arrival, in
 	// records; benchStep is a catch-up step (layout 5 and section 8).
 	benchCatchUp = 10000
@@ -215,12 +221,18 @@ func (r *memRun) m2live(p memPoint) int64 {
 // streams its year into a Builder over a temporary-file store (Open
 // without a cache), encodes the snapshot and decodes it again (Open with
 // the cache). A full case then runs Open's catch-up of 10,000 records in
-// steps of 16; a session of merges, with late arrivals, until the overlay
-// reaches its 4 MiB cap; a spill while the published snapshot is held; one
+// steps of 16; a session of merges, with late arrivals, until the rows
+// merged since Open come to 4 MiB, the overlay's cap before cut 4 of
+// layout section 8; a spill while the published snapshot is held; one
 // older snapshot held through a 10,000-record arrival merged in one call;
-// and a rebuild while the published snapshot is held. The last two are
-// reported only, and run last, so that what they leave in the process
-// counts against no check.
+// and a rebuild while the published snapshot is held. Whenever a step of
+// the catch-up or a merge of the session brings the overlay to its cap of
+// 1 MiB (OverlayCap), the run spills, as the engine does: in the session
+// with the published snapshot held, at Open with nothing published, each
+// spill sampled in the phase it falls in; the session ends just short of
+// its fourth fill, so the spill that follows it empties an overlay at its
+// cap. The last two are reported only, and run last, so that what they
+// leave in the process counts against no check.
 //
 // Peaks are sampled while their transients are alive (LR-15): inside the
 // tree's own calls, through its test-only hook (peakHook: in the slow path
@@ -450,10 +462,32 @@ func (r *memRun) session(gen *benchGen, st *fileStore, s *Snapshot) *Snapshot {
 		}
 		return next
 	}
+	// The engine spills once a merge brings the overlay to its cap (layout
+	// 2.2, cut 4 of layout section 8). spilled counts the rows each spill
+	// took out of the overlay, so that merged gives every row merged since
+	// Open, spilled or not.
+	spilled, spillTime := 0, time.Duration(0)
+	var spills [2]int // in Open's catch-up, in the session
+	spill := func(phase int) {
+		published := s
+		n := published.OverlayBytes()
+		t0 := time.Now()
+		next, err := published.Spill()
+		spillTime += time.Since(t0)
+		if err != nil {
+			b.Fatalf("Spill: %v", err)
+		}
+		s = next
+		runtime.KeepAlive(published)
+		spilled += n
+		spills[phase]++
+	}
+	merged := func() int { return spilled + s.OverlayBytes() }
 
 	// Open's catch-up: 10,000 records in steps of 16, each sampled with
 	// the snapshot before it and its input alive (LR-15), and by the tree's
-	// hook inside those steps' Merge.
+	// hook inside those steps' Merge; a spill when a step brings the
+	// overlay to its cap, with nothing published yet.
 	start := time.Now()
 	r.failing["Open's catch-up, steps of 16"] = true
 	rec.setPhase("Open's catch-up, steps of 16")
@@ -480,16 +514,22 @@ func (r *memRun) session(gen *benchGen, st *fileStore, s *Snapshot) *Snapshot {
 		steps++
 		runtime.KeepAlive(prev)
 		runtime.KeepAlive(step)
+		if s.OverlayBytes() >= benchOverlayCap {
+			spill(0)
+		}
 	}
 	stop()
 	r.logf("Open's catch-up: %d steps of at most %d records in %v", steps, benchStep, time.Since(start).Round(time.Millisecond))
 	r.steadyAt("after Open's catch-up of 10,000 records", s, true)
 
-	// A session: merges, with late arrivals, until the overlay is at its
-	// cap (LR-4, LR-23), sampled every 200 merges, by the tree's hook inside
-	// those merges and inside every slow path, and by the sampler. A late
-	// segment that holds a version of the autosaved file sends that node
-	// down the slow path, which reads its whole chain (layout 3.1, 3.2).
+	// A session: merges, with late arrivals, until the rows merged since
+	// Open come to 4 MiB (benchSessionBytes; LR-4, LR-23), so that the
+	// overlay ends at its cap, sampled every 200 merges, by the tree's hook
+	// inside those merges and inside every slow path, and by the sampler;
+	// a spill, with the published snapshot held, when a merge before the
+	// end brings the overlay to its cap. A late segment that holds a
+	// version of the autosaved file sends that node down the slow path,
+	// which reads its whole chain (layout 3.1, 3.2).
 	start = time.Now()
 	r.failing["session merges"] = true
 	rec.setPhase("session merges")
@@ -507,16 +547,19 @@ func (r *memRun) session(gen *benchGen, st *fileStore, s *Snapshot) *Snapshot {
 		}
 		runtime.KeepAlive(prev)
 		runtime.KeepAlive(seg)
+		if s.OverlayBytes() >= benchOverlayCap && merged() < benchSessionBytes {
+			spill(1)
+		}
 	}
 	var heldSeg, heldAuto []Entry
 	autoLate := false
-	for s.OverlayBytes() < benchOverlayCap {
+	for merged() < benchSessionBytes {
 		seg, _ := gen.next()
 		isAuto := holds(seg, auto)
 		switch {
-		case isAuto && !autoLate && s.OverlayBytes() > benchOverlayCap/2:
+		case isAuto && !autoLate && merged() > benchSessionBytes/2:
 			// One version of the autosaved file arrives after the next one,
-			// which names it, once the overlay is half full.
+			// which names it, once half the session's rows are merged.
 			heldAuto, autoLate = seg, true
 		case isAuto && heldAuto != nil:
 			deliver(seg)
@@ -545,6 +588,8 @@ func (r *memRun) session(gen *benchGen, st *fileStore, s *Snapshot) *Snapshot {
 	reads := st.reads.Load() - reads0
 	r.logf("session: %d merges (%d late segments, %d of them after a newer version of the autosaved file, and one late version of the autosaved file held on purpose) in %v; overlay %d bytes; %d Store reads, %.2f per merge",
 		merges, late, lateAuto, time.Since(start).Round(time.Millisecond), s.OverlayBytes(), reads, float64(reads)/float64(merges))
+	r.logf("spills at the overlay's cap of %d bytes before the last: %d in Open's catch-up and %d in the session, %v in all, of %d bytes of rows; rows merged since Open %d bytes",
+		benchOverlayCap, spills[0], spills[1], spillTime.Round(time.Microsecond), spilled, merged())
 	r.steadyAt("after a long session, the overlay at its cap, no decode since Open", s, true)
 
 	// A spill while the published snapshot is held (LR-4), sampled inside
@@ -554,7 +599,9 @@ func (r *memRun) session(gen *benchGen, st *fileStore, s *Snapshot) *Snapshot {
 	rec.setPhase("Spill, the published snapshot held")
 	stop = rec.every(benchSampleEvery / 2)
 	published := s
+	rows := published.OverlayBytes()
 	s, err := published.Spill()
+	call := time.Since(start)
 	stop()
 	if err != nil {
 		b.Fatalf("Spill: %v", err)
@@ -562,7 +609,9 @@ func (r *memRun) session(gen *benchGen, st *fileStore, s *Snapshot) *Snapshot {
 	rec.sample("after Spill, the published snapshot still alive")
 	runtime.KeepAlive(published)
 	published = nil
-	r.logf("spill: %v; store %d bytes", time.Since(start).Round(time.Millisecond), st.length())
+	r.logf("spill: %v (the call %v), of %d bytes of rows; store %d bytes in %d blocks; %d spills since Open, their calls %v in all",
+		time.Since(start).Round(time.Millisecond), call.Round(time.Microsecond), rows, st.length(), st.blocks.Load(),
+		spills[0]+spills[1]+1, (spillTime + call).Round(time.Microsecond))
 	r.steadyAt("after the spill", s, true)
 
 	// Reported only, from here on. One older snapshot held through a

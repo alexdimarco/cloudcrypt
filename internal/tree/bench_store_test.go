@@ -36,18 +36,18 @@ import (
 
 // fileStore is a Store over a file, framed as state.Log frames it (layout
 // 3.3): a 32-byte header, then frames of a u32 length, the block and a
-// CRC-32C of both. It counts reads and the bytes they return, and calls
-// its sampler, when it has one, inside Read, Append and Scan, so a sample
-// sees what the tree holds in the middle of a call (condition LR-15). Read
-// is safe for concurrent use.
+// CRC-32C of both. It counts reads and the bytes they return, and the
+// blocks appended, and calls its sampler, when it has one, inside Read,
+// Append and Scan, so a sample sees what the tree holds in the middle of a
+// call (condition LR-15). Read is safe for concurrent use.
 type fileStore struct {
 	mu   sync.RWMutex
 	path string
 	f    *os.File
 	size int64
 
-	reads, readBytes atomic.Int64
-	samp             *storeSampler // nil for none
+	reads, readBytes, blocks atomic.Int64
+	samp                     *storeSampler // nil for none
 }
 
 // createFileStore creates the file at path with its header.
@@ -110,6 +110,7 @@ func (fs *fileStore) Append(blocks [][]byte) ([]Ref, error) {
 	_, err := fs.f.WriteAt(buf, fs.size)
 	if err == nil {
 		fs.size += int64(len(buf))
+		fs.blocks.Add(int64(len(blocks)))
 	}
 	fs.mu.Unlock()
 	if err != nil {
