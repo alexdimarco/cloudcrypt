@@ -52,9 +52,9 @@ var kindFolders = map[string]Kind{"keys": KindKey, "packs": KindPack, "log": Kin
 // (design 5.1 and 12, M1 item 7), and reports on everything in it: each key
 // file, pack and segment; anything misnamed, damaged, not delivered yet or
 // made by another build; temporary files an interrupted write left; files
-// that macOS or Windows writes into keys/ and the shard folders, which
-// readers skip; and anything that is not part of the layout (F-011, F-016
-// to F-021, F-161, F-236).
+// that macOS or Windows writes into keys/, packs/, log/ and the shard
+// folders, which readers skip; and anything that is not part of the layout
+// (F-011, F-016 to F-021, F-161, F-236).
 //
 // It has no key, so it authenticates nothing: it checks each file's size
 // against its type's cap, its bytes against its name, and the layout a
@@ -171,7 +171,10 @@ func (in *inspector) walkVault(entries []string) error {
 	return nil
 }
 
-// walkKind looks at each entry of keys/, packs/ or log/ (F-017).
+// walkKind looks at each entry of keys/, packs/ or log/ (F-017). A regular
+// file there of a name that macOS or Windows writes into folders is a note,
+// directly inside packs/ and log/ too, where a reader considers no file
+// (F-236).
 func (in *inspector) walkKind(name string, fi fs.FileInfo, kind Kind) error {
 	entries, ok := in.openFolder(name, fi)
 	if !ok {
@@ -190,7 +193,7 @@ func (in *inspector) walkKind(name string, fi fs.FileInfo, kind Kind) error {
 		switch {
 		case hiddenName(e):
 			in.hidden(rel, efi)
-		case kind == KindKey && efi.Mode().IsRegular() && systemName(e):
+		case efi.Mode().IsRegular() && systemName(e):
 			in.system(rel)
 		case kind == KindKey && efi.Mode().IsRegular():
 			in.readFile(rel, efi, kind)
@@ -252,10 +255,11 @@ func (in *inspector) hidden(rel string, fi fs.FileInfo) {
 	in.add(folderPath(rel, fi), vHidden, kindPhrase(fi)+"; readers skip names that begin with a dot")
 }
 
-// system records a regular file of keys/ or of a shard folder whose name is
-// one that macOS or Windows writes into folders (systemName), which readers
-// skip (F-236): a note that needs no attention. doctor neither reads nor
-// counts it, so it changes neither the outcome nor F-186's refusal.
+// system records a regular file of keys/, of a shard folder, or directly
+// inside packs/ or log/, whose name is one that macOS or Windows writes
+// into folders (systemName), which readers skip (F-236): a note that needs
+// no attention. doctor neither reads nor counts it, so it changes neither
+// the outcome nor F-186's refusal.
 func (in *inspector) system(rel string) {
 	in.add(rel, vSystem, "a file that macOS or Windows writes into folders; readers skip it")
 }

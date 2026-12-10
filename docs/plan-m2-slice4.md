@@ -358,6 +358,8 @@ A state error other than `ErrNewer` or `ErrDamaged` (an unreadable copy, a disk 
   - `Using(obj wire.ObjectID) []VersionRef`: the heads, by node and version, whose chunk lists name an object, for the versions Status lists for missing data and M3's heal (design 5.7, 1.4).
   - `LosingFolders() []format.NodeID`, or a count: M2R-28's warn-only fact. `NodeView.Losing` gives it per node, and no query lists such nodes [repo].
   - A sentence on `Store.Scan`: the block is valid only until `fn` returns (section 2.4).
+
+  *(Note beside the original, 2026-12-10, by an agent for the main Claude session: built in slice 2 by commit `7a08534`, as decision Q12 asks, so slice 4 adds none of them. In `internal/tree`: `Snapshot.Objects(fn func(ObjectUse) bool)`, `Snapshot.Using(obj wire.ObjectID) []VersionRef` and `Snapshot.LosingFolders() []format.NodeID`, a list rather than a count, in `objects.go`, with the types `ObjectUse` and `VersionRef` in `api.go`; and `Store.Scan`'s comment in `store.go` says that a block is valid only until `fn` returns.)*
 - **`internal/store`, if the main session agrees (question Q21):** an optional interface that hands a listing over in batches, for example `ListEach(ctx, kind, shard, fn func([]Item) error)`, which `store.Folder` implements by reading the folder 1,024 entries at a time [judgement: the name and the size], so a `keys/` that someone planted with very many files is never held as one listing. Without it, the engine lists `keys/` with one `List(KindKey, "")`, and that listing's transient is counted in the peak (section 5.7, R8). Test: in `internal/store`, citing F-017.
 
 ## 3. Open and Refresh
@@ -917,6 +919,7 @@ The skeptic also lowered findings whose claim held only in part. fit/damaged-dur
 - **Q2** Yes: `StopKeyFilesOverBudget` and the Status facts listed, with dated notes beside design 4.1, 4.2 and 5.8 written in the change that adds them.
 - **Q3** Yes: 106 MiB of the memory the operating system shows, with the inline-table cache full, live heap reported beside it (owner question 6).
 - **Q4** Yes: cut 2 is a prepared fallback, used only if the measurement leaves under about 10 MiB of margin.
+  *(Note beside the original, 2026-12-10, by an agent for the main Claude session: changed by the main session's decision D2 of 2026-12-10, which answers layout condition LR-14's question: cut 2 is the plan for slice 4, not a fallback. In memory each seen row keeps the object id (the SHA-256's first 16 bytes, F-012) and the rest of the 88-byte row of the LR-16 note beside layout 2.3, without the other 16 bytes of the SHA-256 and the 32-byte previous hash: a row of 40 bytes plus an 8-byte index, 48 bytes per segment [judgement] until slice 4 builds and measures it. Walks and the fork rule read the two hashes from the `seen/xx` files. The note beside layout section 8's cut 2 records the same decision.)*
 - **Q5** Yes: a 32-bit hash of the full 64-bit modification time in the seen row's padding.
 - **Q6** **No, the stricter choice:** F-233's line stays in `ci/rules-later.txt` until slice 6, which builds its hold and refused clauses (condition M2R-15: a rule's line stays until the slice that completes it). Slice 4's withholding test cites F-108 and the other rules it checks fully.
 - **Q7** Yes, with each weak citation's doc comment saying why it is the closest rule.

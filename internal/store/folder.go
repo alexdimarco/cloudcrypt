@@ -520,15 +520,16 @@ func validPart(s string) bool {
 }
 
 // systemName reports whether name is one that macOS or Windows writes into
-// folders, so that a reader skips a file of that name in keys/ and in every
-// shard folder and never reads it as a vault object (F-236): "Icon"
-// followed by a carriage return, byte for byte, which macOS writes for a
-// folder's custom icon, and "desktop.ini" and "Thumbs.db" in any ASCII
-// letter case, which Windows writes. Only ASCII letters match without
-// regard to case, so a name that Unicode case folding alone makes equal,
-// such as one with a long s (U+017F) for its s, is not one of them, and a
-// reader reads it by content (F-019). The rule is about files: a shard
-// folder of such a name is still a shard folder (F-017).
+// folders, so that a reader skips a file of that name in keys/, in every
+// shard folder and directly inside packs/ and log/, and never reads it as a
+// vault object, and doctor lists it as a note (F-236): "Icon" followed by a
+// carriage return, byte for byte, which macOS writes for a folder's custom
+// icon, and "desktop.ini" and "Thumbs.db" in any ASCII letter case, which
+// Windows writes. Only ASCII letters match without regard to case, so a
+// name that Unicode case folding alone makes equal, such as one with a long
+// s (U+017F) for its s, is not one of them, and a reader reads it by
+// content (F-019). The rule is about files: a shard folder of such a name
+// is still a shard folder (F-017).
 func systemName(name string) bool {
 	return name == "Icon\r" || asciiEqualFold(name, "desktop.ini") || asciiEqualFold(name, "thumbs.db")
 }

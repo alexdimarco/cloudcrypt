@@ -246,10 +246,24 @@ var namePatterns = map[string]*regexp.Regexp{
 	"log":   regexp.MustCompile(`^log/([0-9a-f]{2})/([0-9a-f]{32})\.ccj$`),
 }
 
+// skipped reports whether a reader skips a file of this name (F-236): "Icon"
+// followed by the byte 0x0D, exactly, or "desktop.ini" or "thumbs.db" with
+// only the letters A to Z taken as their lower-case forms.
+func skipped(name string) bool {
+	lower := []byte(name)
+	for i, c := range lower {
+		if 'A' <= c && c <= 'Z' {
+			lower[i] = c - 'A' + 'a'
+		}
+	}
+	return name == "Icon\r" || string(lower) == "desktop.ini" || string(lower) == "thumbs.db"
+}
+
 // eachObject calls fn with the name, object id and bytes of every file a
 // reader considers in one type's folder (F-017): keys/ itself, or each shard
-// folder of packs/ or log/. Names starting with "." are skipped (F-016). A
-// name that fits its pattern but not the bytes is not delivered (F-018); any
+// folder of packs/ or log/. Names starting with "." are skipped (F-016), as
+// are the names that macOS and Windows write into folders (F-236). A name
+// that fits its pattern but not the bytes is not delivered (F-018); any
 // other name is read by content (F-019). A key file whose fileGen in the
 // name differs from its header is misnamed, which changes nothing here.
 func eachObject(dir, folder string, limit int64, fn func(name, id string, raw []byte) error) error {
@@ -272,7 +286,7 @@ func eachObject(dir, folder string, limit int64, fn func(name, id string, raw []
 			return err
 		}
 		for _, e := range entries {
-			if !e.Type().IsRegular() || strings.HasPrefix(e.Name(), ".") {
+			if !e.Type().IsRegular() || strings.HasPrefix(e.Name(), ".") || skipped(e.Name()) {
 				continue
 			}
 			name := f + "/" + e.Name()
