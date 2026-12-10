@@ -1,0 +1,278 @@
+// Copyright 2026 DiMarco Technology Solutions Inc
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+package tree
+
+import (
+	"bytes"
+	"fmt"
+	"path/filepath"
+	"runtime"
+	"testing"
+	"time"
+
+	"github.com/alexdimarco/cloudcrypt/internal/format"
+	"github.com/alexdimarco/cloudcrypt/internal/wire"
+)
+
+// benchGapVersion is the version of the autosaved file that the history
+// fixture leaves out of its year, so that it can arrive late: the version
+// after it names it, so it is a pending name, and its arrival sends the
+// node down the slow path. It is old enough that every Descends of the
+// benchmark walks above it.
+const benchGapVersion = 10
+
+// historyYear is the year the history benchmarks read: 1.2 million
+// versions.
+var historyYear = benchYears[1]
+
+// historyFixture is the year of 1.2 million versions that the history
+// benchmarks read, built once.
+type historyFixture struct {
+	y       benchYear
+	st      *fileStore
+	store   *Snapshot // every row in the store
+	overlay *Snapshot // the newest versions of the autosaved file in the overlay
+	full    *Snapshot // the overlay at its 4 MiB cap
+	cache   []byte    // store, encoded
+	key     CacheKey
+	auto    format.NodeID
+	// storeTop and overlayTop are the autosaved file's newest version
+	// counts in store and in overlay.
+	storeTop, overlayTop uint32
+	late                 Entry // the autosaved file's version benchGapVersion
+	remove               []wire.ObjectID
+}
+
+// newHistoryFixture builds the year with the Builder over a file in dir,
+// leaving out one version of the autosaved file; then merges 300 more
+// autosaves and ordinary segments into the overlay; then merges on until
+// the overlay is at its cap.
+func newHistoryFixture(b *testing.B, dir string) *historyFixture {
+	b.Helper()
+	start := time.Now()
+	y := historyYear
+	fx := &historyFixture{y: y, st: createFileStore(b, filepath.Join(dir, "tree.store-1")), auto: benchNodeID(y.folders)}
+	gen := newBenchGen(y, 2)
+	bld := NewBuilder(fx.st)
+	var ordinary []int
+	for n := 0; ; n++ {
+		seg, ok := gen.next()
+		if !ok {
+			break
+		}
+		if e := &seg[0]; len(seg) == 1 && e.Node == fx.auto && e.Version == benchVersionID(y.folders, benchGapVersion) {
+			fx.late = *e
+			continue
+		}
+		if seg[0].Kind != format.KindDelete && len(seg) < benchTempPerSeg && seg[0].Node != fx.auto {
+			ordinary = append(ordinary, n)
+		}
+		if err := bld.Add(seg); err != nil {
+			b.Fatal(err)
+		}
+	}
+	s, err := bld.Finish(nil, nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	fx.store, fx.storeTop = s, gen.count[y.folders]-1
+	for i := range 1000 {
+		fx.remove = append(fx.remove, benchSegmentID(ordinary[i*len(ordinary)/1000]))
+	}
+	fx.key = CacheKey{StoreGen: [16]byte{0x47, 4}, StoreLen: fx.st.length()}
+	var buf bytes.Buffer
+	if err := s.Encode(&buf, fx.key); err != nil {
+		b.Fatal(err)
+	}
+	fx.cache = buf.Bytes()
+
+	gen.afterYear = true
+	autos := 0
+	for autos < 300 {
+		seg, _ := gen.next()
+		if seg[0].Node == fx.auto {
+			autos++
+		}
+		if s, _, err = Merge(s, Input{Add: seg}); err != nil {
+			b.Fatal(err)
+		}
+	}
+	fx.overlay, fx.overlayTop = s, gen.count[y.folders]-1
+	for s.OverlayBytes() < benchOverlayCap {
+		seg, _ := gen.next()
+		if s, _, err = Merge(s, Input{Add: seg}); err != nil {
+			b.Fatal(err)
+		}
+	}
+	fx.full = s
+	b.Logf("history fixture: %d versions in %d segments, store %d bytes, cache %d bytes, autosaved file at version %d (%d in the overlay's snapshot); built in %v",
+		fx.y.plan().versions, fx.y.plan().segments, fx.st.length(), len(fx.cache), fx.storeTop, fx.overlayTop, time.Since(start).Round(time.Millisecond))
+	return fx
+}
+
+// workingSet returns how far the live heap rose above where it was while
+// fn ran, sampled every millisecond by another goroutine (condition
+// LR-17): the highest sample, and the highest floor (peak).
+func workingSet(fn func()) (high, floor uint64) {
+	base := liveAfterGC()
+	rec := newPeakRecorder()
+	rec.setPhase("call")
+	stop := rec.every(time.Millisecond)
+	fn()
+	stop()
+	pk := rec.peaks["call"]
+	return pk.live - min(pk.live, base), pk.floor - min(pk.floor, base)
+}
+
+// BenchmarkTreeHistory is layout section 8's history benchmarks, over the
+// year of 1.2 million versions with its file autosaved every minute (about
+// 125,000 versions): Descends from the autosaved file's head to a version
+// 1, 10, 1,000 and 100,000 versions back and to one it does not descend
+// from; Version of a non-head; History; the slow path on the autosaved
+// file, a version of it arriving late; Spill of an overlay at its cap;
+// Encode and Decode; and the removal of 1,000 segments. Each reading one is
+// run with every row in the store, with the newest rows in the overlay, and
+// from a newly opened file, and reports, beside its time, the Store's
+// reads and the bytes they returned per call and the working set of one
+// call (condition LR-17). Reads come from the page cache: a cold cache was
+// not measured. It fails on any error, and when an answer is wrong. Run it
+// with -run '^$' -bench BenchmarkTreeHistory -timeout 0.
+// Break it by: set benchGapVersion to 124500, inside the versions a
+// Descends of 1,000 versions back walks; it then answers false.
+func BenchmarkTreeHistory(b *testing.B) {
+	fx := newHistoryFixture(b, b.TempDir())
+	n := fx.auto
+	variants := []struct {
+		name   string
+		s      *Snapshot
+		top    uint32
+		reopen bool
+	}{
+		{"store", fx.store, fx.storeTop, false},
+		{"overlay", fx.overlay, fx.overlayTop, false},
+		{"reopened", fx.store, fx.storeTop, true},
+	}
+	// run measures fn as one call per iteration, with the Store's reads
+	// per call and one call's working set.
+	run := func(b *testing.B, reopen bool, fn func(b *testing.B)) {
+		b.ReportAllocs()
+		work, floor := workingSet(func() { fn(b) })
+		r0, rb0 := fx.st.reads.Load(), fx.st.readBytes.Load()
+		b.ResetTimer()
+		for range b.N {
+			if reopen {
+				b.StopTimer()
+				fx.st.reopen(b)
+				b.StartTimer()
+			}
+			fn(b)
+		}
+		b.StopTimer()
+		b.ReportMetric(float64(work)/(1<<20), "work-MiB")
+		b.ReportMetric(float64(floor)/(1<<20), "workfloor-MiB")
+		b.ReportMetric(float64(fx.st.reads.Load()-r0)/float64(b.N), "reads/op")
+		b.ReportMetric(float64(fx.st.readBytes.Load()-rb0)/float64(b.N), "read-B/op")
+	}
+
+	for _, back := range []string{"1", "10", "1000", "100000", "false"} {
+		for _, v := range variants {
+			b.Run(fmt.Sprintf("Descends/back=%s/%s", back, v.name), func(b *testing.B) {
+				s, h := v.s, benchVersionID(fx.y.folders, v.top)
+				to, want := format.VersionID{0xab}, false
+				if back != "false" {
+					var k uint32
+					fmt.Sscan(back, &k)
+					to, want = benchVersionID(fx.y.folders, v.top-k), true
+				}
+				run(b, v.reopen, func(b *testing.B) {
+					if ok, err := s.Descends(n, h, to); err != nil || ok != want {
+						b.Fatalf("Descends: %v, %v; want %v", ok, err, want)
+					}
+				})
+			})
+		}
+	}
+	for _, v := range variants {
+		b.Run("Version/non-head/"+v.name, func(b *testing.B) {
+			s, old := v.s, benchVersionID(fx.y.folders, 1000)
+			run(b, v.reopen, func(b *testing.B) {
+				if _, ok, err := s.Version(n, old); err != nil || !ok {
+					b.Fatalf("Version: %v, %v", ok, err)
+				}
+			})
+		})
+		b.Run("History/"+v.name, func(b *testing.B) {
+			s := v.s
+			run(b, v.reopen, func(b *testing.B) {
+				count := 0
+				for _, err := range s.History(n, false) {
+					if err != nil {
+						b.Fatal(err)
+					}
+					count++
+				}
+				if count < 100000 {
+					b.Fatalf("History gave %d versions", count)
+				}
+			})
+		})
+		b.Run("SlowPath/autosave/"+v.name, func(b *testing.B) {
+			s := v.s
+			run(b, v.reopen, func(b *testing.B) {
+				next, _, err := Merge(s, Input{Add: []Entry{fx.late}})
+				if err != nil {
+					b.Fatal(err)
+				}
+				if heads, err := next.Heads(n); err != nil || len(heads) != 1 {
+					b.Fatalf("after the late version, %d heads, %v", len(heads), err)
+				}
+			})
+		})
+	}
+	// Removal reads the whole store, so it runs before Spill appends to it.
+	b.Run("Remove/1000-segments", func(b *testing.B) {
+		run(b, false, func(b *testing.B) {
+			if _, _, err := Merge(fx.store, Input{Remove: fx.remove}); err != nil {
+				b.Fatal(err)
+			}
+		})
+	})
+	b.Run("Encode", func(b *testing.B) {
+		run(b, false, func(b *testing.B) {
+			var w countingWriter
+			if err := fx.store.Encode(&w, fx.key); err != nil || w.n != int64(len(fx.cache)) {
+				b.Fatalf("Encode wrote %d bytes, %v; want %d", w.n, err, len(fx.cache))
+			}
+		})
+		b.ReportMetric(float64(len(fx.cache)), "cache-B")
+	})
+	b.Run("Decode", func(b *testing.B) {
+		run(b, false, func(b *testing.B) {
+			if _, _, err := Decode(bytes.NewReader(fx.cache), int64(len(fx.cache)), fx.st); err != nil {
+				b.Fatal(err)
+			}
+		})
+	})
+	b.Run("Spill", func(b *testing.B) {
+		run(b, false, func(b *testing.B) {
+			s, err := fx.full.Spill()
+			if err != nil || s.OverlayBytes() != 0 {
+				b.Fatalf("Spill: %v", err)
+			}
+		})
+	})
+	runtime.KeepAlive(fx)
+}
+
+// countingWriter counts what is written to it and keeps nothing, so that
+// Encode's working set is its own.
+type countingWriter struct{ n int64 }
+
+func (w *countingWriter) Write(p []byte) (int, error) {
+	w.n += int64(len(p))
+	return len(p), nil
+}

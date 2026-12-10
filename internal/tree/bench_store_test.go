@@ -1,0 +1,479 @@
+// Copyright 2026 DiMarco Technology Solutions Inc
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+package tree
+
+import (
+	"bufio"
+	"encoding/binary"
+	"fmt"
+	"hash/crc32"
+	"io"
+	"maps"
+	"os"
+	"reflect"
+	"runtime"
+	"runtime/debug"
+	"runtime/metrics"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/alexdimarco/cloudcrypt/internal/format"
+)
+
+// The measuring tools of the memory and history benchmarks (layout section
+// 8): a Store over a temporary file, the heap and process figures, samples
+// of the live heap taken while a transient is alive, and an account of
+// what each table of a snapshot holds.
+
+// fileStore is a Store over a file, framed as state.Log frames it (layout
+// 3.3): a 32-byte header, then frames of a u32 length, the block and a
+// CRC-32C of both. It counts reads and the bytes they return, and calls
+// its sampler, when it has one, inside Read, Append and Scan, so a sample
+// sees what the tree holds in the middle of a call (condition LR-15). Read
+// is safe for concurrent use.
+type fileStore struct {
+	mu   sync.RWMutex
+	path string
+	f    *os.File
+	size int64
+
+	reads, readBytes atomic.Int64
+	samp             *storeSampler // nil for none
+}
+
+// createFileStore creates the file at path with its header.
+func createFileStore(tb testing.TB, path string) *fileStore {
+	tb.Helper()
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	if _, err := f.Write(make([]byte, memHeader)); err != nil {
+		tb.Fatal(err)
+	}
+	fs := &fileStore{path: path, f: f, size: memHeader}
+	tb.Cleanup(func() { fs.f.Close() })
+	return fs
+}
+
+func (fs *fileStore) Read(r Ref) ([]byte, error) {
+	fs.mu.RLock()
+	f, size := fs.f, fs.size
+	fs.mu.RUnlock()
+	if r.Off < memHeader || r.Off+8+int64(r.Len) > size {
+		return nil, fmt.Errorf("fileStore: no frame of %d bytes at %d", r.Len, r.Off)
+	}
+	buf := make([]byte, 8+int(r.Len))
+	if _, err := f.ReadAt(buf, r.Off); err != nil {
+		return nil, err
+	}
+	fs.reads.Add(1)
+	fs.readBytes.Add(int64(len(buf)))
+	if binary.BigEndian.Uint32(buf) != r.Len {
+		return nil, fmt.Errorf("fileStore: no frame of %d bytes at %d", r.Len, r.Off)
+	}
+	if crc32.Checksum(buf[:4+r.Len], castagnoli) != binary.BigEndian.Uint32(buf[4+r.Len:]) {
+		return nil, fmt.Errorf("fileStore: frame at %d is damaged", r.Off)
+	}
+	block := buf[4 : 4+r.Len]
+	if fs.samp != nil {
+		fs.samp.read(block)
+	}
+	return block, nil
+}
+
+// Append writes every block in one write, as state.Log does.
+func (fs *fileStore) Append(blocks [][]byte) ([]Ref, error) {
+	fs.mu.Lock()
+	n := 0
+	for _, b := range blocks {
+		n += 8 + len(b)
+	}
+	buf := make([]byte, 0, n)
+	refs := make([]Ref, len(blocks))
+	for i, b := range blocks {
+		at := len(buf)
+		refs[i] = Ref{Off: fs.size + int64(at), Len: uint32(len(b))}
+		buf = binary.BigEndian.AppendUint32(buf, uint32(len(b)))
+		buf = append(buf, b...)
+		buf = binary.BigEndian.AppendUint32(buf, crc32.Checksum(buf[at:], castagnoli))
+	}
+	_, err := fs.f.WriteAt(buf, fs.size)
+	if err == nil {
+		fs.size += int64(len(buf))
+	}
+	fs.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if fs.samp != nil {
+		fs.samp.append(len(blocks), n)
+	}
+	return refs, nil
+}
+
+func (fs *fileStore) Scan(fn func(r Ref, block []byte) error) error {
+	fs.mu.RLock()
+	f, size := fs.f, fs.size
+	fs.mu.RUnlock()
+	if fs.samp != nil {
+		fs.samp.scan()
+	}
+	br := bufio.NewReaderSize(io.NewSectionReader(f, memHeader, size-memHeader), 1<<20)
+	var head [4]byte
+	for off := int64(memHeader); off < size; {
+		if _, err := io.ReadFull(br, head[:]); err != nil {
+			return err
+		}
+		n := binary.BigEndian.Uint32(head[:])
+		frame := make([]byte, 4+int(n)+4)
+		copy(frame, head[:])
+		if _, err := io.ReadFull(br, frame[4:]); err != nil {
+			return err
+		}
+		fs.reads.Add(1)
+		fs.readBytes.Add(int64(len(frame)))
+		if crc32.Checksum(frame[:4+n], castagnoli) != binary.BigEndian.Uint32(frame[4+n:]) {
+			return fmt.Errorf("fileStore: frame at %d is damaged", off)
+		}
+		if err := fn(Ref{Off: off, Len: n}, frame[4:4+n]); err != nil {
+			return err
+		}
+		off += int64(len(frame))
+	}
+	return nil
+}
+
+// reopen closes the file and opens it again, for reads from a newly opened
+// file (layout section 8's history benchmarks).
+func (fs *fileStore) reopen(tb testing.TB) {
+	tb.Helper()
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if err := fs.f.Close(); err != nil {
+		tb.Fatal(err)
+	}
+	f, err := os.OpenFile(fs.path, os.O_RDWR, 0)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	fs.f = f
+}
+
+// length returns the store's length, as a cache key's StoreLen records it.
+func (fs *fileStore) length() int64 {
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	return fs.size
+}
+
+// The runtime/metrics names the benchmarks read [checked: go doc
+// runtime/metrics, Go 1.26.0].
+const (
+	metricLive     = "/gc/heap/live:bytes"
+	metricTotal    = "/memory/classes/total:bytes"
+	metricReleased = "/memory/classes/heap/released:bytes"
+)
+
+func readMetrics(names ...string) []uint64 {
+	s := make([]metrics.Sample, len(names))
+	for i, n := range names {
+		s[i].Name = n
+	}
+	metrics.Read(s)
+	out := make([]uint64, len(s))
+	for i := range s {
+		out[i] = s[i].Value.Uint64()
+	}
+	return out
+}
+
+// liveAfterGC collects and returns the live heap: what the collection just
+// marked live.
+func liveAfterGC() uint64 {
+	runtime.GC()
+	return readMetrics(metricLive)[0]
+}
+
+// memPoint is the memory of the process at one moment, after a collection
+// and debug.FreeOSMemory (layout section 1 and condition LR-21): the live
+// heap, and the process's memory, which is every class of memory the
+// runtime has from the system less what it has given back; outside says
+// where the difference is.
+type memPoint struct {
+	live, proc uint64
+	outside    string
+}
+
+// The classes of memory outside the live heap that measure reports
+// [checked: go doc runtime/metrics, Go 1.26.0].
+var outsideClasses = []struct{ name, metric string }{
+	{"heap objects not live", "/memory/classes/heap/objects:bytes"},
+	{"heap unused", "/memory/classes/heap/unused:bytes"},
+	{"heap free", "/memory/classes/heap/free:bytes"},
+	{"stacks", "/memory/classes/heap/stacks:bytes"},
+	{"OS stacks", "/memory/classes/os-stacks:bytes"},
+	{"metadata", "/memory/classes/metadata/other:bytes"},
+	{"mcache", "/memory/classes/metadata/mcache/inuse:bytes"},
+	{"mspan", "/memory/classes/metadata/mspan/inuse:bytes"},
+	{"profiling", "/memory/classes/profiling/buckets:bytes"},
+	{"other", "/memory/classes/other:bytes"},
+}
+
+func measure() memPoint {
+	runtime.GC()
+	debug.FreeOSMemory()
+	names := []string{metricLive, metricTotal, metricReleased}
+	for _, c := range outsideClasses {
+		names = append(names, c.metric)
+	}
+	m := readMetrics(names...)
+	p := memPoint{live: m[0], proc: m[1] - m[2]}
+	var parts []string
+	for i, c := range outsideClasses {
+		v := m[3+i]
+		if i == 0 {
+			v -= min(v, p.live)
+		}
+		parts = append(parts, fmt.Sprintf("%s %.2f", c.name, float64(v)/(1<<20)))
+	}
+	p.outside = strings.Join(parts, ", ") + " MiB"
+	return p
+}
+
+// peak is what one phase's samples saw. A sample collects, then reads the
+// heap's objects (/memory/classes/heap/objects:bytes): once runtime.GC
+// returns, its sweep is done, so they are the objects the collection
+// marked and those allocated since. The live heap the collection reports
+// (/gc/heap/live:bytes) is no measure here: while the tree allocated
+// during a collection, it read up to 20 MiB above the heap's objects
+// [measured on this machine with Go 1.26.0; gctrace showed lines such as
+// "67->67->89 MB", a marked heap above the whole heap]. What the tree
+// allocates while the collection runs counts too, though some of it is
+// garbage by then, so the heap's objects less what was allocated while the
+// collection ran is a floor under what was live when it began: a sample
+// brackets the live heap [judgement: the bracket a sample can give without
+// a hook inside the tree]. A sample taken inside a Store call runs while
+// the tree waits for it, so its two values agree.
+type peak struct {
+	live, floor           uint64
+	liveLabel, floorLabel string
+	samples               int
+}
+
+// peakRecorder keeps, per phase, the largest live heap sampled: by the
+// Store's calls inside the tree's calls, by the benchmark between calls
+// while the previous snapshot and the input stay reachable, and by a
+// goroutine that collects and samples every few milliseconds, which
+// catches what no Store call sees, such as a node's derivation or the
+// placement steps (condition LR-15).
+type peakRecorder struct {
+	mu    sync.Mutex
+	phase string
+	order []string
+	peaks map[string]*peak
+}
+
+func newPeakRecorder() *peakRecorder { return &peakRecorder{peaks: make(map[string]*peak)} }
+
+// setPhase names the phase the next samples count for.
+func (p *peakRecorder) setPhase(name string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.phase = name
+	if p.peaks[name] == nil {
+		p.peaks[name] = &peak{}
+		p.order = append(p.order, name)
+	}
+}
+
+// metricAllocs is the heap allocated since the process began, and
+// metricObjects the heap's objects, live or not yet swept [checked: go doc
+// runtime/metrics, Go 1.26.0].
+const (
+	metricAllocs  = "/gc/heap/allocs:bytes"
+	metricObjects = "/memory/classes/heap/objects:bytes"
+)
+
+// sample collects, samples the heap's objects and records them for the
+// phase, with the floor under them.
+func (p *peakRecorder) sample(label string) {
+	a0 := readMetrics(metricAllocs)[0]
+	runtime.GC()
+	m := readMetrics(metricObjects, metricAllocs)
+	live, during := m[0], m[1]-a0
+	floor := live - min(live, during)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pk := p.peaks[p.phase]
+	if pk == nil {
+		return
+	}
+	pk.samples++
+	if live > pk.live {
+		pk.live, pk.liveLabel = live, label
+	}
+	if floor > pk.floor {
+		pk.floor, pk.floorLabel = floor, label
+	}
+}
+
+// every samples on its own goroutine every d until the returned function
+// is called.
+func (p *peakRecorder) every(d time.Duration) (stop func()) {
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		t := time.NewTicker(d)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+				p.sample("between Store calls (sampler goroutine)")
+			}
+		}
+	}()
+	return func() { close(done); wg.Wait() }
+}
+
+// storeSampler samples inside the Store's calls (condition LR-15): at each
+// Append (the Builder's flush, Spill's batches), at each Scan, at the end
+// of a chain of at least longChain blocks (the slow path, once the chain is
+// read), and at the first read of every chain whose number is a multiple of
+// chainEvery, and of the second chain (Finish, after the largest node).
+type storeSampler struct {
+	rec        *peakRecorder
+	longChain  int
+	chainEvery int
+
+	mu     sync.Mutex
+	last   format.NodeID
+	blocks int // blocks of the chain being read
+	chains int // chains begun
+}
+
+func (ss *storeSampler) read(block []byte) {
+	if len(block) < blockPrevAt+8 {
+		return
+	}
+	node := format.NodeID(block[blockPrevAt-16 : blockPrevAt])
+	ss.mu.Lock()
+	label := ""
+	if ss.chains == 0 || node != ss.last {
+		ss.chains++
+		ss.blocks = 0
+		if ss.chains == 2 || ss.chainEvery > 0 && ss.chains%ss.chainEvery == 0 {
+			label = fmt.Sprintf("first read of chain %d", ss.chains)
+		}
+	}
+	ss.last = node
+	ss.blocks++
+	if binary.BigEndian.Uint64(block[blockPrevAt:]) == 0 && ss.longChain > 0 && ss.blocks >= ss.longChain {
+		label = fmt.Sprintf("last block of a chain of %d blocks", ss.blocks)
+	}
+	ss.mu.Unlock()
+	if label != "" {
+		ss.rec.sample("inside a Store read: " + label)
+	}
+}
+
+func (ss *storeSampler) append(blocks, bytes int) {
+	ss.rec.sample(fmt.Sprintf("inside a Store append of %d blocks, %d bytes", blocks, bytes))
+}
+
+func (ss *storeSampler) scan() { ss.rec.sample("inside a Store scan") }
+
+// tableBytes is what one table of a snapshot holds.
+type tableBytes struct {
+	name  string
+	bytes uint64
+}
+
+// snapshotTables returns what each table of s holds, from its pages, its
+// index slots and, for the small tables, the live heap that a deep copy of
+// them takes. It counts every page s points at, so pages that another
+// snapshot shares count here too.
+func snapshotTables(s *Snapshot) []tableBytes {
+	pages := func(n int, row reflect.Type) uint64 { return uint64(n) * pageRows * uint64(row.Size()) }
+	idx := func(xs ...*hashIndex) uint64 {
+		var n uint64
+		for _, x := range xs {
+			for _, pg := range x.pages {
+				if pg != nil {
+					n += uint64(cap(pg.slots))*4 + uint64(reflect.TypeFor[idxPage]().Size())
+				}
+			}
+		}
+		return n
+	}
+	var bloomBytes uint64
+	for _, pg := range s.bloom.pages {
+		bloomBytes += uint64(cap(pg)) * 8
+	}
+	out := []tableBytes{
+		{"node rows", pages(len(s.nodes.pages), reflect.TypeFor[nodeRow]())},
+		{"hist", pages(len(s.hist.pages), reflect.TypeFor[uint64]())},
+		{"head rows", pages(len(s.heads.pages), reflect.TypeFor[headRow]())},
+		{"chunk rows", pages(len(s.chunks.pages), reflect.TypeFor[chunkRow]())},
+		{"object rows", pages(len(s.objects.pages), reflect.TypeFor[[16]byte]())},
+		{"segment rows", pages(len(s.segs.pages), reflect.TypeFor[segRow]())},
+		{"name arena", uint64(len(s.names.pages)) * uint64(reflect.TypeFor[arenaPage]().Size())},
+		{"folder index", pages(len(s.folders.pages), reflect.TypeFor[folderEntry]())},
+		{"hash indexes", idx(&s.nodeIdx, &s.headIdx, &s.chunkIdx, &s.segIdx, &s.objIdx)},
+		{"Bloom filter", bloomBytes},
+		{"overlay", uint64(len(s.ov.log.pages))*uint64(reflect.TypeFor[logPage]().Size()) + pages(len(s.ov.blocks.pages), reflect.TypeFor[ovBlock]())},
+		{"small tables", smallTablesBytes(s.small)},
+	}
+	return out
+}
+
+// smallTablesBytes returns the live heap a deep copy of t takes: its Go
+// maps and slices, which no page count gives.
+func smallTablesBytes(t *smallTables) uint64 {
+	before := liveAfterGC()
+	c := &smallTables{
+		tags: slices.Clone(t.tags), tagAt: maps.Clone(t.tagAt), labels: slices.Clone(t.labels),
+		labelAt: maps.Clone(t.labelAt), keys: slices.Clone(t.keys), keyAt: maps.Clone(t.keyAt),
+		kept: maps.Clone(t.kept), moveSrc: maps.Clone(t.moveSrc), release: maps.Clone(t.release),
+		freeHeads: slices.Clone(t.freeHeads),
+	}
+	for i, l := range c.labels {
+		c.labels[i] = string([]byte(l))
+	}
+	deep := func(m map[uint32][]namedID) map[uint32][]namedID {
+		out := make(map[uint32][]namedID, len(m))
+		for k, v := range m {
+			out[k] = slices.Clone(v)
+		}
+		return out
+	}
+	c.pending, c.waiting = deep(t.pending), deep(t.waiting)
+	c.holders = make(map[uint32][]extraHolder, len(t.holders))
+	for k, v := range t.holders {
+		c.holders[k] = slices.Clone(v)
+	}
+	c.freeChunks = make(map[uint32][]uint32, len(t.freeChunks))
+	for k, v := range t.freeChunks {
+		c.freeChunks[k] = slices.Clone(v)
+	}
+	c.refused = cloneRefused(t.refused)
+	c.refusedBy = refusedByNode(c.refused)
+	after := liveAfterGC()
+	runtime.KeepAlive(c)
+	if after < before {
+		return 0
+	}
+	return after - before
+}
