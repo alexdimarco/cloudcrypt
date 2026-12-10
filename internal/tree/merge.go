@@ -185,10 +185,11 @@ func (m *merger) run(in *Input) error {
 	for r := range m.affected {
 		byNode[r] = byNode[r]
 	}
-	for id := range m.refusedChanged {
-		if r, ok := s.nodeRowOf(id); ok {
-			byNode[r] = byNode[r]
-		}
+	// A deleted node out of memory whose refused versions changed comes
+	// back to the node table, to be derived again (layout section 8, cut
+	// 3).
+	for _, r := range s.rowsOf(slices.Collect(maps.Keys(m.refusedChanged))) {
+		byNode[r] = byNode[r]
 	}
 	nodes := slices.Collect(maps.Keys(byNode))
 	slices.SortFunc(nodes, func(a, b uint32) int { return bytes.Compare(s.nodes.at(a).id[:], s.nodes.at(b).id[:]) })
@@ -223,7 +224,8 @@ func (m *merger) run(in *Input) error {
 // 6). The Scan also meets blocks that other snapshots of the Store
 // appended, whose segment numbers may differ; such a block can only name a
 // node this snapshot does not hold, or one derived again for nothing, never
-// hide one (the review's NOTE on the scan's scope).
+// hide one (the review's NOTE on the scan's scope). A deleted node out of
+// memory among them comes back to the node table (layout section 8, cut 3).
 func (m *merger) findAffected() error {
 	s := m.s
 	ids := make(map[format.NodeID]bool)
@@ -250,10 +252,8 @@ func (m *merger) findAffected() error {
 			return err
 		}
 	}
-	for id := range ids {
-		if r, ok := s.nodeRowOf(id); ok {
-			m.affected[r] = true
-		}
+	for _, r := range s.rowsOf(slices.Collect(maps.Keys(ids))) {
+		m.affected[r] = true
 	}
 	return nil
 }
@@ -573,11 +573,18 @@ type rendering struct {
 }
 
 // renderingOf returns what s shows of node id, reading a live node's heads
-// once for both its view and its copies.
+// once for both its view and its copies, and the entry of a deleted node
+// out of memory (layout section 8, cut 3).
 func (s *Snapshot) renderingOf(id format.NodeID) rendering {
 	var g rendering
 	r, ok := s.nodeRowOf(id)
-	if !ok || s.nodes.at(r).state() == StateUnknown {
+	if !ok {
+		if e, ok := s.deleted.find(id); ok {
+			g.view, g.ok = e.view(), true
+		}
+		return g
+	}
+	if s.nodes.at(r).state() == StateUnknown {
 		return g
 	}
 	var lh *liveHeads
@@ -618,7 +625,10 @@ func (a *rendering) equal(b *rendering) bool {
 // its missing parent id comes from there; and a node with a conflict copy
 // placed in such a row, or waiting under one. Waiting nodes and nodes with
 // two or more heads come from s's lists, so it reads no other row. A new
-// node has no rendering in m.prev, so it changed when it has a version.
+// node has no rendering in m.prev, so it changed when it has a version;
+// a row the merge brought back from m.prev's directory of deleted nodes
+// out of memory is compared with what m.prev shows of that node (layout
+// section 8, cut 3).
 func (m *merger) changes() Changes {
 	s, prev := m.s, m.prev
 	released := make(map[uint32]bool)
@@ -692,10 +702,12 @@ func (m *merger) changes() Changes {
 		visit(r)
 		nd := s.nodes.at(r)
 		if r >= prev.nodes.len() {
-			if nd.state() != StateUnknown {
-				out = append(out, nd.id)
+			if _, back := prev.deleted.find(nd.id); !back {
+				if nd.state() != StateUnknown {
+					out = append(out, nd.id)
+				}
+				continue
 			}
-			continue
 		}
 		a, b := prev.renderingOf(nd.id), s.renderingOf(nd.id)
 		if !a.equal(&b) {

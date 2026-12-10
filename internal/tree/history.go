@@ -15,7 +15,8 @@ import (
 
 // The version queries that read a node's whole history from the Store
 // (layout 3.2): they take the node, since a version id belongs to one node
-// (layout decision L-2).
+// (layout decision L-2), and read a deleted node out of memory from its
+// entry in the directory (layout section 8, cut 3; chainOf).
 
 // Descends reports whether version h of node n descends from b (M2 design
 // 3.4, design 7.2): h is b, or a chain of counted bases leads from h back
@@ -29,11 +30,11 @@ func (s *Snapshot) Descends(n format.NodeID, h, b format.VersionID) (bool, error
 	if h == b {
 		return true, nil
 	}
-	r, ok := s.nodeRowOf(n)
+	c, ok := s.chainOf(n)
 	if !ok {
 		return false, nil
 	}
-	d, rs, err := s.deriveRow(r)
+	d, rs, err := s.deriveChain(&c)
 	if err != nil {
 		return false, err
 	}
@@ -70,11 +71,11 @@ func (s *Snapshot) Descends(n format.NodeID, h, b format.VersionID) (bool, error
 // wrapping ErrStore.
 func (s *Snapshot) History(n format.NodeID, chunks bool) iter.Seq2[VersionView, error] {
 	return func(yield func(VersionView, error) bool) {
-		r, ok := s.nodeRowOf(n)
+		c, ok := s.chainOf(n)
 		if !ok {
 			return
 		}
-		d, rs, err := s.deriveRow(r)
+		d, rs, err := s.deriveChain(&c)
 		if err != nil {
 			yield(VersionView{}, err)
 			return

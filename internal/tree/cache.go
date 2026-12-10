@@ -31,6 +31,9 @@ import (
 //	Profile (2), Unicode (a count and bytes), StoreGen (16), StoreLen (8);
 //	node rows, 40 bytes each: id 16, hist 8, head 4, winner 4, rparent 4,
 //	flags 2, suffix 1, nheads 1;
+//	the deleted nodes out of memory (layout section 8, cut 3), in strictly
+//	ascending byte order of id, 25 bytes each: id 16, newest block 8 (a
+//	Store reference, packed as hist holds it), kind 1;
 //	head rows, 104 bytes each, as in memory but for the name, which is its
 //	number in the name table below, followed by the head's content block
 //	(8, as crefs holds it);
@@ -64,9 +67,11 @@ import (
 // A node's hist value, and a head's content block, is a Store reference or
 // an overlay tag (overlay.go).
 // Head and chunk rows that the incremental merge freed are left out, and
-// the rows after them numbered down, so a decoded snapshot has none. The
-// hash indexes are not in it: Decode rebuilds them with this process's
-// seed (layout 2.2).
+// the rows after them numbered down, so a decoded snapshot has none. So
+// are the node rows of the deleted nodes that may leave memory (evictable),
+// which go to the deleted nodes out of memory instead: a decoded snapshot
+// holds none of those as a node row. The hash indexes are not in it:
+// Decode rebuilds them with this process's seed (layout 2.2).
 const (
 	cacheMagic  = "CCTC"
 	cacheFormat = 1
@@ -91,10 +96,11 @@ const (
 
 // Row sizes in the cache.
 const (
-	nodeBytes   = 40
-	headBytes   = 104
-	chunkCBytes = 20
-	segBytes    = 39
+	nodeBytes    = 40
+	deletedBytes = 25
+	headBytes    = 104
+	chunkCBytes  = 20
+	segBytes     = 39
 )
 
 // cacheWriter writes big-endian integers, keeping the first error.
@@ -149,7 +155,11 @@ func (c *cacheWriter) key(k *CacheKey) {
 // layout section 7). It refuses a key whose segments are not in strictly
 // ascending order, or whose StoreLen ends before a block s names, since
 // Decode would refuse what it wrote. It writes the snapshot's tables as
-// they are and reads no block.
+// they are, but for the deleted nodes that may now leave memory, which it
+// writes to the directory of deleted nodes out of memory with those s
+// already holds there (layout section 8, cut 3): a merge leaves a node it
+// deletes in memory, and the snapshot that the cache gives back does not
+// hold it. It reads no block.
 func (s *Snapshot) Encode(w io.Writer, key CacheKey) error {
 	key.Code = CodeVersion
 	for i := 1; i < len(key.Segments); i++ {
@@ -179,6 +189,14 @@ func (s *Snapshot) Encode(w io.Writer, key CacheKey) error {
 			}
 		}
 	}
+	var err error
+	s.deleted.each(func(e *deletedNode) bool {
+		err = within(e.block())
+		return err == nil
+	})
+	if err != nil {
+		return err
+	}
 	c := &cacheWriter{w: bufio.NewWriterSize(w, 64<<10)}
 	c.bytes([]byte(cacheMagic))
 	c.u8(cacheFormat)
@@ -186,6 +204,9 @@ func (s *Snapshot) Encode(w io.Writer, key CacheKey) error {
 
 	// Head and chunk rows in use, and their numbers in the cache.
 	headNo, chunkNo := s.liveNumbers()
+	// The deleted nodes that leave memory now (layout section 8, cut 3),
+	// and the numbers of the node rows that stay.
+	nodeNo, leaving := s.leavingNumbers()
 
 	// The names in use, numbered in ascending order of their offsets.
 	var offs []uint32
@@ -204,17 +225,42 @@ func (s *Snapshot) Encode(w io.Writer, key CacheKey) error {
 		return uint32(i)
 	}
 
-	c.count(int(s.nodes.len()))
+	c.count(int(nodeNo.count(s.nodes.len())))
 	for r := range s.nodes.len() {
+		if !nodeNo.live(r) {
+			continue
+		}
 		n := s.nodes.at(r)
 		c.bytes(n.id[:])
 		c.u64(*s.hist.at(r))
 		c.u32(headNo.of(n.head))
 		c.u32(headNo.of(n.winner))
-		c.u32(n.rparent)
+		c.u32(nodeNo.of(n.rparent))
 		c.u16(n.flags)
 		c.u8(n.suffix)
 		c.u8(n.nheads)
+	}
+	// The directory of deleted nodes out of memory, with the nodes that
+	// leave memory now, in ascending byte order of id.
+	c.count(int(s.deleted.len()) + len(leaving))
+	writeDeleted := func(id *format.NodeID, block uint64, kind format.NodeKind) {
+		c.bytes(id[:])
+		c.u64(block)
+		c.u8(uint8(kind))
+	}
+	writeLeaving := func(r uint32) {
+		n := s.nodes.at(r)
+		writeDeleted(&n.id, *s.hist.at(r), n.kind())
+	}
+	s.deleted.each(func(e *deletedNode) bool {
+		for ; len(leaving) > 0 && bytes.Compare(s.nodes.at(leaving[0]).id[:], e.id[:]) < 0; leaving = leaving[1:] {
+			writeLeaving(leaving[0])
+		}
+		writeDeleted(&e.id, e.block(), e.kind())
+		return true
+	})
+	for _, r := range leaving {
+		writeLeaving(r)
 	}
 	c.count(int(headNo.count(s.heads.len())))
 	for h := range s.heads.len() {
@@ -232,7 +278,7 @@ func (s *Snapshot) Encode(w io.Writer, key CacheKey) error {
 		c.u64(uint64(hr.modified))
 		c.u64(hr.sizeFlags)
 		c.u64(hr.home)
-		for _, v := range []uint32{hr.node, hr.parent, name, chunkNo.of(hr.chunks), hr.nchunks, headNo.of(hr.next)} {
+		for _, v := range []uint32{nodeNo.of(hr.node), nodeNo.of(hr.parent), name, chunkNo.of(hr.chunks), hr.nchunks, headNo.of(hr.next)} {
 			c.u32(v)
 		}
 		c.u64(*s.crefs.at(h))
@@ -283,8 +329,8 @@ func (s *Snapshot) Encode(w io.Writer, key CacheKey) error {
 	c.count(int(s.folders.len()))
 	for i := range s.folders.len() {
 		e := s.folders.at(i)
-		c.u32(e.folder)
-		c.u32(e.node)
+		c.u32(nodeNo.of(e.folder))
+		c.u32(nodeNo.of(e.node))
 		c.u64(e.hash)
 	}
 	f := &s.bloom
@@ -307,19 +353,20 @@ func (s *Snapshot) Encode(w io.Writer, key CacheKey) error {
 	c.count(int(s.ov.blocks.len()))
 	for i := range s.ov.blocks.len() {
 		b := s.ov.blocks.at(i)
-		c.u32(b.node)
+		c.u32(nodeNo.of(b.node))
 		c.u64(b.prev)
 		c.count(int(b.n))
 		c.bytes(s.ov.bytesOf(i))
 	}
 
 	// The lists of the small tables are written grouped by (node, id), in
-	// ascending order, with the ids or holders naming each.
+	// ascending order, with the ids or holders naming each; those of the
+	// nodes that leave memory now are not written.
 	writeNamed := func(m map[uint32][]namedID) {
-		groups := groupNamed(m)
+		groups := slices.DeleteFunc(groupNamed(m), func(g []keyedID) bool { return !nodeNo.live(g[0].node) })
 		c.count(len(groups))
 		for _, g := range groups {
-			c.u32(g[0].node)
+			c.u32(nodeNo.of(g[0].node))
 			c.bytes(g[0].id[:])
 			c.count(len(g))
 			for _, e := range g {
@@ -329,10 +376,10 @@ func (s *Snapshot) Encode(w io.Writer, key CacheKey) error {
 	}
 	writeNamed(t.pending)
 	writeNamed(t.waiting)
-	hs := groupHolders(t.holders)
+	hs := slices.DeleteFunc(groupHolders(t.holders), func(g []keyedHolder) bool { return !nodeNo.live(g[0].node) })
 	c.count(len(hs))
 	for _, g := range hs {
-		c.u32(g[0].node)
+		c.u32(nodeNo.of(g[0].node))
 		c.bytes(g[0].id[:])
 		c.count(len(g))
 		for _, h := range g {
@@ -350,11 +397,11 @@ func (s *Snapshot) Encode(w io.Writer, key CacheKey) error {
 	c.count(len(rows))
 	for _, r := range rows {
 		kp := t.kept[r]
-		c.u32(r)
+		c.u32(nodeNo.of(r))
 		c.bytes(kp.id[:])
 		c.u64(uint64(kp.written))
 		c.u64(uint64(kp.psince))
-		c.u32(kp.parent)
+		c.u32(nodeNo.of(kp.parent))
 		c.u32(number(kp.name))
 	}
 	rows = slices.Sorted(func(yield func(uint32) bool) {
@@ -417,8 +464,13 @@ type numbering struct {
 func (n *numbering) live(r uint32) bool { return n.used == nil || n.used[r] }
 
 func (n *numbering) of(r uint32) uint32 {
-	if n.used == nil {
+	switch {
+	case n.used == nil:
 		return r
+	case int(r) >= len(n.used):
+		// A number past the table, which only a damaged snapshot holds,
+		// stays past it, so Decode refuses it as it would have.
+		return r - uint32(len(n.used)) + n.below[len(n.used)]
 	}
 	return n.below[r]
 }
@@ -439,6 +491,27 @@ func newNumbering(used []bool) numbering {
 		}
 	}
 	return numbering{used: used, below: below}
+}
+
+// leavingNumbers returns the numbers in the cache of the node rows that
+// stay in memory, and the rows that leave it now, in ascending byte order
+// of id: the deleted nodes evictable gives (layout section 8, cut 3). Encode
+// writes those to the directory of deleted nodes out of memory, so a
+// decoded snapshot holds them there; the zero numbering when none leaves.
+func (s *Snapshot) leavingNumbers() (numbering, []uint32) {
+	out := s.evictable()
+	if out == nil {
+		return numbering{}, nil
+	}
+	var leaving []uint32
+	for r, o := range out {
+		if o {
+			leaving = append(leaving, uint32(r))
+		}
+		out[r] = !o
+	}
+	slices.SortFunc(leaving, func(a, b uint32) int { return bytes.Compare(s.nodes.at(a).id[:], s.nodes.at(b).id[:]) })
+	return newNumbering(out), leaving
 }
 
 // liveNumbers numbers the head and chunk rows a node's list uses, when the
@@ -716,6 +789,15 @@ func (c *cacheReader) tables(s *Snapshot) []uint32 {
 			rparent: binary.BigEndian.Uint32(b[32:]), flags: binary.BigEndian.Uint16(b[36:]), suffix: b[38], nheads: b[39],
 		})
 		s.hist.add(binary.BigEndian.Uint64(b[16:]))
+	})
+	n = c.count(capNodes, "deleted node count")
+	c.rows(n, deletedBytes, "deleted nodes", func(b []byte) {
+		block, kind := binary.BigEndian.Uint64(b[16:]), b[24]
+		if block&deletedKindMask != 0 || kind > 3 {
+			c.fail("a deleted node's block longer than MaxBlock, or its kind out of range")
+			return
+		}
+		s.deleted.add(newDeletedNode(format.NodeID(b[0:16]), block, format.NodeKind(kind)))
 	})
 	n = c.count(capHeads, "head count")
 	c.rows(n, headBytes, "head rows", func(b []byte) {

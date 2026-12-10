@@ -216,6 +216,9 @@ func (b *Builder) Finish(refused map[format.VersionID]Refused, release map[forma
 		}
 	}
 	s.small.release = maps.Clone(release)
+	// The deleted nodes that nothing in memory needs leave the node table
+	// before the placement (layout section 8, cut 3).
+	s.evictBuilt()
 	s.place()
 	return s, nil
 }
@@ -252,11 +255,18 @@ func (t *smallTables) refusedOf(id format.NodeID) map[format.VersionID][]format.
 // (rs.spans), so that a head stored from a row names the block its chunk
 // list is in (layout section 8, cut 1). An error wraps ErrStore.
 func (s *Snapshot) readChain(r uint32, rs *rowSet) error {
-	id := s.nodes.at(r).id
+	return s.readChainFrom(s.nodes.at(r).id, *s.hist.at(r), r, rs)
+}
+
+// readChainFrom reads the chain of node id whose newest block is h, a hist
+// value, as readChain reads a node row's, giving its rows node row r: the
+// node's row, or for a deleted node out of memory, which has none, 0, which
+// nothing reads (layout section 8, cut 3).
+func (s *Snapshot) readChainFrom(id format.NodeID, h uint64, r uint32, rs *rowSet) error {
 	segs := s.segs.len()
 	first, firstSpan := rs.len(), len(rs.spans)
 	rs.src = s
-	h, err := s.readOverlay(r, rs, first)
+	h, err := s.readOverlayFrom(id, h, rs, first)
 	if err != nil {
 		return err
 	}

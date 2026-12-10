@@ -46,12 +46,16 @@ func (k *checker) fail(msg string, args ...any) {
 // its node, or that is not on its node's chain exactly once; a rendered
 // parent that is not a
 // folder that shows, the root or Recovered, or a cycle of them; folder
-// entries out of order or disagreeing with their nodes; and small tables
-// that name rows they may not. Each stage relies on the ones before it, so
-// it stops at the first problem.
+// entries out of order or disagreeing with their nodes; small tables
+// that name rows they may not; and a directory of deleted nodes out of
+// memory (layout section 8, cut 3) out of order or holding a node twice,
+// whose entry has the root's id or a node row's, is of a folder or of an
+// undefined kind, or names no block of the Store that ends within the
+// key's StoreLen and is at most MaxBlock long. Each stage relies on the
+// ones before it, so it stops at the first problem.
 func checkSnapshot(s *Snapshot, key *CacheKey) error {
 	k := &checker{s: s, key: key}
-	for _, stage := range []func(){k.nodes, k.heads, k.chunks, k.segments, k.overlay, k.lists, k.small, k.placement, k.folders} {
+	for _, stage := range []func(){k.nodes, k.deleted, k.heads, k.chunks, k.segments, k.overlay, k.lists, k.small, k.placement, k.folders} {
 		if stage(); k.err != nil {
 			return k.err
 		}
@@ -102,6 +106,38 @@ func (k *checker) nodes() {
 		}
 		s.nodeIdx.insert(hashBytes(nd.id[:]), r, s.nodeHash)
 	}
+}
+
+// deleted checks the directory of deleted nodes out of memory (layout
+// section 8, cut 3) against the node rows, whose index nodes has built:
+// its entries are in strictly ascending byte order of id, none has the
+// root's id or a node row's, each is of a file or of a kind not known yet,
+// never a folder, which stays in memory, and each names a Store block,
+// neither 0 nor an overlay tag, that ends within the key's StoreLen and is
+// at most MaxBlock long, since a query reads the node's chain from it.
+func (k *checker) deleted() {
+	s := k.s
+	var prev format.NodeID
+	i := 0
+	s.deleted.each(func(e *deletedNode) bool {
+		kind, h := e.kind(), e.block()
+		_, row := s.nodeRowOf(e.id)
+		switch {
+		case e.id == (format.NodeID{}):
+			k.fail("deleted node %d has the root's id", i)
+		case i > 0 && bytes.Compare(prev[:], e.id[:]) >= 0:
+			k.fail("deleted nodes %d and %d out of order, or one node twice", i-1, i)
+		case row:
+			k.fail("deleted node %x is also a node row", e.id[:4])
+		case kind != 0 && kind != format.NodeFile:
+			k.fail("deleted node %d is of kind %d", i, kind)
+		case h == 0 || unpackRef(h).Len == 0 || !k.blockRef(h, 0):
+			k.fail("deleted node %d names no Store block that ends within the store's length %d and is at most MaxBlock long", i, k.key.StoreLen)
+		}
+		prev = e.id
+		i++
+		return k.err == nil
+	})
 }
 
 // blockRef reports whether hist value h is 0, an overlay tag naming one of

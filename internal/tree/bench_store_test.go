@@ -541,6 +541,7 @@ func snapshotTables(s *Snapshot) []tableBytes {
 		{"segment rows", pages(len(s.segs.pages), reflect.TypeFor[segRow]())},
 		{"name arena", uint64(len(s.names.pages)) * uint64(reflect.TypeFor[arenaPage]().Size())},
 		{"folder index", uint64(len(s.folders.pages)) * uint64(reflect.TypeFor[folderPage]().Size())},
+		{"deleted nodes out of memory", uint64(len(s.deleted.pages)) * uint64(reflect.TypeFor[deletedPage]().Size())},
 		{"hash indexes", idx(&s.nodeIdx, &s.headIdx, &s.chunkIdx, &s.segIdx, &s.objIdx)},
 		{"Bloom filter", bloomBytes},
 		{"overlay", uint64(len(s.ov.log.pages))*uint64(reflect.TypeFor[logPage]().Size()) + pages(len(s.ov.blocks.pages), reflect.TypeFor[ovBlock]())},

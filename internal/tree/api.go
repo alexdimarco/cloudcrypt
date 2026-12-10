@@ -21,7 +21,12 @@ import (
 // Version 2 (cut 1 of layout section 8): a chunk row keeps the chunk id's
 // first 8 bytes, a head row its content block, and the order of a node's
 // heads its groups; the trees are those of version 1.
-const CodeVersion = 2
+//
+// Version 3 (cut 3 of layout section 8): the deleted nodes that nothing in
+// memory needs leave the node rows for the directory of deleted nodes out
+// of memory, which the cache holds after them; the trees are those of
+// version 2.
+const CodeVersion = 3
 
 // Entry is one record of a merged segment, copied out of format.Record,
 // whose Raw and Fields alias the segment body (M2 design 3.1, 3.2). The

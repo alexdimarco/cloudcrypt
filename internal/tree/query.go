@@ -128,10 +128,14 @@ func (lh *liveHeads) groups() (winner GroupView, others []GroupView) {
 }
 
 // Node returns what the snapshot shows of node id, and false for a node
-// that has no version.
+// that has no version. It reads only memory: a deleted node out of memory
+// is shown from its entry in the directory (layout section 8, cut 3).
 func (s *Snapshot) Node(id format.NodeID) (NodeView, bool) {
 	r, ok := s.nodeRowOf(id)
 	if !ok {
+		if e, ok := s.deleted.find(id); ok {
+			return e.view(), true
+		}
 		return NodeView{}, false
 	}
 	if s.nodes.at(r).state() == StateUnknown {
@@ -225,16 +229,17 @@ func (s *Snapshot) missingOf(r uint32) format.NodeID {
 // of version id, delete heads included (F-201). For a live node it reads,
 // for each head with a chunk list, the one block that holds the list
 // (layout section 8, cut 1), each block once; for a deleted node, whose
-// heads are not in memory (layout L-7), the node's whole history. An error
-// wraps ErrStore.
+// heads are not in memory (layout L-7), the node's whole history, from its
+// node row or, for a deleted node out of memory, from its entry in the
+// directory (layout section 8, cut 3). An error wraps ErrStore.
 func (s *Snapshot) Heads(n format.NodeID) ([]Head, error) {
-	r, ok := s.nodeRowOf(n)
+	c, ok := s.chainOf(n)
 	if !ok {
 		return nil, nil
 	}
-	switch s.nodes.at(r).state() {
+	switch s.stateOf(&c) {
 	case StateLive:
-		lh := s.headsOf(r)
+		lh := s.headsOf(c.r)
 		out := make([]Head, len(lh.rows))
 		reads := blockReads{s: s}
 		for i, h := range lh.rows {
@@ -249,7 +254,7 @@ func (s *Snapshot) Heads(n format.NodeID) ([]Head, error) {
 		}
 		return out, nil
 	case StateDeleted, StateKept:
-		d, rs, err := s.deriveRow(r)
+		d, rs, err := s.deriveChain(&c)
 		if err != nil {
 			return nil, err
 		}
@@ -343,17 +348,17 @@ func (s *Snapshot) isHead(r uint32, v format.VersionID) bool {
 // Store when v is not a head in memory and the Bloom filter does not rule
 // it out; an error wraps ErrStore.
 func (s *Snapshot) Present(n format.NodeID, v format.VersionID) (bool, error) {
-	r, ok := s.nodeRowOf(n)
+	c, ok := s.chainOf(n)
 	if !ok {
 		return false, nil
 	}
-	if s.isHead(r, v) {
+	if c.mem && s.isHead(c.r, v) {
 		return true, nil
 	}
 	if !s.bloom.mayContain(&v) {
 		return false, nil
 	}
-	d, rs, err := s.deriveRow(r)
+	d, rs, err := s.deriveChain(&c)
 	if err != nil {
 		return false, err
 	}
@@ -365,11 +370,11 @@ func (s *Snapshot) Present(n format.NodeID, v format.VersionID) (bool, error) {
 // when v is not a version of n. It reads n's history from the Store; an
 // error wraps ErrStore.
 func (s *Snapshot) Version(n format.NodeID, v format.VersionID) (VersionView, bool, error) {
-	r, ok := s.nodeRowOf(n)
-	if !ok || !s.bloom.mayContain(&v) && !s.isHead(r, v) {
+	c, ok := s.chainOf(n)
+	if !ok || !s.bloom.mayContain(&v) && !(c.mem && s.isHead(c.r, v)) {
 		return VersionView{}, false, nil
 	}
-	d, rs, err := s.deriveRow(r)
+	d, rs, err := s.deriveChain(&c)
 	if err != nil {
 		return VersionView{}, false, err
 	}
@@ -497,20 +502,6 @@ func (s *Snapshot) headView(h uint32, slot Slot, reads *blockReads) (VersionView
 		v.Chunks = chunks
 	}
 	return v, nil
-}
-
-// deriveRow reads node row r's history and derives it (steps 1 to 6). An
-// error wraps ErrStore.
-func (s *Snapshot) deriveRow(r uint32) (*derived, *rowSet, error) {
-	rs := new(rowSet)
-	if err := s.readChain(r, rs); err != nil {
-		return nil, nil, err
-	}
-	d, err := deriveNode(rs, s.small.refusedOf(s.nodes.at(r).id), s.segID)
-	if err != nil {
-		return nil, nil, err
-	}
-	return d, rs, nil
 }
 
 // find returns the rec of d whose id is v.

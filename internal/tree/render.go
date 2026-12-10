@@ -340,7 +340,8 @@ func (s *Snapshot) Orphans() []Orphan {
 // which puts every conflict line first. A path is "/" for the root and
 // otherwise "/" before each name shown from the root down, in hex. It is
 // written line by line, so a caller at the year scale need not hold it
-// (layout condition LR-20).
+// (layout condition LR-20). A deleted node out of memory is listed from
+// its entry in the directory (layout section 8, cut 3).
 func (s *Snapshot) Canonical(w io.Writer) error {
 	bw := bufio.NewWriter(w)
 	// Only folders' paths are kept, about a tenth of the nodes.
@@ -388,7 +389,20 @@ func (s *Snapshot) Canonical(w io.Writer) error {
 			fmt.Fprintf(bw, "conflict %x %x %s %s\n", id[:], c.Representative[:], folder, missing)
 		}
 	}
-	for _, r := range rows {
+	// The deleted nodes out of memory (layout section 8, cut 3) join the
+	// node rows in byte order of id; each is deleted, not placed and has no
+	// winner.
+	gone := s.deleted.len()
+	for i, j := 0, uint32(0); i < len(rows) || j < gone; {
+		if j < gone {
+			if e := s.deleted.at(j); i == len(rows) || bytes.Compare(e.id[:], s.nodes.at(rows[i]).id[:]) < 0 {
+				fmt.Fprintf(bw, "node %x %s %s - - -\n", e.id[:], stateWord(StateDeleted), kindWord(e.kind()))
+				j++
+				continue
+			}
+		}
+		r := rows[i]
+		i++
 		n := s.nodes.at(r)
 		winner, path, missing := "-", "-", "-"
 		if n.state() == StateLive {

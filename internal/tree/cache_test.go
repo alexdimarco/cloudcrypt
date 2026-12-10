@@ -277,6 +277,23 @@ func corrupt(s *Snapshot) *Snapshot {
 	return &c
 }
 
+// gone gives c a directory of deleted nodes out of memory of its own
+// (layout section 8, cut 3) that holds ids, in the order given, each a
+// file whose newest block is block.
+func gone(c *Snapshot, block uint64, ids ...format.NodeID) {
+	c.deleted = deletedIndex{}
+	for _, id := range ids {
+		c.deleted.add(newDeletedNode(id, block, format.NodeFile))
+	}
+}
+
+// goneAt gives c a directory of its own that holds one deleted node, whose
+// newest block is block and whose kind is kind.
+func goneAt(c *Snapshot, block uint64, kind format.NodeKind) {
+	c.deleted = deletedIndex{}
+	c.deleted.add(newDeletedNode(nid(200), block, kind))
+}
+
 // TestCacheDecodeRefusals checks that Decode refuses with ErrCache, and
 // never panics on, cache bytes over its max, cut short at any byte, with a
 // byte after the end, written by another code version, or naming a block
@@ -292,7 +309,12 @@ func corrupt(s *Snapshot) *Snapshot {
 // block, a head with a chunk list and no content block or the reverse, a
 // kept head first in its list with no group mark, a group mark on a head
 // that is not kept, a group whose members differ in what memory holds of
-// them, and a winner that is not its groups' latest representative.
+// them, and a winner that is not its groups' latest representative; and,
+// since deleted nodes leave memory (layout section 8, cut 3), a directory
+// of deleted nodes out of order or holding a node twice, a deleted node
+// with a node row or with the root's id, of a folder or of an undefined
+// kind, or whose newest block is missing, in the overlay, longer than
+// MaxBlock or past the store's length.
 // Break it by: in checker.placement, skip the check that rendered parents
 // form no cycle.
 func TestCacheDecodeRefusals(t *testing.T) {
@@ -434,21 +456,44 @@ func TestCacheDecodeRefusals(t *testing.T) {
 		{"group mark on a head that is not kept", func(c *Snapshot) { c.heads.mut(w2).sizeFlags |= hfDiscarded }},
 		{"group whose members differ", func(c *Snapshot) { c.heads.mut(second).sizeFlags &^= hfGroupStart }},
 		{"winner not its groups' latest representative", func(c *Snapshot) { c.nodes.mut(W).winner = w2 }},
+		// The directory of deleted nodes out of memory (layout section 8,
+		// cut 3), replaced by entries that decode but for the change.
+		{"deleted nodes out of order", func(c *Snapshot) { gone(c, *c.hist.at(file), nid(201), nid(200)) }},
+		{"deleted node twice", func(c *Snapshot) { gone(c, *c.hist.at(file), nid(200), nid(200)) }},
+		{"deleted node with a node row", func(c *Snapshot) { gone(c, *c.hist.at(file), nid(200), c.nodes.at(file).id) }},
+		{"deleted node with the root's id", func(c *Snapshot) { gone(c, *c.hist.at(file), root, nid(200)) }},
+		{"deleted node of a folder", func(c *Snapshot) { goneAt(c, *c.hist.at(file), format.NodeFolder) }},
+		{"deleted node of an undefined kind", func(c *Snapshot) { goneAt(c, *c.hist.at(file), 3) }},
+		{"deleted node with no block", func(c *Snapshot) { goneAt(c, 0, format.NodeFile) }},
+		{"deleted node in the overlay", func(c *Snapshot) { goneAt(c, ovTag(0), format.NodeFile) }},
+		{"deleted node's block longer than MaxBlock", func(c *Snapshot) {
+			goneAt(c, 64<<refLenBits|(MaxBlock+1), format.NodeFile)
+		}},
+		{"deleted node's block past the store's length", func(c *Snapshot) {
+			goneAt(c, 1<<30<<refLenBits|10, format.NodeFile)
+		}},
+	}
+	// The directory those cases change decodes as it is.
+	valid := corrupt(s)
+	gone(valid, *valid.hist.at(file), nid(200), nid(201))
+	vb := reencode(t, valid, key)
+	if d, _, err := Decode(bytes.NewReader(vb), int64(len(vb)), st); err != nil || d.deleted.len() != 2 {
+		t.Errorf("a valid directory of deleted nodes: Decode gave %v; want it with its 2 entries", err)
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			c := corrupt(s)
 			tc.do(c)
 			k := key
-			if tc.name == "block longer than MaxBlock" {
+			if tc.name == "block longer than MaxBlock" || tc.name == "deleted node's block longer than MaxBlock" {
 				k.StoreLen = 1 << 30 // so that only the block's length is wrong
 			}
-			if tc.name == "content block past the store's length" {
+			if tc.name == "content block past the store's length" || tc.name == "deleted node's block past the store's length" {
 				// Encode refuses the store's own length; Decode must refuse
 				// it too, written into bytes encoded with a longer one.
 				var buf bytes.Buffer
 				if err := c.Encode(&buf, k); err == nil {
-					t.Error("Encode wrote a key whose store length ends before a head's content block")
+					t.Error("Encode wrote a key whose store length ends before a block the snapshot names")
 				}
 				k.StoreLen = 1 << 40
 				b := patchStoreLen(t, reencode(t, c, k), k, key.StoreLen)
@@ -491,8 +536,9 @@ func patchStoreLen(t *testing.T, enc []byte, key CacheKey, n int64) []byte {
 	return b
 }
 
-// allQueries runs every query of s over a few ids, for snapshots that
-// decoded from damaged bytes: none may panic or loop. With deep false it
+// allQueries runs every query of s over a few ids, its node rows' and its
+// deleted nodes' out of memory among them, for snapshots that decoded from
+// damaged bytes: none may panic or loop. With deep false it
 // leaves out the queries that read the history from the Store, whose
 // blocks a damaged cache does not change.
 func allQueries(t *testing.T, s *Snapshot, entries []Entry, nodes []format.NodeID, deep bool) {
@@ -501,6 +547,10 @@ func allQueries(t *testing.T, s *Snapshot, entries []Entry, nodes []format.NodeI
 		id := s.nodes.at(i).id
 		nodes = append(nodes, id)
 	}
+	s.deleted.each(func(e *deletedNode) bool {
+		nodes = append(nodes, e.id)
+		return true
+	})
 	for _, n := range nodes {
 		s.Node(n)
 		s.List(n)

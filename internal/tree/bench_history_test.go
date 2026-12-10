@@ -140,8 +140,12 @@ func workingSet(fn func()) (high, floor uint64) {
 // the autosaved file's head names, of one an ordinary file's head names,
 // and of one no head names, and Heads of the autosaved file, each of which
 // reads the block that holds a head's chunk list, one for each head
-// (layout section 8, cut 1); Spill of an overlay at its cap; Encode and
-// Decode; and the removal
+// (layout section 8, cut 1); Node, Heads and a late edit, a put whose base
+// is the put the delete names, of one of the year's temporary files, put
+// and then deleted, which since cut 3 of layout section 8 is a deleted node
+// out of memory, and Node of a node the snapshot does not hold, a lookup
+// that misses the node table and the directory of deleted nodes; Spill of
+// an overlay at its cap; Encode and Decode; and the removal
 // of 1,000 segments. Each reading one is
 // run with every row in the store, with the newest rows in the overlay, and
 // from a newly opened file, and reports, beside its time, the Store's
@@ -305,6 +309,61 @@ func BenchmarkTreeHistory(b *testing.B) {
 			})
 		})
 	}
+	// The year's first temporary file, put and then deleted, which no
+	// record names: a deleted node out of memory since cut 3 of layout
+	// section 8. Its late edit is a put whose base is the put its delete
+	// names, so the merge makes it live again, reading its chain.
+	g := newBenchGen(fx.y, 2)
+	tmp := fx.y.folders + fx.y.files
+	gone := benchNodeID(tmp)
+	parent, name := g.placement(tmp)
+	size, chunks := g.content(tmp, 2)
+	seg := fx.y.plan().segments + 1_000_000
+	lateEdit := Entry{
+		Version: benchVersionID(tmp, 2), Kind: format.KindPut, Node: gone, Parent: parent, Name: name,
+		NodeKind: format.NodeFile, Size: size, Chunks: chunks, Base: []format.VersionID{benchVersionID(tmp, 0)},
+		Written: g.timeOf(seg), Modified: g.timeOf(seg), Home: g.home(seg, 0, 1),
+	}
+	for _, v := range variants {
+		if !v.reopen {
+			// Node reads nothing, so a newly opened file changes nothing.
+			b.Run("Deleted/Node/"+v.name, func(b *testing.B) {
+				s := v.s
+				run(b, false, func(b *testing.B) {
+					if nv, ok := s.Node(gone); !ok || nv.State != StateDeleted || nv.Kind != format.NodeFile {
+						b.Fatalf("Node of a deleted file: %+v, %v", nv, ok)
+					}
+				})
+			})
+		}
+		b.Run("Deleted/Heads/"+v.name, func(b *testing.B) {
+			s := v.s
+			run(b, v.reopen, func(b *testing.B) {
+				if hs, err := s.Heads(gone); err != nil || len(hs) != 1 || hs[0].Slot != SlotDeleteHead {
+					b.Fatalf("Heads of a deleted file: %d heads, %v", len(hs), err)
+				}
+			})
+		})
+		b.Run("Deleted/late-edit/"+v.name, func(b *testing.B) {
+			s := v.s
+			run(b, v.reopen, func(b *testing.B) {
+				next, _, err := Merge(s, Input{Add: []Entry{lateEdit}})
+				if err != nil {
+					b.Fatal(err)
+				}
+				if nv, ok := next.Node(gone); !ok || nv.State != StateLive {
+					b.Fatalf("after the late edit, the file is %+v, %v", nv, ok)
+				}
+			})
+		})
+	}
+	b.Run("Node/absent", func(b *testing.B) {
+		run(b, false, func(b *testing.B) {
+			if _, ok := fx.store.Node(format.NodeID{0xab, 0xcd}); ok {
+				b.Fatal("Node found a node no record names")
+			}
+		})
+	})
 	// Removal reads the whole store, so it runs before Spill appends to it.
 	b.Run("Remove/1000-segments", func(b *testing.B) {
 		run(b, false, func(b *testing.B) {

@@ -11,6 +11,8 @@ import (
 	"math"
 	"slices"
 	"sync/atomic"
+
+	"github.com/alexdimarco/cloudcrypt/internal/format"
 )
 
 // The overlay (layout 2.1, 2.2) holds the rows merged since the last
@@ -249,8 +251,12 @@ func (s *Snapshot) placeHeads(r uint32, moved []movedHead, block int) {
 // first not -1, the row a chain read began at, it may leave chunk lists in
 // their blocks, as readChain does; with -1 it keeps every row whole.
 func (s *Snapshot) readOverlay(r uint32, rs *rowSet, first int) (uint64, error) {
-	id := s.nodes.at(r).id
-	h := *s.hist.at(r)
+	return s.readOverlayFrom(s.nodes.at(r).id, *s.hist.at(r), rs, first)
+}
+
+// readOverlayFrom is readOverlay for node id whose newest block is h, a
+// hist value.
+func (s *Snapshot) readOverlayFrom(id format.NodeID, h uint64, rs *rowSet, first int) (uint64, error) {
 	for isOvTag(h) {
 		i := ovIndex(h)
 		data := s.ov.bytesOf(i)

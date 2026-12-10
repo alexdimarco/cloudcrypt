@@ -57,6 +57,21 @@ func (t *table[R]) mut(i uint32) *R {
 // allocated, and rows added later are copied into them on write.
 func (t *table[R]) truncate(n uint32) { t.n = min(t.n, n) }
 
+// shrink keeps the first n rows, n at most len(), lets go of the pages
+// past them and clears the rest of the last page, so that the memory of
+// the rows it drops is freed. Only Finish shrinks a table, whose pages it
+// owns (evictBuilt).
+func (t *table[R]) shrink(n uint32) {
+	t.truncate(n)
+	k := int((t.n + pageRows - 1) / pageRows)
+	clear(t.pages[k:])
+	t.pages, t.owned = t.pages[:k], t.owned[:k]
+	var zero R
+	for i := t.n; i < uint32(k)*pageRows; i++ {
+		*t.mut(i) = zero
+	}
+}
+
 // add appends r and returns its row number.
 func (t *table[R]) add(r R) uint32 {
 	i := t.n

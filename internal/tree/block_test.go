@@ -280,7 +280,11 @@ func TestBlockDecodeRefusals(t *testing.T) {
 // TestReadChainRefusals checks that a chain walk through the Store returns
 // ErrStore, naming the block, when a node's chain reaches a block of
 // another node or a row whose Home names a segment the snapshot does not
-// have (condition LR-9).
+// have (condition LR-9). The deleted node a whose chain is walked is out
+// of memory after the fresh merge (layout section 8, cut 3), so its newest
+// block is its directory entry's; a put that names it as a parent brings
+// it back to the node table, where the newest block is its node row's, and
+// each is checked.
 // Break it by: in decodeBlock, skip the range check of a row's segment
 // row.
 func TestReadChainRefusals(t *testing.T) {
@@ -290,33 +294,66 @@ func TestReadChainRefusals(t *testing.T) {
 	if err := bl.Add([]Entry{edit("a1", a, 10), del("a2", a, 20, "a1"), edit("b1", b, 10)}); err != nil {
 		t.Fatal(err)
 	}
-	s, err := bl.Finish(nil, nil)
+	out, err := bl.Finish(nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ra, _ := s.nodeRowOf(a)
-	rb, _ := s.nodeRowOf(b)
-
-	// a's chain made to name b's block.
-	*s.hist.mut(ra) = *s.hist.at(rb)
-	_, err = s.Heads(a)
-	if !errors.Is(err, ErrStore) || !errors.Is(err, errBlockOtherNode) {
-		t.Errorf("a chain reaching another node's block: %v; want ErrStore for another node", err)
-	}
-	var se *StoreError
-	if !errors.As(err, &se) || se.Ref != unpackRef(*s.hist.at(rb)) {
-		t.Errorf("the error names %+v, want b's block", se)
-	}
-
-	// a's chain made to name a block whose row names segment row 7.
-	blk := assemble(a, 0, 1, []format.NodeID{root}, []string{"x"}, 0, moveRow(0, 0, 7))
-	refs, err := st.Append([][]byte{blk})
+	back, _, err := Merge(out, Input{Add: []Entry{filePut("c1", nid(3), a, "c.txt", 30, inline("c1", 1))}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	h, _ := packRef(refs[0])
-	*s.hist.mut(ra) = h
-	if _, err := s.Heads(a); !errors.Is(err, ErrStore) || !errors.Is(err, errBlockRange) {
-		t.Errorf("a row naming a segment the snapshot lacks: %v; want ErrStore for a number out of range", err)
+	// setNewest makes h a's newest block in s, where a has its node row or
+	// its directory entry.
+	setNewest := func(s *Snapshot, h uint64) {
+		if r, ok := s.nodeRowOf(a); ok {
+			*s.hist.mut(r) = h
+			return
+		}
+		var d deletedIndex
+		s.deleted.each(func(e *deletedNode) bool {
+			if e.id == a {
+				d.add(newDeletedNode(a, h, e.kind()))
+			} else {
+				d.add(*e)
+			}
+			return true
+		})
+		s.deleted = d
+	}
+	for _, c := range []struct {
+		name string
+		s    *Snapshot
+		row  bool
+	}{{"out of memory", out, false}, {"brought back", back, true}} {
+		t.Run(c.name, func(t *testing.T) {
+			s := c.s
+			if _, row := s.nodeRowOf(a); row != c.row {
+				t.Fatalf("a has a node row: %v, want %v", row, c.row)
+			}
+			rb, _ := s.nodeRowOf(b)
+
+			// a's chain made to name b's block.
+			setNewest(s, *s.hist.at(rb))
+			_, err := s.Heads(a)
+			if !errors.Is(err, ErrStore) || !errors.Is(err, errBlockOtherNode) {
+				t.Errorf("a chain reaching another node's block: %v; want ErrStore for another node", err)
+			}
+			var se *StoreError
+			if !errors.As(err, &se) || se.Ref != unpackRef(*s.hist.at(rb)) {
+				t.Errorf("the error names %+v, want b's block", se)
+			}
+
+			// a's chain made to name a block whose row names segment row 7.
+			blk := assemble(a, 0, 1, []format.NodeID{root}, []string{"x"}, 0, moveRow(0, 0, 7))
+			refs, err := st.Append([][]byte{blk})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h, _ := packRef(refs[0])
+			setNewest(s, h)
+			if _, err := s.Heads(a); !errors.Is(err, ErrStore) || !errors.Is(err, errBlockRange) {
+				t.Errorf("a row naming a segment the snapshot lacks: %v; want ErrStore for a number out of range", err)
+			}
+		})
 	}
 }

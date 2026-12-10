@@ -44,7 +44,7 @@ func fuzzDecode(r io.Reader, max int64, st Store) (*Snapshot, CacheKey, error) {
 	}
 	k := &checker{s: s, key: &key}
 	// The planted bug: checkSnapshot's stages without k.folders.
-	for _, stage := range []func(){k.nodes, k.heads, k.chunks, k.segments, k.overlay, k.lists, k.small, k.placement} {
+	for _, stage := range []func(){k.nodes, k.deleted, k.heads, k.chunks, k.segments, k.overlay, k.lists, k.small, k.placement} {
 		if stage(); k.err != nil {
 			return nil, CacheKey{}, k.err
 		}

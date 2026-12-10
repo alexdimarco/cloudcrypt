@@ -121,6 +121,7 @@ func (m *imageStore) Scan(fn func(r Ref, block []byte) error) error {
 // table the cache holds (cacheSet); the part of that set with placements of
 // every kind, without its random histories, as a fresh merge, merged step
 // by step with blocks in the overlay and a removed segment, and spilled;
+// the fresh merge of a set whose deleted nodes leave memory (deletedSet);
 // and the snapshot of no records. Each carries a saturated Bloom filter,
 // one with no pages: the filter of a snapshot whose Builder had no rows,
 // once a merge adds one. A filter with pages takes at least 16 KiB, where
@@ -185,6 +186,15 @@ func fuzzCacheSeeds(tb testing.TB) [][2][]byte {
 	}
 	add(s, st, entries)
 
+	// A set whose deleted nodes leave memory (layout section 8, cut 3), so
+	// that the directory of deleted nodes out of memory is in the cache.
+	entries = deletedSet()
+	s, st = build(entries, nil, nil)
+	if s.deleted.len() == 0 {
+		tb.Fatal("the fresh merge of deletedSet holds no deleted node out of memory")
+	}
+	add(s, st, entries)
+
 	st = newMemStore()
 	add(Empty(st), st, nil)
 
@@ -237,7 +247,8 @@ func FuzzCacheDecode(f *testing.F) {
 }
 
 // queryEvery runs every query of s over ids, names and paths taken from s
-// itself, and some it does not hold, and fails t when a store-reading
+// itself, its deleted nodes out of memory included, and some it does not
+// hold, and fails t when a store-reading
 // query returns an error that does not wrap ErrStore, or when s does not
 // encode to a cache that Decode reads back and that encodes to the same
 // bytes. It checks no answer: the fuzzer gives tables no merge would
@@ -256,6 +267,12 @@ func queryEvery(t *testing.T, s *Snapshot, key CacheKey) {
 	for r := uint32(rowRecovered + 1); r < s.nodes.len(); r++ {
 		nodes = append(nodes, s.nodes.at(r).id)
 	}
+	// The deleted nodes out of memory (layout section 8, cut 3), whose
+	// history queries read the chain their entries name.
+	s.deleted.each(func(e *deletedNode) bool {
+		nodes = append(nodes, e.id)
+		return true
+	})
 	names := []string{"Recovered", "recovered (cloudcrypt)", "a.txt"}
 	for h := uint32(1); h < s.heads.len() && len(names) < 8; h++ {
 		if hr := s.heads.at(h); hasPlacement(hr.kind()) {

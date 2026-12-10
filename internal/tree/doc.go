@@ -35,7 +35,11 @@
 // Memory keeps of each entry of a head's chunk list the chunk id's first 8
 // bytes (layout section 8, cut 1), so Chunk, the dedup lookup, and Heads,
 // which give whole ids, read for each head they need the one block that
-// holds its list.
+// holds its list. A deleted node that is no folder and that nothing in
+// memory names is not a node row but an entry of a directory, its id, its
+// newest block and its kind (layout section 8, cut 3; deleted.go): Finish
+// and Encode take such nodes out of memory, and a merge that touches one
+// brings it back first.
 // The tree keeps nothing of a block Store.Scan hands it once the callback
 // returns, since the Store may reuse its bytes. Encode and Decode
 // write and read the merged-tree cache (layout 7), overlay included, whose

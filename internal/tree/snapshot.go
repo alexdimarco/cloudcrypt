@@ -22,7 +22,10 @@ import (
 // read only blocks, which never change.
 //
 // In memory it keeps only what describes the current tree (layout 2.2):
-// node rows; the head rows of nodes that are not Deleted, with an entry of
+// node rows, but for the deleted nodes that are no folder and that no row
+// in memory names, of which a directory keeps the id, the newest block and
+// the kind (layout section 8, cut 3); the head rows of nodes that are not
+// Deleted, with an entry of
 // each chunk of their chunk lists that keeps the chunk id's first 8 bytes,
 // and the block whose row holds the whole list (layout section 8, cut 1);
 // segment and object rows; the names heads use; the folder index; hash
@@ -48,6 +51,9 @@ type Snapshot struct {
 	segs    table[segRow]
 	names   arena
 	folders folderIndex
+	// deleted is the directory of deleted nodes out of memory (layout
+	// section 8, cut 3; deleted.go).
+	deleted deletedIndex
 
 	nodeIdx  hashIndex // node id -> node row
 	headIdx  hashIndex // head version id -> head row
@@ -83,6 +89,7 @@ func (s *Snapshot) fork() *Snapshot {
 		st:    s.st,
 		nodes: s.nodes.fork(), hist: s.hist.fork(), heads: s.heads.fork(), crefs: s.crefs.fork(), chunks: s.chunks.fork(),
 		objects: s.objects.fork(), segs: s.segs.fork(), names: s.names.fork(), folders: s.folders.fork(),
+		deleted: s.deleted.fork(),
 		nodeIdx: s.nodeIdx.fork(), headIdx: s.headIdx.fork(), chunkIdx: s.chunkIdx.fork(),
 		segIdx: s.segIdx.fork(), objIdx: s.objIdx.fork(),
 		bloom: s.bloom.fork(), maxRaise: s.maxRaise, recShown: s.recShown,
@@ -407,9 +414,15 @@ func (s *Snapshot) nodeRowOf(id format.NodeID) (uint32, bool) {
 	})
 }
 
-// ensureNode returns the row of node id, adding one if there is none.
+// ensureNode returns the row of node id: the row it has, or the row a
+// deleted node out of memory keeps, brought back from the directory
+// (layout section 8, cut 3), so that a merge never takes it for a node it
+// does not hold; else a new row.
 func (s *Snapshot) ensureNode(id format.NodeID) uint32 {
 	if r, ok := s.nodeRowOf(id); ok {
+		return r
+	}
+	if r, ok := s.bringBack(id); ok {
 		return r
 	}
 	r := s.nodes.add(nodeRow{id: id})
