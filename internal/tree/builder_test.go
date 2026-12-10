@@ -1,0 +1,439 @@
+// Copyright 2026 DiMarco Technology Solutions Inc
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+package tree
+
+import (
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/alexdimarco/cloudcrypt/internal/format"
+	"github.com/alexdimarco/cloudcrypt/internal/wire"
+)
+
+// TestBuilderRefusesEntries checks that Add refuses with ErrEntry each entry
+// that no decoded record can be, keeps nothing of it, and goes on.
+// Break it by: in checkEntry, accept a version of the root node.
+func TestBuilderRefusesEntries(t *testing.T) {
+	a := nid(1)
+	bad := func(f func(e *Entry)) Entry {
+		e := edit("bad", a, 10)
+		f(&e)
+		return e
+	}
+	tooMany := make([]string, maxBases+1)
+	for i := range tooMany {
+		tooMany[i] = fmt.Sprint("b", i)
+	}
+	huge := content{size: 33000}
+	for i := range 33000 {
+		huge.chunks = append(huge.chunks, format.ChunkRef{Location: format.InlineHere, ChunkID: cid(fmt.Sprint(i)), PlainLen: 1})
+	}
+	for _, tc := range []struct {
+		name string
+		e    Entry
+	}{
+		{"a version of the root", edit("bad", root, 10)},
+		{"a discard of the root", discard("bad", root, 10, "x")},
+		{"an unknown node kind", bad(func(e *Entry) { e.NodeKind = 3 })},
+		{"an empty name", bad(func(e *Entry) { e.Name = "" })},
+		{"a name with a slash", bad(func(e *Entry) { e.Name = "a/b" })},
+		{"a name of 1,025 bytes", bad(func(e *Entry) { e.Name = strings.Repeat("n", 1025) })},
+		{"257 base ids", edit("bad", a, 10, tooMany...)},
+		{"a chunk of no bytes", bad(func(e *Entry) { e.Chunks[0].PlainLen = 0 })},
+		{"an unknown location", bad(func(e *Entry) { e.Chunks[0].Location = 4 })},
+		{"a pack entry's sealed length", bad(func(e *Entry) {
+			e.Chunks[0] = format.ChunkRef{Location: format.InPack, ChunkID: cid("c"), Object: sid(4), Offset: 42, SealedLen: 10, PlainLen: 10}
+		})},
+		{"an inline entry with an object", bad(func(e *Entry) { e.Chunks[0].Object = sid(4) })},
+		{"a size of 2^48", bad(func(e *Entry) { e.Size = 1 << 48 })},
+		{"a negative record index", bad(func(e *Entry) { e.Home.Index = -1 })},
+		{"an executable folder", bad(func(e *Entry) { *e = folderPut("bad", a, root, "d", 1); e.Executable = true })},
+		{"a row too large for a block", filePut("bad", a, root, "huge", 1, huge)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := NewBuilder(newMemStore())
+			if err := b.Add([]Entry{tc.e}); !errors.Is(err, ErrEntry) {
+				t.Fatalf("Add: %v, want ErrEntry", err)
+			}
+			if err := b.Add([]Entry{edit("good", a, 20)}); err != nil {
+				t.Fatalf("Add after a refusal: %v", err)
+			}
+			s, err := b.Finish(nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantHeads(t, s, a, "good:winner")
+		})
+	}
+}
+
+// TestBuilderStoreErrors checks that a failed Append fails Add with
+// ErrStore and spends the Builder; that a failed Read fails Finish with
+// ErrStore; and that the queries that read a node's history return ErrStore
+// when the Store fails, while those that read nothing still answer (layout
+// L-5).
+// Break it by: in Builder.appendBlocks, ignore the error Append returns.
+func TestBuilderStoreErrors(t *testing.T) {
+	a, d := nid(1), nid(2)
+	entries := []Entry{edit("a0", a, 5), edit("a1", a, 10, "a0"), edit("d0", d, 5), del("d1", d, 10, "d0")}
+
+	st := newMemStore()
+	st.failAppend = true
+	b := NewBuilder(st)
+	b.limit = 1
+	if err := b.Add(entries); !errors.Is(err, ErrStore) || !errors.Is(err, errMemAppend) {
+		t.Fatalf("Add with a failing Append: %v, want ErrStore", err)
+	}
+	if err := b.Add(entries); err == nil {
+		t.Error("Add after a failed Append succeeded")
+	}
+	if _, err := b.Finish(nil, nil); err == nil {
+		t.Error("Finish after a failed Append succeeded")
+	}
+
+	st = newMemStore()
+	b = NewBuilder(st)
+	if err := b.Add(entries); err != nil {
+		t.Fatal(err)
+	}
+	st.failRead = 1
+	if _, err := b.Finish(nil, nil); !errors.Is(err, ErrStore) || !errors.Is(err, errMemRead) {
+		t.Fatalf("Finish with a failing Read: %v, want ErrStore", err)
+	}
+
+	s := build(t, nil, entries...)
+	s.st.(*memStore).failRead = 1
+	if _, err := s.Heads(d); !errors.Is(err, ErrStore) {
+		t.Errorf("Heads of a deleted node with a failing Read: %v, want ErrStore", err)
+	}
+	s.st.(*memStore).failRead = 1
+	if _, err := s.Present(a, vid("a0")); !errors.Is(err, ErrStore) {
+		t.Errorf("Present of a version that is not a head with a failing Read: %v, want ErrStore", err)
+	}
+	s.st.(*memStore).failRead = 1
+	if _, _, err := s.Version(a, vid("a1")); !errors.Is(err, ErrStore) {
+		t.Errorf("Version with a failing Read: %v, want ErrStore", err)
+	}
+	s.st.(*memStore).failRead = 0
+	if v := node(t, s, a); lbl(v.Winner.Representative) != "a1" {
+		t.Errorf("Node after a failed Read: %+v", v)
+	}
+	wantHeads(t, s, a, "a1:winner")
+}
+
+// TestBuilderLongChain checks a node whose history spans many blocks: more
+// than 1,024 rows in one flush, or one row per flush, still form one chain
+// that a walk reads whole.
+// Break it by: in readChain, stop after the newest block.
+func TestBuilderLongChain(t *testing.T) {
+	a := nid(1)
+	var entries []Entry
+	entries = append(entries, edit("v0", a, 0))
+	for i := 1; i < 3000; i++ {
+		entries = append(entries, edit(fmt.Sprint("v", i), a, int64(i), fmt.Sprint("v", i-1)))
+	}
+	entries = append(entries, del("gone", a, 3000, "v2999"))
+	for _, limit := range []int{bufferBytes, 1} {
+		t.Run(fmt.Sprint("buffer ", limit), func(t *testing.T) {
+			b := NewBuilder(newMemStore())
+			b.limit = limit
+			if err := b.Add(entries); err != nil {
+				t.Fatal(err)
+			}
+			s, err := b.Finish(nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantHeads(t, s, a, "gone:delete")
+			if v := version(t, s, a, "v0"); len(v.Bases) != 0 || v.Slot != SlotNotHead {
+				t.Errorf("v0: %+v", v)
+			}
+			if v := version(t, s, a, "v1500"); labels(v.Bases) != "v1499" {
+				t.Errorf("v1500's counted bases: %q, want v1499", labels(v.Bases))
+			}
+		})
+	}
+}
+
+// randomSet makes a random record set over a few nodes, with bases,
+// discard targets and refused versions drawn from the set itself, from
+// other nodes and from ids no record has; duplicate copies; and equal
+// written times.
+func randomSet(seed uint64) ([]Entry, map[format.VersionID]Refused, []format.NodeID) {
+	r := rand.New(rand.NewPCG(seed, 7))
+	nodes := []format.NodeID{nid(1), nid(2), nid(3), nid(4)}
+	var entries []Entry
+	byNode := make(map[format.NodeID][]string)
+	refused := make(map[format.VersionID]Refused)
+	pick := func(n format.NodeID) string {
+		switch k := r.IntN(10); {
+		case k < 6 && len(byNode[n]) > 0:
+			return byNode[n][r.IntN(len(byNode[n]))]
+		case k < 8:
+			o := nodes[r.IntN(len(nodes))]
+			if len(byNode[o]) > 0 {
+				return byNode[o][r.IntN(len(byNode[o]))]
+			}
+		}
+		return fmt.Sprint("absent", r.IntN(4))
+	}
+	for i := range 40 {
+		n := nodes[r.IntN(len(nodes))]
+		v := fmt.Sprint("s", seed, "-", i)
+		w := int64(r.IntN(6))
+		var e Entry
+		switch r.IntN(7) {
+		case 0, 1:
+			e = edit(v, n, w, pick(n))
+			if r.IntN(3) == 0 {
+				e = filePut(v, n, root, "f.txt", w, inline(fmt.Sprint("c", r.IntN(3)), 10), pick(n))
+			}
+		case 2:
+			e = folderPut(v, n, nodes[r.IntN(len(nodes))], fmt.Sprint("d", r.IntN(2)), w, pick(n))
+		case 3:
+			e = move(v, n, root, fmt.Sprint("m", r.IntN(2)), w, pick(n))
+		case 4:
+			e = del(v, n, w, pick(n), pick(n))
+		case 5:
+			e = discard(v, n, w, pick(n))
+		case 6:
+			refused[vid(v)] = Refused{Node: nodes[r.IntN(len(nodes))], Base: vids(pick(n), pick(n))}
+			continue
+		}
+		e.Base = slices.Compact(e.Base)
+		e = in(e, byte(1+r.IntN(4)), r.IntN(3))
+		entries = append(entries, e)
+		if r.IntN(5) == 0 {
+			entries = append(entries, in(e, byte(1+r.IntN(4)), 5))
+		}
+		if e.Kind != format.KindDiscard {
+			byNode[n] = append(byNode[n], v)
+		}
+	}
+	return entries, refused, nodes
+}
+
+// summary renders everything the queries of steps 1 to 6 show of nodes.
+func summary(t *testing.T, s *Snapshot, entries []Entry, nodes []format.NodeID) string {
+	t.Helper()
+	var sb strings.Builder
+	for _, n := range nodes {
+		heads, err := s.Heads(n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, ok := s.Node(n)
+		dg, _ := s.HeadSetDigest(n)
+		fmt.Fprintf(&sb, "node %x: %v %+v %x\n", n[:2], ok, v, dg[:4])
+		for _, h := range heads {
+			fmt.Fprintf(&sb, "  head %+v group %d\n", h, len(s.Group(h.ID)))
+		}
+	}
+	ids := make(map[format.VersionID]format.NodeID)
+	for _, e := range entries {
+		ids[e.Version] = e.Node
+	}
+	keys := slices.SortedFunc(func(yield func(format.VersionID) bool) {
+		for id := range ids {
+			if !yield(id) {
+				return
+			}
+		}
+	}, func(x, y format.VersionID) int { return slices.Compare(x[:], y[:]) })
+	for _, id := range keys {
+		for _, n := range nodes {
+			v, ok, err := s.Version(n, id)
+			p, perr := s.Present(n, id)
+			if err != nil || perr != nil {
+				t.Fatal(err, perr)
+			}
+			if ok || p {
+				fmt.Fprintf(&sb, "version %s of %x: %v %+v\n", lbl(id), n[:2], p, v)
+			}
+		}
+	}
+	return sb.String()
+}
+
+// TestBuilderOrderDoesNotMatter checks, on random record sets, that the
+// fresh merge gives the same answers to every query of steps 1 to 6
+// whatever the order and number of Add calls, and whatever the buffer's
+// size, since every step is defined on the set (M2 design 3.5). The full
+// property tests of M2 design 11.4 are the incremental merge's.
+// Break it by: in deriveNode's step 1, keep the first row read of each id
+// instead of the one whose Home sorts first.
+func TestBuilderOrderDoesNotMatter(t *testing.T) {
+	for seed := range uint64(60) {
+		entries, refused, nodes := randomSet(seed)
+		var want string
+		r := rand.New(rand.NewPCG(seed, 9))
+		for try := range 4 {
+			order := slices.Clone(entries)
+			r.Shuffle(len(order), func(i, j int) { order[i], order[j] = order[j], order[i] })
+			b := NewBuilder(newMemStore())
+			if try%2 == 1 {
+				b.limit = 1
+			}
+			for len(order) > 0 {
+				k := 1 + r.IntN(len(order))
+				if err := b.Add(order[:k]); err != nil {
+					t.Fatal(err)
+				}
+				order = order[k:]
+			}
+			s, err := b.Finish(refused, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := summary(t, s, entries, nodes)
+			if try == 0 {
+				want = got
+			} else if got != want {
+				t.Fatalf("seed %d, order %d differs:\n%s\nfrom the first order:\n%s", seed, try, got, want)
+			}
+		}
+	}
+}
+
+// TestHeadsAgreeWithVersion checks that what Heads shows of each head of a
+// live node, from the head rows in memory, equals what Version shows of it
+// from the history, but for the counted bases, which only Version reads;
+// a move head's content home included.
+// Break it by: in storeNode, leave a move head's content source out of the
+// small tables.
+func TestHeadsAgreeWithVersion(t *testing.T) {
+	for seed := range uint64(30) {
+		entries, refused, nodes := randomSet(seed)
+		a := nid(9)
+		entries = append(entries,
+			in(edit("p", a, 1), 3, 1), in(move("m1", a, root, "x", 2, "p"), 4, 0), in(move("m2", a, root, "y", 3, "p"), 2, 2))
+		s := build(t, refused, entries...)
+		for _, n := range append(nodes, a) {
+			heads, err := s.Heads(n)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, h := range heads {
+				v, ok, err := s.Version(n, h.ID)
+				if err != nil || !ok {
+					t.Fatalf("Version of head %s: %v %v", lbl(h.ID), ok, err)
+				}
+				v.Bases = nil
+				if fmt.Sprint(v) != fmt.Sprint(h.VersionView) {
+					t.Errorf("seed %d, head %s:\nHeads   %+v\nVersion %+v", seed, lbl(h.ID), h.VersionView, v)
+				}
+			}
+		}
+		if h, _ := s.Heads(a); len(h) != 2 || h[0].ContentHome != home(3, 1) {
+			t.Fatalf("the moves of p: %+v; want two heads with p's content home", h)
+		}
+	}
+}
+
+// TestSnapshotConcurrentQueries runs the queries of one snapshot from many
+// goroutines at once; under the race detector it shows that a query
+// changes nothing a reader shares (design 5.2).
+// Break it by: in Snapshot.Heads, record the node asked in a field of the
+// Snapshot, and run the test with -race.
+func TestSnapshotConcurrentQueries(t *testing.T) {
+	entries, refused, nodes := randomSet(3)
+	s := build(t, refused, entries...)
+	want := summary(t, s, entries, nodes)
+	var wg sync.WaitGroup
+	results := make([]string, 8)
+	for i := range results {
+		wg.Go(func() { results[i] = summary(t, s, entries, nodes) })
+	}
+	wg.Wait()
+	for i, got := range results {
+		if got != want {
+			t.Errorf("goroutine %d saw another snapshot", i)
+		}
+	}
+}
+
+// TestSegmentFactsPastOldCaps checks condition LR-12: segment rows keep a
+// number for their tag, label and key id, and no table of those values
+// fills before the segment table's own cap, so 66,000 segments, more than
+// 16 bits can number, each keep their own facts.
+// Break it by: in internValue, keep the number in 16 bits.
+func TestSegmentFactsPastOldCaps(t *testing.T) {
+	const n = 66000
+	segHome := func(i int) Home {
+		var h Home
+		h.Segment = wire.ObjectID{0x53, byte(i >> 16), byte(i >> 8), byte(i)}
+		h.Tag = [16]byte{0x54, byte(i >> 16), byte(i >> 8), byte(i)}
+		h.KeyID = [16]byte{0x4b, byte(i >> 16), byte(i >> 8), byte(i)}
+		h.Label = fmt.Sprint("label ", i)
+		h.Time = int64(i)
+		return h
+	}
+	a := nid(1)
+	entries := make([]Entry, n)
+	for i := range entries {
+		e := edit(fmt.Sprint("seg", i), a, int64(i))
+		e.Home = segHome(i)
+		entries[i] = e
+	}
+	s := build(t, nil, entries...)
+	heads, err := s.Heads(a)
+	if err != nil || len(heads) != n {
+		t.Fatalf("%d heads, %v; want %d", len(heads), err, n)
+	}
+	for _, h := range heads {
+		var i int
+		if _, err := fmt.Sscanf(lbl(h.ID), "seg%d", &i); err != nil {
+			t.Fatal(err)
+		}
+		if h.Home != segHome(i) {
+			t.Fatalf("head %d's Home: %+v, want %+v", i, h.Home, segHome(i))
+		}
+	}
+}
+
+// TestChunkLocation checks Chunk (M2 design 3.4): it finds a chunk that a
+// head of a node that is not deleted names, with its location, object, key
+// id and, for a chunk inline in its put's segment, that segment; the least
+// location when two heads name one chunk; and nothing for a chunk that only
+// a version that is not a head, or a deleted node, names.
+// Break it by: in Snapshot.location, give an inline chunk's object as zero
+// instead of its content home's segment.
+func TestChunkLocation(t *testing.T) {
+	a, b, d := nid(1), nid(2), nid(3)
+	pack := format.ChunkRef{Location: format.InPack, ChunkID: cid("shared"), Object: sid(40), Offset: 42, SealedLen: 50, PlainLen: 10}
+	here := format.ChunkRef{Location: format.InlineHere, ChunkID: cid("shared"), PlainLen: 10}
+	entries := []Entry{
+		in(filePut("old", a, root, "a", 1, content{size: 10, chunks: []format.ChunkRef{{Location: format.InlineHere, ChunkID: cid("old"), PlainLen: 10}}}), 4, 0),
+		in(filePut("a1", a, root, "a", 2, content{size: 10, chunks: []format.ChunkRef{pack}}, "old"), 5, 0),
+		in(filePut("b1", b, root, "b", 2, content{size: 10, chunks: []format.ChunkRef{here}}), 6, 3),
+		in(filePut("d0", d, root, "d", 1, content{size: 10, chunks: []format.ChunkRef{{Location: format.InlineHere, ChunkID: cid("deleted"), PlainLen: 10}}}), 4, 1),
+		del("d1", d, 2, "d0"),
+	}
+	s := build(t, nil, entries...)
+	got, ok := s.Chunk(cid("shared"))
+	want := Location{Location: format.InPack, Object: sid(40), Offset: 42, SealedLen: 50, PlainLen: 10, KeyID: home(5, 0).KeyID}
+	if !ok || got != want {
+		t.Errorf("Chunk(shared): %+v %v; want the pack entry, the least location: %+v", got, ok, want)
+	}
+	s2 := build(t, nil, entries[2])
+	got, ok = s2.Chunk(cid("shared"))
+	want = Location{Location: format.InlineHere, Object: sid(6), PlainLen: 10, KeyID: home(6, 3).KeyID}
+	if !ok || got != want {
+		t.Errorf("Chunk(shared) inline: %+v %v; want %+v", got, ok, want)
+	}
+	if _, ok := s.Chunk(cid("old")); ok {
+		t.Error("Chunk found a chunk only a version that is not a head names")
+	}
+	if _, ok := s.Chunk(cid("deleted")); ok {
+		t.Error("Chunk found a chunk only a deleted node names")
+	}
+}

@@ -39,6 +39,9 @@ internal/store -> internal/names
 internal/store -> internal/seal
 internal/store -> internal/wire
 internal/store -> internal/platform
+internal/tree -> internal/format
+internal/tree -> internal/wire
+internal/tree -> internal/names
 internal/format -> internal/wire
 internal/format -> internal/seal
 internal/format -> internal/names

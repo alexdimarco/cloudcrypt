@@ -30,13 +30,9 @@ F-197 M2 What a writer puts in a seen-list entry comes from its merge state, M2'
 # note there says, a rule whose Commit-refusal half is slice 5's, or whose
 # hold half is slice 6's, keeps its line until the slice that completes it.
 # F-198 has no line: the store's tests in slice 1 cite it.
-F-199 M2 Versions and duplicates are the merge in internal/tree, M2's slice 2 (M2 design 3.3 step 1, section 12), whose tree tests bring the test.
-F-200 M2 Counted bases, and refused bases replaced by their own bases, are the tree merge of M2's slice 2 (M2 design 3.3 step 2).
-F-201 M2 Heads are the tree merge of M2's slice 2 (M2 design 3.3 step 4).
-F-202 M2 A move's inherited content, and its invalid and waiting cases, are the tree merge of M2's slice 2 (M2 design 3.3 step 3).
-F-203 M2 Discards, void nodes and the version that ends one are the tree merge of M2's slice 2 (M2 design 3.3 step 5; TestMergeOppositeDiscardsResolvable).
-F-204 M2 The group key is the tree merge of M2's slice 2 (M2 design 3.3 step 6).
-F-205 M2 The order, representatives, winner and conflict heads are the tree merge of M2's slice 2 (M2 design 3.3 step 6).
+F-200 M2 The merge's counted bases, a refused base replaced only within its node (draft 6), are tested in internal/tree (TestMergeCountedBases); the line stays until a test shows doctor listing a record whose base names another node's version, the rule's last clause, which layout decision L-4 gives doctor's own pass (M4); the main session places that test.
+F-202 M2 A move's inherited content, and its waiting and no-version cases (draft 6), are tested in internal/tree (TestMergeMoves, TestMergeMoveBaseOtherNode); the line stays until a test shows doctor listing a move whose chain reaches a delete, which layout decision L-4 gives doctor's own pass (M4); the main session places that test.
+F-203 M2 Discards, void nodes and the version that ends one are tested in internal/tree (TestMergeDiscards, TestMergeOppositeDiscardsResolvable); the line stays until a test shows doctor listing a discard whose target is another node's version or all zero bytes; the main session places that test.
 F-206 M2 Node states and folders kept for their children are the tree merge of M2's slice 2 (M2 design 3.3 step 7; TestMergeParentCases), which waits for the owner's answer to the M2 design's question 2.
 F-207 M2 Placement, orphan roots and their release are the tree merge of M2's slice 2 (M2 design 3.3 step 8; TestMergeParentCases).
 F-208 M2 The cycle rule is the tree merge of M2's slice 2 (M2 design 3.3 step 8; TestMergeCycles).

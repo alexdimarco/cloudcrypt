@@ -1,0 +1,287 @@
+// Copyright 2026 DiMarco Technology Solutions Inc
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+package tree
+
+import (
+	"errors"
+
+	"github.com/alexdimarco/cloudcrypt/internal/format"
+	"github.com/alexdimarco/cloudcrypt/internal/wire"
+)
+
+// CodeVersion is the tree's code version. The merged-tree cache's key
+// records it, so a change to what the merge derives, or to the cache's
+// bytes, forces a rebuild instead of trusting a cache an older build wrote
+// (M2 design 6.2, condition M2R-53). Raise it with any such change.
+const CodeVersion = 1
+
+// Entry is one record of a merged segment, copied out of format.Record,
+// whose Raw and Fields alias the segment body (M2 design 3.1, 3.2). The
+// tree keeps none of its slices. Fields a record's kind does not carry are
+// ignored.
+type Entry struct {
+	Version    format.VersionID
+	Kind       format.RecordKind
+	Node       format.NodeID
+	Parent     format.NodeID
+	Name       string // stored bytes, used as stored (F-133)
+	NodeKind   format.NodeKind
+	Size       uint64
+	Modified   int64
+	Executable bool
+	Chunks     []format.ChunkRef
+	Base       []format.VersionID
+	Written    int64            // F-128
+	Target     format.VersionID // discard only
+	Level      uint16           // raise-min-writer only
+	Home       Home
+}
+
+// Home says where a record was read, and the facts of its segment that are
+// shown to a person. Label and Time may be false (design 8.5); they are for
+// display only. Every record of one segment carries the same facts; if two
+// entries disagree, the tree keeps the facts that sort first, by Time, then
+// KeyID, Tag and Label, so the result never depends on arrival order.
+type Home struct {
+	Segment wire.ObjectID
+	Index   int      // the record's index in its segment
+	KeyID   [16]byte // the segment's key id
+	Tag     [16]byte // the segment's device tag
+	Label   string   // device label as stored (F-107)
+	Time    int64    // segment time (F-106)
+}
+
+// Refused is what the merge needs about one version the device refused
+// (R7-16, R7-22): its node and its base ids. Only refused versions of a
+// version's own node replace its base ids (F-200; layout condition LR-6).
+type Refused struct {
+	Node format.NodeID
+	Base []format.VersionID
+}
+
+// Input is one merge step. Refused and Release are whole sets, not changes
+// to them: a merge recomputes what differs from its previous snapshot's.
+type Input struct {
+	Add     []Entry
+	Remove  []wire.ObjectID
+	Refused map[format.VersionID]Refused
+	Release map[format.NodeID]bool
+}
+
+// Changes says what a merge changed in the rendered tree: the nodes whose
+// rendering changed, in ascending byte order of node id.
+type Changes struct {
+	Nodes []format.NodeID
+}
+
+// CacheKey is the key of the merged-tree cache (M2 design 6.2, with the
+// layout's StoreGen and StoreLen). The engine fills it: the tree records it
+// with an encoded snapshot and gives it back on decode, and the engine
+// rebuilds when it differs from the current inputs in anything but the
+// segments merged since and the release set.
+type CacheKey struct {
+	// Segments lists the merged segments the snapshot holds in full, in
+	// ascending byte order (layout condition LR-2).
+	Segments []wire.ObjectID
+	// Retirements, CountingRuns, Refused and Release are the SHA-256 of the
+	// engine's encoding of each input.
+	Retirements  [32]byte
+	CountingRuns [32]byte
+	Refused      [32]byte
+	Release      [32]byte
+	// Profile is names.ProfileID and Unicode is names.UnicodeTables().
+	Profile uint16
+	Unicode string
+	// Code is the CodeVersion of the build that wrote the cache.
+	Code uint32
+	// StoreGen names the store generation that holds the snapshot's
+	// blocks, and StoreLen is that store's length when the snapshot was
+	// encoded.
+	StoreGen [16]byte
+	StoreLen int64
+}
+
+// State is a node's state (M2 design 3.3 step 7, F-206).
+type State uint8
+
+// The node states.
+const (
+	// StateUnknown is a node with no version, only discards or ids that
+	// name it as a parent. It is not rendered, and Node does not report
+	// it.
+	StateUnknown State = iota
+	// StateLive is a node with a kept head (F-203).
+	StateLive
+	// StateDeleted is a node whose heads are all deletes.
+	StateDeleted
+	// StateKept is a deleted folder kept for its children (step 7). The
+	// placement steps set it.
+	StateKept
+)
+
+// Slot says what a version is now (M2 design 3.2).
+type Slot uint8
+
+// The slots.
+const (
+	// SlotNotHead is a version that a counted base of another version of
+	// its node names (F-201).
+	SlotNotHead Slot = iota
+	// SlotWinner is the winner group's representative (F-205).
+	SlotWinner
+	// SlotWinnerMember is any other member of the winner group.
+	SlotWinnerMember
+	// SlotConflict is the representative of a conflict group of a file
+	// node (F-205), which the mirror shows as a conflict copy.
+	SlotConflict
+	// SlotConflictMember is any other member of a conflict group.
+	SlotConflictMember
+	// SlotLosingPlacement is a member of a losing group of a folder node,
+	// which only keeps its place in the history (M2-D6).
+	SlotLosingPlacement
+	// SlotDiscarded is a head that is not a delete and that an applied
+	// discard names (F-203).
+	SlotDiscarded
+	// SlotDeleteHead is a head that is a delete (F-201); it is never shown.
+	SlotDeleteHead
+)
+
+// GroupView is one group of a node's kept heads (F-204).
+type GroupView struct {
+	// Representative is the group's latest member (F-205).
+	Representative format.VersionID
+	// Members lists every member, the representative included, in
+	// ascending byte order of version id.
+	Members []format.VersionID
+}
+
+// NodeView is what a snapshot shows of one node (M2 design 3.2). A deleted
+// node carries no groups: Heads gives its heads.
+type NodeView struct {
+	ID format.NodeID
+	// Kind is the winner's node kind; for a deleted node, that of its
+	// latest version other than a delete (F-207). It is 0 while not known:
+	// the winner is a move whose content is waiting.
+	Kind  format.NodeKind
+	State State
+	// Parent and Name are the stored placement: the winner's
+	// representative's parent id and name, or for a deleted folder the
+	// version that would place it if it were kept for its children (F-206),
+	// when there is one.
+	Parent format.NodeID
+	Name   string
+	// RenderedParent and RenderedName are where the node shows (3.3 steps 8
+	// and 9). InRecovered says it shows under Recovered, which has no node
+	// id. The placement steps fill them.
+	RenderedParent format.NodeID
+	RenderedName   string
+	InRecovered    bool
+	// DiscardsVoid says the node's discards are void (F-203), so a new
+	// version that names every live head resolves it, not another discard
+	// (M2-D54).
+	DiscardsVoid bool
+	// ContentWaiting says the winner is a move whose content is waiting
+	// (F-202, F-205).
+	ContentWaiting bool
+	// Winner is the winner group (F-205).
+	Winner GroupView
+	// Conflicts are a file node's conflict groups, in ascending byte order
+	// of representative.
+	Conflicts []GroupView
+	// Losing are a folder node's losing groups, kept only in its history
+	// (M2-D6), in ascending byte order of representative.
+	Losing []GroupView
+}
+
+// VersionView is what a snapshot shows of one version (M2 design 3.2).
+type VersionView struct {
+	ID      format.VersionID
+	Node    format.NodeID
+	Kind    format.RecordKind // format.KindPut, KindMove or KindDelete
+	Written int64
+	Home    Home
+	// Bases are the counted bases (F-200), in ascending byte order. Heads
+	// leaves them nil: they are derived from the node's history, which
+	// Version reads.
+	Bases []format.VersionID
+	Slot  Slot
+	// Parent and Name place a put or a move; PlacementSince is 3.3 step
+	// 9's, the written time for a delete.
+	Parent         format.NodeID
+	Name           string
+	PlacementSince int64
+	// The content, for a put and for a move whose content is known: a move
+	// takes it from the put its chain reaches (F-202). NodeKind is 0 for a
+	// delete and while the content waits.
+	NodeKind       format.NodeKind
+	ContentWaiting bool
+	Size           uint64
+	Modified       int64
+	Executable     bool
+	// ContentHome is the Home of the put whose chunk list the version uses,
+	// itself for a put: its segment's inline table holds the list's
+	// location-0x02 entries, and its key id is the one the chunk ids were
+	// computed under.
+	ContentHome Home
+	// Chunks is a file's chunk list.
+	Chunks []format.ChunkRef
+}
+
+// Head is one head of a node with its slot (F-201 to F-205), as Heads gives
+// it.
+type Head struct {
+	VersionView
+	// Representative is the latest member of the head's group, the head
+	// itself when it is the representative. It is zero for a discarded
+	// head and a delete head, which are in no group.
+	Representative format.VersionID
+}
+
+// Conflict is one file node with conflict heads (F-205).
+type Conflict struct {
+	Node format.NodeID
+	// Winner is the winner group's representative.
+	Winner format.VersionID
+	// Copies lists the representative of each conflict group, in ascending
+	// byte order.
+	Copies []format.VersionID
+}
+
+// Orphan is one orphan root (F-207): a node, or a conflict copy of one,
+// whose parent id names a node with no version or one whose kind is not
+// known yet.
+type Orphan struct {
+	Node format.NodeID
+	// Version is the representative the orphan root is placed from.
+	Version format.VersionID
+	// Missing is the parent id that holds it back.
+	Missing format.NodeID
+}
+
+// Location is where a chunk a head names lives, for dedup (M2 design 3.4).
+type Location struct {
+	Location format.ChunkLocation
+	// Object is the pack (location 0x01), or the segment whose inline
+	// table holds the chunk: the content home for 0x02, the named segment
+	// for 0x03.
+	Object wire.ObjectID
+	// Offset and SealedLen locate the frame in its pack (0x01 only).
+	Offset    uint64
+	SealedLen uint32
+	PlainLen  uint32
+	// KeyID is the key id of the content home's segment, under whose key
+	// the chunk id was computed (F-045).
+	KeyID [16]byte
+}
+
+// ErrEntry refuses an entry that no record the format decodes can be: a
+// version or discard of the root node, a put of an unknown node kind, a
+// name the format refuses, more than 256 base ids, a chunk-list entry the
+// format refuses, a size of 2^48 or more, a negative record index, or a
+// row too large for one block. It is a caller's error, not a refusal of
+// vault bytes: the engine passes only decoded records.
+var ErrEntry = errors.New("tree: an entry that no decoded record can be")
