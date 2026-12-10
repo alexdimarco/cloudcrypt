@@ -27,3 +27,4 @@
 ./internal/format FuzzRecord
 ./internal/format FuzzChunkList
 ./internal/store FuzzInspectFile
+./internal/state FuzzDecode
