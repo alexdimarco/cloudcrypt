@@ -99,7 +99,7 @@ You need Go 1.26 or newer. The modules are vendored, so nothing is downloaded.
 - `make fuzz-smoke` runs each target in `ci/fuzz-targets.txt` for 30 seconds through `ci/fuzz.sh`, the script CI runs; `make fuzz-smoke FUZZTIME=5m` runs longer.
 - `make vectors` rewrites the golden test vectors in `testdata/vectors` from the reference code (`TestVectors` with `-update-vectors`) and checks them, then rewrites `doctor`'s report on the golden vault in `cmd/cloudcrypt/testdata`. A plain `go test` checks both without rewriting them. Run it only when the format changes, and say why in the commit.
 
-CI, in `.github/workflows/ci.yml`, runs on every pull request, every push to main and nightly, on GitHub's hosted Linux, macOS and Windows runners with Go 1.26.x and 1.27.x. Every job runs go vet, the tests without cgo and the must-run check. With the newest Go, each of the three systems also runs the gofmt check and the fuzz smoke, and Linux also runs the race detector and the check of `vendor/` against `go.sum`. The nightly run adds ten minutes of fuzzing per target, on Linux.
+CI, in `.github/workflows/ci.yml`, runs on every pull request, every push to main and nightly, on GitHub's hosted Linux, macOS and Windows runners with Go 1.26.x and 1.27.x. Each of those six jobs runs go vet, the tests without cgo and the must-run check. With the newest Go, each of the three systems also runs the gofmt check and the fuzz smoke, and Linux also runs the check of `vendor/` against `go.sum`. The race detector runs in a job of its own, on Linux with the newest Go. The nightly run adds ten minutes of fuzzing per target, on Linux, split into shards that run side by side: `bash ci/fuzz.sh 10m 2 3` runs the second of three.
 
 ## Pull request checklist
 

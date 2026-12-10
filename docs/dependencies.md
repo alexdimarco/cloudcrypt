@@ -53,7 +53,7 @@ The maintainer is the repository owner (alexdimarco on GitHub). The duties come 
 
 - At every Go release and at least monthly, check the three vendored modules and each Go security release. A security release means a rebuild and a reinstall on every device (5.4).
 - At each Go release, read the Go release page and move `go.mod` and the CI versions when the supported releases change (11.5), and refresh the pinned action commit ids and the runner labels (D6).
-- Monthly, check that the nightly jobs ran (D6). The workflow runs nightly at 06:17 UTC: the full test matrix and the job "Nightly fuzz, 10 minutes per target" (11.2, [judgement] there), which can also be started by hand from the Actions tab. GitHub turns off a public repository's scheduled workflows after 60 days without repository activity [recall], so a quiet month is a reason to look. The nightly benchmark (11.4) joins that job when the benchmark exists.
+- Monthly, check that the nightly jobs ran (D6). The workflow runs nightly at 06:17 UTC: the full test matrix, the race detector's job, and one job "Nightly fuzz, shard N, 10 minutes per target" for each shard of the fuzz targets (11.2, [judgement] there; M2 design 9.6), which can also be started by hand from the Actions tab. GitHub turns off a public repository's scheduled workflows after 60 days without repository activity [recall], so a quiet month is a reason to look. The nightly benchmarks (11.4) get jobs of their own when they exist (M2 design 9.6).
 - If a required operating-system job cannot run, merging waits. The must-run list is never waived (D6).
 
 Not in CI yet, and each needs a change the design or the owner must make first:

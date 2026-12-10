@@ -6,11 +6,12 @@
 
 # Required checks on every pull request and every push to main (design 11.5
 # and decision 8): GitHub's hosted Linux, macOS and Windows runners, each with
-# the oldest and the newest Go release that the Go project supports. The same
+# the oldest and the newest Go release that the Go project supports, and the
+# race detector on Linux with the newest Go, in a job of its own. The same
 # checks and a ten-minute run of each fuzz target also run nightly (design
-# 11.2). This
-# repository is public, so the workflow uses only GitHub's own checkout and
-# Go-setup actions, pinned to full commit ids and listed in
+# 11.2), the fuzzing split into shards that run side by side (M2 design 9.6).
+# This repository is public, so the workflow uses only GitHub's own checkout
+# and Go-setup actions, pinned to full commit ids and listed in
 # docs/dependencies.md, with a read-only token and no secrets.
 
 name: CI
@@ -43,7 +44,12 @@ jobs:
   test:
     name: ${{ matrix.os }}, Go ${{ matrix.go }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30 # [judgement]: room for the tests, the race run and the fuzz smoke
+    # Estimated [judgement]: about 15 minutes with the newest Go, the fuzz
+    # smoke of 24 targets about 13 of them, and about 2 with the oldest. At
+    # 21 targets the newest Go's jobs took 12 to 13 minutes on all three
+    # systems, the fuzz smoke 11 to 12 of them (CI run 48384035456, commit
+    # aad2637).
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -53,8 +59,9 @@ jobs:
         go: ['1.26.x', '1.27.x']
         include:
           # The gofmt check and the fuzz smoke run with the newest Go on all
-          # three systems (design 11.5); the race detector runs on Linux only.
-          # Keep this version equal to the newest in the go list above.
+          # three systems (design 11.5); the race detector runs on Linux, in
+          # the race job below. Keep this version equal to the newest in the
+          # go list above, and in the race and nightly fuzz jobs below.
           - go: '1.27.x'
             newest: true
     steps:
@@ -139,10 +146,6 @@ jobs:
           fi
           grep -Fx -- "${pack#"$work/vault/"} not delivered yet: its bytes do not hash to its name" "$work/damaged.txt"
 
-      - name: Test with the race detector
-        if: matrix.newest && runner.os == 'Linux'
-        run: CGO_ENABLED=1 go test -race -count=1 ./...
-
       # The go command never compares vendor/ with go.sum when it builds with
       # -mod=vendor. Fetching the modules again through the module proxy,
       # where go.sum is checked, and comparing the result with the commit
@@ -164,14 +167,62 @@ jobs:
         if: matrix.newest
         run: bash ci/fuzz.sh 30s
 
+  # The race detector (design 11.5; it needs cgo), on Linux with the newest
+  # Go, in a job of its own, so that its time does not add to the fuzz
+  # smoke's and a failure in either does not skip the other. go test stops a
+  # test binary after 10 minutes unless told otherwise. internal/tree's tests
+  # took 245 seconds under the race detector on an Apple M4 Max (commit
+  # 6541bd6). Under the race detector this workflow ran M1's engine and
+  # format tests 3.2 and 5.4 times slower than that Mac did (commit
+  # aad2637), so the tree's may take 13 to 22 minutes here [judgement]; each
+  # test binary gets 45 minutes, about twice that. Estimated job time: 15 to
+  # 25 minutes [judgement]. The job's limit is above the step's, so a test
+  # that hangs ends in go test's goroutine dump, not a cancelled job.
+  race:
+    name: ubuntu-latest, newest Go, race detector
+    runs-on: ubuntu-latest
+    timeout-minutes: 60 # [judgement]: 45 minutes per test binary, and building
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.x' # the newest, as in the test job's include row
+          cache: false
+
+      - name: Go version
+        run: go version
+
+      - name: Test with the race detector
+        run: CGO_ENABLED=1 go test -race -count=1 -timeout 45m ./...
+
   # Ten minutes per fuzz target, nightly (design 11.2, [judgement] there), on
-  # Linux with the newest Go [judgement]. The nightly benchmark of design
-  # 11.4 joins this job when the benchmark exists.
+  # Linux with the newest Go [judgement]. One job would need about 241
+  # minutes for 24 targets, so the list is split into shards, each a job of
+  # its own, that run side by side (M2 design 9.6, condition M2R-40).
+  # ci/fuzz.sh puts target k of ci/fuzz-targets.txt, counting from 0, in
+  # shard k % n + 1 of n, and runs each shard's targets newest first.
+  # Estimated time per shard of 8 targets: about 81 minutes [judgement], 10
+  # minutes of fuzzing per target, about 2 seconds more to build and list it
+  # (as in the per-change smoke), and a minute to set up. Add a shard to the
+  # list below before a shard would hold more than 10 targets, about 101
+  # minutes. The benchmarks of M2 design 9 get nightly jobs of their own
+  # (M2 design 9.6, slice 8).
   fuzz-nightly:
-    name: Nightly fuzz, 10 minutes per target
+    name: Nightly fuzz, shard ${{ matrix.shard }}, 10 minutes per target
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 180 # [judgement]: room for about fifteen targets
+    timeout-minutes: 150 # [judgement]: a shard of 8 targets takes about 81
+    strategy:
+      fail-fast: false # a shard that fails does not cancel the others
+      matrix:
+        # From 1 to the number of shards, each once: ci/fuzz.sh is given the
+        # shard's number and the size of this list.
+        shard: [1, 2, 3]
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -184,5 +235,5 @@ jobs:
           go-version: '1.27.x'
           cache: false
 
-      - name: Fuzz, 10 minutes per target in ci/fuzz-targets.txt
-        run: bash ci/fuzz.sh 10m
+      - name: Fuzz shard ${{ matrix.shard }} of ci/fuzz-targets.txt, 10 minutes per target
+        run: bash ci/fuzz.sh 10m ${{ matrix.shard }} ${{ strategy.job-total }}

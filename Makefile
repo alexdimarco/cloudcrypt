@@ -25,8 +25,10 @@ fmt-check:
 	if [ -n "$$files" ]; then printf 'gofmt would change:\n%s\n' "$$files" >&2; exit 1; fi
 
 # race runs the tests under the race detector, which needs cgo (design 11.5).
+# Each test binary gets 45 minutes, as in CI, not go test's default of 10:
+# internal/tree's tests take minutes under the race detector.
 race:
-	CGO_ENABLED=1 go test -race -count=1 ./...
+	CGO_ENABLED=1 go test -race -count=1 -timeout 45m ./...
 
 # fuzz-smoke runs each target in ci/fuzz-targets.txt for FUZZTIME, 30
 # seconds unless given (design 11.2, [judgement] there), through
