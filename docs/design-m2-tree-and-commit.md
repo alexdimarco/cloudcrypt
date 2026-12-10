@@ -1419,6 +1419,8 @@ Generators build record sets over a small universe of nodes, so that bases, move
 
 *(Note beside the original, 2026-12-09, by the main Claude session: delta check condition M2R-2. `TestMergeNothingDropped` also checks that the folder each conflict head renders in is itself rendered.)*
 
+*(Note beside the original, 2026-12-10, by an agent for the main Claude session, integrating slice 2: read "the four golden vaults" for "the three golden vaults". Condition M2R-37's vault vector, `vault-merge`, joined `vault-small`, `vault-conflict` and `vault-replaced-key` in slice 2 (specification F-153 and section 9); `TestMergeGoldenVaults` checks all four, and `TestMergeGoldenVaultsAsDesigned` checks each against a tree written by hand from what its generator writes.)*
+
 Design 11.2 asks that "truncations of record sets must give identical trees", which cannot hold, since a truncated set is a different set. The property used instead: for any set S, truncated or arbitrary, the merge never panics and stays within its allocation bound, and every permutation, duplication and partition of S, and S with R added then removed, gives the tree of a fresh merge of S (M2-D39).
 
 ### 11.5 Fuzz targets

@@ -81,7 +81,7 @@ type tnode struct {
 	versions  []*tversion
 	heads     []*tversion   // F-201
 	groups    [][]*tversion // the kept heads in groups, each latest last (F-203, F-204)
-	state     string        // "live", "deleted" or "kept" (F-206)
+	state     string        // "live", "deleted", "kept" or, with no head, "unknown" (F-206)
 	kind      byte          // F-205, F-207
 	winner    *tversion     // the winner's representative, when live (F-205)
 	conflicts []*tversion   // the conflict heads' representatives (F-205)
@@ -161,9 +161,7 @@ func mergeTree(recs []record, refused map[string]refusedVersion) (*tree, error) 
 		n.versions = append(n.versions, v)
 	}
 	for _, n := range t.nodes {
-		if err := t.derive(n, discards[n.id]); err != nil {
-			return nil, err
-		}
+		t.derive(n, discards[n.id])
 	}
 	for _, n := range t.nodes {
 		if n.state == "live" {
@@ -320,7 +318,7 @@ func (t *tree) follow(m *tversion) {
 // heads (F-203), their groups, its winner and conflict heads (F-204,
 // F-205), its state, its kind and, for a deleted folder, what it would be
 // placed from (F-206, F-207).
-func (t *tree) derive(n *tnode, discarded []string) error {
+func (t *tree) derive(n *tnode, discarded []string) {
 	present := map[string]*tversion{}
 	for _, v := range n.versions {
 		present[v.id] = v
@@ -328,7 +326,9 @@ func (t *tree) derive(n *tnode, discarded []string) error {
 	named := map[string]bool{}
 	for _, v := range n.versions {
 		for _, id := range t.replace(n.id, v.bases) {
-			if b := present[id]; b != nil { // an id of no present version, or another node's, never counts
+			// An id of no present version, or another node's, never
+			// counts, and a version is never its own counted base.
+			if b := present[id]; b != nil && b != v {
 				v.counted = append(v.counted, b)
 				named[id] = true
 			}
@@ -380,13 +380,16 @@ func (t *tree) derive(n *tnode, discarded []string) error {
 			}
 		}
 	default:
-		return fmt.Errorf("node %x has versions but no head, which only a cycle of version ids could make", n.id)
+		// Versions but no head, which only versions whose bases name
+		// each other in a loop give: unknown, and not shown (F-206).
+		n.state = "unknown"
 	}
-	return nil
 }
 
 // group puts a live node's kept heads in groups, and finds its winner,
-// kind and conflict heads (F-204, F-205).
+// kind and conflict heads (F-204, F-205): every group but the winner of a
+// node that is not a folder node, a file node or one whose kind is not
+// known because its winner's content is waiting.
 func (n *tnode) group(kept []*tversion) {
 	byKey := map[string][]*tversion{}
 	for _, h := range kept {
@@ -407,7 +410,7 @@ func (n *tnode) group(kept []*tversion) {
 	last := n.groups[len(n.groups)-1]
 	n.winner = last[len(last)-1]
 	n.kind = n.winner.kind
-	if n.kind == kindFile {
+	if n.kind != kindFolder {
 		for _, g := range n.groups[:len(n.groups)-1] {
 			n.conflicts = append(n.conflicts, g[len(g)-1])
 		}
@@ -636,11 +639,14 @@ func fields(path, holder string) (string, string) {
 	return path, "-"
 }
 
-// listing writes the tree listing (F-211): a line for each node that has a
-// version and for each conflict head, sorted, each once.
+// listing writes the tree listing (F-211): a line for each node that is
+// live, deleted or kept, and for each conflict head, sorted, each once.
 func (t *tree) listing() []byte {
 	var lines []string
 	for _, n := range t.nodes {
+		if n.state == "unknown" {
+			continue
+		}
 		kind := map[byte]string{kindNotKnown: "-", kindFile: "file", kindFolder: "folder"}[n.kind]
 		winner, path, holder := "-", "-", "-"
 		if n.state == "live" {

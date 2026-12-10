@@ -204,10 +204,11 @@ func waitOn(id []byte) string { return hex.EncodeToString(id) }
 // of another node, ends nothing. Bases are first replaced through the
 // refused versions of their own node: through a chain, past a loop, never
 // through another node's refused version, and never in place of a version
-// that is present. A move whose chain reaches a delete is not a version,
-// so not a head; a discard, a raise-min-writer and a record of an unknown
-// kind are not versions; and a record held by two segments is one
-// version.
+// that is present. A version is never its own counted base, even when its
+// base is a refused version whose own base names it, so it stays a head.
+// A move whose chain reaches a delete is not a version, so not a head; a
+// discard, a raise-min-writer and a record of an unknown kind are not
+// versions; and a record held by two segments is one version.
 // Rules: F-201.
 // Break it by: in tree_test.go, make replace also replace an id that names
 // a refused version of another node (drop its node check), so i2's base
@@ -248,6 +249,12 @@ func TestTreeHeads(t *testing.T) {
 	l1 := k.file(l, treeRoot, "l", 10, "l1")
 	k.refuse(l1, l)
 	l2 := k.file(l, treeRoot, "l", 20, "l2", l1)
+	// sh2's base is a refused version of sh whose own base is sh2: after
+	// the replacement sh2 names itself, which counts for nothing.
+	sh := nid("sh")
+	sh1 := k.file(sh, treeRoot, "sh", 10, "sh1")
+	sh2 := k.file(sh, treeRoot, "sh", 20, "sh2", vid("refused sh"))
+	k.refuse(vid("refused sh"), sh, sh2)
 
 	// A move whose base is a delete is not a version: the delete stays
 	// the only head.
@@ -273,6 +280,8 @@ func TestTreeHeads(t *testing.T) {
 		conflictLine(i, i1, "/", "-"),
 		nodeLine(kn, "live", "file", k2, tpath("k"), "-"),
 		nodeLine(l, "live", "file", l2, tpath("l"), "-"),
+		nodeLine(sh, "live", "file", sh2, tpath("sh"), "-"),
+		conflictLine(sh, sh1, "/", "-"),
 		nodeLine(mv, "deleted", "file", nil, "-", "-"),
 	)
 }
@@ -362,13 +371,14 @@ func TestTreeGroups(t *testing.T) {
 // every other group of a file node is a conflict head, placed from its own
 // parent id, while a folder node shows only its winner; that a node's kind
 // is its winner's, a move's kind being that of the put its chain reaches,
-// through moves and refused versions; that a node whose winner's content
-// is waiting, as a move's is when its base is another node's version,
-// shows with its kind not known; and that a conflict group whose content
-// is waiting is kept. Only kept heads take part: a discard of the node
-// takes its target out, once the target is present; a discard keyed to
-// another node takes out nothing; discards that would take out every head
-// are void until a version names every head.
+// through moves and refused versions; that a node whose winner's content is
+// waiting, as a move's is when its base is another node's version, shows
+// with its kind not known, its other groups conflict heads as a file node's
+// are; and that a conflict group whose content is waiting is kept. Only
+// kept heads take part: a discard of the node takes its target out, once
+// the target is present; a discard keyed to another node takes out nothing;
+// discards that would take out every head are void until a version names
+// every head.
 // Rules: F-205.
 // Break it by: in tree_test.go, make order compare written times as
 // unsigned numbers, so q1, written at -5, wins over q2, written at 5.
@@ -395,7 +405,7 @@ func TestTreeWinner(t *testing.T) {
 	u2 := k.folder(u, treeRoot, "u", 20)
 	v1 := k.folder(v, treeRoot, "v", 10)
 	v2 := k.file(v, treeRoot, "v", 20, "v2")
-	k.file(w, treeRoot, "w0", 10, "w0")
+	w0 := k.file(w, treeRoot, "w0", 10, "w0")
 	wm := k.move(w, treeRoot, "wm", 20, vid("absent"))
 	xm := k.move(x, treeRoot, "xm", 20, vid("absent"))
 	xa := k.file(x, treeRoot, "xa", 30, "xa")
@@ -446,6 +456,7 @@ func TestTreeWinner(t *testing.T) {
 		nodeLine(v, "live", "file", v2, tpath("v"), "-"),
 		conflictLine(v, v1, "/", "-"),
 		nodeLine(w, "live", "-", wm, tpath("wm"), "-"),
+		conflictLine(w, w0, "/", "-"),
 		nodeLine(x, "live", "file", xa, tpath("xa"), "-"),
 		conflictLine(x, xm, "/", "-"),
 		nodeLine(y, "live", "file", y2, tpath("y"), "-"),
@@ -479,16 +490,18 @@ func TestTreeWinner(t *testing.T) {
 
 // TestTreeStates checks the states of nodes and the folders kept for their
 // children: a node with a kept head is live, one whose heads are all
-// deletes is deleted, and one with no version has no line. A deleted
-// folder is kept when a walk up from a live node meets it, starting from
-// its winner's parent or from a conflict head's, and going on through live
-// and deleted folders; the walk stops at a file, so a deleted folder above
-// it stays deleted, as does one no walk meets. A kept folder is placed
-// from the latest version, other than a delete, that its delete heads'
-// counted bases name, and waits on its own id when there is none. Orphan
-// roots, under a parent with no version or one whose kind is not known,
-// wait on that parent's id with everything under them, a conflict head
-// included.
+// deletes is deleted, and one with no version has no line; nor has one
+// whose versions name each other in a loop, so that it has no head, and
+// what it would hold waits on its id, as under a parent with no version. A
+// deleted folder is kept when a walk up from a live node meets it, starting
+// from its winner's parent or from a conflict head's, and going on through
+// live and deleted folders; the walk stops at a file, so a deleted folder
+// above it stays deleted, as does one no walk meets. A kept folder is
+// placed from the latest version, other than a delete, that its delete
+// heads' counted bases name, and waits on its own id when there is none.
+// Orphan roots, under a parent with no version or one whose kind is not
+// known, wait on that parent's id with everything under them, a conflict
+// head included.
 // Rules: F-206.
 // Break it by: in tree_test.go, make walk return at the first deleted
 // folder it keeps, instead of going on from its placement, so F2 is not
@@ -546,6 +559,12 @@ func TestTreeStates(t *testing.T) {
 	w0 := k.file(wn, treeRoot, "w", 10, "w0")
 	w1 := k.file(wn, nobody2, "w", 20, "w1", w0)
 	w2 := k.file(wn, treeRoot, "w", 30, "w2", w0)
+	// Y's two versions name each other, y1 through a refused version of Y
+	// whose base is y2, so Y has no head; z is placed in Y.
+	yn, zn := nid("Y"), nid("z")
+	y1 := k.folder(yn, treeRoot, "Y", 10, vid("refused Y"))
+	k.refuse(vid("refused Y"), yn, k.folder(yn, treeRoot, "Y", 20, y1))
+	z1 := k.file(zn, yn, "z", 30, "z1")
 
 	k.check("states",
 		nodeLine(a, "live", "file", a1, tpath("a"), "-"),
@@ -573,6 +592,7 @@ func TestTreeStates(t *testing.T) {
 		nodeLine(vn, "live", "file", v1, "-", waitOn(un)),
 		nodeLine(wn, "live", "file", w2, tpath("w"), "-"),
 		conflictLine(wn, w1, "-", waitOn(nobody2)),
+		nodeLine(zn, "live", "file", z1, "-", waitOn(yn)),
 	)
 }
 

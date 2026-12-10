@@ -8,9 +8,11 @@ package tree
 
 import (
 	"cmp"
+	"encoding/hex"
 	"fmt"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
@@ -37,7 +39,9 @@ import (
 // whose kept placements hold each other are both kept (the cycle rule then
 // places them); a kept folder with no version to place it from waits as an
 // orphan root under its own id; and a node with no version is unknown and
-// not shown.
+// not shown, as is one whose versions name each other through their
+// counted bases, so that it has no head: it has no line in the tree
+// listing, and a child placed in it waits under it.
 // Rules: F-206.
 // Break it by: in placer.step7, start walks only at each live node's
 // winner, not at its conflict heads' representatives.
@@ -50,6 +54,7 @@ func TestMergeKeptForChildren(t *testing.T) {
 	X, Fi, c2 := nid(13), nid(14), nid(15)
 	K, c3 := nid(17), nid(18)
 	Y1, Y2, c4 := nid(19), nid(20), nid(21)
+	L, c5 := nid(22), nid(23)
 	entries := []Entry{
 		folderPut("tp", T, root, "Taxes", 1),
 		filePut("gp", g, T, "g.txt", 5, inline("g", 1)),
@@ -98,8 +103,15 @@ func TestMergeKeptForChildren(t *testing.T) {
 		del("y1d", Y1, 20, "y1m"),
 		del("y2d", Y2, 21, "y2m"),
 		filePut("c4p", c4, Y1, "c4.txt", 25, inline("c4", 1)),
+
+		// lp1's base is a refused version of L whose base is lp2, and
+		// lp2's base is lp1: L has versions but no head.
+		folderPut("lp1", L, root, "L", 1, "refused L"),
+		folderPut("lp2", L, root, "L", 2, "lp1"),
+		filePut("c5p", c5, L, "c5.txt", 3, inline("c5", 1)),
 	}
-	buildEach(t, nil, entries, func(t *testing.T, s *Snapshot) {
+	refused := map[format.VersionID]Refused{vid("refused L"): {Node: L, Base: vids("lp2")}}
+	buildEach(t, refused, entries, func(t *testing.T, s *Snapshot) {
 		wantState(t, s, Y1, StateKept)
 		wantState(t, s, Y2, StateKept)
 		wantPath(t, s, c4, "/Recovered/Y2/Y1/c4.txt")
@@ -146,6 +158,14 @@ func TestMergeKeptForChildren(t *testing.T) {
 		if _, ok := s.Node(nid(99)); ok {
 			t.Error("Node answers for a node with no version")
 		}
+
+		if v, ok := s.Node(L); ok {
+			t.Errorf("Node answers for node L, which has no head: %+v", v)
+		}
+		if strings.Contains(canonical(t, s), "node "+hex.EncodeToString(L[:])) {
+			t.Error("the tree listing has a line for node L, which has no head")
+		}
+		wantWaits(t, s, c5, L)
 	})
 
 	// Released, K shows under Recovered, named by its node id, holding c3.

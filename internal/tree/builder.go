@@ -233,8 +233,28 @@ func (t *smallTables) refusedOf(id format.NodeID) map[format.VersionID][]format.
 	return t.refusedBy[id]
 }
 
-// reset empties rs and keeps its memory for the next node.
+// rowSetKeep is the most memory, by held's estimate, that reset keeps for
+// the next node [judgement]: a node of a few thousand rows. Finish derives
+// the largest nodes first, so the set that grew for one of them is let go
+// rather than kept while the rest of Finish fills the tables (layout
+// section 5).
+const rowSetKeep = 1 << 20
+
+// held estimates the memory rs's slices and maps hold, by their capacities
+// and the sizes the Builder's buffer counts.
+func (rs *rowSet) held() int {
+	return cap(rs.rows)*rowBytes + cap(rs.chunks)*chunkBytes + cap(rs.ids)*len(format.VersionID{}) +
+		(cap(rs.parents)+cap(rs.objects)+cap(rs.names))*len(format.NodeID{}) +
+		(len(rs.parentAt)+len(rs.nameAt)+len(rs.objectAt))*mapEntryBytes
+}
+
+// reset empties rs and keeps its memory for the next node, unless it holds
+// more than rowSetKeep, which it lets go.
 func (rs *rowSet) reset() {
+	if rs.held() > rowSetKeep {
+		*rs = rowSet{}
+		return
+	}
 	rs.rows, rs.ids, rs.chunks = rs.rows[:0], rs.ids[:0], rs.chunks[:0]
 	rs.parents, rs.names, rs.objects = rs.parents[:0], rs.names[:0], rs.objects[:0]
 	clear(rs.parentAt)

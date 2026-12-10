@@ -106,12 +106,15 @@ func TestMergeVersionKinds(t *testing.T) {
 // head of its own node (condition LR-11); and a base that names a refused
 // version of its own node that is not present is replaced by that
 // version's bases, through a chain, with a loop ended, while one that is
-// present, or that is another node's, is not replaced. It leaves out
+// present, or that is another node's, is not replaced; and a version is
+// never its own counted base, even when its base is a refused version
+// whose own base names it (F-200 as amended on 2026-12-10). It leaves out
 // F-200's doctor clause.
 // Break it by: in smallTables.refusedOf, return every refused version,
 // whatever its node, so another node's refused version replaces a base.
 func TestMergeCountedBases(t *testing.T) {
 	a, b, c, d, e, g, h, i, j := nid(1), nid(2), nid(3), nid(4), nid(5), nid(7), nid(8), nid(10), nid(11)
+	k := nid(12)
 	refused := map[format.VersionID]Refused{
 		vid("r1"): {Node: e, Base: vids("r2")},
 		vid("r2"): {Node: e, Base: vids("e2")},
@@ -121,6 +124,7 @@ func TestMergeCountedBases(t *testing.T) {
 		vid("r5"): {Node: h, Base: vids("h1", "h2")},
 		vid("x"):  {Node: nid(99), Base: vids("i1")},
 		vid("y"):  {Node: j, Base: vids("j1")},
+		vid("r6"): {Node: k, Base: vids("k2")},
 	}
 	entries := []Entry{
 		edit("a1", a, 10), edit("a2", a, 20, "a1"),
@@ -131,6 +135,7 @@ func TestMergeCountedBases(t *testing.T) {
 		edit("h1", h, 10), edit("h2", h, 20), edit("h3", h, 30, "r5"),
 		edit("i1", i, 10), edit("i2", i, 20, "x"),
 		edit("j1", j, 10), edit("j2", j, 20, "y"),
+		edit("k1", k, 10), edit("k2", k, 20, "r6"),
 	}
 	bases := func(t *testing.T, s *Snapshot, n [16]byte, v, want string) {
 		t.Helper()
@@ -157,6 +162,8 @@ func TestMergeCountedBases(t *testing.T) {
 		bases(t, s, i, "i2", "")
 		wantHeads(t, s, j, "j2:winner")
 		bases(t, s, j, "j2", "j1")
+		wantHeads(t, s, k, "k1:conflict k2:winner")
+		bases(t, s, k, "k2", "")
 	})
 	// The pending name b1 counts once a version of b with that id is
 	// present.
@@ -206,6 +213,7 @@ func TestMergeHeads(t *testing.T) {
 // TestLoserStaysHeadAfterWinnerEdit checks that a version naming only the
 // winner of a conflict ends the winner alone: the losing head stays a head
 // and stays a conflict until a version names it too.
+// Scenario: SC-46.
 // Rules: F-201.
 // Break it by: in deriveNode's step 4, let a version that names one head
 // of its node end every other head too.
@@ -531,8 +539,10 @@ func TestMergeGroups(t *testing.T) {
 // the group with the latest representative; every other group of a file
 // node is a conflict head, while a folder node shows only its winner and
 // keeps the others as losing placements; a node's kind is its winner's;
-// a winner whose content waits makes the node's content wait, and a
-// conflict group whose content waits is kept.
+// a winner whose content waits makes the node's content wait and its kind
+// not known, and its other groups are conflict heads, as a file node's
+// are (F-205 as amended on 2026-12-10); and a conflict group whose content
+// waits is kept.
 // Rules: F-205.
 // Break it by: in versionOrder, compare written times as unsigned numbers.
 func TestMergeWinner(t *testing.T) {

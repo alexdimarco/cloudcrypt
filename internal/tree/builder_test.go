@@ -437,3 +437,41 @@ func TestChunkLocation(t *testing.T) {
 		t.Error("Chunk found a chunk only a deleted node names")
 	}
 }
+
+// TestRowSetResetLetsLargeSetsGo checks that Finish's reused row set keeps
+// a small node's memory for the next node but lets a large node's go, so
+// the working set of the largest node, which Finish derives first, does
+// not stay alive while the rest of Finish fills the tables (layout section
+// 5: "largest first puts the big working sets where the head and chunk
+// tables are still nearly empty").
+// Break it by: in rowSet.reset, keep the memory of every set, whatever it
+// holds.
+func TestRowSetResetLetsLargeSetsGo(t *testing.T) {
+	fill := func(rs *rowSet, n int) {
+		for i := range n {
+			e := edit(fmt.Sprint("r", i), nid(1), int64(i), fmt.Sprint("r", i-1))
+			rs.addEntry(&e, 0, 2)
+		}
+	}
+	var rs rowSet
+	fill(&rs, 10)
+	rows, ids, chunks := cap(rs.rows), cap(rs.ids), cap(rs.chunks)
+	rs.reset()
+	if len(rs.rows) != 0 || cap(rs.rows) != rows || cap(rs.ids) != ids || cap(rs.chunks) != chunks {
+		t.Errorf("a set of 10 rows: after reset, %d rows held in %d, ids in %d, chunks in %d; want none held in %d, %d and %d",
+			len(rs.rows), cap(rs.rows), cap(rs.ids), cap(rs.chunks), rows, ids, chunks)
+	}
+	fill(&rs, 20000)
+	if held := rs.held(); held <= rowSetKeep {
+		t.Fatalf("a set of 20,000 rows holds %d bytes by its estimate, not more than %d", held, rowSetKeep)
+	}
+	rs.reset()
+	if cap(rs.rows) != 0 || cap(rs.ids) != 0 || cap(rs.chunks) != 0 || cap(rs.names) != 0 || rs.nameAt != nil {
+		t.Errorf("a set of 20,000 rows: after reset, rows %d, ids %d, chunks %d, names %d and a name map %v still held; want none",
+			cap(rs.rows), cap(rs.ids), cap(rs.chunks), cap(rs.names), rs.nameAt != nil)
+	}
+	fill(&rs, 3)
+	if len(rs.rows) != 3 || rs.refs(&rs.rows[2])[0] != vid("r1") {
+		t.Error("a set let go by reset does not take new rows")
+	}
+}
