@@ -462,9 +462,10 @@ func (dv *deriving) step5() {
 
 // placementSince gives each version its placement-since (3.3 step 9,
 // F-209): its written time, unless it has counted bases with the same
-// parent id and name, when it is the smallest placement-since among them.
-// A loop of bases, which only records no writer can make give, is cut
-// where the walk meets it.
+// parent id and name, when it is the smallest placement-since among them,
+// never its own written time, which a writer whose clock ran behind may
+// have set below them. A loop of bases, which only records no writer can
+// make give, is cut where the walk meets it.
 func (dv *deriving) placementSince() {
 	d := dv.d
 	const (
@@ -500,10 +501,10 @@ func (dv *deriving) placementSince() {
 				}
 			case walking:
 				stack = stack[:len(stack)-1]
-				ps := dv.row(top).written
+				ps, found := dv.row(top).written, false
 				for _, y := range d.counted(top) {
-					if state[y] == done && samePlace(top, y) && d.recs[y].psince < ps {
-						ps = d.recs[y].psince
+					if state[y] == done && samePlace(top, y) && (!found || d.recs[y].psince < ps) {
+						ps, found = d.recs[y].psince, true
 					}
 				}
 				d.recs[top].psince, state[top] = ps, done

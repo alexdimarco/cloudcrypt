@@ -31,6 +31,13 @@ import (
 // compare the fast path with the slow path (layout 3.5).
 var forceSlow bool
 
+// plantTreeBug plants FuzzMerge's bug (M2 design 11.5): the fast path
+// then drops the pending names, waiting discards and holders a node had,
+// keeping only its new rows'. Only a test file built with the tag
+// cloudcrypt_plant_tree_bug sets it, for the run that shows the fuzzer
+// finds such a bug.
+var plantTreeBug bool
+
 // errNilSnapshot refuses Merge of no snapshot.
 var errNilSnapshot = errors.New("tree: Merge needs a snapshot; Empty gives the one of no records")
 
@@ -270,7 +277,7 @@ func (m *merger) node(r uint32, adds []added) error {
 	if m.fastOK(r, &rs, k) {
 		seeds := s.seedHeads(r, &rs)
 		if d := deriveSeeded(&rs, refused, s.segID, seeds); d.state == StateLive {
-			s.storeNode(r, d, &rs, s.release(r, true), true)
+			s.storeNode(r, d, &rs, s.release(r, true), !plantTreeBug)
 			m.fast++
 			return m.finish(r, &rs, k)
 		}

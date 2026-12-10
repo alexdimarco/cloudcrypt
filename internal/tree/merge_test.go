@@ -21,48 +21,62 @@ import (
 // removals, spills, encodes and decodes answers every query as the fresh
 // merge of the same set does. Each runs three ways: rows never spilled, a
 // spill after every merge, and random spills and round trips through the
-// cache. None cites a rule: each compares with the Builder, whose own tests
-// check the rules.
+// cache; and over two kinds of random set (propertySets): cacheSet, which
+// fills every table the cache holds, and wideSet, which makes the cases
+// the merge must keep independent of order often. None cites a rule: each
+// compares with the Builder, whose own tests check the rules.
+
+// propertySets are the record-set generators the property tests run over,
+// each with the seeds the incremental and removal tests run, and those the
+// cache round trip runs in each of the three ways.
+var propertySets = []struct {
+	name         string
+	make         func(seed uint64) ([]Entry, map[format.VersionID]Refused, map[format.NodeID]bool, []format.NodeID)
+	seeds, trips uint64
+}{{"cache set", cacheSet, 16, 20}, {"wide set", wideSet, 10, 10}}
 
 // TestMergeIncrementalEqualsFresh merges random record sets (every kind of
-// record and placement, cacheSet) in random steps, some delivering a record
-// again, with the refused-version map and the release set changing between
-// steps, and requires every query to answer as the fresh merge of the set
-// does; and each merge's Changes to list exactly the nodes whose rendering
-// changed.
+// record and placement, propertySets) in random steps, some delivering a
+// record again, with the refused-version map and the release set changing
+// between steps, and requires every query to answer as the fresh merge of
+// the set does (answers); and each merge's Changes to list exactly the
+// nodes whose rendering changed.
 // Scenario: SC-09 (partial).
 // Break it by: in merger.fastOK, leave out the check that a new id is a
 // pending name of the node.
 func TestMergeIncrementalEqualsFresh(t *testing.T) {
 	for mode, name := range modeNames {
 		t.Run(name, func(t *testing.T) {
-			for seed := range uint64(16) {
-				entries, refused, release, nodes := cacheSet(seed)
-				u := newRunner(t, mode, seed)
-				u.checkChanges = true
-				steps := partition(u.r, entries, 6)
-				withInputs(u.r, steps, refused, release)
-				for _, st := range steps {
-					u.merge(st)
-				}
-				want := everything(t, fresh(t, u.m.entries, refused, release), u.all, nodes)
-				if got := everything(t, u.s, u.all, nodes); got != want {
-					t.Fatalf("seed %d: the incremental merge answers otherwise:\n%s\nwant:\n%s", seed, got, want)
+			for _, gen := range propertySets {
+				for seed := range gen.seeds {
+					entries, refused, release, nodes := gen.make(seed)
+					u := newRunner(t, mode, seed)
+					u.checkChanges = true
+					steps := partition(u.r, entries, 6)
+					withInputs(u.r, steps, refused, release)
+					for _, st := range steps {
+						u.merge(st)
+					}
+					want := answers(t, fresh(t, u.m.entries, refused, release), u.all, refused, nodes)
+					if got := answers(t, u.s, u.all, refused, nodes); got != want {
+						t.Fatalf("%s %d: the incremental merge answers otherwise: %s", gen.name, seed, firstDiff(got, want))
+					}
 				}
 			}
 		})
 	}
 }
 
-// TestMergeRemovalEqualsFresh merges random record sets, removes some of
-// their segments, and requires every query to answer as the fresh merge of
-// what is left does; then merges part of a removed segment again, which
-// holds only what came again (layout section 6), in a step that may also
-// remove a segment, which applies first. Fixed sequences add a
-// removed segment that holds only a discard of a winner, which stops
-// applying (condition LR-1); a version whose smallest holder leaves, which
-// stays with the next as its Home; and a base naming another node's
-// refused version, whose segment is then refused and removed (LR-6).
+// TestMergeRemovalEqualsFresh merges random record sets (propertySets),
+// removes some of their segments, and requires every query to answer as
+// the fresh merge of what is left does (answers); then merges part of a
+// removed segment again, which holds only what came again (layout section
+// 6), in a step that may also remove a segment, which applies first. Fixed
+// sequences add a removed segment that holds only a discard of a winner,
+// which stops applying (condition LR-1); a version whose smallest holder
+// leaves, which stays with the next as its Home; and a base naming another
+// node's refused version, whose segment is then refused and removed
+// (LR-6).
 // Break it by: in readChain, keep the rows whose segment left the set.
 func TestMergeRemovalEqualsFresh(t *testing.T) {
 	n, p := nid(1), nid(2)
@@ -114,46 +128,57 @@ func TestMergeRemovalEqualsFresh(t *testing.T) {
 
 	for mode, name := range modeNames {
 		t.Run("random, "+name, func(t *testing.T) {
-			for seed := range uint64(16) {
-				entries, refused, release, nodes := cacheSet(seed)
-				u := newRunner(t, mode, seed)
-				u.checkChanges = true
-				steps := partition(u.r, entries, 8)
-				withInputs(u.r, steps, refused, release)
-				for _, st := range steps {
-					u.merge(st)
-				}
-				segs := segmentsOf(entries)
-				var gone []wire.ObjectID
-				for _, id := range segs {
-					if u.r.IntN(3) == 0 {
-						gone = append(gone, id)
-					}
-				}
-				u.merge(step{remove: append(gone, sid(200)), refused: refused, release: release})
-				want := everything(t, fresh(t, u.m.entries, refused, release), u.all, nodes)
-				if got := everything(t, u.s, u.all, nodes); got != want {
-					t.Fatalf("seed %d, %d segments removed: the merge answers otherwise:\n%s\nwant:\n%s", seed, len(gone), got, want)
-				}
-				var again []Entry
-				for _, e := range entries {
-					if slices.Contains(gone, e.Home.Segment) && u.r.IntN(2) == 0 {
-						again = append(again, e)
-					}
-				}
-				// One step may remove a segment as it adds records, which
-				// Merge applies in that order.
-				var also []wire.ObjectID
-				if u.r.IntN(2) == 0 {
-					also = append(also, segs[u.r.IntN(len(segs))])
-				}
-				u.merge(step{add: again, remove: also, refused: refused, release: release})
-				want = everything(t, fresh(t, u.m.entries, refused, release), u.all, nodes)
-				if got := everything(t, u.s, u.all, nodes); got != want {
-					t.Fatalf("seed %d: merged again in part, with %x removed, the merge answers otherwise:\n%s\nwant:\n%s", seed, also, got, want)
+			for _, gen := range propertySets {
+				for seed := range gen.seeds {
+					removeAndMergeAgain(t, gen.name, gen.make, mode, seed)
 				}
 			}
 		})
+	}
+}
+
+// removeAndMergeAgain is TestMergeRemovalEqualsFresh's random case for one
+// set, which gen made from seed: it merges the set in steps, removes some
+// of its segments, then merges part of them again in a step that may also
+// remove a segment.
+func removeAndMergeAgain(t *testing.T, name string, gen func(uint64) ([]Entry, map[format.VersionID]Refused, map[format.NodeID]bool, []format.NodeID), mode int, seed uint64) {
+	t.Helper()
+	entries, refused, release, nodes := gen(seed)
+	u := newRunner(t, mode, seed)
+	u.checkChanges = true
+	steps := partition(u.r, entries, 8)
+	withInputs(u.r, steps, refused, release)
+	for _, st := range steps {
+		u.merge(st)
+	}
+	segs := segmentsOf(entries)
+	var gone []wire.ObjectID
+	for _, id := range segs {
+		if u.r.IntN(3) == 0 {
+			gone = append(gone, id)
+		}
+	}
+	u.merge(step{remove: append(gone, sid(200)), refused: refused, release: release})
+	want := answers(t, fresh(t, u.m.entries, refused, release), u.all, refused, nodes)
+	if got := answers(t, u.s, u.all, refused, nodes); got != want {
+		t.Fatalf("%s %d, %d segments removed: the merge answers otherwise: %s", name, seed, len(gone), firstDiff(got, want))
+	}
+	var again []Entry
+	for _, e := range entries {
+		if slices.Contains(gone, e.Home.Segment) && u.r.IntN(2) == 0 {
+			again = append(again, e)
+		}
+	}
+	// One step may remove a segment as it adds records, which Merge
+	// applies in that order.
+	var also []wire.ObjectID
+	if u.r.IntN(2) == 0 {
+		also = append(also, segs[u.r.IntN(len(segs))])
+	}
+	u.merge(step{add: again, remove: also, refused: refused, release: release})
+	want = answers(t, fresh(t, u.m.entries, refused, release), u.all, refused, nodes)
+	if got := answers(t, u.s, u.all, refused, nodes); got != want {
+		t.Fatalf("%s %d: merged again in part, with %x removed, the merge answers otherwise: %s", name, seed, also, firstDiff(got, want))
 	}
 }
 
@@ -297,43 +322,49 @@ func TestMergeFastPathAgreesWithSlowPath(t *testing.T) {
 // TestMergeCacheRoundTrip encodes a snapshot that merges made, with rows in
 // its overlay and head and chunk rows the merges freed, decodes it, merges
 // the rest, and requires every query to answer as the fresh merge of the
-// whole set does (M2 design 6.2, 11.4); encoding the decoded snapshot gives
-// the same bytes, and the decoded snapshot has no free rows.
+// whole set does (M2 design 6.2, 11.4), over both kinds of random set
+// (propertySets), the three ways of layout 3.5; encoding the decoded
+// snapshot gives the same bytes, and the decoded snapshot has no free
+// rows.
 // Break it by: in Snapshot.liveNumbers, number every row as it is, so the
 // free rows go into the cache.
 func TestMergeCacheRoundTrip(t *testing.T) {
 	freed := 0
-	for seed := range uint64(20) {
-		entries, refused, release, nodes := cacheSet(seed)
-		u := newRunner(t, spillNever, seed)
-		steps := partition(u.r, entries, 5)
-		withInputs(u.r, steps, refused, release)
-		half := len(steps) / 2
-		for _, st := range steps[:half] {
-			u.merge(st)
-		}
-		if u.r.IntN(2) == 0 {
-			u.s = u.spill(u.s)
-			u.merge(step{add: steps[half].add, refused: steps[half].refused})
-			half++
-		}
-		if len(u.s.small.freeHeads) > 0 || len(u.s.small.freeChunks) > 0 {
-			freed++
-		}
-		before := everything(t, u.s, u.all, nodes)
-		u.s = u.roundTrip(u.s)
-		if got := everything(t, u.s, u.all, nodes); got != before {
-			t.Fatalf("seed %d: the decoded snapshot answers otherwise:\n%s\nwant:\n%s", seed, got, before)
-		}
-		if len(u.s.small.freeHeads) != 0 || len(u.s.small.freeChunks) != 0 {
-			t.Fatalf("seed %d: the decoded snapshot has free rows", seed)
-		}
-		for _, st := range steps[half:] {
-			u.merge(st)
-		}
-		want := everything(t, fresh(t, u.m.entries, refused, release), u.all, nodes)
-		if got := everything(t, u.s, u.all, nodes); got != want {
-			t.Fatalf("seed %d: merging after the round trip answers otherwise:\n%s\nwant:\n%s", seed, got, want)
+	for mode, name := range modeNames {
+		for _, gen := range propertySets {
+			for seed := range gen.trips {
+				entries, refused, release, nodes := gen.make(seed)
+				u := newRunner(t, mode, seed)
+				steps := partition(u.r, entries, 5)
+				withInputs(u.r, steps, refused, release)
+				half := len(steps) / 2
+				for _, st := range steps[:half] {
+					u.merge(st)
+				}
+				if u.r.IntN(2) == 0 {
+					u.s = u.spill(u.s)
+					u.merge(step{add: steps[half].add, refused: steps[half].refused})
+					half++
+				}
+				if len(u.s.small.freeHeads) > 0 || len(u.s.small.freeChunks) > 0 {
+					freed++
+				}
+				before := answers(t, u.s, u.all, refused, nodes)
+				u.s = u.roundTrip(u.s)
+				if got := answers(t, u.s, u.all, refused, nodes); got != before {
+					t.Fatalf("%s, %s %d: the decoded snapshot answers otherwise: %s", name, gen.name, seed, firstDiff(got, before))
+				}
+				if len(u.s.small.freeHeads) != 0 || len(u.s.small.freeChunks) != 0 {
+					t.Fatalf("%s, %s %d: the decoded snapshot has free rows", name, gen.name, seed)
+				}
+				for _, st := range steps[half:] {
+					u.merge(st)
+				}
+				want := answers(t, fresh(t, u.m.entries, refused, release), u.all, refused, nodes)
+				if got := answers(t, u.s, u.all, refused, nodes); got != want {
+					t.Fatalf("%s, %s %d: merging after the round trip answers otherwise: %s", name, gen.name, seed, firstDiff(got, want))
+				}
+			}
 		}
 	}
 	if freed == 0 {
