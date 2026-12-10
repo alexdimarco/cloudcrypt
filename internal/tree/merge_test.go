@@ -1,0 +1,388 @@
+// Copyright 2026 DiMarco Technology Solutions Inc
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+package tree
+
+import (
+	"fmt"
+	"math/rand/v2"
+	"slices"
+	"testing"
+
+	"github.com/alexdimarco/cloudcrypt/internal/format"
+	"github.com/alexdimarco/cloudcrypt/internal/wire"
+)
+
+// The property tests of the incremental merge (M2 design 11.4; layout
+// 3.5): for any record set, the result of any sequence of merges,
+// removals, spills, encodes and decodes answers every query as the fresh
+// merge of the same set does. Each runs three ways: rows never spilled, a
+// spill after every merge, and random spills and round trips through the
+// cache. None cites a rule: each compares with the Builder, whose own tests
+// check the rules.
+
+// TestMergeIncrementalEqualsFresh merges random record sets (every kind of
+// record and placement, cacheSet) in random steps, some delivering a record
+// again, with the refused-version map and the release set changing between
+// steps, and requires every query to answer as the fresh merge of the set
+// does; and each merge's Changes to list exactly the nodes whose rendering
+// changed.
+// Scenario: SC-09 (partial).
+// Break it by: in merger.fastOK, leave out the check that a new id is a
+// pending name of the node.
+func TestMergeIncrementalEqualsFresh(t *testing.T) {
+	for mode, name := range modeNames {
+		t.Run(name, func(t *testing.T) {
+			for seed := range uint64(16) {
+				entries, refused, release, nodes := cacheSet(seed)
+				u := newRunner(t, mode, seed)
+				u.checkChanges = true
+				steps := partition(u.r, entries, 6)
+				withInputs(u.r, steps, refused, release)
+				for _, st := range steps {
+					u.merge(st)
+				}
+				want := everything(t, fresh(t, u.m.entries, refused, release), u.all, nodes)
+				if got := everything(t, u.s, u.all, nodes); got != want {
+					t.Fatalf("seed %d: the incremental merge answers otherwise:\n%s\nwant:\n%s", seed, got, want)
+				}
+			}
+		})
+	}
+}
+
+// TestMergeRemovalEqualsFresh merges random record sets, removes some of
+// their segments, and requires every query to answer as the fresh merge of
+// what is left does; then merges part of a removed segment again, which
+// holds only what came again (layout section 6), in a step that may also
+// remove a segment, which applies first. Fixed sequences add a
+// removed segment that holds only a discard of a winner, which stops
+// applying (condition LR-1); a version whose smallest holder leaves, which
+// stays with the next as its Home; and a base naming another node's
+// refused version, whose segment is then refused and removed (LR-6).
+// Break it by: in readChain, keep the rows whose segment left the set.
+func TestMergeRemovalEqualsFresh(t *testing.T) {
+	n, p := nid(1), nid(2)
+	m, c := nid(3), nid(4)
+	fixed := []struct {
+		name    string
+		entries []Entry
+		remove  []wire.ObjectID
+		refused map[format.VersionID]Refused
+		check   func(t *testing.T, s *Snapshot)
+	}{
+		{"a discard-only segment", []Entry{
+			in(edit("p1", n, 20), 1, 0), in(edit("p2", n, 10), 2, 0), in(discard("x", n, 30, "p1"), 9, 0),
+		}, []wire.ObjectID{sid(9)}, nil, func(t *testing.T, s *Snapshot) {
+			wantHeads(t, s, n, "p1:winner p2:conflict")
+		}},
+		{"the smallest holder leaves", []Entry{
+			in(edit("q", p, 10), 3, 4), in(edit("q", p, 10), 5, 1), in(edit("q2", p, 20, "q"), 6, 0),
+		}, []wire.ObjectID{sid(3)}, nil, func(t *testing.T, s *Snapshot) {
+			if v := version(t, s, p, "q"); v.Home != home(5, 1) {
+				t.Errorf("Home of q: %+v, want segment 5's copy", v.Home)
+			}
+		}},
+		{"a refused base of another node", []Entry{
+			in(edit("c", n, 10), 1, 0), in(edit("b", m, 20, "c"), 7, 0), in(edit("v", n, 30, "b"), 2, 0), in(edit("w", c, 5), 7, 1),
+		}, []wire.ObjectID{sid(7)}, map[format.VersionID]Refused{vid("b"): {Node: m, Base: vids("c")}}, func(t *testing.T, s *Snapshot) {
+			wantHeads(t, s, n, "c:conflict v:winner")
+			present(t, s, c, "w", false)
+		}},
+	}
+	for _, tc := range fixed {
+		for mode, name := range modeNames {
+			t.Run(tc.name+", "+name, func(t *testing.T) {
+				u := newRunner(t, mode, 1)
+				for _, e := range tc.entries {
+					u.merge(step{add: []Entry{e}})
+				}
+				u.merge(step{remove: tc.remove, refused: tc.refused})
+				want := fresh(t, u.m.entries, tc.refused, nil)
+				tc.check(t, want)
+				tc.check(t, u.s)
+				nodes := []format.NodeID{n, p, m, c}
+				if got, w := everything(t, u.s, u.all, nodes), everything(t, want, u.all, nodes); got != w {
+					t.Fatalf("after the removal:\n%s\nwant:\n%s", got, w)
+				}
+			})
+		}
+	}
+
+	for mode, name := range modeNames {
+		t.Run("random, "+name, func(t *testing.T) {
+			for seed := range uint64(16) {
+				entries, refused, release, nodes := cacheSet(seed)
+				u := newRunner(t, mode, seed)
+				u.checkChanges = true
+				steps := partition(u.r, entries, 8)
+				withInputs(u.r, steps, refused, release)
+				for _, st := range steps {
+					u.merge(st)
+				}
+				segs := segmentsOf(entries)
+				var gone []wire.ObjectID
+				for _, id := range segs {
+					if u.r.IntN(3) == 0 {
+						gone = append(gone, id)
+					}
+				}
+				u.merge(step{remove: append(gone, sid(200)), refused: refused, release: release})
+				want := everything(t, fresh(t, u.m.entries, refused, release), u.all, nodes)
+				if got := everything(t, u.s, u.all, nodes); got != want {
+					t.Fatalf("seed %d, %d segments removed: the merge answers otherwise:\n%s\nwant:\n%s", seed, len(gone), got, want)
+				}
+				var again []Entry
+				for _, e := range entries {
+					if slices.Contains(gone, e.Home.Segment) && u.r.IntN(2) == 0 {
+						again = append(again, e)
+					}
+				}
+				// One step may remove a segment as it adds records, which
+				// Merge applies in that order.
+				var also []wire.ObjectID
+				if u.r.IntN(2) == 0 {
+					also = append(also, segs[u.r.IntN(len(segs))])
+				}
+				u.merge(step{add: again, remove: also, refused: refused, release: release})
+				want = everything(t, fresh(t, u.m.entries, refused, release), u.all, nodes)
+				if got := everything(t, u.s, u.all, nodes); got != want {
+					t.Fatalf("seed %d: merged again in part, with %x removed, the merge answers otherwise:\n%s\nwant:\n%s", seed, also, got, want)
+				}
+			}
+		})
+	}
+}
+
+// liveSteps makes steps the way devices write: each record names some of
+// the heads its node has at that time, read from the snapshot the steps so
+// far give, so most take the fast path; and now and then a stale base, a
+// late arrival, a delete, a discard, a move, a folder placement or a
+// removal. It merges them as it goes and returns them.
+func liveSteps(t *testing.T, seed uint64) []step {
+	t.Helper()
+	r := rand.New(rand.NewPCG(seed, 17))
+	nodes := []format.NodeID{nid(1), nid(2), nid(3), nid(4), nid(5), nid(6)}
+	folders := []format.NodeID{root, nid(5), nid(6)}
+	s := Empty(newMemStore())
+	var steps []step
+	var held []Entry // records kept back, to arrive late
+	count := 0
+	for range 60 {
+		var add []Entry
+		for range 1 + r.IntN(3) {
+			n := nodes[r.IntN(4)]
+			if r.IntN(5) == 0 {
+				n = nodes[4+r.IntN(2)]
+			}
+			heads, err := s.Heads(n)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var bases []string
+			for _, h := range heads {
+				if r.IntN(3) != 0 {
+					bases = append(bases, lbl(h.ID))
+				}
+			}
+			if r.IntN(8) == 0 && count > 0 {
+				bases = append(bases, fmt.Sprint("l", seed, "-", r.IntN(count)))
+			}
+			count++
+			v := fmt.Sprint("l", seed, "-", count-1)
+			w := int64(count)
+			if r.IntN(6) == 0 {
+				w -= 3
+			}
+			var e Entry
+			switch k := r.IntN(10); {
+			case n == nid(5) || n == nid(6):
+				e = folderPut(v, n, folders[r.IntN(len(folders))], fmt.Sprint("F", r.IntN(2)), w, bases...)
+				if k < 3 && len(bases) > 0 {
+					e = move(v, n, folders[r.IntN(len(folders))], fmt.Sprint("G", r.IntN(2)), w, bases[0])
+				}
+			case k < 4:
+				e = filePut(v, n, folders[r.IntN(len(folders))], fmt.Sprint("f", r.IntN(3)), w, inline(fmt.Sprint("c", r.IntN(4)), 10), bases...)
+			case k < 6 && len(bases) > 0:
+				e = move(v, n, folders[r.IntN(len(folders))], fmt.Sprint("m", r.IntN(3)), w, bases[r.IntN(len(bases))])
+			case k < 7:
+				e = del(v, n, w, bases...)
+			case k < 9 && len(heads) > 0:
+				e = discard(v, n, w, lbl(heads[r.IntN(len(heads))].ID))
+			default:
+				e = edit(v, n, w, bases...)
+			}
+			e = in(e, byte(1+r.IntN(6)), r.IntN(4))
+			if r.IntN(10) == 0 {
+				held = append(held, e)
+				continue
+			}
+			add = append(add, e)
+		}
+		if len(held) > 0 && r.IntN(4) == 0 {
+			add = append(add, held...)
+			held = nil
+		}
+		st := step{add: add}
+		if r.IntN(15) == 0 {
+			st.remove = []wire.ObjectID{sid(byte(1 + r.IntN(6)))}
+		}
+		next, _, err := Merge(s, Input{Add: st.add, Remove: st.remove})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s = next
+		steps = append(steps, st)
+	}
+	steps = append(steps, step{add: held})
+	return steps
+}
+
+// TestMergeFastPathAgreesWithSlowPath runs the same steps with every node
+// sent down the slow path (the test-only switch forceSlow) and without,
+// spilling after each merge so the slow path reads the Store, and requires
+// every query to answer alike, and as the fresh merge of the set does; on
+// steps written from each node's current heads, and on random record sets.
+// The fast path reads nothing, so the run without the switch reads the
+// Store at least a quarter fewer times, which shows it ran.
+// Break it by: in deriveSeeded, leave out the seeds' placement-since, so
+// the fast path derives a head's placement-since from the rows it has.
+func TestMergeFastPathAgreesWithSlowPath(t *testing.T) {
+	t.Cleanup(func() { forceSlow = false })
+	run := func(t *testing.T, steps []step, slow bool) (*runner, int) {
+		forceSlow = slow
+		defer func() { forceSlow = false }()
+		u := newRunner(t, spillEach, 1)
+		for _, st := range steps {
+			u.merge(st)
+		}
+		return u, u.st.reads
+	}
+	var fastReads, slowReads int
+	for seed := range uint64(24) {
+		var steps []step
+		var nodes []format.NodeID
+		var refused map[format.VersionID]Refused
+		var release map[format.NodeID]bool
+		if seed%2 == 0 {
+			steps = liveSteps(t, seed)
+			nodes = []format.NodeID{nid(1), nid(2), nid(3), nid(4), nid(5), nid(6)}
+		} else {
+			var entries []Entry
+			entries, refused, release, nodes = cacheSet(seed)
+			r := rand.New(rand.NewPCG(seed, 5))
+			steps = partition(r, entries, 4)
+			withInputs(r, steps, refused, release)
+		}
+		fast, fr := run(t, steps, false)
+		slow, sr := run(t, steps, true)
+		fastReads, slowReads = fastReads+fr, slowReads+sr
+		want := everything(t, fresh(t, fast.m.entries, refused, release), fast.all, nodes)
+		if got := everything(t, fast.s, fast.all, nodes); got != want {
+			t.Fatalf("seed %d: the fast path answers otherwise:\n%s\nwant:\n%s", seed, got, want)
+		}
+		if got := everything(t, slow.s, slow.all, nodes); got != want {
+			t.Fatalf("seed %d: the slow path answers otherwise:\n%s\nwant:\n%s", seed, got, want)
+		}
+	}
+	t.Logf("Store reads: %d with the fast path, %d with every node on the slow path", fastReads, slowReads)
+	if fastReads*4 > slowReads*3 {
+		t.Errorf("the fast path read the Store %d times, the slow path %d: the fast path seldom ran", fastReads, slowReads)
+	}
+}
+
+// TestMergeCacheRoundTrip encodes a snapshot that merges made, with rows in
+// its overlay and head and chunk rows the merges freed, decodes it, merges
+// the rest, and requires every query to answer as the fresh merge of the
+// whole set does (M2 design 6.2, 11.4); encoding the decoded snapshot gives
+// the same bytes, and the decoded snapshot has no free rows.
+// Break it by: in Snapshot.liveNumbers, number every row as it is, so the
+// free rows go into the cache.
+func TestMergeCacheRoundTrip(t *testing.T) {
+	freed := 0
+	for seed := range uint64(20) {
+		entries, refused, release, nodes := cacheSet(seed)
+		u := newRunner(t, spillNever, seed)
+		steps := partition(u.r, entries, 5)
+		withInputs(u.r, steps, refused, release)
+		half := len(steps) / 2
+		for _, st := range steps[:half] {
+			u.merge(st)
+		}
+		if u.r.IntN(2) == 0 {
+			u.s = u.spill(u.s)
+			u.merge(step{add: steps[half].add, refused: steps[half].refused})
+			half++
+		}
+		if len(u.s.small.freeHeads) > 0 || len(u.s.small.freeChunks) > 0 {
+			freed++
+		}
+		before := everything(t, u.s, u.all, nodes)
+		u.s = u.roundTrip(u.s)
+		if got := everything(t, u.s, u.all, nodes); got != before {
+			t.Fatalf("seed %d: the decoded snapshot answers otherwise:\n%s\nwant:\n%s", seed, got, before)
+		}
+		if len(u.s.small.freeHeads) != 0 || len(u.s.small.freeChunks) != 0 {
+			t.Fatalf("seed %d: the decoded snapshot has free rows", seed)
+		}
+		for _, st := range steps[half:] {
+			u.merge(st)
+		}
+		want := everything(t, fresh(t, u.m.entries, refused, release), u.all, nodes)
+		if got := everything(t, u.s, u.all, nodes); got != want {
+			t.Fatalf("seed %d: merging after the round trip answers otherwise:\n%s\nwant:\n%s", seed, got, want)
+		}
+	}
+	if freed == 0 {
+		t.Fatal("no snapshot encoded had free rows")
+	}
+}
+
+// TestSpillChangesNothing spills after random merges and requires the
+// spilled snapshot to answer every query as the one it came from does,
+// with nothing left in its overlay and every node's newest block in the
+// Store; merging on from either gives the fresh merge of the set (layout
+// 3.3, 3.5). The spilled-from snapshot is not changed.
+// Break it by: in Spill, give a node's new block no previous block instead
+// of the node's newest block in the Store.
+func TestSpillChangesNothing(t *testing.T) {
+	for seed := range uint64(10) {
+		entries, refused, release, nodes := cacheSet(seed)
+		u := newRunner(t, spillNever, seed)
+		steps := partition(u.r, entries, 5)
+		withInputs(u.r, steps, refused, release)
+		for i, st := range steps {
+			u.merge(st)
+			if i%2 == 1 && i != len(steps)-1 {
+				continue
+			}
+			before := everything(t, u.s, u.all, nodes)
+			size := u.st.size()
+			sp := u.spill(u.s)
+			if got := everything(t, sp, u.all, nodes); got != before {
+				t.Fatalf("seed %d, step %d: the spilled snapshot answers otherwise:\n%s\nwant:\n%s", seed, i, got, before)
+			}
+			if got := everything(t, u.s, u.all, nodes); got != before {
+				t.Fatalf("seed %d, step %d: Spill changed the snapshot it spilled", seed, i)
+			}
+			for r := range sp.hist.len() {
+				if isOvTag(*sp.hist.at(r)) {
+					t.Fatalf("seed %d: node row %d's newest block is still in the overlay", seed, r)
+				}
+			}
+			if u.s.OverlayBytes() > 0 && u.st.size() == size {
+				t.Fatalf("seed %d: Spill appended nothing", seed)
+			}
+			if u.r.IntN(2) == 0 {
+				u.s = sp
+			}
+		}
+		want := everything(t, fresh(t, u.m.entries, refused, release), u.all, nodes)
+		if got := everything(t, u.s, u.all, nodes); got != want {
+			t.Fatalf("seed %d: merging past spills answers otherwise:\n%s\nwant:\n%s", seed, got, want)
+		}
+	}
+}

@@ -109,17 +109,7 @@ func (b *Builder) flush() error {
 	}
 	slices.SortStableFunc(order, func(x, y int) int { return cmp.Compare(rs.rows[x].node, rs.rows[y].node) })
 
-	var batch [][]byte
-	var batchNodes []uint32
-	size := 0
-	send := func() error {
-		if len(batch) == 0 {
-			return nil
-		}
-		err := b.appendBlocks(batch, batchNodes)
-		batch, batchNodes, size = batch[:0], batchNodes[:0], 0
-		return err
-	}
+	ap := appender{s: b.s}
 	for i := 0; i < len(order); {
 		node := rs.rows[order[i]].node
 		j := i
@@ -130,30 +120,12 @@ func (b *Builder) flush() error {
 		if err != nil {
 			return err
 		}
-		if len(blocks) > 1 {
-			// Each block of a node must name the one before it, whose place
-			// only the Store knows: append them one at a time.
-			if err := send(); err != nil {
-				return err
-			}
-			for _, blk := range blocks {
-				if err := b.appendBlocks([][]byte{blk}, []uint32{node}); err != nil {
-					return err
-				}
-			}
-		} else {
-			if size+len(blocks[0]) > appendBatchBytes {
-				if err := send(); err != nil {
-					return err
-				}
-			}
-			batch = append(batch, blocks[0])
-			batchNodes = append(batchNodes, node)
-			size += len(blocks[0])
+		if err := ap.add(node, blocks); err != nil {
+			return err
 		}
 		i = j
 	}
-	if err := send(); err != nil {
+	if err := ap.send(); err != nil {
 		return err
 	}
 	b.buf = rowSet{}
@@ -162,12 +134,13 @@ func (b *Builder) flush() error {
 
 // appendBlocks appends blocks, the i-th of node row nodes[i] (no node
 // twice), each naming its node's newest block as its previous one, and
-// makes each the newest block of its node.
-func (b *Builder) appendBlocks(blocks [][]byte, nodes []uint32) error {
+// makes each the newest block of its node. Each node's newest block must
+// be in the Store, not the overlay.
+func (s *Snapshot) appendBlocks(blocks [][]byte, nodes []uint32) error {
 	for i, blk := range blocks {
-		setPrev(blk, *b.s.hist.at(nodes[i]))
+		setPrev(blk, *s.hist.at(nodes[i]))
 	}
-	refs, err := b.s.st.Append(blocks)
+	refs, err := s.st.Append(blocks)
 	if err != nil {
 		return &StoreError{Err: err}
 	}
@@ -179,7 +152,7 @@ func (b *Builder) appendBlocks(blocks [][]byte, nodes []uint32) error {
 		if !ok || ref.Len != uint32(len(blocks[i])) {
 			return &StoreError{Ref: ref, Err: errors.New("Append returned a reference the tree cannot keep")}
 		}
-		*b.s.hist.mut(nodes[i]) = h
+		*s.hist.mut(nodes[i]) = h
 	}
 	return nil
 }
@@ -198,8 +171,8 @@ func (b *Builder) Finish(refused map[format.VersionID]Refused, release map[forma
 		return nil, err
 	}
 	s := b.s
-	s.small.refused = maps.Clone(refused)
-	s.small.refusedBy = refusedByNode(refused)
+	s.small.refused = cloneRefused(refused)
+	s.small.refusedBy = refusedByNode(s.small.refused)
 
 	var order []uint32
 	for r, n := range b.counts {
@@ -224,7 +197,7 @@ func (b *Builder) Finish(refused map[format.VersionID]Refused, release map[forma
 		for i := range rs.rows {
 			s.bloom.add(&rs.rows[i].id)
 		}
-		s.storeNode(r, deriveNode(&rs, s.small.refusedOf(s.nodes.at(r).id), s.segID), &rs)
+		s.storeNode(r, deriveNode(&rs, s.small.refusedOf(s.nodes.at(r).id), s.segID), &rs, nil, false)
 	}
 	s.maxRaise = 0
 	for i := range s.segs.len() {
@@ -233,7 +206,7 @@ func (b *Builder) Finish(refused map[format.VersionID]Refused, release map[forma
 		}
 	}
 	s.small.release = maps.Clone(release)
-	if err := s.place(); err != nil {
+	if err := s.place(nil); err != nil {
 		return nil, err
 	}
 	return s, nil
@@ -270,12 +243,21 @@ func (rs *rowSet) reset() {
 	rs.bytes = 0
 }
 
-// readChain reads node row r's chain, newest block first, into rs. An
-// error wraps ErrStore.
+// readChain reads node row r's chain, newest block first, into rs after
+// the rows it holds: its overlay blocks, then its blocks in the Store. It
+// keeps only the rows whose segment has not left the set: a row holds
+// where one holder read its record, so these are exactly the copies of the
+// node's records that the set holds, and a removal needs no tombstone
+// (layout section 6, conditions LR-1 and LR-19). An error wraps ErrStore.
 func (s *Snapshot) readChain(r uint32, rs *rowSet) error {
 	id := s.nodes.at(r).id
 	segs := s.segs.len()
-	for ref := unpackRef(*s.hist.at(r)); ref != (Ref{}); {
+	first := len(rs.rows)
+	h, err := s.readOverlay(r, rs)
+	if err != nil {
+		return err
+	}
+	for ref := unpackRef(h); ref != (Ref{}); {
 		b, err := s.st.Read(ref)
 		if err != nil {
 			return &StoreError{Ref: ref, Err: err}
@@ -286,8 +268,14 @@ func (s *Snapshot) readChain(r uint32, rs *rowSet) error {
 		}
 		ref = prev
 	}
-	for i := range rs.rows {
-		rs.rows[i].node = r
+	w := first
+	for i := first; i < len(rs.rows); i++ {
+		if s.segs.at(rs.rows[i].seg).flags&sfRemoved == 0 {
+			rs.rows[w] = rs.rows[i]
+			rs.rows[w].node = r
+			w++
+		}
 	}
+	rs.rows = rs.rows[:w]
 	return nil
 }

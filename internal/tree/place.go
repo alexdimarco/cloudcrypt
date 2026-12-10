@@ -145,6 +145,10 @@ type placer struct {
 	edge    []uint32 // howFolder: the parent folder's row
 	status  []uint8
 	suffix  []uint8
+	// dirty marks the node rows whose stored placement may have changed
+	// since the folder index was made: nil when the index holds nothing
+	// to keep, as in the Builder.
+	dirty []bool
 }
 
 // place runs 3.3 steps 7 to 9 over the whole snapshot, once every node's
@@ -156,20 +160,34 @@ type placer struct {
 // reads node rows, head rows, the kept placements of deleted folders and
 // the release set, and never the Store (layout 3.1, 3.2).
 //
+// dirty, when not nil, marks the node rows whose steps 1 to 6 changed since
+// the folder index was made (the incremental merge's): the stored name and
+// placement-since of every other row are as the index has them, so step 9
+// computes collision keys only for the rows that are dirty or show in
+// another folder, or no longer or newly show, and names again only the
+// folders those leave or enter (design 3.6: "the collision groups of the
+// folders touched"). Steps 7 and 8 run over every node.
+//
 // It derives everything from those tables, so its result depends only on
 // the record set, never on row numbers: every order it uses is by node id,
 // version order or bytes.
-func (s *Snapshot) place() error {
+func (s *Snapshot) place(dirty []bool) error {
 	n := s.nodes.len()
 	p := &placer{
 		s: s, visited: make([]bool, n), kept: make([]bool, n), how: make([]uint8, n),
 		why: make([]Why, n), edge: make([]uint32, n), status: make([]uint8, n), suffix: make([]uint8, n),
+		dirty: dirty,
 	}
 	p.step7()
 	p.step8()
 	p.cycles()
 	p.resolve()
-	entries := p.names()
+	var entries []folderEntry
+	if dirty == nil {
+		entries = p.names()
+	} else {
+		entries = p.renames()
+	}
 	p.write(entries)
 	s.recShown = s.recoveredShown()
 	return nil
@@ -415,6 +433,69 @@ func (p *placer) names() []folderEntry {
 	return entries
 }
 
+// renames is names for the incremental merge: it keeps the entry of each
+// node row that is not dirty and shows where it showed, with the key hash
+// the index has, computes the entries of the others, and runs step 9 again
+// only in the folders a row entered or left; every other row keeps its
+// suffix. The entries it returns are those names would give.
+func (p *placer) renames() []folderEntry {
+	s := p.s
+	n := s.nodes.len()
+	had, from := make([]bool, n), make([]uint32, n)
+	for i := range s.folders.len() {
+		e := s.folders.at(i)
+		had[e.node], from[e.node] = true, e.folder
+	}
+	changed := make([]bool, n)
+	touched := make(map[uint32]bool)
+	var fresh []folderEntry
+	for r := uint32(rowRecovered + 1); r < n; r++ {
+		shown := p.status[r] == statusShown
+		f := uint32(0)
+		if shown {
+			f = p.folderOf(r)
+		}
+		if !p.dirty[r] && had[r] == shown && (!shown || from[r] == f) {
+			continue
+		}
+		changed[r] = true
+		if had[r] {
+			touched[from[r]] = true
+		}
+		if shown {
+			touched[f] = true
+			fresh = append(fresh, folderEntry{folder: f, node: r, hash: keyHash(names.CollisionKey(s.storedName(r)))})
+		}
+	}
+	slices.SortFunc(fresh, s.folderEntryCompare)
+	entries := make([]folderEntry, 0, int(s.folders.len())+len(fresh))
+	for i := range s.folders.len() {
+		e := *s.folders.at(i)
+		if changed[e.node] {
+			continue
+		}
+		for len(fresh) > 0 && s.folderEntryCompare(fresh[0], e) < 0 {
+			entries, fresh = append(entries, fresh[0]), fresh[1:]
+		}
+		entries = append(entries, e)
+		if !touched[e.folder] {
+			p.suffix[e.node] = s.nodes.at(e.node).suffix
+		}
+	}
+	entries = append(entries, fresh...)
+	for lo := 0; lo < len(entries); {
+		hi := lo + 1
+		for hi < len(entries) && entries[hi].folder == entries[lo].folder {
+			hi++
+		}
+		if touched[entries[lo].folder] {
+			p.nameFolder(entries[lo:hi])
+		}
+		lo = hi
+	}
+	return entries
+}
+
 // folderEntryCompare orders folder index entries by folder, key hash and
 // node id (layout 2.2).
 func (s *Snapshot) folderEntryCompare(a, b folderEntry) int {
@@ -551,8 +632,16 @@ func (p *placer) write(entries []folderEntry) {
 			m.flags, m.rparent, m.suffix = flags, rparent, p.suffix[r]
 		}
 	}
-	s.folders = table[folderEntry]{}
-	for _, e := range entries {
-		s.folders.add(e)
+	// Only entries that differ change, so a merge that changes no entry,
+	// or none before the last pages, copies no page, or only those.
+	f := &s.folders
+	for i, e := range entries {
+		switch {
+		case uint32(i) >= f.len():
+			f.add(e)
+		case *f.at(uint32(i)) != e:
+			*f.mut(uint32(i)) = e
+		}
 	}
+	f.truncate(uint32(len(entries)))
 }

@@ -20,9 +20,16 @@
 // grouped by node, and Finish derives each node once from all its rows,
 // whatever order they came in (layout 5), then places every node (M2 design
 // 3.3 steps 7 to 9: folders kept for their children, Recovered, orphan
-// roots, cycles and collision suffixes). The queries that show the rendered
-// tree (Node, Stat, List, Conflicts, Orphans, Collides, Canonical) read
-// only memory; the version queries take the node and may read the Store.
-// Encode and Decode write and read the merged-tree cache (layout 7), whose
+// roots, cycles and collision suffixes). Merge applies a step to a snapshot
+// (M2 design 3.6; layout 3.1 to 3.3 and 6): it derives again only the nodes
+// the step touches, from their heads in memory when the new rows need
+// nothing else (the fast path) and from their whole chain otherwise (the
+// slow path, with the Builder's function); it removes segments by marking
+// their rows; and it keeps the rows it merges in an overlay, which Spill
+// appends to the Store. For any record set, the result equals the fresh
+// merge of that set. The queries that show the rendered tree (Node, Stat,
+// List, Conflicts, Orphans, Collides, Canonical) read only memory; the
+// version queries take the node and may read the Store. Encode and Decode
+// write and read the merged-tree cache (layout 7), overlay included, whose
 // key records CodeVersion. Milestone M2.
 package tree

@@ -9,6 +9,7 @@ package tree
 import (
 	"bytes"
 	"cmp"
+	"maps"
 	"slices"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
@@ -44,7 +45,9 @@ type Snapshot struct {
 	segIdx   hashIndex // segment id -> segment row
 	objIdx   hashIndex // pack or segment id -> object row
 
-	bloom    bloom // record ids in the Store
+	// bloom holds the id of every row merged, in the Store or the
+	// overlay, so "absent" is certain whichever holds the row.
+	bloom    bloom
 	maxRaise uint16
 	// recShown says a node or a conflict copy shows directly in Recovered,
 	// which then shows in the root (F-210); place sets it, and Decode
@@ -52,6 +55,22 @@ type Snapshot struct {
 	recShown bool
 
 	small *smallTables
+	ov    overlay // rows merged since the last spill (layout 2.2)
+}
+
+// fork returns a snapshot that shares every page and small table of s and
+// owns none, for a call that makes a new snapshot from s: whatever the call
+// changes it copies first, so s never changes (layout 4).
+func (s *Snapshot) fork() *Snapshot {
+	return &Snapshot{
+		st:    s.st,
+		nodes: s.nodes.fork(), hist: s.hist.fork(), heads: s.heads.fork(), chunks: s.chunks.fork(),
+		objects: s.objects.fork(), segs: s.segs.fork(), names: s.names.fork(), folders: s.folders.fork(),
+		nodeIdx: s.nodeIdx.fork(), headIdx: s.headIdx.fork(), chunkIdx: s.chunkIdx.fork(),
+		segIdx: s.segIdx.fork(), objIdx: s.objIdx.fork(),
+		bloom: s.bloom.fork(), maxRaise: s.maxRaise, recShown: s.recShown,
+		small: s.small.fork(), ov: s.ov.fork(),
+	}
 }
 
 // The fixed node rows (layout 2.2): the root, whose id is 16 zero bytes,
@@ -158,7 +177,7 @@ type segRow struct {
 const sfRemoved uint8 = 0x01
 
 // smallTables are the snapshot's small tables (layout 2.2): Go maps and
-// slices, copied whole when a merge changes them.
+// slices, copied whole when a merge first changes them.
 type smallTables struct {
 	tags    [][16]byte
 	tagAt   map[[16]byte]uint32
@@ -167,15 +186,17 @@ type smallTables struct {
 	keys    [][16]byte
 	keyAt   map[[16]byte]uint32
 
-	// pending holds, per (node, id) (condition LR-11), the versions whose
-	// bases, after step 2's replacement, name an id that no version of the
-	// node has. waiting holds, per (node, target), the discards whose
-	// target is no version of the node. holders holds, per (node, id), the
-	// holders of a record other than its Home. The incremental merge
-	// reads them.
-	pending map[nodeKey][]format.VersionID
-	waiting map[nodeKey][]format.VersionID
-	holders map[nodeKey][]holder
+	// pending holds, per node row (condition LR-11), the ids that the
+	// node's versions name, after step 2's replacement, and that no version
+	// of the node has, each with the version that names it. waiting holds,
+	// per node row, the targets of the node's discards that are no version
+	// of the node, each with the discard. holders holds, per node row, the
+	// copies of the node's records other than their Home. A node's lists
+	// are replaced whole, never appended to in place, since a fork shares
+	// them.
+	pending map[uint32][]namedID
+	waiting map[uint32][]namedID
+	holders map[uint32][]extraHolder
 
 	// kept is the kept placement of each deleted folder (step 7; condition
 	// LR-3), by node row; moveSrc is the put each move head inherits its
@@ -184,21 +205,73 @@ type smallTables struct {
 	moveSrc map[uint32]contentSource
 
 	// refused and release are the inputs of the last merge; refusedBy
-	// is refused grouped by node, as deriving a node reads it.
+	// is refused grouped by node, as deriving a node reads it. A merge
+	// replaces them whole.
 	refused   map[format.VersionID]Refused
 	release   map[format.NodeID]bool
 	refusedBy map[format.NodeID]map[format.VersionID][]format.VersionID
+
+	// freeHeads are head rows that no head uses, and freeChunks the chunk
+	// ranges that no head uses, by length: the incremental merge frees a
+	// node's rows when it derives the node again and reuses them (layout
+	// 2.2), and Encode leaves them out.
+	freeHeads  []uint32
+	freeChunks map[uint32][]uint32
+
+	// owned marks the fields this snapshot may change in place: those it
+	// made or copied since it was forked.
+	owned uint8
 }
 
-// nodeKey names an id within one node (condition LR-11).
-type nodeKey struct {
-	node uint32
-	id   format.VersionID
+// The groups of small tables that owned marks.
+const (
+	ownValues uint8 = 1 << iota // tags, labels, keys and their maps
+	ownPending
+	ownWaiting
+	ownHolders
+	ownKept
+	ownMoveSrc
+	ownFree
+	ownAll = ownValues | ownPending | ownWaiting | ownHolders | ownKept | ownMoveSrc | ownFree
+)
+
+// fork returns small tables that share every map and slice of t and own
+// none.
+func (t *smallTables) fork() *smallTables {
+	c := *t
+	c.owned = 0
+	return &c
 }
 
-// holder is one segment's copy of a record: the segment row and the
-// record's index.
-type holder struct{ seg, index uint32 }
+// own copies the group of tables bit names, unless t already owns it, so
+// the caller may change it in place.
+func (t *smallTables) own(bit uint8) {
+	if t.owned&bit != 0 {
+		return
+	}
+	t.owned |= bit
+	switch bit {
+	case ownValues:
+		t.tags, t.labels, t.keys = slices.Clone(t.tags), slices.Clone(t.labels), slices.Clone(t.keys)
+		t.tagAt, t.labelAt, t.keyAt = maps.Clone(t.tagAt), maps.Clone(t.labelAt), maps.Clone(t.keyAt)
+	case ownPending:
+		t.pending = maps.Clone(t.pending)
+	case ownWaiting:
+		t.waiting = maps.Clone(t.waiting)
+	case ownHolders:
+		t.holders = maps.Clone(t.holders)
+	case ownKept:
+		t.kept = maps.Clone(t.kept)
+	case ownMoveSrc:
+		t.moveSrc = maps.Clone(t.moveSrc)
+	case ownFree:
+		t.freeHeads = slices.Clone(t.freeHeads)
+		t.freeChunks = maps.Clone(t.freeChunks)
+		if t.freeChunks == nil {
+			t.freeChunks = make(map[uint32][]uint32)
+		}
+	}
+}
 
 // keptPlacement is the version that places a deleted folder kept for its
 // children (F-206): the latest present version, other than a delete, that
@@ -219,20 +292,27 @@ type contentSource struct {
 
 func newSmallTables() *smallTables {
 	return &smallTables{
-		tagAt:   make(map[[16]byte]uint32),
-		labelAt: make(map[string]uint32),
-		keyAt:   make(map[[16]byte]uint32),
-		pending: make(map[nodeKey][]format.VersionID),
-		waiting: make(map[nodeKey][]format.VersionID),
-		holders: make(map[nodeKey][]holder),
-		kept:    make(map[uint32]keptPlacement),
-		moveSrc: make(map[uint32]contentSource),
+		tagAt:      make(map[[16]byte]uint32),
+		labelAt:    make(map[string]uint32),
+		keyAt:      make(map[[16]byte]uint32),
+		pending:    make(map[uint32][]namedID),
+		waiting:    make(map[uint32][]namedID),
+		holders:    make(map[uint32][]extraHolder),
+		kept:       make(map[uint32]keptPlacement),
+		moveSrc:    make(map[uint32]contentSource),
+		freeChunks: make(map[uint32][]uint32),
+		owned:      ownAll,
 	}
 }
 
+// emptyBloomIDs is the capacity of the Bloom filter of the snapshot of no
+// records, which the first Spill past it builds again for twice the count
+// [judgement].
+const emptyBloomIDs = 1024
+
 // Empty returns the snapshot of no records, whose history goes to st.
 func Empty(st Store) *Snapshot {
-	s := &Snapshot{st: st, small: newSmallTables()}
+	s := &Snapshot{st: st, small: newSmallTables(), bloom: newBloom(emptyBloomIDs)}
 	s.nodes.add(nodeRow{}) // the root
 	s.nodes.add(nodeRow{}) // Recovered
 	s.hist.add(0)
@@ -303,22 +383,24 @@ func (s *Snapshot) ensureSeg(h *Home) uint32 {
 		s.segIdx.insert(hashBytes(h.Segment[:]), r, s.segHash)
 	}
 	t := s.small
+	tag, label, key := internValue(t, &t.tags, &t.tagAt, h.Tag), internValue(t, &t.labels, &t.labelAt, h.Label),
+		internValue(t, &t.keys, &t.keyAt, h.KeyID)
 	sr := s.segs.mut(r)
-	sr.time = h.Time
-	sr.tag = internValue(&t.tags, t.tagAt, h.Tag)
-	sr.label = internValue(&t.labels, t.labelAt, h.Label)
-	sr.key = internValue(&t.keys, t.keyAt, h.KeyID)
+	sr.time, sr.tag, sr.label, sr.key = h.Time, tag, label, key
 	return r
 }
 
-// internValue returns v's number in a value table, adding it if new.
-func internValue[V comparable](list *[]V, at map[V]uint32, v V) uint32 {
-	if i, ok := at[v]; ok {
+// internValue returns v's number in a value table of t, adding it if new.
+// The numbers are 32 bits wide, so no table fills before the segment
+// table's own cap and no merge fails for a full table (condition LR-12).
+func internValue[V comparable](t *smallTables, list *[]V, at *map[V]uint32, v V) uint32 {
+	if i, ok := (*at)[v]; ok {
 		return i
 	}
+	t.own(ownValues)
 	i := uint32(len(*list))
 	*list = append(*list, v)
-	at[v] = i
+	(*at)[v] = i
 	return i
 }
 
@@ -349,9 +431,13 @@ func (s *Snapshot) segID(seg uint32) wire.ObjectID { return s.segs.at(seg).id }
 // storeNode writes node row r's derived result d, derived from rs, into the
 // tables: its flags, its head rows with their chunk lists and names, its
 // kept placement, and its entries in the small tables. The node must hold
-// no head rows yet, as in the Builder; the incremental merge releases a
-// node's old rows first.
-func (s *Snapshot) storeNode(r uint32, d *derived, rs *rowSet) {
+// no head rows yet: the incremental merge releases a node's old rows
+// first. names gives the arena offset of names the node already had, which
+// its rows reuse (nil in the Builder). With appendSmall, d's pending names,
+// waiting discards and holders join the node's lists, which the fast path
+// keeps, since it derives only from the new rows and the heads; otherwise
+// they replace them.
+func (s *Snapshot) storeNode(r uint32, d *derived, rs *rowSet, names map[string]uint32, appendSmall bool) {
 	n := s.nodes.mut(r)
 	n.flags = n.flags&^(nfState|nfKind|nfVoid|nfWaiting|nfKeptPlacement) |
 		uint16(d.state) | uint16(d.kind)<<nfKindShift
@@ -362,24 +448,35 @@ func (s *Snapshot) storeNode(r uint32, d *derived, rs *rowSet) {
 		n.flags |= nfWaiting
 	}
 	t := s.small
+	offs := make(map[uint32]uint32) // rowSet name -> arena offset
+	nameOf := func(i uint32) uint32 {
+		off, ok := offs[i]
+		if !ok {
+			if off, ok = names[rs.names[i]]; !ok {
+				off = s.names.add(rs.names[i])
+			}
+			offs[i] = off
+		}
+		return off
+	}
 
 	if d.state == StateLive {
-		names := make(map[uint32]uint32) // rowSet name -> arena offset
 		var next uint32
 		// Link the heads latest first; no output depends on this order.
 		order := slices.Clone(d.heads)
 		slices.SortFunc(order, func(a, b int32) int { return -d.later(rs, a, b) })
 		for i := len(order) - 1; i >= 0; i-- {
 			x := order[i]
-			hr := s.headRowFor(r, d, rs, x, names)
+			hr := s.headRowFor(r, d, rs, x, nameOf)
 			hr.next = next
-			h := s.heads.add(hr)
+			h := s.allocHead(hr)
 			s.headIdx.insert(hashBytes(hr.id[:]), h, s.headHash)
 			for c := hr.chunks; c < hr.chunks+hr.nchunks; c++ {
 				s.chunkIdx.insert(hashBytes(s.chunks.at(c).id[:]), c, s.chunkHash)
 			}
 			if rec := &d.recs[x]; rs.rows[rec.row].kind == format.KindMove && rec.content >= 0 {
 				src := &rs.rows[d.recs[rec.content].row]
+				t.own(ownMoveSrc)
 				t.moveSrc[h] = contentSource{put: src.id, seg: src.seg, index: src.index}
 			}
 			if x == d.winner {
@@ -394,30 +491,168 @@ func (s *Snapshot) storeNode(r uint32, d *derived, rs *rowSet) {
 	}
 	if d.state == StateDeleted && d.kind == format.NodeFolder && d.kept >= 0 {
 		k := &rs.rows[d.recs[d.kept].row]
+		t.own(ownKept)
 		t.kept[r] = keptPlacement{
 			id: k.id, written: k.written, psince: d.recs[d.kept].psince,
-			parent: s.ensureNode(rs.parents[k.parent]), name: s.names.add(rs.names[k.name]),
+			parent: s.ensureNode(rs.parents[k.parent]), name: nameOf(k.name),
 		}
 		n = s.nodes.mut(r)
 		n.flags |= nfKeptPlacement
 	}
-	for _, p := range d.pending {
-		k := nodeKey{node: r, id: p.id}
-		t.pending[k] = append(t.pending[k], p.by)
+	setList(t, ownPending, &t.pending, r, d.pending, appendSmall)
+	setList(t, ownWaiting, &t.waiting, r, d.waitingDiscards, appendSmall)
+	setList(t, ownHolders, &t.holders, r, d.holders, appendSmall)
+}
+
+// setList sets node row r's list in the small table *m, of the group bit:
+// add joins the list it has, or takes its place, and an empty list leaves
+// the table. It never appends to a list in place, since a fork shares it.
+func setList[E any](t *smallTables, bit uint8, m *map[uint32][]E, r uint32, add []E, join bool) {
+	old := (*m)[r]
+	if len(add) == 0 && (join || len(old) == 0) {
+		return
 	}
-	for _, w := range d.waitingDiscards {
-		k := nodeKey{node: r, id: w.id}
-		t.waiting[k] = append(t.waiting[k], w.by)
+	t.own(bit)
+	var list []E
+	if join {
+		list = append(old[:len(old):len(old)], add...)
+	} else {
+		list = slices.Clone(add)
 	}
-	for _, h := range d.holders {
-		k := nodeKey{node: r, id: h.id}
-		t.holders[k] = append(t.holders[k], holder{seg: h.seg, index: h.index})
+	if len(list) == 0 {
+		delete(*m, r)
+		return
 	}
+	(*m)[r] = list
+}
+
+// allocHead stores head row hr in a free head row, or a new one, and
+// returns its number.
+func (s *Snapshot) allocHead(hr headRow) uint32 {
+	t := s.small
+	if k := len(t.freeHeads); k > 0 {
+		t.own(ownFree)
+		h := t.freeHeads[k-1]
+		t.freeHeads = t.freeHeads[:k-1]
+		*s.heads.mut(h) = hr
+		return h
+	}
+	return s.heads.add(hr)
+}
+
+// allocChunks returns the first of n chunk rows for a head's list: a free
+// range of exactly n rows; else the start of the shortest longer one, whose
+// rest stays free; else a free range that ends where the table ends,
+// lengthened by new rows, so a file whose list grows at each edit reuses
+// the range it freed; else n new rows. A list of none starts at the table's
+// end, as the Builder has always given it.
+func (s *Snapshot) allocChunks(n uint32) uint32 {
+	t := s.small
+	start, end := uint32(0), s.chunks.len()
+	if n > 0 && len(t.freeChunks) > 0 {
+		best, tail := uint32(0), uint32(0)
+		if _, ok := t.freeChunks[n]; ok {
+			best = n
+		} else {
+			for l, starts := range t.freeChunks {
+				if l > n && (best == 0 || l < best) {
+					best = l
+				}
+				if slices.Contains(starts, end-l) {
+					tail = l
+				}
+			}
+		}
+		switch {
+		case best != 0:
+			start = t.takeChunks(best, 0)
+			if best > n {
+				rest := t.freeChunks[best-n]
+				t.freeChunks[best-n] = append(rest[:len(rest):len(rest)], start+n)
+			}
+			return start
+		case tail != 0:
+			start = t.takeChunks(tail, end-tail)
+			n -= tail
+		}
+	}
+	if start == 0 {
+		start = end
+	}
+	for range n {
+		s.chunks.add(chunkRow{})
+	}
+	return start
+}
+
+// takeChunks takes a free chunk range of length l out of the free list and
+// returns its start: the one starting at at, or with at 0 the last listed.
+func (t *smallTables) takeChunks(l, at uint32) uint32 {
+	t.own(ownFree)
+	free := t.freeChunks[l]
+	i := len(free) - 1
+	if at != 0 {
+		i = slices.Index(free, at)
+	}
+	start := free[i]
+	if len(free) == 1 {
+		delete(t.freeChunks, l)
+	} else {
+		t.freeChunks[l] = slices.Delete(slices.Clone(free), i, i+1)
+	}
+	return start
+}
+
+// release takes node row r's head rows, with their chunk rows, index
+// entries and move content sources, and its kept placement out of the
+// tables, freeing the rows for reuse, and returns the arena offsets of the
+// names they used, by name, so storing the node again reuses them. With
+// keepSmall false it also drops the node's pending names, waiting discards
+// and holders, which deriving it from all its rows gives again.
+func (s *Snapshot) release(r uint32, keepSmall bool) map[string]uint32 {
+	t := s.small
+	names := make(map[string]uint32)
+	for h := s.nodes.at(r).head; h != 0; {
+		hr := *s.heads.at(h)
+		s.headIdx.remove(hashBytes(hr.id[:]), h, s.headHash)
+		for c := hr.chunks; c < hr.chunks+hr.nchunks; c++ {
+			s.chunkIdx.remove(hashBytes(s.chunks.at(c).id[:]), c, s.chunkHash)
+			*s.chunks.mut(c) = chunkRow{}
+		}
+		t.own(ownFree)
+		if hr.nchunks > 0 {
+			free := t.freeChunks[hr.nchunks]
+			t.freeChunks[hr.nchunks] = append(free[:len(free):len(free)], hr.chunks)
+		}
+		t.freeHeads = append(t.freeHeads, h)
+		if _, ok := t.moveSrc[h]; ok {
+			t.own(ownMoveSrc)
+			delete(t.moveSrc, h)
+		}
+		if hasPlacement(hr.kind()) {
+			names[s.names.get(hr.name)] = hr.name
+		}
+		*s.heads.mut(h) = headRow{}
+		h = hr.next
+	}
+	if kp, ok := t.kept[r]; ok {
+		names[s.names.get(kp.name)] = kp.name
+		t.own(ownKept)
+		delete(t.kept, r)
+	}
+	n := s.nodes.mut(r)
+	n.head, n.winner, n.nheads = 0, 0, 0
+	if !keepSmall {
+		setList(t, ownPending, &t.pending, r, nil, false)
+		setList(t, ownWaiting, &t.waiting, r, nil, false)
+		setList(t, ownHolders, &t.holders, r, nil, false)
+	}
+	return names
 }
 
 // headRowFor builds the head row of rec x of node row r, adding its chunk
-// rows and its name. names keeps each name of the node once in the arena.
-func (s *Snapshot) headRowFor(r uint32, d *derived, rs *rowSet, x int32, names map[uint32]uint32) headRow {
+// rows; nameOf gives the arena offset of a name of rs.
+func (s *Snapshot) headRowFor(r uint32, d *derived, rs *rowSet, x int32, nameOf func(uint32) uint32) headRow {
 	rec := &d.recs[x]
 	w := &rs.rows[rec.row]
 	hr := headRow{
@@ -430,12 +665,7 @@ func (s *Snapshot) headRowFor(r uint32, d *derived, rs *rowSet, x int32, names m
 	}
 	if hasPlacement(w.kind) {
 		hr.parent = s.ensureNode(rs.parents[w.parent])
-		off, ok := names[w.name]
-		if !ok {
-			off = s.names.add(rs.names[w.name])
-			names[w.name] = off
-		}
-		hr.name = off
+		hr.name = nameOf(w.name)
 	}
 	switch {
 	case w.kind == format.KindDelete:
@@ -449,15 +679,15 @@ func (s *Snapshot) headRowFor(r uint32, d *derived, rs *rowSet, x int32, names m
 			hr.sizeFlags |= hfExec
 		}
 		hr.modified = src.modified
-		hr.chunks = s.chunks.len()
-		for _, c := range rs.chunkList(src) {
+		list := rs.chunkList(src)
+		hr.chunks, hr.nchunks = s.allocChunks(uint32(len(list))), uint32(len(list))
+		for i, c := range list {
 			cr := chunkRow{id: c.id, offset: c.offset, plainLoc: packPlainLoc(c.plain, c.loc), home: src.seg}
 			if c.loc == format.InPack || c.loc == format.InlineElsewhere {
 				cr.object = s.ensureObject(rs.objects[c.object])
 			}
-			s.chunks.add(cr)
+			*s.chunks.mut(hr.chunks + uint32(i)) = cr
 		}
-		hr.nchunks = s.chunks.len() - hr.chunks
 	}
 	return hr
 }

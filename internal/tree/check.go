@@ -32,16 +32,19 @@ func (k *checker) fail(msg string, args ...any) {
 // section 7, condition LR-9). It refuses, with an error wrapping ErrCache:
 // a row number, name or chunk range out of range; undefined flags; a block
 // reference that ends past the key's StoreLen or is longer than MaxBlock; a
-// repeated node, segment or object id, a repeated tag, label or key id, or
-// a head id twice in one node; a head outside its node's list, a head or
-// chunk row nothing uses, or a winner that is not one of its kept heads; a
-// rendered parent that is not a folder that shows, the root or Recovered,
-// or a cycle of them; folder entries out of order or disagreeing with their
-// nodes; and small tables that name rows they may not. Each stage relies
-// on the ones before it, so it stops at the first problem.
+// repeated node, object or (among the segments that did not leave the set,
+// which are the ones indexed) segment id, a repeated tag, label or key id,
+// or a head id twice in one node; a head outside its node's list, a head or
+// chunk row nothing uses, or a winner that is not one of its kept heads; an
+// overlay block that does not decode as a block of its node, or that is
+// not on its node's chain exactly once; a rendered parent that is not a
+// folder that shows, the root or Recovered, or a cycle of them; folder
+// entries out of order or disagreeing with their nodes; and small tables
+// that name rows they may not. Each stage relies on the ones before it, so
+// it stops at the first problem.
 func checkSnapshot(s *Snapshot, key *CacheKey) error {
 	k := &checker{s: s, key: key}
-	for _, stage := range []func(){k.nodes, k.heads, k.chunks, k.segments, k.lists, k.small, k.placement, k.folders} {
+	for _, stage := range []func(){k.nodes, k.heads, k.chunks, k.segments, k.overlay, k.lists, k.small, k.placement, k.folders} {
 		if stage(); k.err != nil {
 			return k.err
 		}
@@ -80,10 +83,8 @@ func (k *checker) nodes() {
 		case nd.state() != StateUnknown && hist == 0:
 			k.fail("node row %d has versions but no history", r)
 		}
-		if hist != 0 {
-			if ref := unpackRef(hist); ref.Len == 0 || ref.Len > MaxBlock || ref.Off+int64(ref.Len) > k.key.StoreLen {
-				k.fail("node row %d names a block that ends past the store's length %d or is longer than MaxBlock", r, k.key.StoreLen)
-			}
+		if !k.blockRef(hist, s.ov.blocks.len()) {
+			k.fail("node row %d names a block that is not in the overlay, ends past the store's length %d or is longer than MaxBlock", r, k.key.StoreLen)
 		}
 		if _, dup := s.nodeRowOf(nd.id); dup {
 			k.fail("node id %x twice", nd.id[:4])
@@ -92,6 +93,64 @@ func (k *checker) nodes() {
 			return
 		}
 		s.nodeIdx.insert(hashBytes(nd.id[:]), r, s.nodeHash)
+	}
+}
+
+// blockRef reports whether hist value h is 0, an overlay tag naming one of
+// the first n overlay blocks, or a Store reference of at most MaxBlock
+// bytes that ends within the key's StoreLen.
+func (k *checker) blockRef(h uint64, n uint32) bool {
+	switch {
+	case h == 0:
+		return true
+	case isOvTag(h):
+		return h>>refLenBits <= uint64(n)
+	}
+	ref := unpackRef(h)
+	return ref.Len <= MaxBlock && ref.Off+int64(ref.Len) <= k.key.StoreLen
+}
+
+// overlay checks each overlay block: its node row, the block before it,
+// and its bytes, which must decode as a block of its node whose rows name
+// segment rows in range; and that each node's chain holds its own blocks
+// alone, so every block is on one chain exactly once and a walk ends.
+func (k *checker) overlay() {
+	s := k.s
+	n := s.nodes.len()
+	var rs rowSet
+	for i := range s.ov.blocks.len() {
+		b := s.ov.blocks.at(i)
+		if b.node <= rowRecovered || b.node >= n || !k.blockRef(b.prev, i) {
+			k.fail("overlay block %d names a row or a block out of range", i)
+			return
+		}
+		if isOvTag(b.prev) && s.ov.blocks.at(ovIndex(b.prev)).node != b.node {
+			k.fail("overlay block %d follows a block of another node", i)
+			return
+		}
+		data := s.ov.bytesOf(i)
+		rs.reset()
+		if _, err := decodeBlock(data, s.nodes.at(b.node).id, Ref{Len: uint32(len(data))}, s.segs.len(), &rs); err != nil {
+			k.fail("overlay block %d: %v", i, err)
+			return
+		}
+	}
+	on := make([]bool, s.ov.blocks.len())
+	for r := range n {
+		for h := *s.hist.at(r); isOvTag(h); h = s.ov.blocks.at(ovIndex(h)).prev {
+			i := ovIndex(h)
+			if on[i] || s.ov.blocks.at(i).node != r {
+				k.fail("overlay block %d is not on node row %d's chain alone", i, r)
+				return
+			}
+			on[i] = true
+		}
+	}
+	for i, ok := range on {
+		if !ok {
+			k.fail("overlay block %d is on no node's chain", i)
+			return
+		}
 	}
 }
 
@@ -201,14 +260,17 @@ func (k *checker) segments() {
 			k.fail("segment row %d is malformed or out of range", i)
 			return
 		}
+		// A removed segment keeps its row, which stored rows name by
+		// number, out of the index; merged again it has a row of its own.
+		if sr.flags&sfRemoved != 0 {
+			continue
+		}
 		if _, dup := s.segRowOf(sr.id); dup {
 			k.fail("segment id %x twice", sr.id[:4])
 			return
 		}
 		s.segIdx.insert(hashBytes(sr.id[:]), i, s.segHash)
-		if sr.flags&sfRemoved == 0 {
-			level = max(level, sr.level)
-		}
+		level = max(level, sr.level)
 	}
 	if s.maxRaise != level {
 		k.fail("highest level %d, but the segments give %d", s.maxRaise, level)
@@ -288,21 +350,21 @@ func (k *checker) lists() {
 func (k *checker) small() {
 	s, t := k.s, k.s.small
 	n, m, segs := s.nodes.len(), s.heads.len(), s.segs.len()
-	for key := range t.pending {
-		if key.node <= rowRecovered || key.node >= n {
-			k.fail("a pending name of node row %d", key.node)
+	for r := range t.pending {
+		if r <= rowRecovered || r >= n {
+			k.fail("a pending name of node row %d", r)
 			return
 		}
 	}
-	for key := range t.waiting {
-		if key.node <= rowRecovered || key.node >= n {
-			k.fail("a waiting discard of node row %d", key.node)
+	for r := range t.waiting {
+		if r <= rowRecovered || r >= n {
+			k.fail("a waiting discard of node row %d", r)
 			return
 		}
 	}
-	for key, hs := range t.holders {
-		if key.node <= rowRecovered || key.node >= n {
-			k.fail("a holder of node row %d", key.node)
+	for r, hs := range t.holders {
+		if r <= rowRecovered || r >= n {
+			k.fail("a holder of node row %d", r)
 			return
 		}
 		for _, h := range hs {

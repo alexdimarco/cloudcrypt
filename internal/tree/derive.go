@@ -99,11 +99,30 @@ func versionOrder(wa int64, a *format.VersionID, wb int64, b *format.VersionID) 
 // between step 2's replacement and its counting, since a base counts only
 // when it names a version, and whether a move is one is step 3's to say.
 func deriveNode(rs *rowSet, refused map[format.VersionID][]format.VersionID, segID func(uint32) wire.ObjectID) *derived {
+	return deriveSeeded(rs, refused, segID, nil)
+}
+
+// seed is what the incremental merge's fast path knows from memory of one
+// head of a node: its placement-since, which its counted bases, rows not
+// in the set it derives from, gave it; and whether an applied discard
+// targets it, which only holds for a node whose discards are not void
+// (layout 3.1).
+type seed struct {
+	psince   int64
+	targeted bool
+}
+
+// deriveSeeded is deriveNode over a set that, for the fast path, holds a
+// node's current heads (with, for a move head, a put holding the content
+// it inherits) and its new rows, not all its rows: each head whose id
+// seeds names keeps the placement-since its seed gives, and counts as a
+// discard's target when its seed says so. With no seeds it is deriveNode.
+func deriveSeeded(rs *rowSet, refused map[format.VersionID][]format.VersionID, segID func(uint32) wire.ObjectID, seeds map[format.VersionID]seed) *derived {
 	d := &derived{winner: -1, kept: -1}
 	if len(rs.rows) == 0 {
 		return d
 	}
-	dv := &deriving{d: d, rs: rs, refused: refused}
+	dv := &deriving{d: d, rs: rs, refused: refused, seeds: seeds}
 	dv.step1(segID)
 	dv.resolveBases()
 	dv.step3()
@@ -120,6 +139,7 @@ type deriving struct {
 	d       *derived
 	rs      *rowSet
 	refused map[format.VersionID][]format.VersionID
+	seeds   map[format.VersionID]seed
 	// bases holds each rec's base ids after step 2's replacement through
 	// the refused versions, or a discard's target.
 	bases [][]format.VersionID
@@ -420,6 +440,11 @@ func (dv *deriving) step5() {
 			dv.targeted[y] = true
 		}
 	}
+	for x := range d.recs {
+		if sd, ok := dv.seeds[dv.row(int32(x)).id]; ok && sd.targeted {
+			dv.targeted[x] = true
+		}
+	}
 	live, hit := 0, 0
 	for _, h := range d.heads {
 		if dv.row(h).kind != format.KindDelete {
@@ -451,6 +476,11 @@ func (dv *deriving) placementSince() {
 	samePlace := func(x, y int32) bool {
 		a, b := dv.row(x), dv.row(y)
 		return hasPlacement(a.kind) && hasPlacement(b.kind) && a.parent == b.parent && a.name == b.name
+	}
+	for x := range d.recs {
+		if sd, ok := dv.seeds[dv.row(int32(x)).id]; ok {
+			d.recs[x].psince, state[x] = sd.psince, done
+		}
 	}
 	var stack []int32
 	for x := range d.recs {

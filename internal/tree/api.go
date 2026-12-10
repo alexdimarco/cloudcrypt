@@ -73,7 +73,10 @@ type Input struct {
 }
 
 // Changes says what a merge changed in the rendered tree: the nodes whose
-// rendering changed, in ascending byte order of node id.
+// rendering changed, in ascending byte order of node id. A node's rendering
+// is what Node shows of it and, for a file node, its conflict copies as
+// Conflicts gives them; a node whose folder moved, but that stays in it
+// under its own name, has not changed.
 type Changes struct {
 	Nodes []format.NodeID
 }

@@ -46,8 +46,9 @@ import (
 //	the Bloom filter: blocks per page, capacity and count (uvarints), a
 //	saturated byte, then 256 pages of that many 64-byte blocks;
 //	the highest raise-min-writer level (2);
-//	the overlay: a count of rows, always 0 in this code version, which
-//	keeps no overlay;
+//	the overlay: a count of blocks, and for each its node row (4), the
+//	node's block before it as hist holds it (8), and its bytes, a count
+//	and the bytes, in the order the merges added them;
 //	the small tables, each a count and its entries in ascending order of
 //	key: pending names and waiting discards (node 4, id 32, a count and
 //	the ids naming it, 32 each), extra holders (node 4, id 32, a count and
@@ -57,7 +58,10 @@ import (
 //	map (id 32, node 16, a count and the base ids, 32 each) and the
 //	release set (node 16 each).
 //
-// The hash indexes are not in it: Decode rebuilds them with this process's
+// A node's hist value is a Store reference or an overlay tag (overlay.go).
+// Head and chunk rows that the incremental merge freed are left out, and
+// the rows after them numbered down, so a decoded snapshot has none. The
+// hash indexes are not in it: Decode rebuilds them with this process's
 // seed (layout 2.2).
 const (
 	cacheMagic  = "CCTC"
@@ -75,6 +79,7 @@ const (
 	capNames    = 1 << 30 // bytes
 	capFolders  = 1 << 25
 	capBloom    = 64 << 20 // bytes
+	capOverlay  = 64 << 20 // bytes
 	capSmall    = 1 << 25  // entries of one small table, or ids in one entry
 	capLabel    = 1 << 16
 	capUnicode  = 1 << 10
@@ -148,8 +153,15 @@ func (s *Snapshot) Encode(w io.Writer, key CacheKey) error {
 			return errors.New("tree: the cache key's segments are not in strictly ascending order")
 		}
 	}
+	refs := make([]uint64, 0, s.ov.blocks.len())
+	for i := range s.ov.blocks.len() {
+		refs = append(refs, s.ov.blocks.at(i).prev)
+	}
 	for r := range s.hist.len() {
-		if h := *s.hist.at(r); h != 0 {
+		refs = append(refs, *s.hist.at(r))
+	}
+	for _, h := range refs {
+		if h != 0 && !isOvTag(h) {
 			if ref := unpackRef(h); key.StoreLen < 0 || ref.Off+int64(ref.Len) > key.StoreLen {
 				return fmt.Errorf("tree: the cache key's store length %d ends before the block at %d", key.StoreLen, ref.Off)
 			}
@@ -160,10 +172,13 @@ func (s *Snapshot) Encode(w io.Writer, key CacheKey) error {
 	c.u8(cacheFormat)
 	c.key(&key)
 
+	// Head and chunk rows in use, and their numbers in the cache.
+	headNo, chunkNo := s.liveNumbers()
+
 	// The names in use, numbered in ascending order of their offsets.
 	var offs []uint32
 	for h := uint32(1); h < s.heads.len(); h++ {
-		if hr := s.heads.at(h); hasPlacement(hr.kind()) {
+		if hr := s.heads.at(h); hasPlacement(hr.kind()) && headNo.live(h) {
 			offs = append(offs, hr.name)
 		}
 	}
@@ -182,15 +197,18 @@ func (s *Snapshot) Encode(w io.Writer, key CacheKey) error {
 		n := s.nodes.at(r)
 		c.bytes(n.id[:])
 		c.u64(*s.hist.at(r))
-		c.u32(n.head)
-		c.u32(n.winner)
+		c.u32(headNo.of(n.head))
+		c.u32(headNo.of(n.winner))
 		c.u32(n.rparent)
 		c.u16(n.flags)
 		c.u8(n.suffix)
 		c.u8(n.nheads)
 	}
-	c.count(int(s.heads.len()))
+	c.count(int(headNo.count(s.heads.len())))
 	for h := range s.heads.len() {
+		if !headNo.live(h) {
+			continue
+		}
 		hr := s.heads.at(h)
 		name := uint32(0)
 		if h != 0 && hasPlacement(hr.kind()) {
@@ -202,12 +220,15 @@ func (s *Snapshot) Encode(w io.Writer, key CacheKey) error {
 		c.u64(uint64(hr.modified))
 		c.u64(hr.sizeFlags)
 		c.u64(hr.home)
-		for _, v := range []uint32{hr.node, hr.parent, name, hr.chunks, hr.nchunks, hr.next} {
+		for _, v := range []uint32{hr.node, hr.parent, name, chunkNo.of(hr.chunks), hr.nchunks, headNo.of(hr.next)} {
 			c.u32(v)
 		}
 	}
-	c.count(int(s.chunks.len()))
+	c.count(int(chunkNo.count(s.chunks.len())))
 	for i := range s.chunks.len() {
+		if !chunkNo.live(i) {
+			continue
+		}
 		cr := s.chunks.at(i)
 		c.bytes(cr.id[:])
 		c.u32(cr.object)
@@ -271,33 +292,38 @@ func (s *Snapshot) Encode(w io.Writer, key CacheKey) error {
 		}
 	}
 	c.u16(s.maxRaise)
-	c.count(0) // the overlay
+	c.count(int(s.ov.blocks.len()))
+	for i := range s.ov.blocks.len() {
+		b := s.ov.blocks.at(i)
+		c.u32(b.node)
+		c.u64(b.prev)
+		c.count(int(b.n))
+		c.bytes(s.ov.bytesOf(i))
+	}
 
-	writeNamed := func(m map[nodeKey][]format.VersionID) {
-		keys := sortedNodeKeys(m)
-		c.count(len(keys))
-		for _, k := range keys {
-			c.u32(k.node)
-			c.bytes(k.id[:])
-			ids := slices.SortedFunc(slices.Values(m[k]), func(a, b format.VersionID) int { return bytes.Compare(a[:], b[:]) })
-			c.count(len(ids))
-			for _, id := range ids {
-				c.bytes(id[:])
+	// The lists of the small tables are written grouped by (node, id), in
+	// ascending order, with the ids or holders naming each.
+	writeNamed := func(m map[uint32][]namedID) {
+		groups := groupNamed(m)
+		c.count(len(groups))
+		for _, g := range groups {
+			c.u32(g[0].node)
+			c.bytes(g[0].id[:])
+			c.count(len(g))
+			for _, e := range g {
+				c.bytes(e.by[:])
 			}
 		}
 	}
 	writeNamed(t.pending)
 	writeNamed(t.waiting)
-	keys := sortedNodeKeys(t.holders)
-	c.count(len(keys))
-	for _, k := range keys {
-		c.u32(k.node)
-		c.bytes(k.id[:])
-		hs := slices.SortedFunc(slices.Values(t.holders[k]), func(a, b holder) int {
-			return cmp.Or(cmp.Compare(a.seg, b.seg), cmp.Compare(a.index, b.index))
-		})
-		c.count(len(hs))
-		for _, h := range hs {
+	hs := groupHolders(t.holders)
+	c.count(len(hs))
+	for _, g := range hs {
+		c.u32(g[0].node)
+		c.bytes(g[0].id[:])
+		c.count(len(g))
+		for _, h := range g {
 			c.u32(h.seg)
 			c.u32(h.index)
 		}
@@ -329,7 +355,7 @@ func (s *Snapshot) Encode(w io.Writer, key CacheKey) error {
 	c.count(len(rows))
 	for _, h := range rows {
 		src := t.moveSrc[h]
-		c.u32(h)
+		c.u32(headNo.of(h))
 		c.bytes(src.put[:])
 		c.u32(src.seg)
 		c.u32(src.index)
@@ -368,19 +394,122 @@ func (s *Snapshot) Encode(w io.Writer, key CacheKey) error {
 	return c.w.Flush()
 }
 
-// sortedNodeKeys returns m's keys in ascending order of node row, then id.
-func sortedNodeKeys[V any](m map[nodeKey]V) []nodeKey {
-	return slices.SortedFunc(func(yield func(nodeKey) bool) {
-		for k := range m {
-			if !yield(k) {
-				return
-			}
-		}
-	}, nodeKeyCompare)
+// numbering gives head or chunk rows their numbers in the cache, which
+// leaves out the rows no head uses; its zero value numbers every row as it
+// is.
+type numbering struct {
+	used  []bool   // nil when every row is in use
+	below []uint32 // how many rows in use come before each row, and before the end
 }
 
-func nodeKeyCompare(a, b nodeKey) int {
-	return cmp.Or(cmp.Compare(a.node, b.node), bytes.Compare(a.id[:], b.id[:]))
+func (n *numbering) live(r uint32) bool { return n.used == nil || n.used[r] }
+
+func (n *numbering) of(r uint32) uint32 {
+	if n.used == nil {
+		return r
+	}
+	return n.below[r]
+}
+
+func (n *numbering) count(rows uint32) uint32 {
+	if n.used == nil {
+		return rows
+	}
+	return n.below[rows]
+}
+
+func newNumbering(used []bool) numbering {
+	below := make([]uint32, len(used)+1)
+	for i, u := range used {
+		below[i+1] = below[i]
+		if u {
+			below[i+1]++
+		}
+	}
+	return numbering{used: used, below: below}
+}
+
+// liveNumbers numbers the head and chunk rows a node's list uses, when the
+// incremental merge freed some, so Encode leaves the free rows out.
+func (s *Snapshot) liveNumbers() (heads, chunks numbering) {
+	if len(s.small.freeHeads) == 0 && len(s.small.freeChunks) == 0 {
+		return heads, chunks
+	}
+	hu, cu := make([]bool, s.heads.len()), make([]bool, s.chunks.len())
+	hu[0], cu[0] = true, true
+	for r := uint32(rowRecovered + 1); r < s.nodes.len(); r++ {
+		for h := s.nodes.at(r).head; h != 0; h = s.heads.at(h).next {
+			hu[h] = true
+			hr := s.heads.at(h)
+			for x := hr.chunks; x < hr.chunks+hr.nchunks; x++ {
+				cu[x] = true
+			}
+		}
+	}
+	return newNumbering(hu), newNumbering(cu)
+}
+
+// keyedID is one entry of a node's list in a small table: the node row,
+// the id the entry is about, and the id naming it.
+type keyedID struct {
+	node   uint32
+	id, by format.VersionID
+}
+
+// groupNamed returns the entries of m grouped by (node, id), in ascending
+// order of node row, id and naming id.
+func groupNamed(m map[uint32][]namedID) [][]keyedID {
+	var all []keyedID
+	for r, list := range m {
+		for _, e := range list {
+			all = append(all, keyedID{node: r, id: e.id, by: e.by})
+		}
+	}
+	slices.SortFunc(all, func(a, b keyedID) int {
+		return cmp.Or(cmp.Compare(a.node, b.node), bytes.Compare(a.id[:], b.id[:]), bytes.Compare(a.by[:], b.by[:]))
+	})
+	return groupBy(all, func(a, b keyedID) bool { return a.node == b.node && a.id == b.id })
+}
+
+// keyedHolder is one extra holder of a node's record.
+type keyedHolder struct {
+	node       uint32
+	id         format.VersionID
+	seg, index uint32
+}
+
+// groupHolders returns the holders of m grouped by (node, id), in
+// ascending order of node row, id, segment row and index.
+func groupHolders(m map[uint32][]extraHolder) [][]keyedHolder {
+	var all []keyedHolder
+	for r, list := range m {
+		for _, h := range list {
+			all = append(all, keyedHolder{node: r, id: h.id, seg: h.seg, index: h.index})
+		}
+	}
+	slices.SortFunc(all, func(a, b keyedHolder) int {
+		return cmp.Or(cmp.Compare(a.node, b.node), bytes.Compare(a.id[:], b.id[:]), cmp.Compare(a.seg, b.seg), cmp.Compare(a.index, b.index))
+	})
+	return groupBy(all, func(a, b keyedHolder) bool { return a.node == b.node && a.id == b.id })
+}
+
+// groupBy cuts sorted into runs of entries that same says are in one group.
+func groupBy[E any](sorted []E, same func(a, b E) bool) [][]E {
+	var out [][]E
+	for lo := 0; lo < len(sorted); {
+		hi := lo + 1
+		for hi < len(sorted) && same(sorted[lo], sorted[hi]) {
+			hi++
+		}
+		out = append(out, sorted[lo:hi])
+		lo = hi
+	}
+	return out
+}
+
+// nodeKeyCompare orders (node row, id) keys as the cache writes them.
+func nodeKeyCompare(an uint32, aid format.VersionID, bn uint32, bid format.VersionID) int {
+	return cmp.Or(cmp.Compare(an, bn), bytes.Compare(aid[:], bid[:]))
 }
 
 // cacheReader reads the cache's bytes, keeping the first error and never
@@ -645,8 +774,23 @@ func (c *cacheReader) tables(s *Snapshot) []uint32 {
 	})
 	c.bloom(&s.bloom)
 	s.maxRaise = c.u16("highest level")
-	if c.count(capSmall, "overlay row count") != 0 {
-		c.fail("an overlay, which this code version does not keep")
+	n = c.count(capSmall, "overlay block count")
+	ovTotal := 0
+	for range n {
+		if c.err != nil {
+			break
+		}
+		b := ovBlock{node: c.u32("overlay node"), prev: c.u64("overlay previous block")}
+		size := c.count(MaxBlock, "overlay block length")
+		if ovTotal += size; c.err == nil && ovTotal > capOverlay {
+			c.fail("an overlay over its cap")
+		}
+		data := c.read(size, "overlay block")
+		if c.err != nil {
+			break
+		}
+		b.off, b.n = s.ov.log.append(data), uint32(size)
+		s.ov.blocks.add(b)
 	}
 	return offs
 }
@@ -687,34 +831,33 @@ func (c *cacheReader) bloom(f *bloom) {
 // arena offsets.
 func (c *cacheReader) smallTables(s *Snapshot, nameOffs []uint32) {
 	t := s.small
-	var last nodeKey
-	key := func(i int, what string) nodeKey {
-		k := nodeKey{node: c.u32(what + " node"), id: c.id32(what + " id")}
-		if c.err == nil && i > 0 && nodeKeyCompare(last, k) >= 0 {
+	var lastNode uint32
+	var lastID format.VersionID
+	key := func(i int, what string) (uint32, format.VersionID) {
+		node, id := c.u32(what+" node"), format.VersionID(c.id32(what+" id"))
+		if c.err == nil && i > 0 && nodeKeyCompare(lastNode, lastID, node, id) >= 0 {
 			c.fail(what + " entries not in ascending order")
 		}
-		last = k
-		return k
+		lastNode, lastID = node, id
+		return node, id
 	}
-	readNamed := func(m map[nodeKey][]format.VersionID, what string) {
+	readNamed := func(m map[uint32][]namedID, what string) {
 		n := c.count(capSmall, what+" count")
 		for i := range n {
 			if c.err != nil {
 				return
 			}
-			k := key(i, what)
+			node, id := key(i, what)
 			k2 := c.count(capSmall, what+" naming count")
-			var ids []format.VersionID
 			for range k2 {
 				if c.err != nil {
 					return
 				}
-				ids = append(ids, c.id32(what+" naming id"))
+				m[node] = append(m[node], namedID{id: id, by: c.id32(what + " naming id")})
 			}
 			if k2 == 0 {
 				c.fail(what + " entry names nothing")
 			}
-			m[k] = ids
 		}
 	}
 	readNamed(t.pending, "pending name")
@@ -724,19 +867,17 @@ func (c *cacheReader) smallTables(s *Snapshot, nameOffs []uint32) {
 		if c.err != nil {
 			return
 		}
-		k := key(i, "holder")
+		node, id := key(i, "holder")
 		k2 := c.count(capSmall, "holders of one record")
-		var hs []holder
 		for range k2 {
 			if c.err != nil {
 				return
 			}
-			hs = append(hs, holder{seg: c.u32("holder segment"), index: c.u32("holder index")})
+			t.holders[node] = append(t.holders[node], extraHolder{id: id, seg: c.u32("holder segment"), index: c.u32("holder index")})
 		}
 		if k2 == 0 {
 			c.fail("a record with no extra holder")
 		}
-		t.holders[k] = hs
 	}
 	n = c.count(capSmall, "kept placement count")
 	prev := -1
@@ -771,7 +912,6 @@ func (c *cacheReader) smallTables(s *Snapshot, nameOffs []uint32) {
 	}
 	n = c.count(capSmall, "refused version count")
 	t.refused = make(map[format.VersionID]Refused)
-	var lastID format.VersionID
 	for i := range n {
 		if c.err != nil {
 			return
@@ -791,16 +931,16 @@ func (c *cacheReader) smallTables(s *Snapshot, nameOffs []uint32) {
 	t.refusedBy = refusedByNode(t.refused)
 	n = c.count(capSmall, "release count")
 	t.release = make(map[format.NodeID]bool)
-	var lastNode format.NodeID
+	var lastRelease format.NodeID
 	for i := range n {
 		if c.err != nil {
 			return
 		}
 		id := format.NodeID(c.id16("released node"))
-		if c.err == nil && i > 0 && bytes.Compare(lastNode[:], id[:]) >= 0 {
+		if c.err == nil && i > 0 && bytes.Compare(lastRelease[:], id[:]) >= 0 {
 			c.fail("release set not in ascending order")
 		}
-		lastNode = id
+		lastRelease = id
 		t.release[id] = true
 	}
 	// Head names are numbers in the cache; give them their offsets.

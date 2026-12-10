@@ -53,6 +53,10 @@ func (t *table[R]) mut(i uint32) *R {
 	return &t.pages[p][i%pageRows]
 }
 
+// truncate keeps the first n rows, n at most len(); pages past them stay
+// allocated, and rows added later are copied into them on write.
+func (t *table[R]) truncate(n uint32) { t.n = min(t.n, n) }
+
 // add appends r and returns its row number.
 func (t *table[R]) add(r R) uint32 {
 	i := t.n
