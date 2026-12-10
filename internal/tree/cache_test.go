@@ -97,13 +97,28 @@ func everything(t *testing.T, s *Snapshot, entries []Entry, nodes []format.NodeI
 		fmt.Fprintf(&sb, "in recovered %x %q\n", v.ID[:2], v.RenderedName)
 	}
 	fmt.Fprintf(&sb, "conflicts %+v\norphans %+v\nmax raise %d\n", s.Conflicts(), s.Orphans(), s.MaxRaiseLevel())
+	fmt.Fprintf(&sb, "losing folders %x\n", s.LosingFolders())
+	objects := []wire.ObjectID{{0xee, 0xee}}
+	for u := range s.Objects {
+		fmt.Fprintf(&sb, "object %+v\n", u)
+		objects = append(objects, u.Object)
+	}
 	var storedNames []string
 	for _, e := range entries {
 		storedNames = append(storedNames, e.Name)
 		for _, c := range e.Chunks {
 			l, ok := s.Chunk(c.ChunkID)
 			fmt.Fprintf(&sb, "chunk %x %+v %v\n", c.ChunkID[:4], l, ok)
+			objects = append(objects, c.Object, e.Home.Segment)
 		}
+	}
+	slices.SortFunc(objects, func(a, b wire.ObjectID) int { return bytes.Compare(a[:], b[:]) })
+	for _, o := range slices.Compact(objects) {
+		var uses []string
+		for _, v := range s.Using(o) {
+			uses = append(uses, fmt.Sprintf("%x/%s", v.Node[:2], lbl(v.Version)))
+		}
+		fmt.Fprintf(&sb, "using %x: %s\n", o[:2], strings.Join(uses, " "))
 	}
 	slices.Sort(storedNames)
 	storedNames = slices.Compact(storedNames)
@@ -461,8 +476,14 @@ func allQueries(t *testing.T, s *Snapshot, entries []Entry, nodes []format.NodeI
 		s.Group(e.Version)
 		for _, c := range e.Chunks {
 			s.Chunk(c.ChunkID)
+			s.Using(c.Object)
 		}
 	}
+	s.Objects(func(u ObjectUse) bool {
+		s.Using(u.Object)
+		return true
+	})
+	s.LosingFolders()
 	s.Stat("/Fold/fold/c")
 	s.Stat("/Recovered/o")
 	s.ListRecovered()

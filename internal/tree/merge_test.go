@@ -73,10 +73,12 @@ func TestMergeIncrementalEqualsFresh(t *testing.T) {
 // removed segment again, which holds only what came again (layout section
 // 6), in a step that may also remove a segment, which applies first. Fixed
 // sequences add a removed segment that holds only a discard of a winner,
-// which stops applying (condition LR-1); a version whose smallest holder
-// leaves, which stays with the next as its Home; and a base naming another
-// node's refused version, whose segment is then refused and removed
-// (LR-6).
+// which stops applying (condition LR-1); a removed segment that holds only
+// a discard whose target has not arrived, which leaves the node's waiting
+// discards, so the target, arriving after the removal, is kept (LR-1); a
+// version whose smallest holder leaves, which stays with the next as its
+// Home; and a base naming another node's refused version, whose segment is
+// then refused and removed (LR-6).
 // Break it by: in readChain, keep the rows whose segment left the set.
 func TestMergeRemovalEqualsFresh(t *testing.T) {
 	n, p := nid(1), nid(2)
@@ -86,23 +88,29 @@ func TestMergeRemovalEqualsFresh(t *testing.T) {
 		entries []Entry
 		remove  []wire.ObjectID
 		refused map[format.VersionID]Refused
+		after   []Entry // merged one at a time after the removal
 		check   func(t *testing.T, s *Snapshot)
 	}{
 		{"a discard-only segment", []Entry{
 			in(edit("p1", n, 20), 1, 0), in(edit("p2", n, 10), 2, 0), in(discard("x", n, 30, "p1"), 9, 0),
-		}, []wire.ObjectID{sid(9)}, nil, func(t *testing.T, s *Snapshot) {
+		}, []wire.ObjectID{sid(9)}, nil, nil, func(t *testing.T, s *Snapshot) {
 			wantHeads(t, s, n, "p1:winner p2:conflict")
+		}},
+		{"a waiting discard's segment", []Entry{
+			in(edit("p1", n, 20), 1, 0), in(discard("x", n, 30, "t"), 9, 0),
+		}, []wire.ObjectID{sid(9)}, nil, []Entry{in(edit("t", n, 10), 2, 0)}, func(t *testing.T, s *Snapshot) {
+			wantHeads(t, s, n, "p1:winner t:conflict")
 		}},
 		{"the smallest holder leaves", []Entry{
 			in(edit("q", p, 10), 3, 4), in(edit("q", p, 10), 5, 1), in(edit("q2", p, 20, "q"), 6, 0),
-		}, []wire.ObjectID{sid(3)}, nil, func(t *testing.T, s *Snapshot) {
+		}, []wire.ObjectID{sid(3)}, nil, nil, func(t *testing.T, s *Snapshot) {
 			if v := version(t, s, p, "q"); v.Home != home(5, 1) {
 				t.Errorf("Home of q: %+v, want segment 5's copy", v.Home)
 			}
 		}},
 		{"a refused base of another node", []Entry{
 			in(edit("c", n, 10), 1, 0), in(edit("b", m, 20, "c"), 7, 0), in(edit("v", n, 30, "b"), 2, 0), in(edit("w", c, 5), 7, 1),
-		}, []wire.ObjectID{sid(7)}, map[format.VersionID]Refused{vid("b"): {Node: m, Base: vids("c")}}, func(t *testing.T, s *Snapshot) {
+		}, []wire.ObjectID{sid(7)}, map[format.VersionID]Refused{vid("b"): {Node: m, Base: vids("c")}}, nil, func(t *testing.T, s *Snapshot) {
 			wantHeads(t, s, n, "c:conflict v:winner")
 			present(t, s, c, "w", false)
 		}},
@@ -115,6 +123,9 @@ func TestMergeRemovalEqualsFresh(t *testing.T) {
 					u.merge(step{add: []Entry{e}})
 				}
 				u.merge(step{remove: tc.remove, refused: tc.refused})
+				for _, e := range tc.after {
+					u.merge(step{add: []Entry{e}, refused: tc.refused})
+				}
 				want := fresh(t, u.m.entries, tc.refused, nil)
 				tc.check(t, want)
 				tc.check(t, u.s)

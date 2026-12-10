@@ -9,6 +9,13 @@
 # first argument (default 30s): the per-change fuzz smoke, the nightly run
 # and "make fuzz-smoke" all call this script (design 11.2).
 #
+# Each new input that widens coverage is minimized for at most 1 second
+# (-fuzzminimizetime=1s). With Go's default of 60 seconds, minimizing took
+# most of a 30-second run in M2's slice 2, which ran no new input in the
+# last 15 to 25 seconds of such runs, and found a bug planted in
+# FuzzCacheDecode in 1 of 3 runs, against 3 of 3 with 1 second. A failing
+# input is still written, only less minimized.
+#
 # A malformed line, a target that does not exist and an empty list all fail,
 # because "go test -fuzz" with a name that matches no fuzz target passes.
 # A last line without a newline is still read. When a target fails, the new
@@ -33,7 +40,7 @@ while read -r pkg name extra <&3 || [ -n "$pkg" ]; do
 		exit 1
 	fi
 	echo "fuzz $name in $pkg for $fuzztime"
-	if ! go test -run '^$' -fuzz "^$name\$" -fuzztime "$fuzztime" "$pkg"; then
+	if ! go test -run '^$' -fuzz "^$name\$" -fuzztime "$fuzztime" -fuzzminimizetime=1s "$pkg"; then
 		git ls-files --others --exclude-standard -- "$pkg/testdata/fuzz/$name" |
 			while read -r f; do
 				echo "== $f"

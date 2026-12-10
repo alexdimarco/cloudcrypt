@@ -32,10 +32,7 @@ F-197 M2 What a writer puts in a seen-list entry comes from its merge state, M2'
 # F-198 has no line: the store's tests in slice 1 cite it. F-236, added in
 # draft 6 after the owner's answer to the M2 design's question 4, has none
 # either: the store's tests cite it.
-F-200 M2 The merge's counted bases, a refused base replaced only within its node (draft 6), are tested in internal/tree (TestMergeCountedBases); the line stays until a test shows doctor listing a record whose base names another node's version, the rule's last clause, which layout decision L-4 gives doctor's own pass (M4); the main session places that test.
-F-202 M2 A move's inherited content, and its waiting and no-version cases (draft 6), are tested in internal/tree (TestMergeMoves, TestMergeMoveBaseOtherNode); the line stays until a test shows doctor listing a move whose chain reaches a delete, which layout decision L-4 gives doctor's own pass (M4); the main session places that test.
-F-203 M2 Discards, void nodes and the version that ends one are tested in internal/tree (TestMergeDiscards, TestMergeOppositeDiscardsResolvable); the line stays until a test shows doctor listing a discard whose target is another node's version or all zero bytes; the main session places that test.
-F-207 M2 Placement by parent id, Recovered at once, orphan roots, their release by the release set, and each conflict copy's own placement are tested in internal/tree (TestMergeParentCases, TestMergeOrphans); the line stays until the engine's orphan clock (M2 design 5.3.1, slice 4) releases a root once 1 hour and a full listing have passed, and a test shows doctor listing a record placed by its own node or by a file; the main session places that test.
+F-207 M2 Placement by parent id, Recovered at once, orphan roots, their release by the release set, and each conflict copy's own placement are tested in internal/tree (TestMergeParentCases, TestMergeOrphans). Untested in M2: the engine's orphan clock (M2 design 5.3.1), which releases a root once 1 hour and a full listing have passed, M2's slice 4 (TestOrphanReleasedAfterHourAndFullListing). Untested after it: doctor listing a record placed by its own node or by a file, which is doctor's (M4); by the slice 4 plan's decision Q7 that test cites F-207 only beside doctor's test, so slice 4 relabels this line M4.
 F-212 M2 Reading keys/ before any segment in each refresh, with the hold recorded first, is the engine's acceptance work, M2's slice 6 (TestRefreshKeysFirst).
 F-213 M2 Supersession, current keys and refusing an older key are the engine's key-file processing, M2's slice 4 (TestOpenRefusesOlderKey); the owner accepted the rule's text on 2026-12-09 (the M2 design's question 3).
 F-214 M2 Retired keys are the engine's acceptance work, M2's slice 6 (TestRetirementSparesCurrentKey); the owner accepted the rule's text on 2026-12-09 (the M2 design's question 3).
@@ -67,6 +64,14 @@ F-235 M2 A segment the filter refused still supplying inline chunks is the engin
 # The agent, the command line and unlock (M4).
 F-190 M4 Choosing the key files whose cutoff blocks a new key file copies is the work of the commands that write one: password and recover in M4, replace-key in M7; M1's EncodeKeyFile copies the blocks its caller gives.
 F-191 M4 The Locked status text and the offer of the recovery key are the agent's and the command line's (design 5.1), M4's.
+
+# Rules M2's merge adds whose merge the tree's tests check, and whose last
+# untested clause is a record that doctor lists: layout decision L-4 gives
+# those listings to doctor's own pass, M4's, so the test of each listing
+# removes its line.
+F-200 M4 The merge's counted bases, a refused base replaced only within its node (draft 6), are tested in internal/tree (TestMergeCountedBases); untested is only the rule's last clause, doctor listing a record whose base names another node's version, which layout decision L-4 gives doctor's own pass (M4).
+F-202 M4 A move's inherited content, and its waiting and no-version cases (draft 6), are tested in internal/tree (TestMergeMoves, TestMergeMoveBaseOtherNode); untested is only doctor listing a move whose chain reaches a delete, which layout decision L-4 gives doctor's own pass (M4).
+F-203 M4 Discards, void nodes and the version that ends one are tested in internal/tree (TestMergeDiscards, TestMergeOppositeDiscardsResolvable); untested is only doctor listing a discard whose target is another node's version or all zero bytes, which layout decision L-4 gives doctor's own pass (M4).
 
 # Key replacement and key forks (M7).
 F-071 M7 Chaining a key fork's losing key is M7's fork handling (design 12, M7); M1's EncodeKeyFile seals a cutoff block its caller builds and decides nothing about forks.

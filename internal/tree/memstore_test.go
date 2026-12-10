@@ -21,6 +21,10 @@ const memHeader = 32
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 
+// scanScribble is the byte the memStore's Scan writes over its buffer once
+// fn returns.
+const scanScribble = 0xee
+
 // Errors the memStore's planted faults return.
 var (
 	errMemRead   = errors.New("memStore: planted read failure")
@@ -87,6 +91,10 @@ func (m *memStore) frame(off int64, n uint32) ([]byte, error) {
 	return bytes.Clone(m.data[off+4 : end-4]), nil
 }
 
+// Scan hands fn each block in one buffer that it reuses for the next, as
+// state.Log.Scan does, and writes scanScribble over it once fn returns, so
+// any test fails whose tree keeps a scanned block past fn (the contract of
+// Store.Scan).
 func (m *memStore) Scan(fn func(r Ref, block []byte) error) error {
 	m.mu.Lock()
 	var frames []Ref
@@ -96,12 +104,18 @@ func (m *memStore) Scan(fn func(r Ref, block []byte) error) error {
 		off += 4 + int64(n) + 4
 	}
 	m.mu.Unlock()
+	var buf []byte
 	for _, r := range frames {
 		b, err := m.Read(r)
 		if err != nil {
 			return err
 		}
-		if err := fn(r, b); err != nil {
+		buf = append(buf[:0], b...)
+		err = fn(r, buf)
+		for i := range buf {
+			buf[i] = scanScribble
+		}
+		if err != nil {
 			return err
 		}
 	}

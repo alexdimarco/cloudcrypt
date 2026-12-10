@@ -29,8 +29,11 @@
 // rows; and it keeps the rows it merges in an overlay, which Spill appends
 // to the Store. For any record set, the result equals the fresh merge of
 // that set. The queries that show the rendered tree (Node, Stat,
-// List, Conflicts, Orphans, Collides, Canonical) read only memory; the
-// version queries take the node and may read the Store. Encode and Decode
+// List, Conflicts, Orphans, Collides, Canonical), and those the engine's
+// presence check and Status read (Objects, Using, LosingFolders), read
+// only memory; the version queries take the node and may read the Store.
+// The tree keeps nothing of a block Store.Scan hands it once the callback
+// returns, since the Store may reuse its bytes. Encode and Decode
 // write and read the merged-tree cache (layout 7), overlay included, whose
 // key records CodeVersion. Milestone M2.
 package tree

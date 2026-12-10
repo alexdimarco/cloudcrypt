@@ -349,6 +349,37 @@ type Location struct {
 	KeyID [16]byte
 }
 
+// ObjectUse is one object that the chunk lists of kept heads name (F-203,
+// F-126), as Objects gives it: a pack, or a segment whose inline table a
+// location-0x03 entry names (F-176). The engine checks each against the
+// folder's listing, so that data the tree shows is found missing even when
+// nothing reads it (M2 design 5.7, "Missing data over time").
+type ObjectUse struct {
+	// Location is format.InPack for a pack and format.InlineElsewhere for
+	// a segment.
+	Location format.ChunkLocation
+	Object   wire.ObjectID
+	// KeyID is the key id of the content home of the entries that name the
+	// object (F-126), under whose key the writer computed their chunk ids. A
+	// writer reuses a chunk of a pack, or of another segment's inline table,
+	// only under that object's own key (F-096, F-114), so the entries that
+	// name one object share its key id; should entries under several key
+	// ids name one object, which only records written to do so give, KeyID
+	// is the least of them.
+	KeyID [16]byte
+	// End is, for a pack, the end of the last frame its entries name: the
+	// largest offset plus sealed length, which the pack's length must reach.
+	// It is 0 for a segment, since no entry says where in it a chunk lies.
+	End uint64
+}
+
+// VersionRef names one version by its node and version id, as Using gives
+// it.
+type VersionRef struct {
+	Node    format.NodeID
+	Version format.VersionID
+}
+
 // ErrEntry refuses an entry that no record the format decodes can be: a
 // version or discard of the root node, a put of an unknown node kind, a
 // name the format refuses, more than 256 base ids, a chunk-list entry the
