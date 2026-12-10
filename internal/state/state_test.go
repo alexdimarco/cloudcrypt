@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/alexdimarco/cloudcrypt/internal/platform"
 )
@@ -776,14 +777,37 @@ func TestCrashBeforeRenameKeepsOldFile(t *testing.T) {
 	loadEqual(t, d, durableCases()[0], sampleAnchors())
 }
 
+// fileID returns the FileInfo of the file at path with the file's identity
+// read now, so that os.SameFile tells it from a file put at that path later.
+// It takes it from an open file's Stat, which records the identity at once.
+// os.Stat would not do on Windows: there it keeps only the path, and
+// os.SameFile reads the identity of the file at that path when it is
+// called, so two os.Stat results of one path match even after the file was
+// replaced (os/stat_windows.go, os/types_windows.go). The file is closed
+// before fileID returns, so no handle is open while a save renames a new
+// file over it.
+func fileID(t *testing.T, path string) os.FileInfo {
+	t.Helper()
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fi
+}
+
 // TestSaveReplacesFile saves anchors, timers and the cache, and a new
 // durable file so the manifest is written again, then saves them all a
 // second time: each second save put a new file at each name (os.SameFile of
-// the two is false), both copies of anchors and of the manifest included,
-// as the atomic writer's rename does, rather than writing the old file over
-// in place, which a crash could tear (6.1). TestCrashBeforeRenameKeepsOldFile
-// checks that writes go through writeFileAtomic; this checks what that
-// writer does.
+// the two, each read with fileID, is false), both copies of anchors and of
+// the manifest included, as the atomic writer's rename does, rather than
+// writing the old file over in place, which a crash could tear (6.1).
+// TestCrashBeforeRenameKeepsOldFile checks that writes go through
+// writeFileAtomic; this checks what that writer does.
 // Break it by: set writeFileAtomic to a function that writes the file in
 // place with os.WriteFile.
 func TestSaveReplacesFile(t *testing.T) {
@@ -806,11 +830,7 @@ func TestSaveReplacesFile(t *testing.T) {
 		t.Helper()
 		m := map[string]os.FileInfo{}
 		for _, n := range names {
-			fi, err := os.Stat(statePath(root, n))
-			if err != nil {
-				t.Fatal(err)
-			}
-			m[n] = fi
+			m[n] = fileID(t, statePath(root, n))
 		}
 		return m
 	}
@@ -914,7 +934,14 @@ func TestStaleTempPrefixIsPlatforms(t *testing.T) {
 }
 
 // folderState describes every entry under root: its mode, size and
-// modification time, and a file's SHA-256.
+// modification time, and a file's SHA-256. It reads each entry itself with
+// os.Lstat, not its DirEntry's Info: on Windows that comes from the parent
+// folder's listing (os/dir_windows.go), which can show a folder's time from
+// before its last change until the folder is next opened, so a snapshot
+// taken just after a write in a folder could differ from the next one with
+// nothing changed. It returns once file times have moved on
+// (waitFileClock), so a change made after it, even a file created and
+// removed again, gives a folder a later time than the snapshot holds.
 func folderState(t *testing.T, root string) map[string]string {
 	t.Helper()
 	m := map[string]string{}
@@ -922,7 +949,7 @@ func folderState(t *testing.T, root string) map[string]string {
 		if err != nil {
 			return err
 		}
-		fi, err := e.Info()
+		fi, err := os.Lstat(p)
 		if err != nil {
 			return err
 		}
@@ -936,7 +963,38 @@ func folderState(t *testing.T, root string) map[string]string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	waitFileClock(t)
 	return m
+}
+
+// waitFileClock returns once the clock that stamps file times has moved on
+// since it was called, so a change after it stamps a later time than any
+// read before. On Windows that clock steps by the system clock's tick:
+// 15.6 ms by default [recall], 0.5 ms on a Windows 11 test run, where a
+// file created and removed right after a folder's time was read left that
+// time unchanged 364 times in 1,000. It creates files in a folder of its
+// own until one gets a later time than the first.
+func waitFileClock(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	stamp := func() time.Time {
+		f, err := os.CreateTemp(dir, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		fi, err := f.Stat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fi.ModTime()
+	}
+	first, deadline := stamp(), time.Now().Add(10*time.Second)
+	for !stamp().After(first) {
+		if time.Now().After(deadline) {
+			t.Fatal("file times did not move on within 10 seconds")
+		}
+	}
 }
 
 // TestReadOnlyWritesNothing opens, read-only, a state folder that holds
@@ -1116,18 +1174,11 @@ func TestFactsAreWriteOnce(t *testing.T) {
 	if _, err := os.Stat(other + secondSuffix); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("another device's facts file has a second copy: %v", err)
 	}
-	stat := func(p string) os.FileInfo {
-		fi, err := os.Stat(p)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return fi
-	}
-	i1, i2 := stat(own), stat(own+secondSuffix)
+	i1, i2 := fileID(t, own), fileID(t, own+secondSuffix)
 	if err := d.SaveFacts(ownFactsID, sampleOwnFacts()); err != nil {
 		t.Fatalf("a second save of the same facts: %v", err)
 	}
-	if !os.SameFile(i1, stat(own)) || !os.SameFile(i2, stat(own+secondSuffix)) {
+	if !os.SameFile(i1, fileID(t, own)) || !os.SameFile(i2, fileID(t, own+secondSuffix)) {
 		t.Fatal("a second save of the same facts wrote the file again")
 	}
 	changed := sampleOwnFacts()
@@ -1153,11 +1204,11 @@ func TestFactsAreWriteOnce(t *testing.T) {
 		t.Fatal("the damaged copy was not written again")
 	}
 	os.Remove(own + secondSuffix)
-	i1 = stat(own)
+	i1 = fileID(t, own)
 	if err := d.SaveFacts(ownFactsID, sampleOwnFacts()); err != nil {
 		t.Fatal(err)
 	}
-	if !os.SameFile(i1, stat(own)) || !bytes.Equal(readFile(t, own+secondSuffix), good) {
+	if !os.SameFile(i1, fileID(t, own)) || !bytes.Equal(readFile(t, own+secondSuffix), good) {
 		t.Fatal("a save of the same facts did not write only the missing copy")
 	}
 	damage(t, other)
