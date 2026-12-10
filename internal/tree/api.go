@@ -17,7 +17,11 @@ import (
 // records it, so a change to what the merge derives, or to the cache's
 // bytes, forces a rebuild instead of trusting a cache an older build wrote
 // (M2 design 6.2, condition M2R-53). Raise it with any such change.
-const CodeVersion = 1
+//
+// Version 2 (cut 1 of layout section 8): a chunk row keeps the chunk id's
+// first 8 bytes, a head row its content block, and the order of a node's
+// heads its groups; the trees are those of version 1.
+const CodeVersion = 2
 
 // Entry is one record of a merged segment, copied out of format.Record,
 // whose Raw and Fields alias the segment body (M2 design 3.1, 3.2). The

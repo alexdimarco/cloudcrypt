@@ -339,9 +339,13 @@ func (m *merger) node(r uint32, adds []added) error {
 			return err
 		}
 		if d.state == StateLive {
+			if err := m.addNew(r, &rs, k); err != nil {
+				return err
+			}
 			s.storeNode(r, d, &rs, s.release(r, true), !plantTreeBug)
 			m.fast++
-			return m.finish(r, &rs, k)
+			m.finish(r, &rs, k)
+			return nil
 		}
 		// The node would stop being live: the slow path derives its kind
 		// and kept placement from its chain (condition LR-3).
@@ -359,33 +363,53 @@ func (m *merger) node(r uint32, adds []added) error {
 		// (condition LR-15).
 		peakHook(peakSlowPath)
 	}
+	if err := m.addNew(r, &rs, k); err != nil {
+		return err
+	}
 	s.storeNode(r, d, &rs, s.release(r, false), false)
 	m.slow++
-	return m.finish(r, &rs, k)
+	m.finish(r, &rs, k)
+	return nil
 }
 
-// finish records node row r as derived again and puts its k new rows, the
-// first of rs, in the overlay, and their ids in the Bloom filter.
-func (m *merger) finish(r uint32, rs *rowSet, k int) error {
-	s := m.s
-	m.derived[r] = true
+// addNew puts node row r's k new rows, the first of rs, in the overlay,
+// and records in rs which overlay block holds each, so that a head stored
+// from one of them names the block its chunk list is in (layout section 8,
+// cut 1). It runs once the node's chain is read, since the blocks it adds
+// become the newest of the chain.
+func (m *merger) addNew(r uint32, rs *rowSet, k int) error {
 	if k == 0 {
 		return nil
 	}
+	s := m.s
 	rows := make([]int, k)
 	for i := range rows {
 		rows[i] = i
 	}
 	// The overlay copies each block, so the encoder's memory serves them
 	// all.
+	var spans []rowSpan
+	first := 0
 	m.enc.rs = rs
-	if err := m.enc.each(s.nodes.at(r).id, rows, func(b []byte) { s.addOverlay(r, b) }); err != nil {
+	err := m.enc.each(s.nodes.at(r).id, rows, func(b []byte, n int) {
+		s.addOverlay(r, b)
+		spans = append(spans, rowSpan{first: int32(first), at: *s.hist.at(r)})
+		first += n
+	})
+	if err != nil {
 		return err
 	}
-	for i := range k {
-		s.bloom.add(&rs.row(i).id)
-	}
+	rs.spans = slices.Insert(rs.spans, 0, spans...)
 	return nil
+}
+
+// finish records node row r as derived again, and the ids of its k new
+// rows, the first of rs, in the Bloom filter.
+func (m *merger) finish(r uint32, rs *rowSet, k int) {
+	m.derived[r] = true
+	for i := range k {
+		m.s.bloom.add(&rs.row(i).id)
+	}
 }
 
 // fastOK reports whether node row r's k new rows, the first of rs, may
@@ -467,11 +491,14 @@ func namesID(list []namedID, id format.VersionID) bool {
 // seedHeads adds to rs a row for each head of node row r, as its head row
 // holds it, and for each move head whose content is known a put holding
 // that content, read from the put's Home, which the move's chain reaches;
-// and returns each head's seed. A head's own bases are left out: they name
-// no row in the set, which only seeds stand for.
+// and returns each head's seed, with its group in the list of heads. A
+// head's own bases are left out: they name no row in the set, which only
+// seeds stand for.
 func (s *Snapshot) seedHeads(r uint32, rs *rowSet) map[format.VersionID]seed {
 	seeds := make(map[format.VersionID]seed)
 	puts := make(map[format.VersionID]bool)
+	rs.src = s
+	group := int32(-1)
 	for h := s.nodes.at(r).head; h != 0; h = s.heads.at(h).next {
 		hr := s.heads.at(h)
 		w := row{
@@ -482,9 +509,16 @@ func (s *Snapshot) seedHeads(r uint32, rs *rowSet) map[format.VersionID]seed {
 			w.parent = rs.parentIndex(s.nodes.at(hr.parent).id)
 			w.name = rs.nameIndex(s.names.get(hr.name))
 		}
+		sd := seed{psince: hr.psince, targeted: hr.sizeFlags&hfDiscarded != 0, group: -1}
+		if w.kind != format.KindDelete && hr.sizeFlags&hfDiscarded == 0 {
+			if hr.sizeFlags&hfGroupStart != 0 || group < 0 {
+				group++
+			}
+			sd.group = group
+		}
 		switch {
 		case w.kind == format.KindPut:
-			s.headContent(hr, &w, rs)
+			s.headContent(h, &w, rs.len(), rs)
 		case w.kind == format.KindMove && hr.sizeFlags&hfWaiting == 0:
 			src := s.small.moveSrc[h]
 			w.ref, w.nref = rs.addIDs(src.put), 1
@@ -494,18 +528,22 @@ func (s *Snapshot) seedHeads(r uint32, rs *rowSet) map[format.VersionID]seed {
 					id: src.put, written: hr.written, seg: src.seg, index: src.index, node: r,
 					kind: format.KindPut, parent: w.parent, name: w.name,
 				}
-				s.headContent(hr, &p, rs)
+				s.headContent(h, &p, rs.len(), rs)
 				rs.push(p)
 			}
 		}
 		rs.push(w)
-		seeds[hr.id] = seed{psince: hr.psince, targeted: hr.sizeFlags&hfDiscarded != 0}
+		seeds[hr.id] = sd
 	}
 	return seeds
 }
 
-// headContent gives w, a put, the content head row hr holds.
-func (s *Snapshot) headContent(hr *headRow, w *row, rs *rowSet) {
+// headContent gives w, a put that becomes row i of rs, the content head
+// row h holds: its chunk list as memory keeps it, each id's first
+// chunkPrefix bytes (listPrefixes), whose whole list is in the block h's
+// content reference names (layout section 8, cut 1).
+func (s *Snapshot) headContent(h uint32, w *row, i int, rs *rowSet) {
+	hr := s.heads.at(h)
 	w.nodeKind = hr.nodeKind()
 	w.size = hr.sizeFlags & hfSizeMask
 	w.exec = hr.sizeFlags&hfExec != 0
@@ -513,11 +551,16 @@ func (s *Snapshot) headContent(hr *headRow, w *row, rs *rowSet) {
 	w.chunk, w.nchunk = uint32(len(rs.chunks)), hr.nchunks
 	for c := hr.chunks; c < hr.chunks+hr.nchunks; c++ {
 		cr := s.chunks.at(c)
-		ce := chunkEntry{id: cr.id, offset: cr.offset, plain: cr.plain(), loc: cr.loc()}
+		ce := chunkEntry{offset: cr.offset, plain: cr.plain(), loc: cr.loc()}
+		copy(ce.id[:], cr.prefix[:])
 		if ce.loc == format.InPack || ce.loc == format.InlineElsewhere {
 			ce.object = rs.objectIndex(*s.objects.at(cr.object))
 		}
 		rs.chunks = append(rs.chunks, ce)
+	}
+	if hr.nchunks > 0 {
+		w.list = listPrefixes
+		rs.place(i, *s.crefs.at(h))
 	}
 }
 

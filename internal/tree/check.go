@@ -35,9 +35,16 @@ func (k *checker) fail(msg string, args ...any) {
 // repeated node, object or (among the segments that did not leave the set,
 // which are the ones indexed) segment id, a repeated tag, label or key id,
 // or a head id twice in one node; a head outside its node's list, a head or
-// chunk row nothing uses, or a winner that is not one of its kept heads; an
-// overlay block that does not decode as a block of its node, or that is
-// not on its node's chain exactly once; a rendered parent that is not a
+// chunk row nothing uses, or a winner that is not one of its kept heads; a
+// head's content block (layout section 8, cut 1) that is not a block a
+// hist value may name, or an overlay block of another node, or that a head
+// with a chunk list lacks or a head without one has; a kept head first in
+// its list with no group mark, a group mark on a head that is not kept, a
+// group whose heads differ in what memory holds of their group key
+// (F-204), or a winner that is not the latest of the groups'
+// representatives; an overlay block that does not decode as a block of
+// its node, or that is not on its node's chain exactly once; a rendered
+// parent that is not a
 // folder that shows, the root or Recovered, or a cycle of them; folder
 // entries out of order or disagreeing with their nodes; and small tables
 // that name rows they may not. Each stage relies on the ones before it, so
@@ -58,7 +65,7 @@ func checkSnapshot(s *Snapshot, key *CacheKey) error {
 func (k *checker) nodes() {
 	s := k.s
 	n, m := s.nodes.len(), s.heads.len()
-	if n < 2 || s.hist.len() != n || m < 1 || s.chunks.len() < 1 {
+	if n < 2 || s.hist.len() != n || m < 1 || s.crefs.len() != m || s.chunks.len() < 1 {
 		k.fail("tables too short for their fixed rows")
 		return
 	}
@@ -156,7 +163,7 @@ func (k *checker) overlay() {
 }
 
 // hfDefined is every head-row bit.
-const hfDefined = hfSizeMask | 3<<hfKindShift | 3<<hfNodeKindShift | hfExec | hfDiscarded | hfWaiting
+const hfDefined = hfSizeMask | 3<<hfKindShift | 3<<hfNodeKindShift | hfExec | hfDiscarded | hfWaiting | hfGroupStart
 
 // heads checks each head row on its own.
 func (k *checker) heads() {
@@ -166,14 +173,23 @@ func (k *checker) heads() {
 		k.fail("head row 0 is not empty")
 		return
 	}
+	if *s.crefs.at(0) != 0 {
+		k.fail("head row 0 has a content block")
+		return
+	}
 	for h := uint32(1); h < m && k.err == nil; h++ {
 		hr := s.heads.at(h)
 		kind, nk := hr.kind(), hr.nodeKind()
 		waiting, exec := hr.sizeFlags&hfWaiting != 0, hr.sizeFlags&hfExec != 0
 		size := hr.sizeFlags & hfSizeMask
+		cref := *s.crefs.at(h)
 		switch {
 		case hr.sizeFlags&^hfDefined != 0 || kind == 0 || nk == 3:
 			k.fail("head row %d has undefined flags", h)
+		case hr.sizeFlags&hfGroupStart != 0 && (kind == format.KindDelete || hr.sizeFlags&hfDiscarded != 0):
+			k.fail("head row %d begins a group but is not kept", h)
+		case (hr.nchunks == 0) != (cref == 0) || !k.blockRef(cref, s.ov.blocks.len()):
+			k.fail("head row %d's content block is missing, has no chunk list, is not in the overlay, ends past the store's length %d or is longer than MaxBlock", h, k.key.StoreLen)
 		case hr.node <= rowRecovered || hr.node >= n || hr.next >= m || uint64(hr.chunks)+uint64(hr.nchunks) > c ||
 			uint32(hr.home>>32) >= segs:
 			k.fail("head row %d names a row out of range", h)
@@ -197,14 +213,14 @@ func (k *checker) heads() {
 // chunks checks each chunk row on its own.
 func (k *checker) chunks() {
 	s := k.s
-	objects, segs := s.objects.len(), s.segs.len()
+	objects := s.objects.len()
 	if *s.chunks.at(0) != (chunkRow{}) {
 		k.fail("chunk row 0 is not empty")
 		return
 	}
 	for i := uint32(1); i < s.chunks.len() && k.err == nil; i++ {
 		cr := s.chunks.at(i)
-		ok := cr.plainLoc>>27 == 0 && cr.plain() != 0 && cr.plain() <= format.MaxChunkSize && cr.home < segs
+		ok := cr.plainLoc>>27 == 0 && cr.plain() != 0 && cr.plain() <= format.MaxChunkSize
 		switch cr.loc() {
 		case format.InPack:
 			ok = ok && cr.object < objects
@@ -311,6 +327,7 @@ func (k *checker) lists() {
 					return
 				}
 				covered[x] = true
+				s.chunks.mut(x).head = h
 			}
 			count++
 		}
@@ -326,6 +343,9 @@ func (k *checker) lists() {
 		slices.SortFunc(ids, func(a, b format.VersionID) int { return bytes.Compare(a[:], b[:]) })
 		if len(slices.Compact(ids)) != count {
 			k.fail("node row %d has a head id twice", r)
+		}
+		if k.err == nil {
+			k.groups(r)
 		}
 		if k.err != nil {
 			return
@@ -343,8 +363,81 @@ func (k *checker) lists() {
 			k.fail("chunk row %d is in no head's range", x)
 			return
 		}
-		s.chunkIdx.insert(hashBytes(s.chunks.at(x).id[:]), x, s.chunkHash)
+		s.chunkIdx.insert(hashBytes(s.chunks.at(x).prefix[:]), x, s.chunkHash)
 	}
+}
+
+// groups checks the groups that node row r's list of heads holds
+// (hfGroupStart), which the queries read (headsOf): the first kept head
+// begins a group; each other head of a group agrees with its first in all
+// that memory holds of the group key (F-204), the chunk ids' prefixes
+// included, and a head whose content waits is a group of its own; and the
+// node's winner is the latest of the groups' representatives, each its
+// group's latest member. It checks too that a head whose content block is
+// in the overlay names a block of its own node.
+func (k *checker) groups(r uint32) {
+	s := k.s
+	later := func(a, b uint32) bool {
+		x, y := s.heads.at(a), s.heads.at(b)
+		return versionOrder(x.written, &x.id, y.written, &y.id) > 0
+	}
+	var first, rep, winner uint32
+	end := func() {
+		if rep != 0 && (winner == 0 || later(rep, winner)) {
+			winner = rep
+		}
+	}
+	for h := s.nodes.at(r).head; h != 0; h = s.heads.at(h).next {
+		hr := s.heads.at(h)
+		if cref := *s.crefs.at(h); isOvTag(cref) && s.ov.blocks.at(ovIndex(cref)).node != r {
+			k.fail("head row %d's content block is an overlay block of another node", h)
+			return
+		}
+		switch {
+		case hr.kind() == format.KindDelete || hr.sizeFlags&hfDiscarded != 0:
+		case hr.sizeFlags&hfGroupStart != 0:
+			end()
+			first, rep = h, h
+		case first == 0:
+			k.fail("node row %d's first kept head begins no group", r)
+			return
+		case !k.sameGroupKey(first, h):
+			k.fail("node row %d holds heads in one group whose group keys differ", r)
+			return
+		case later(h, rep):
+			rep = h
+		}
+	}
+	end()
+	if winner != s.nodes.at(r).winner {
+		k.fail("node row %d's winner is not the latest representative of its groups", r)
+	}
+}
+
+// sameGroupKey reports whether kept head rows a and b agree in all that
+// memory holds of their group key (F-204): neither's content waits, and
+// their node kinds, parents and names, and for files their sizes,
+// executable bits and chunk lists' prefixes and plain lengths are equal.
+func (k *checker) sameGroupKey(a, b uint32) bool {
+	s := k.s
+	x, y := s.heads.at(a), s.heads.at(b)
+	switch {
+	case x.sizeFlags&hfWaiting != 0 || y.sizeFlags&hfWaiting != 0:
+		return false
+	case x.nodeKind() != y.nodeKind() || x.parent != y.parent || s.names.get(x.name) != s.names.get(y.name):
+		return false
+	case x.nodeKind() == format.NodeFolder:
+		return true
+	case x.sizeFlags&(hfSizeMask|hfExec) != y.sizeFlags&(hfSizeMask|hfExec) || x.nchunks != y.nchunks:
+		return false
+	}
+	for i := range x.nchunks {
+		cx, cy := s.chunks.at(x.chunks+i), s.chunks.at(y.chunks+i)
+		if cx.prefix != cy.prefix || cx.plain() != cy.plain() {
+			return false
+		}
+	}
+	return true
 }
 
 // small checks that the small tables name only rows they may.

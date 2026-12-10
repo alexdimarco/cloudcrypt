@@ -419,22 +419,22 @@ func TestChunkLocation(t *testing.T) {
 		del("d1", d, 2, "d0"),
 	}
 	s := build(t, nil, entries...)
-	got, ok := s.Chunk(cid("shared"))
+	got, ok, err := s.Chunk(cid("shared"))
 	want := Location{Location: format.InPack, Object: sid(40), Offset: 42, SealedLen: 50, PlainLen: 10, KeyID: home(5, 0).KeyID}
-	if !ok || got != want {
-		t.Errorf("Chunk(shared): %+v %v; want the pack entry, the least location: %+v", got, ok, want)
+	if err != nil || !ok || got != want {
+		t.Errorf("Chunk(shared): %+v %v %v; want the pack entry, the least location: %+v", got, ok, err, want)
 	}
 	s2 := build(t, nil, entries[2])
-	got, ok = s2.Chunk(cid("shared"))
+	got, ok, err = s2.Chunk(cid("shared"))
 	want = Location{Location: format.InlineHere, Object: sid(6), PlainLen: 10, KeyID: home(6, 3).KeyID}
-	if !ok || got != want {
-		t.Errorf("Chunk(shared) inline: %+v %v; want %+v", got, ok, want)
+	if err != nil || !ok || got != want {
+		t.Errorf("Chunk(shared) inline: %+v %v %v; want %+v", got, ok, err, want)
 	}
-	if _, ok := s.Chunk(cid("old")); ok {
-		t.Error("Chunk found a chunk only a version that is not a head names")
+	if _, ok, err := s.Chunk(cid("old")); ok || err != nil {
+		t.Errorf("Chunk found a chunk only a version that is not a head names, or failed: %v", err)
 	}
-	if _, ok := s.Chunk(cid("deleted")); ok {
-		t.Error("Chunk found a chunk only a deleted node names")
+	if _, ok, err := s.Chunk(cid("deleted")); ok || err != nil {
+		t.Errorf("Chunk found a chunk only a deleted node names, or failed: %v", err)
 	}
 }
 

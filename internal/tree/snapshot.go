@@ -22,17 +22,27 @@ import (
 // read only blocks, which never change.
 //
 // In memory it keeps only what describes the current tree (layout 2.2):
-// node rows; the head rows of nodes that are not Deleted, with their chunk
-// lists; segment and object rows; the names heads use; the folder index;
-// hash indexes; a Bloom filter over the record ids in the Store; and small
+// node rows; the head rows of nodes that are not Deleted, with an entry of
+// each chunk of their chunk lists that keeps the chunk id's first 8 bytes,
+// and the block whose row holds the whole list (layout section 8, cut 1);
+// segment and object rows; the names heads use; the folder index; hash
+// indexes; a Bloom filter over the record ids in the Store; and small
 // tables. The row of every version and discard, heads included, is in the
 // Store, one chain of blocks per node.
 type Snapshot struct {
 	st Store
 
-	nodes   table[nodeRow]
-	hist    table[uint64] // each node's newest block, packed; 0 for none
-	heads   table[headRow]
+	nodes table[nodeRow]
+	hist  table[uint64] // each node's newest block, packed; 0 for none
+	heads table[headRow]
+	// crefs holds, for each head row, the block whose rows hold the row of
+	// the put whose chunk list the head takes (the head itself for a put),
+	// as hist holds a block: a packed Store reference or an overlay tag;
+	// 0 for a head with no chunk list. A table of its own, as hist is
+	// (condition LR-4), so that Spill, which gives each head whose list
+	// was in the overlay its Store block, copies its small pages and not
+	// the head rows' (layout section 8, cut 1).
+	crefs   table[uint64]
 	chunks  table[chunkRow]
 	objects table[wire.ObjectID]
 	segs    table[segRow]
@@ -71,7 +81,7 @@ type Snapshot struct {
 func (s *Snapshot) fork() *Snapshot {
 	return &Snapshot{
 		st:    s.st,
-		nodes: s.nodes.fork(), hist: s.hist.fork(), heads: s.heads.fork(), chunks: s.chunks.fork(),
+		nodes: s.nodes.fork(), hist: s.hist.fork(), heads: s.heads.fork(), crefs: s.crefs.fork(), chunks: s.chunks.fork(),
 		objects: s.objects.fork(), segs: s.segs.fork(), names: s.names.fork(), folders: s.folders.fork(),
 		nodeIdx: s.nodeIdx.fork(), headIdx: s.headIdx.fork(), chunkIdx: s.chunkIdx.fork(),
 		segIdx: s.segIdx.fork(), objIdx: s.objIdx.fork(),
@@ -156,6 +166,13 @@ const (
 	hfExec          = 1 << 52
 	hfDiscarded     = 1 << 53
 	hfWaiting       = 1 << 54
+	// hfGroupStart marks a kept head that begins a group (F-204) in its
+	// node's list of heads: a kept head without it is in the group of the
+	// kept head before it in the list. The merge derives the groups and
+	// links each group's heads one after another, so the queries read
+	// step 6's groups from the list, never comparing chunk lists, of which
+	// memory keeps only each id's prefix (layout section 8, cut 1).
+	hfGroupStart = 1 << 55
 )
 
 func (h *headRow) kind() format.RecordKind {
@@ -166,16 +183,27 @@ func (h *headRow) nodeKind() format.NodeKind {
 	return format.NodeKind(h.sizeFlags >> hfNodeKindShift & 3)
 }
 
-// chunkRow is one entry of a head's chunk list (layout 2.2). 48 bytes; row
-// 0 is never used. Each head owns a copy of its entries, so freeing one
-// head's range never changes another's (condition LR-5, its second
-// option).
+// chunkPrefix is how many bytes of a chunk id a chunk row keeps (layout
+// section 8, cut 1).
+const chunkPrefix = 8
+
+// chunkRow is one entry of a head's chunk list in memory (layout 2.2, as
+// cut 1 of layout section 8 shrinks it): what dedup (Chunk) and the
+// presence check (Objects, Using) read, with the chunk id's first 8 bytes
+// only. The whole id is in the row whose chunk list the head takes, in the
+// block crefs names: Chunk confirms an entry whose prefix matches against
+// it, so two ids that share the prefix never give a wrong dedup, and Heads
+// reads the list from there. head is the head row whose list holds the
+// entry, which gives its content home, its block and its content's row. 24
+// bytes; row 0 is never used. Each head owns a copy of its entries, so
+// freeing one head's range never changes another's (condition LR-5, its
+// second option).
 type chunkRow struct {
-	id       format.ChunkID
-	object   uint32 // object row: the pack (0x01) or the segment (0x03)
-	offset   uint32 // 0x01 only, at most 33,554,336 (F-127)
-	plainLoc uint32 // the plain length in the low 25 bits, the location above
-	home     uint32 // the content home's segment row
+	prefix   [chunkPrefix]byte // the chunk id's first bytes
+	object   uint32            // object row: the pack (0x01) or the segment (0x03)
+	offset   uint32            // 0x01 only, at most 33,554,336 (F-127)
+	plainLoc uint32            // the plain length in the low 25 bits, the location above
+	head     uint32            // the head row whose list holds it
 }
 
 func (c *chunkRow) plain() uint32                                { return c.plainLoc & (1<<25 - 1) }
@@ -359,6 +387,7 @@ func Empty(st Store) *Snapshot {
 	s.hist.add(0)
 	s.hist.add(0)
 	s.heads.add(headRow{})
+	s.crefs.add(0)
 	s.chunks.add(chunkRow{})
 	s.nodeIdx.insert(hashBytes(s.nodes.at(rowRoot).id[:]), rowRoot, s.nodeHash)
 	return s
@@ -367,7 +396,7 @@ func Empty(st Store) *Snapshot {
 // Index hash functions, by row.
 func (s *Snapshot) nodeHash(r uint32) uint64  { return hashBytes(s.nodes.at(r).id[:]) }
 func (s *Snapshot) headHash(r uint32) uint64  { return hashBytes(s.heads.at(r).id[:]) }
-func (s *Snapshot) chunkHash(r uint32) uint64 { return hashBytes(s.chunks.at(r).id[:]) }
+func (s *Snapshot) chunkHash(r uint32) uint64 { return hashBytes(s.chunks.at(r).prefix[:]) }
 func (s *Snapshot) segHash(r uint32) uint64   { return hashBytes(s.segs.at(r).id[:]) }
 func (s *Snapshot) objHash(r uint32) uint64   { return hashBytes(s.objects.at(r)[:]) }
 
@@ -503,17 +532,45 @@ func (s *Snapshot) storeNode(r uint32, d *derived, rs *rowSet, names map[string]
 
 	if d.state == StateLive {
 		var next uint32
-		// Link the heads latest first; no output depends on this order.
+		// Link the heads group by group (F-204), the first head of each
+		// group marked hfGroupStart: the kept heads by their group's
+		// representative, latest first, each group latest first, then the
+		// delete and discarded heads, latest first. The queries read the
+		// groups from this order; no other output depends on it.
 		order := slices.Clone(d.heads)
-		slices.SortFunc(order, func(a, b int32) int { return -d.later(rs, a, b) })
+		slices.SortFunc(order, func(a, b int32) int {
+			ra, rb := d.recs[a].rep, d.recs[b].rep
+			if c := cmpBool(ra < 0, rb < 0); c != 0 {
+				return c
+			}
+			if ra != rb {
+				return -d.later(rs, ra, rb)
+			}
+			return -d.later(rs, a, b)
+		})
 		for i := len(order) - 1; i >= 0; i-- {
 			x := order[i]
-			hr := s.headRowFor(r, d, rs, x, nameOf)
+			hr, list, src := s.headRowFor(r, d, rs, x, nameOf)
+			if rep := d.recs[x].rep; rep >= 0 && (i == 0 || d.recs[order[i-1]].rep != rep) {
+				hr.sizeFlags |= hfGroupStart
+			}
 			hr.next = next
-			h := s.allocHead(hr)
+			var cref uint64
+			if len(list) > 0 {
+				if cref = rs.blockOf(src); cref == 0 {
+					panic("tree: a head's chunk list is in a row whose block is not known")
+				}
+			}
+			h := s.allocHead(hr, cref)
 			s.headIdx.insert(hashBytes(hr.id[:]), h, s.headHash)
-			for c := hr.chunks; c < hr.chunks+hr.nchunks; c++ {
-				s.chunkIdx.insert(hashBytes(s.chunks.at(c).id[:]), c, s.chunkHash)
+			for j, c := range list {
+				cr := chunkRow{offset: c.offset, plainLoc: packPlainLoc(c.plain, c.loc), head: h}
+				copy(cr.prefix[:], c.id[:chunkPrefix])
+				if c.loc == format.InPack || c.loc == format.InlineElsewhere {
+					cr.object = s.ensureObject(rs.objects[c.object])
+				}
+				*s.chunks.mut(hr.chunks + uint32(j)) = cr
+				s.chunkIdx.insert(hashBytes(cr.prefix[:]), hr.chunks+uint32(j), s.chunkHash)
 			}
 			if rec := &d.recs[x]; rs.row(int(rec.row)).kind == format.KindMove && rec.content >= 0 {
 				src := rs.row(int(d.recs[rec.content].row))
@@ -567,17 +624,19 @@ func setList[E any](t *smallTables, bit uint8, m *map[uint32][]E, r uint32, add 
 	(*m)[r] = list
 }
 
-// allocHead stores head row hr in a free head row, or a new one, and
-// returns its number.
-func (s *Snapshot) allocHead(hr headRow) uint32 {
+// allocHead stores head row hr, whose chunk list is in the block cref,
+// in a free head row, or a new one, and returns its number.
+func (s *Snapshot) allocHead(hr headRow, cref uint64) uint32 {
 	t := s.small
 	if k := len(t.freeHeads); k > 0 {
 		t.own(ownFree)
 		h := t.freeHeads[k-1]
 		t.freeHeads = t.freeHeads[:k-1]
 		*s.heads.mut(h) = hr
+		*s.crefs.mut(h) = cref
 		return h
 	}
+	s.crefs.add(cref)
 	return s.heads.add(hr)
 }
 
@@ -655,7 +714,7 @@ func (s *Snapshot) release(r uint32, keepSmall bool) map[string]uint32 {
 		hr := *s.heads.at(h)
 		s.headIdx.remove(hashBytes(hr.id[:]), h, s.headHash)
 		for c := hr.chunks; c < hr.chunks+hr.nchunks; c++ {
-			s.chunkIdx.remove(hashBytes(s.chunks.at(c).id[:]), c, s.chunkHash)
+			s.chunkIdx.remove(hashBytes(s.chunks.at(c).prefix[:]), c, s.chunkHash)
 			*s.chunks.mut(c) = chunkRow{}
 		}
 		t.own(ownFree)
@@ -671,6 +730,7 @@ func (s *Snapshot) release(r uint32, keepSmall bool) map[string]uint32 {
 			names[s.names.get(hr.name)] = hr.name
 		}
 		*s.heads.mut(h) = headRow{}
+		*s.crefs.mut(h) = 0
 		h = hr.next
 	}
 	if kp, ok := t.kept[r]; ok {
@@ -688,9 +748,11 @@ func (s *Snapshot) release(r uint32, keepSmall bool) map[string]uint32 {
 	return names
 }
 
-// headRowFor builds the head row of rec x of node row r, adding its chunk
-// rows; nameOf gives the arena offset of a name of rs.
-func (s *Snapshot) headRowFor(r uint32, d *derived, rs *rowSet, x int32, nameOf func(uint32) uint32) headRow {
+// headRowFor builds the head row of rec x of node row r with the range of
+// its chunk rows, which the caller fills from list: the chunk list of
+// src, the row its content comes from, or nil and -1 for a head with none.
+// nameOf gives the arena offset of a name of rs.
+func (s *Snapshot) headRowFor(r uint32, d *derived, rs *rowSet, x int32, nameOf func(uint32) uint32) (headRow, []chunkEntry, int) {
 	rec := &d.recs[x]
 	w := rs.row(int(rec.row))
 	hr := headRow{
@@ -710,7 +772,8 @@ func (s *Snapshot) headRowFor(r uint32, d *derived, rs *rowSet, x int32, nameOf 
 	case rec.content < 0:
 		hr.sizeFlags |= hfWaiting
 	default:
-		src := rs.row(int(d.recs[rec.content].row))
+		at := int(d.recs[rec.content].row)
+		src := rs.row(at)
 		hr.sizeFlags |= uint64(src.nodeKind) << hfNodeKindShift
 		hr.sizeFlags |= src.size & hfSizeMask
 		if src.exec {
@@ -719,13 +782,7 @@ func (s *Snapshot) headRowFor(r uint32, d *derived, rs *rowSet, x int32, nameOf 
 		hr.modified = src.modified
 		list := rs.chunkList(src)
 		hr.chunks, hr.nchunks = s.allocChunks(uint32(len(list))), uint32(len(list))
-		for i, c := range list {
-			cr := chunkRow{id: c.id, offset: c.offset, plainLoc: packPlainLoc(c.plain, c.loc), home: src.seg}
-			if c.loc == format.InPack || c.loc == format.InlineElsewhere {
-				cr.object = s.ensureObject(rs.objects[c.object])
-			}
-			*s.chunks.mut(hr.chunks + uint32(i)) = cr
-		}
+		return hr, list, at
 	}
-	return hr
+	return hr, nil, -1
 }

@@ -107,7 +107,10 @@ func everything(t *testing.T, s *Snapshot, entries []Entry, nodes []format.NodeI
 	for _, e := range entries {
 		storedNames = append(storedNames, e.Name)
 		for _, c := range e.Chunks {
-			l, ok := s.Chunk(c.ChunkID)
+			l, ok, err := s.Chunk(c.ChunkID)
+			if err != nil {
+				t.Fatalf("Chunk(%x): %v", c.ChunkID[:4], err)
+			}
 			fmt.Fprintf(&sb, "chunk %x %+v %v\n", c.ChunkID[:4], l, ok)
 			objects = append(objects, c.Object, e.Home.Segment)
 		}
@@ -259,6 +262,7 @@ func TestCacheRoundTrip(t *testing.T) {
 func corrupt(s *Snapshot) *Snapshot {
 	c := *s
 	c.nodes, c.hist, c.heads, c.chunks = s.nodes.fork(), s.hist.fork(), s.heads.fork(), s.chunks.fork()
+	c.crefs = s.crefs.fork()
 	c.objects, c.segs, c.folders = s.objects.fork(), s.segs.fork(), s.folders.fork()
 	small := *s.small
 	small.kept = make(map[uint32]keptPlacement)
@@ -282,7 +286,13 @@ func corrupt(s *Snapshot) *Snapshot {
 // part of a cycle, folder entries out of order or disagreeing with their
 // node, an undefined flag, a row number or chunk range out of range, a
 // block longer than MaxBlock, a kept placement of a live node, and a move
-// source of a head that is no move (layout section 7, condition LR-9).
+// source of a head that is no move (layout section 7, condition LR-9);
+// and, since the heads' chunk lists are in the history (layout section 8,
+// cut 1), a head's content block past the store's length or in no overlay
+// block, a head with a chunk list and no content block or the reverse, a
+// kept head first in its list with no group mark, a group mark on a head
+// that is not kept, a group whose members differ in what memory holds of
+// them, and a winner that is not its groups' latest representative.
 // Break it by: in checker.placement, skip the check that rendered parents
 // form no cycle.
 func TestCacheDecodeRefusals(t *testing.T) {
@@ -341,6 +351,21 @@ func TestCacheDecodeRefusals(t *testing.T) {
 	if !okF || !okG || s.nodes.at(G).rparent != F || file == 0 || moveHead == 0 {
 		t.Fatalf("the set lacks rows to corrupt: F %v, G %v in F, file %d, move head %d", okF, okG, file, moveHead)
 	}
+	// w (nid 33) has two groups: w1 in the root, the winner, and w2 in F.
+	W, okW := s.nodeRowOf(nid(33))
+	var w1, w2 uint32
+	for h := s.nodes.at(W).head; okW && h != 0; h = s.heads.at(h).next {
+		switch s.heads.at(h).id {
+		case vid("cs1-w1"):
+			w1 = h
+		case vid("cs1-w2"):
+			w2 = h
+		}
+	}
+	if !okW || w1 == 0 || w2 == 0 || s.nodes.at(W).winner != w1 || s.heads.at(s.nodes.at(W).head).sizeFlags&hfGroupStart == 0 {
+		t.Fatalf("the set lacks node w with heads w1, the winner, and w2: %v %d %d", okW, w1, w2)
+	}
+	second := s.heads.at(s.nodes.at(W).head).next
 	// refold rebuilds the folder index after a change to its entries, so
 	// that the index agrees with the rendered parents.
 	refold := func(c *Snapshot, change func(e *folderEntry)) {
@@ -395,6 +420,20 @@ func TestCacheDecodeRefusals(t *testing.T) {
 		{"move source of a head that is no move", func(c *Snapshot) {
 			c.small.moveSrc[c.nodes.at(F).head] = c.small.moveSrc[moveHead]
 		}},
+		{"content block past the store's length", func(c *Snapshot) {
+			*c.crefs.mut(c.nodes.at(file).head) = 1<<30<<refLenBits | 10
+		}},
+		{"content block in no overlay block", func(c *Snapshot) { *c.crefs.mut(c.nodes.at(file).head) = ovTag(5) }},
+		{"chunk list with no content block", func(c *Snapshot) { *c.crefs.mut(c.nodes.at(file).head) = 0 }},
+		{"content block of a head with no chunk list", func(c *Snapshot) {
+			*c.crefs.mut(c.nodes.at(F).head) = *c.crefs.at(c.nodes.at(file).head)
+		}},
+		{"first kept head with no group mark", func(c *Snapshot) {
+			c.heads.mut(c.nodes.at(W).head).sizeFlags &^= hfGroupStart
+		}},
+		{"group mark on a head that is not kept", func(c *Snapshot) { c.heads.mut(w2).sizeFlags |= hfDiscarded }},
+		{"group whose members differ", func(c *Snapshot) { c.heads.mut(second).sizeFlags &^= hfGroupStart }},
+		{"winner not its groups' latest representative", func(c *Snapshot) { c.nodes.mut(W).winner = w2 }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -403,6 +442,18 @@ func TestCacheDecodeRefusals(t *testing.T) {
 			k := key
 			if tc.name == "block longer than MaxBlock" {
 				k.StoreLen = 1 << 30 // so that only the block's length is wrong
+			}
+			if tc.name == "content block past the store's length" {
+				// Encode refuses the store's own length; Decode must refuse
+				// it too, written into bytes encoded with a longer one.
+				var buf bytes.Buffer
+				if err := c.Encode(&buf, k); err == nil {
+					t.Error("Encode wrote a key whose store length ends before a head's content block")
+				}
+				k.StoreLen = 1 << 40
+				b := patchStoreLen(t, reencode(t, c, k), k, key.StoreLen)
+				refused(t, tc.name, b, int64(len(b)))
+				return
 			}
 			b := reencode(t, c, k)
 			refused(t, tc.name, b, int64(len(b)))

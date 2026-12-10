@@ -31,10 +31,13 @@ import (
 //	Profile (2), Unicode (a count and bytes), StoreGen (16), StoreLen (8);
 //	node rows, 40 bytes each: id 16, hist 8, head 4, winner 4, rparent 4,
 //	flags 2, suffix 1, nheads 1;
-//	head rows, 96 bytes each, as in memory but for the name, which is its
-//	number in the name table below;
-//	chunk rows, 48 bytes each: id 32, object 4, offset 4, plain length and
-//	location 4, content home 4;
+//	head rows, 104 bytes each, as in memory but for the name, which is its
+//	number in the name table below, followed by the head's content block
+//	(8, as crefs holds it);
+//	chunk rows, 20 bytes each: the chunk id's first 8 bytes, object 4,
+//	offset 4, plain length and location 4 (layout section 8, cut 1; the
+//	head row whose range holds a row is not written, since the ranges give
+//	it);
 //	object ids, 16 each; segment rows, 39 bytes each: id 16, time 8, tag 4,
 //	label 4, key 4, level 2, flags 1;
 //	the tables of tags (16 each), labels (a count and bytes each) and key
@@ -58,7 +61,8 @@ import (
 //	map (id 32, node 16, a count and the base ids, 32 each) and the
 //	release set (node 16 each).
 //
-// A node's hist value is a Store reference or an overlay tag (overlay.go).
+// A node's hist value, and a head's content block, is a Store reference or
+// an overlay tag (overlay.go).
 // Head and chunk rows that the incremental merge freed are left out, and
 // the rows after them numbered down, so a decoded snapshot has none. The
 // hash indexes are not in it: Decode rebuilds them with this process's
@@ -88,8 +92,8 @@ const (
 // Row sizes in the cache.
 const (
 	nodeBytes   = 40
-	headBytes   = 96
-	chunkCBytes = 48
+	headBytes   = 104
+	chunkCBytes = 20
 	segBytes    = 39
 )
 
@@ -153,17 +157,25 @@ func (s *Snapshot) Encode(w io.Writer, key CacheKey) error {
 			return errors.New("tree: the cache key's segments are not in strictly ascending order")
 		}
 	}
-	refs := make([]uint64, 0, s.ov.blocks.len())
-	for i := range s.ov.blocks.len() {
-		refs = append(refs, s.ov.blocks.at(i).prev)
-	}
-	for r := range s.hist.len() {
-		refs = append(refs, *s.hist.at(r))
-	}
-	for _, h := range refs {
+	// Every block the snapshot names: each overlay block's previous one,
+	// each node's newest, and each head's content block, checked in place.
+	within := func(h uint64) error {
 		if h != 0 && !isOvTag(h) {
 			if ref := unpackRef(h); key.StoreLen < 0 || ref.Off+int64(ref.Len) > key.StoreLen {
 				return fmt.Errorf("tree: the cache key's store length %d ends before the block at %d", key.StoreLen, ref.Off)
+			}
+		}
+		return nil
+	}
+	for i := range s.ov.blocks.len() {
+		if err := within(s.ov.blocks.at(i).prev); err != nil {
+			return err
+		}
+	}
+	for _, t := range []*table[uint64]{&s.hist, &s.crefs} {
+		for i := range t.len() {
+			if err := within(*t.at(i)); err != nil {
+				return err
 			}
 		}
 	}
@@ -223,6 +235,7 @@ func (s *Snapshot) Encode(w io.Writer, key CacheKey) error {
 		for _, v := range []uint32{hr.node, hr.parent, name, chunkNo.of(hr.chunks), hr.nchunks, headNo.of(hr.next)} {
 			c.u32(v)
 		}
+		c.u64(*s.crefs.at(h))
 	}
 	c.count(int(chunkNo.count(s.chunks.len())))
 	for i := range s.chunks.len() {
@@ -230,11 +243,10 @@ func (s *Snapshot) Encode(w io.Writer, key CacheKey) error {
 			continue
 		}
 		cr := s.chunks.at(i)
-		c.bytes(cr.id[:])
+		c.bytes(cr.prefix[:])
 		c.u32(cr.object)
 		c.u32(cr.offset)
 		c.u32(cr.plainLoc)
-		c.u32(cr.home)
 	}
 	c.count(int(s.objects.len()))
 	for i := range s.objects.len() {
@@ -714,12 +726,13 @@ func (c *cacheReader) tables(s *Snapshot) []uint32 {
 			sizeFlags: u64(56), home: u64(64), node: u32(72), parent: u32(76), name: u32(80), chunks: u32(84),
 			nchunks: u32(88), next: u32(92),
 		})
+		s.crefs.add(u64(96))
 	})
 	n = c.count(capChunks, "chunk count")
 	c.rows(n, chunkCBytes, "chunk rows", func(b []byte) {
 		s.chunks.add(chunkRow{
-			id: format.ChunkID(b[0:32]), object: binary.BigEndian.Uint32(b[32:]), offset: binary.BigEndian.Uint32(b[36:]),
-			plainLoc: binary.BigEndian.Uint32(b[40:]), home: binary.BigEndian.Uint32(b[44:]),
+			prefix: [chunkPrefix]byte(b[0:chunkPrefix]), object: binary.BigEndian.Uint32(b[8:]), offset: binary.BigEndian.Uint32(b[12:]),
+			plainLoc: binary.BigEndian.Uint32(b[16:]),
 		})
 	})
 	n = c.count(capObjects, "object count")

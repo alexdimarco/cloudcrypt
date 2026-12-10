@@ -89,7 +89,7 @@ func (rs *rowSet) chunkRefs(r *row) []format.ChunkRef {
 		return nil
 	}
 	out := make([]format.ChunkRef, r.nchunk)
-	for i, c := range rs.chunkList(r) {
+	for i, c := range rs.wholeList(r) {
 		out[i] = format.ChunkRef{Location: c.loc, ChunkID: c.id, PlainLen: c.plain}
 		if c.loc == format.InPack || c.loc == format.InlineElsewhere {
 			out[i].Object = rs.objects[c.object]
@@ -232,7 +232,7 @@ func (rs *rowSet) rowBound(r *row) int {
 // it before the block is appended.
 func encodeBlocks(node format.NodeID, rs *rowSet, rows []int) ([][]byte, error) {
 	var blocks [][]byte
-	err := newBlockEncoder(rs).each(node, rows, func(b []byte) {
+	err := newBlockEncoder(rs).each(node, rows, func(b []byte, _ int) {
 		blocks = append(blocks, bytes.Clone(b))
 	})
 	return blocks, err
@@ -262,8 +262,9 @@ func newBlockEncoder(rs *rowSet) *blockEncoder { return &blockEncoder{rs: rs} }
 
 // each encodes rows as blocks of at most blockMaxRows rows and MaxBlock
 // bytes, in the order given, calling fn with each block, which is valid
-// only until fn returns.
-func (enc *blockEncoder) each(node format.NodeID, rows []int, fn func(block []byte)) error {
+// only until fn returns, and the number of rows, the next of rows, it
+// holds.
+func (enc *blockEncoder) each(node format.NodeID, rows []int, fn func(block []byte, n int)) error {
 	rs := enc.rs
 	for len(rows) > 0 {
 		n, size := 0, blockHeaderBound
@@ -280,7 +281,7 @@ func (enc *blockEncoder) each(node format.NodeID, rows []int, fn func(block []by
 		if size > cap(enc.buf) {
 			enc.buf = make([]byte, 0, size)
 		}
-		fn(enc.encode(node, rows[:n]))
+		fn(enc.encode(node, rows[:n]), n)
 		rows = rows[n:]
 	}
 	return nil
@@ -310,7 +311,7 @@ func (enc *blockEncoder) encode(node format.NodeID, rows []int) []byte {
 			number(&enc.parentNo, &enc.parents, len(rs.parents), r.parent)
 			number(&enc.nameNo, &enc.names, len(rs.names), r.name)
 		}
-		for _, c := range rs.chunkList(r) {
+		for _, c := range rs.wholeList(r) {
 			if c.loc == format.InPack || c.loc == format.InlineElsewhere {
 				number(&enc.objectNo, &enc.objects, len(rs.objects), c.object)
 			}
@@ -357,7 +358,7 @@ func (enc *blockEncoder) encode(node format.NodeID, rows []int) []byte {
 				b = binary.AppendUvarint(b, r.size)
 				b = binary.BigEndian.AppendUint64(b, uint64(r.modified))
 				b = binary.AppendUvarint(b, uint64(r.nchunk))
-				for _, c := range rs.chunkList(r) {
+				for _, c := range rs.wholeList(r) {
 					b = append(b, byte(c.loc))
 					b = append(b, c.id[:]...)
 					if c.loc == format.InPack || c.loc == format.InlineElsewhere {
@@ -619,10 +620,10 @@ func decodeRow(r *blockReader, rs *rowSet, parents, nameIdx, objects []uint32, s
 			n := r.count(uint64(len(r.b)), 34, "chunk count")
 			w.chunk, w.nchunk = uint32(len(rs.chunks)), uint32(n)
 			if lazy >= 0 && n > 0 {
-				w.chunk, w.nchunk, w.lazy = uint32(lazy), uint32(at), true
+				w.chunk, w.nchunk, w.list = uint32(lazy), uint32(at), listInBlock
 			}
 			for range n {
-				decodeChunk(r, rs, objects, w.lazy)
+				decodeChunk(r, rs, objects, w.list == listInBlock)
 			}
 			if r.err != nil {
 				return

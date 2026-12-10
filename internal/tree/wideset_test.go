@@ -622,8 +622,8 @@ func answers(t *testing.T, s *Snapshot, entries []Entry, refused map[format.Vers
 			fmt.Fprintf(&sb, "collides recovered %q\n", name)
 		}
 	}
-	l, ok := s.Chunk(cid("no record names this chunk"))
-	fmt.Fprintf(&sb, "recovered shown %v; absent chunk %+v %v\n", recShown, l, ok)
+	l, ok, err := s.Chunk(cid("no record names this chunk"))
+	fmt.Fprintf(&sb, "recovered shown %v; absent chunk %+v %v %v\n", recShown, l, ok, err)
 	return sb.String()
 }
 

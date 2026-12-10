@@ -251,6 +251,7 @@ func queryEvery(t *testing.T, s *Snapshot, key CacheKey) {
 		}
 	}
 	absentV, absentN := format.VersionID{0xab, 0xcd}, format.NodeID{0xab, 0xcd}
+	var chunkIDs []format.ChunkID
 	nodes := []format.NodeID{{}, absentN}
 	for r := uint32(rowRecovered + 1); r < s.nodes.len(); r++ {
 		nodes = append(nodes, s.nodes.at(r).id)
@@ -278,11 +279,17 @@ func queryEvery(t *testing.T, s *Snapshot, key CacheKey) {
 		vs := []format.VersionID{absentV}
 		for _, h := range heads {
 			vs = append(vs, h.ID)
+			for _, c := range h.Chunks {
+				chunkIDs = append(chunkIDs, c.ChunkID)
+			}
 		}
 		for v, err := range s.History(n, true) {
 			typed("History", err)
 			if err == nil {
 				vs = append(vs, v.ID)
+				for _, c := range v.Chunks {
+					chunkIDs = append(chunkIDs, c.ChunkID)
+				}
 			}
 		}
 		for _, v := range vs[:min(len(vs), fuzzQueryCap)] {
@@ -298,10 +305,18 @@ func queryEvery(t *testing.T, s *Snapshot, key CacheKey) {
 			typed("Descends", err)
 		}
 	}
+	// The ids the heads' and the versions' chunk lists name, and for each
+	// chunk row in memory, which keeps only an id's first bytes, that
+	// prefix with zeros after it.
 	for c := uint32(1); c < s.chunks.len(); c++ {
-		s.Chunk(s.chunks.at(c).id)
+		var id format.ChunkID
+		copy(id[:], s.chunks.at(c).prefix[:])
+		chunkIDs = append(chunkIDs, id)
 	}
-	s.Chunk(format.ChunkID{0xab})
+	for _, id := range append(chunkIDs, format.ChunkID{0xab}) {
+		_, _, err := s.Chunk(id)
+		typed("Chunk", err)
+	}
 	for _, p := range append(paths, "", "/", "/Recovered", "//", "a/b/c", "/Recovered/a") {
 		s.Stat(p)
 	}

@@ -22,14 +22,15 @@ import (
 // only memory, and none depends on row numbers (layout 3.5).
 
 // eachKeptHead calls fn with each kept head in memory (F-203), with its
-// node row: a head of a live node that is not a delete and that no applied
-// discard names. Only live nodes hold head rows (layout L-7), and a head
-// row is marked discarded only while its node's discards are not void.
-func (s *Snapshot) eachKeptHead(fn func(r uint32, hr *headRow)) {
+// node row and its head row's number: a head of a live node that is not a
+// delete and that no applied discard names. Only live nodes hold head rows
+// (layout L-7), and a head row is marked discarded only while its node's
+// discards are not void.
+func (s *Snapshot) eachKeptHead(fn func(r, h uint32, hr *headRow)) {
 	for r := uint32(rowRecovered + 1); r < s.nodes.len(); r++ {
 		for h := s.nodes.at(r).head; h != 0; h = s.heads.at(h).next {
 			if hr := s.heads.at(h); hr.kind() != format.KindDelete && hr.sizeFlags&hfDiscarded == 0 {
-				fn(r, hr)
+				fn(r, h, hr)
 			}
 		}
 	}
@@ -54,7 +55,9 @@ func namesObject(cr *chunkRow) bool {
 // A move head names what the put it takes its content from names (F-202).
 // What only a head that an applied discard names, a deleted node, or a
 // version that is no head names is not listed: the snapshot holds the
-// chunk lists of heads only (layout 2.2). It reads only memory.
+// chunk lists of heads only (layout 2.2). It reads only memory: what it
+// needs of each entry is in memory, the chunk ids aside (layout section 8,
+// cut 1).
 func (s *Snapshot) Objects(fn func(ObjectUse) bool) {
 	// One entry per object row and location: a pack and a segment of one
 	// id, which only records written to do so give, are two objects.
@@ -66,7 +69,12 @@ func (s *Snapshot) Objects(fn func(ObjectUse) bool) {
 	n := s.objects.len()
 	uses := make([]use, 2*n) // packs, then segments
 	count := 0
-	s.eachKeptHead(func(_ uint32, hr *headRow) {
+	s.eachKeptHead(func(_, h uint32, hr *headRow) {
+		if hr.nchunks == 0 {
+			return
+		}
+		_, home, _ := s.contentOf(h)
+		key := s.segs.at(home).key
 		for c := hr.chunks; c < hr.chunks+hr.nchunks; c++ {
 			cr := s.chunks.at(c)
 			if !namesObject(cr) {
@@ -78,7 +86,6 @@ func (s *Snapshot) Objects(fn func(ObjectUse) bool) {
 			} else {
 				u.end = max(u.end, uint64(cr.offset)+uint64(cr.plain())+sealOverhead)
 			}
-			key := s.segs.at(cr.home).key
 			if !u.seen || bytes.Compare(s.small.keys[key][:], s.small.keys[u.key][:]) < 0 {
 				u.key = key
 			}
@@ -123,7 +130,7 @@ func (s *Snapshot) Using(obj wire.ObjectID) []VersionRef {
 		return nil
 	}
 	var out []VersionRef
-	s.eachKeptHead(func(r uint32, hr *headRow) {
+	s.eachKeptHead(func(r, _ uint32, hr *headRow) {
 		for c := hr.chunks; c < hr.chunks+hr.nchunks; c++ {
 			if cr := s.chunks.at(c); cr.object == o && namesObject(cr) {
 				out = append(out, VersionRef{Node: s.nodes.at(r).id, Version: hr.id})

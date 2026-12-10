@@ -136,8 +136,13 @@ func workingSet(fn func()) (high, floor uint64) {
 // 125,000 versions): Descends from the autosaved file's head to a version
 // 1, 10, 1,000 and 100,000 versions back and to one it does not descend
 // from; Version of a non-head; History; the slow path on the autosaved
-// file, a version of it arriving late; Spill of an overlay at its cap;
-// Encode and Decode; and the removal of 1,000 segments. Each reading one is
+// file, a version of it arriving late; Chunk, the dedup lookup, of a chunk
+// the autosaved file's head names, of one an ordinary file's head names,
+// and of one no head names, and Heads of the autosaved file, each of which
+// reads the block that holds a head's chunk list, one for each head
+// (layout section 8, cut 1); Spill of an overlay at its cap; Encode and
+// Decode; and the removal
+// of 1,000 segments. Each reading one is
 // run with every row in the store, with the newest rows in the overlay, and
 // from a newly opened file, and reports, beside its time, the Store's
 // reads and the bytes they returned per call and the working set of one
@@ -232,6 +237,70 @@ func BenchmarkTreeHistory(b *testing.B) {
 				}
 				if heads, err := next.Heads(n); err != nil || len(heads) != 1 {
 					b.Fatalf("after the late version, %d heads, %v", len(heads), err)
+				}
+			})
+		})
+	}
+	// A file put in the year's imports whose head, in the store, names a
+	// chunk in a pack.
+	var file format.NodeID
+	for f := 0; f < fx.y.files && file == (format.NodeID{}); f++ {
+		hs, err := fx.store.Heads(benchNodeID(fx.y.folders + f))
+		if err == nil && len(hs) == 1 && len(hs[0].Chunks) > 0 && hs[0].Chunks[0].Location == format.InPack {
+			file = benchNodeID(fx.y.folders + f)
+		}
+	}
+	if file == (format.NodeID{}) {
+		b.Fatal("no file of the year's imports has a head that names a chunk in a pack")
+	}
+	for _, v := range variants {
+		// The autosaved file's winner; the store's and the reopened
+		// variants also hold, as a head, the version that the one left
+		// out names.
+		hs, err := v.s.Heads(n)
+		var auto format.ChunkID
+		for _, h := range hs {
+			if h.Slot == SlotWinner && len(h.Chunks) > 0 {
+				auto = h.Chunks[0].ChunkID
+			}
+		}
+		if err != nil || auto == (format.ChunkID{}) {
+			b.Fatalf("the autosaved file's heads: %d, %v; want a winner with a chunk list", len(hs), err)
+		}
+		// The file's head in this snapshot, which may be an edit after the
+		// year.
+		fh, err := v.s.Heads(file)
+		if err != nil || len(fh) == 0 || len(fh[0].Chunks) == 0 {
+			b.Fatalf("the file's heads: %d, %v", len(fh), err)
+		}
+		cases := []struct {
+			name  string
+			id    format.ChunkID
+			found bool
+		}{{"hit/autosaved", auto, true}, {"hit/file", fh[0].Chunks[0].ChunkID, true}}
+		if !v.reopen {
+			// A miss reads nothing, so a newly opened file changes nothing.
+			cases = append(cases, struct {
+				name  string
+				id    format.ChunkID
+				found bool
+			}{"miss", format.ChunkID{0xab, 0xcd}, false})
+		}
+		for _, c := range cases {
+			b.Run("Chunk/"+c.name+"/"+v.name, func(b *testing.B) {
+				s := v.s
+				run(b, v.reopen, func(b *testing.B) {
+					if _, ok, err := s.Chunk(c.id); err != nil || ok != c.found {
+						b.Fatalf("Chunk: %v, %v; want %v", ok, err, c.found)
+					}
+				})
+			})
+		}
+		b.Run("Heads/live/"+v.name, func(b *testing.B) {
+			s := v.s
+			run(b, v.reopen, func(b *testing.B) {
+				if hs, err := s.Heads(n); err != nil || len(hs) == 0 || len(hs[0].Chunks) == 0 {
+					b.Fatalf("Heads: %d heads, %v", len(hs), err)
 				}
 			})
 		})

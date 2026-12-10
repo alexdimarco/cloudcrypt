@@ -118,10 +118,10 @@ func (b *Builder) flush() error {
 			j++
 		}
 		var blocks [][]byte
-		if err := enc.each(b.s.nodes.at(node).id, order[i:j], func(blk []byte) { blocks = append(blocks, bytes.Clone(blk)) }); err != nil {
+		if err := enc.each(b.s.nodes.at(node).id, order[i:j], func(blk []byte, _ int) { blocks = append(blocks, bytes.Clone(blk)) }); err != nil {
 			return err
 		}
-		if err := ap.add(node, blocks); err != nil {
+		if err := ap.add(node, blocks, nil); err != nil {
 			return err
 		}
 		i = j
@@ -248,11 +248,13 @@ func (t *smallTables) refusedOf(id format.NodeID) map[format.VersionID][]format.
 // node's records that the set holds, and a removal needs no tombstone
 // (layout section 6, conditions LR-1 and LR-19). Past the chain's newest
 // eagerRows rows it leaves each row's chunk list in its block, for
-// rs.load (condition LR-17). An error wraps ErrStore.
+// rs.load (condition LR-17). It records which block each row came from
+// (rs.spans), so that a head stored from a row names the block its chunk
+// list is in (layout section 8, cut 1). An error wraps ErrStore.
 func (s *Snapshot) readChain(r uint32, rs *rowSet) error {
 	id := s.nodes.at(r).id
 	segs := s.segs.len()
-	first := rs.len()
+	first, firstSpan := rs.len(), len(rs.spans)
 	rs.src = s
 	h, err := s.readOverlay(r, rs, first)
 	if err != nil {
@@ -263,19 +265,28 @@ func (s *Snapshot) readChain(r uint32, rs *rowSet) error {
 		if err != nil {
 			return &StoreError{Ref: ref, Err: err}
 		}
+		at := rs.len()
 		prev, err := decodeBlock(b, id, ref, segs, rs, rs.lazyBlock(first, chainBlock{ref: ref, ov: -1}))
 		if err != nil {
 			return &StoreError{Ref: ref, Err: err}
 		}
+		packed, _ := packRef(ref)
+		rs.addSpan(at, packed)
 		ref = prev
 	}
-	w := first
+	w, sp := first, firstSpan
 	for i := first; i < rs.len(); i++ {
+		for ; sp < len(rs.spans) && int(rs.spans[sp].first) <= i; sp++ {
+			rs.spans[sp].first = int32(w)
+		}
 		if s.segs.at(rs.row(i).seg).flags&sfRemoved == 0 {
 			*rs.row(w) = *rs.row(i)
 			rs.row(w).node = r
 			w++
 		}
+	}
+	for ; sp < len(rs.spans); sp++ {
+		rs.spans[sp].first = int32(w)
 	}
 	rs.truncate(w)
 	return nil

@@ -107,12 +107,16 @@ func deriveNode(rs *rowSet, refused map[format.VersionID][]format.VersionID, seg
 
 // seed is what the incremental merge's fast path knows from memory of one
 // head of a node: its placement-since, which its counted bases, rows not
-// in the set it derives from, gave it; and whether an applied discard
-// targets it, which only holds for a node whose discards are not void
-// (layout 3.1).
+// in the set it derives from, gave it; whether an applied discard targets
+// it, which only holds for a node whose discards are not void (layout
+// 3.1); and, for a kept head, the number of its group in the node's list
+// (hfGroupStart), -1 for a head that was not kept, so that two heads in
+// memory are told apart or together without reading their chunk lists
+// (layout section 8, cut 1).
 type seed struct {
 	psince   int64
 	targeted bool
+	group    int32
 }
 
 // deriveSeeded is deriveNode over a set that, for the fast path, holds a
@@ -145,7 +149,9 @@ func deriveSeeded(rs *rowSet, refused map[format.VersionID][]format.VersionID, s
 	if err := rs.load(content...); err != nil {
 		return nil, err
 	}
-	dv.step6()
+	if err := dv.step6(); err != nil {
+		return nil, err
+	}
 	return d, nil
 }
 
@@ -210,9 +216,9 @@ func (dv *deriving) step1(segID func(uint32) wire.ObjectID) error {
 	var ties [][2]int
 	var tied []int
 	for i := 0; i < len(order); {
-		j, lazy := i+1, rs.row(int(order[i])).lazy
+		j, lazy := i+1, rs.row(int(order[i])).list == listInBlock
 		for j < len(order) && compare(order[i], order[j]) == 0 {
-			lazy = lazy || rs.row(int(order[j])).lazy
+			lazy = lazy || rs.row(int(order[j])).list == listInBlock
 			j++
 		}
 		if lazy && j-i > 1 {
@@ -281,7 +287,7 @@ func holderCompare(rs *rowSet, a, b *row, segID func(uint32) wire.ObjectID) int 
 // chunkListCompare orders two rows' chunk lists, 0 when either is not
 // loaded.
 func chunkListCompare(rs *rowSet, a, b *row) int {
-	if a.lazy || b.lazy {
+	if a.list == listInBlock || b.list == listInBlock {
 		return 0
 	}
 	return slices.CompareFunc(rs.chunkList(a), rs.chunkList(b), func(x, y chunkEntry) int {
@@ -599,7 +605,10 @@ func (dv *deriving) placementSince() {
 // member returns what step 6 reads of head x.
 func (dv *deriving) member(x int32, keys *[]chunkKey) groupMember {
 	rec, r := &dv.d.recs[x], dv.row(x)
-	m := groupMember{id: r.id, written: r.written, kind: r.kind, discarded: rec.discarded}
+	m := groupMember{id: r.id, written: r.written, kind: r.kind, discarded: rec.discarded, group: -1, content: -1}
+	if sd, ok := dv.seeds[r.id]; ok {
+		m.group = sd.group
+	}
 	if hasPlacement(r.kind) {
 		m.parent, m.name = dv.rs.parents[r.parent], dv.rs.names[r.name]
 	}
@@ -610,13 +619,20 @@ func (dv *deriving) member(x int32, keys *[]chunkKey) groupMember {
 	default:
 		src := dv.row(rec.content)
 		m.nodeKind, m.size, m.exec = src.nodeKind, src.size, src.exec
-		start := len(*keys)
-		for _, c := range dv.rs.chunkList(src) {
-			*keys = append(*keys, chunkKey{id: c.id, plain: c.plain})
-		}
-		m.chunks = (*keys)[start:len(*keys):len(*keys)]
+		m.content, m.short = dv.d.recs[rec.content].row, src.list == listPrefixes
+		m.chunks = dv.keysOf(src, keys)
 	}
 	return m
+}
+
+// keysOf appends what step 6 compares of row src's chunk list to keys and
+// returns it.
+func (dv *deriving) keysOf(src *row, keys *[]chunkKey) []chunkKey {
+	start := len(*keys)
+	for _, c := range dv.rs.chunkList(src) {
+		*keys = append(*keys, chunkKey{id: c.id, plain: c.plain})
+	}
+	return (*keys)[start:len(*keys):len(*keys)]
 }
 
 // step6 groups the kept heads and finds the winner (F-204, F-205), and
@@ -624,8 +640,9 @@ func (dv *deriving) member(x int32, keys *[]chunkKey) groupMember {
 // deleted when every head is a delete, with the kind of its latest version
 // other than a delete and the version that would place it as a folder
 // kept for its children; and unknown, not shown, with no version, or with
-// versions but no head, which only a loop of bases can give.
-func (dv *deriving) step6() {
+// versions but no head, which only a loop of bases can give. An error,
+// from reading a block for a chunk list (classes), wraps ErrStore.
+func (dv *deriving) step6() error {
 	d := dv.d
 	ms := make([]groupMember, len(d.heads))
 	total := 0
@@ -638,9 +655,13 @@ func (dv *deriving) step6() {
 	for i, h := range d.heads {
 		ms[i] = dv.member(h, &keys)
 	}
+	cls, err := dv.classes(ms)
+	if err != nil {
+		return err
+	}
 	slots := make([]Slot, len(ms))
 	reps := make([]int, len(ms))
-	winner := groupHeads(ms, slots, reps)
+	winner := groupClasses(ms, cls, slots, reps)
 	for i, h := range d.heads {
 		d.recs[h].slot = slots[i]
 		if reps[i] >= 0 {
@@ -670,6 +691,106 @@ func (dv *deriving) step6() {
 			}
 		}
 	}
+	return nil
+}
+
+// classes returns each member's group (F-204) as a number: the same for
+// two kept heads exactly when their parent ids, stored names, sizes,
+// executable bits and lists of chunk ids and plain lengths are equal; -1
+// for a delete or discarded head. Members are first sorted by their keys
+// with each chunk id cut to its first chunkPrefix bytes, all memory keeps
+// of a head's list (layout section 8, cut 1); a run that ties on those is
+// then told apart exactly. Heads in memory carry their group from the
+// list (seed.group), which their whole lists decided when they were
+// stored: a run of such heads alone is split by it, reading nothing. A run
+// that also holds a new head reads the whole list of one head of each
+// such group, from its block, and compares whole lists; so two ids that
+// share the prefix never put two heads in one group. An error wraps
+// ErrStore.
+func (dv *deriving) classes(ms []groupMember) ([]int32, error) {
+	cls := make([]int32, len(ms))
+	var kept []int
+	for i := range ms {
+		cls[i] = -1
+		if ms[i].kind != format.KindDelete && !ms[i].discarded {
+			kept = append(kept, i)
+		}
+	}
+	prefix := func(a, b int) int { return groupCompare(&ms[a], &ms[b], true) }
+	whole := func(a, b int) int { return groupCompare(&ms[a], &ms[b], false) }
+	slices.SortFunc(kept, prefix)
+	next := int32(0)
+	for lo := 0; lo < len(kept); {
+		hi := lo + 1
+		for hi < len(kept) && prefix(kept[lo], kept[hi]) == 0 {
+			hi++
+		}
+		run := kept[lo:hi]
+		lo = hi
+		stored := true
+		for _, i := range run {
+			stored = stored && ms[i].group >= 0
+		}
+		same := whole
+		switch {
+		case len(run) == 1:
+		case stored:
+			same = func(a, b int) int { return cmp.Compare(ms[a].group, ms[b].group) }
+		default:
+			if err := dv.wholeKeys(ms, run); err != nil {
+				return nil, err
+			}
+		}
+		slices.SortFunc(run, same)
+		for j, i := range run {
+			if j > 0 && same(run[j-1], i) != 0 {
+				next++
+			}
+			cls[i] = next
+		}
+		next++
+	}
+	return cls, nil
+}
+
+// wholeKeys gives the members of run whose chunk keys hold only each id's
+// prefix their whole keys: it reads the whole list of one member of each
+// group in memory, from its block (rowSet.loadPrefixed), and gives the
+// others of that group the same keys, since one group's lists are equal.
+func (dv *deriving) wholeKeys(ms []groupMember, run []int) error {
+	first := make(map[int32]int) // group -> the member whose list is read
+	var rows []int
+	for _, i := range run {
+		m := &ms[i]
+		if !m.short {
+			continue
+		}
+		if m.group >= 0 {
+			if _, ok := first[m.group]; ok {
+				continue
+			}
+			first[m.group] = i
+		}
+		rows = append(rows, int(m.content))
+	}
+	if err := dv.rs.loadPrefixed(rows...); err != nil {
+		return err
+	}
+	var keys []chunkKey
+	for _, i := range run {
+		if m := &ms[i]; m.short {
+			if f, ok := first[m.group]; m.group >= 0 && ok && f != i {
+				continue
+			}
+			m.chunks, m.short = dv.keysOf(dv.rs.row(int(m.content)), &keys), false
+		}
+	}
+	for _, i := range run {
+		if m := &ms[i]; m.short {
+			m.chunks, m.short = ms[first[m.group]].chunks, false
+		}
+	}
+	return nil
 }
 
 // groupMember is what step 6 reads of one head.
@@ -685,6 +806,12 @@ type groupMember struct {
 	size      uint64
 	exec      bool
 	chunks    []chunkKey
+	// short says chunks holds each id's first chunkPrefix bytes only, as a
+	// head in memory keeps them; content is the row whose chunk list it is
+	// (-1 for none), and group the head's group in memory (seed.group).
+	short   bool
+	content int32
+	group   int32
 }
 
 // chunkKey is what step 6 compares of one chunk-list entry (F-204).
@@ -693,13 +820,19 @@ type chunkKey struct {
 	plain uint32
 }
 
-// groupHeads runs step 6 over a node's heads (F-204, F-205): it fills
-// slots and reps (the index of each kept head's representative, else -1)
-// and returns the index of the winner's representative, or -1 when no head
-// is kept. The Builder and every query that shows slots use it, so they
-// agree.
-func groupHeads(ms []groupMember, slots []Slot, reps []int) int {
-	kept := make([]int, 0, len(ms))
+// groupClasses runs step 6 over a node's heads (F-204, F-205), given each
+// kept head's group as a number in cls (-1 for a head that is not kept):
+// it fills slots and reps (the index of each kept head's representative,
+// its group's latest member, else -1) and returns the index of the
+// winner's representative, the latest of them, or -1 when no head is
+// kept. The Builder and the merge, which derive the groups (classes), and
+// every query that shows slots, which reads them from the list of heads
+// (headsOf), use it, so they agree.
+func groupClasses(ms []groupMember, cls []int32, slots []Slot, reps []int) int {
+	rep := make([]int, len(ms)) // a group's representative, by its number
+	for i := range rep {
+		rep[i] = -1
+	}
 	for i := range ms {
 		slots[i], reps[i] = SlotNotHead, -1
 		switch {
@@ -707,32 +840,27 @@ func groupHeads(ms []groupMember, slots []Slot, reps []int) int {
 			slots[i] = SlotDeleteHead
 		case ms[i].discarded:
 			slots[i] = SlotDiscarded
-		default:
-			kept = append(kept, i)
+		case cls[i] >= 0 && int(cls[i]) < len(ms):
+			if c := cls[i]; rep[c] < 0 || memberLater(&ms[i], &ms[rep[c]]) > 0 {
+				rep[c] = i
+			}
 		}
 	}
-	if len(kept) == 0 {
+	winner := -1
+	for _, r := range rep {
+		if r >= 0 && (winner < 0 || memberLater(&ms[r], &ms[winner]) > 0) {
+			winner = r
+		}
+	}
+	if winner < 0 {
 		return -1
 	}
-	slices.SortFunc(kept, func(a, b int) int {
-		return cmp.Or(groupCompare(&ms[a], &ms[b]), memberLater(&ms[a], &ms[b]))
-	})
-	winner, start := -1, 0
-	for i := 1; i <= len(kept); i++ {
-		if i < len(kept) && groupCompare(&ms[kept[i-1]], &ms[kept[i]]) == 0 {
+	folder := ms[winner].nodeKind == format.NodeFolder
+	for k := range ms {
+		if slots[k] != SlotNotHead || cls[k] < 0 || int(cls[k]) >= len(ms) {
 			continue
 		}
-		rep := kept[i-1] // each group is sorted oldest first
-		for _, k := range kept[start:i] {
-			reps[k] = rep
-		}
-		if winner < 0 || memberLater(&ms[rep], &ms[winner]) > 0 {
-			winner = rep
-		}
-		start = i
-	}
-	folder := ms[winner].nodeKind == format.NodeFolder
-	for _, k := range kept {
+		reps[k] = rep[cls[k]]
 		switch {
 		case k == winner:
 			slots[k] = SlotWinner
@@ -774,8 +902,10 @@ func groupClass(m *groupMember) int {
 // are equal when their parent id, stored name bytes, size, executable bit
 // and list of chunk ids and plain lengths are equal; two folder heads when
 // their parent id and name are; a head whose content waits only to itself.
-// Modified times and chunk locations are not compared.
-func groupCompare(a, b *groupMember) int {
+// Modified times and chunk locations are not compared. With prefix, it
+// compares only each chunk id's first chunkPrefix bytes, which is all a
+// head in memory keeps (classes).
+func groupCompare(a, b *groupMember, prefix bool) int {
 	ca, cb := groupClass(a), groupClass(b)
 	if c := cmp.Compare(ca, cb); c != 0 {
 		return c
@@ -786,8 +916,12 @@ func groupCompare(a, b *groupMember) int {
 	if c := cmp.Or(bytes.Compare(a.parent[:], b.parent[:]), cmp.Compare(a.name, b.name)); c != 0 || ca == classFolder {
 		return c
 	}
+	n := len(format.ChunkID{})
+	if prefix {
+		n = chunkPrefix
+	}
 	return cmp.Or(cmp.Compare(a.size, b.size), cmpBool(a.exec, b.exec),
 		slices.CompareFunc(a.chunks, b.chunks, func(x, y chunkKey) int {
-			return cmp.Or(bytes.Compare(x.id[:], y.id[:]), cmp.Compare(x.plain, y.plain))
+			return cmp.Or(bytes.Compare(x.id[:n], y.id[:n]), cmp.Compare(x.plain, y.plain))
 		}))
 }

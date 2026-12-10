@@ -282,7 +282,9 @@ func liveSteps(t *testing.T, seed uint64) []step {
 // spilling after each merge so the slow path reads the Store, and requires
 // every query to answer alike, and as the fresh merge of the set does; on
 // steps written from each node's current heads, and on random record sets.
-// The fast path reads nothing, so the run without the switch reads the
+// The fast path reads nothing but, for a new head whose chunk list ties
+// with a head's in memory on the chunk ids' first 8 bytes, that head's
+// block (layout section 8, cut 1), so the run without the switch reads the
 // Store at least a quarter fewer times, which shows it ran.
 // Break it by: in deriveSeeded, leave out the seeds' placement-since, so
 // the fast path derives a head's placement-since from the rows it has.

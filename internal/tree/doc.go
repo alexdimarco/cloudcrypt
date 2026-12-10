@@ -32,6 +32,10 @@
 // List, Conflicts, Orphans, Collides, Canonical), and those the engine's
 // presence check and Status read (Objects, Using, LosingFolders), read
 // only memory; the version queries take the node and may read the Store.
+// Memory keeps of each entry of a head's chunk list the chunk id's first 8
+// bytes (layout section 8, cut 1), so Chunk, the dedup lookup, and Heads,
+// which give whole ids, read for each head they need the one block that
+// holds its list.
 // The tree keeps nothing of a block Store.Scan hands it once the callback
 // returns, since the Store may reuse its bytes. Encode and Decode
 // write and read the merged-tree cache (layout 7), overlay included, whose

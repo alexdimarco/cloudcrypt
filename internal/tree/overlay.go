@@ -155,6 +155,8 @@ func (s *Snapshot) Spill() (*Snapshot, error) {
 	slices.Sort(nodes)
 	ap := appender{s: t, spill: true}
 	var rs rowSet
+	var moved []movedHead
+	var firsts []int // where each of a node's new blocks starts in its live rows
 	enc := newBlockEncoder(&rs)
 	for _, r := range nodes {
 		rs.reset()
@@ -168,10 +170,18 @@ func (s *Snapshot) Spill() (*Snapshot, error) {
 			continue
 		}
 		var blocks [][]byte
-		if err := enc.each(t.nodes.at(r).id, live, func(b []byte) { blocks = append(blocks, bytes.Clone(b)) }); err != nil {
+		firsts = firsts[:0]
+		next := 0
+		err = enc.each(t.nodes.at(r).id, live, func(b []byte, n int) {
+			firsts = append(firsts, next)
+			next += n
+			blocks = append(blocks, bytes.Clone(b))
+		})
+		if err != nil {
 			return nil, &StoreError{Err: err}
 		}
-		if err := ap.add(r, blocks); err != nil {
+		moved = t.movedHeads(moved[:0], r, &rs, live, firsts)
+		if err := ap.add(r, blocks, moved); err != nil {
 			return nil, err
 		}
 	}
@@ -185,6 +195,53 @@ func (s *Snapshot) Spill() (*Snapshot, error) {
 		}
 	}
 	return t, nil
+}
+
+// movedHead is a head whose chunk list is in a row that Spill moves from
+// the overlay to the Store (layout section 8, cut 1): head row h of node
+// row r, whose row goes to the block'th of the blocks Spill appends for r.
+type movedHead struct {
+	r, h  uint32
+	block int
+}
+
+// movedHeads appends to out, and returns, the heads of node row r whose
+// content reference names an overlay block, each with the block, of those
+// Spill appends for r, that its row goes to: rs holds r's overlay rows,
+// live those Spill keeps, and firsts where each block's rows start in
+// live. A head's chunk list is always a row of its own node, so these are
+// all the heads whose reference the spill must change.
+func (s *Snapshot) movedHeads(out []movedHead, r uint32, rs *rowSet, live []int, firsts []int) []movedHead {
+	for h := s.nodes.at(r).head; h != 0; h = s.heads.at(h).next {
+		if !isOvTag(*s.crefs.at(h)) {
+			continue
+		}
+		block := 0
+		if len(firsts) > 1 {
+			id, seg, index := s.contentOf(h)
+			for k, i := range live {
+				if w := rs.row(i); w.id == id && w.seg == seg && w.index == index {
+					for block+1 < len(firsts) && firsts[block+1] <= k {
+						block++
+					}
+					break
+				}
+			}
+		}
+		out = append(out, movedHead{r: r, h: h, block: block})
+	}
+	return out
+}
+
+// placeHeads gives each head of moved whose row went to the block'th of
+// node row r's new blocks that block's reference: r's newest block, which
+// appendBlocks has just made it.
+func (s *Snapshot) placeHeads(r uint32, moved []movedHead, block int) {
+	for _, m := range moved {
+		if m.r == r && m.block == block {
+			*s.crefs.mut(m.h) = *s.hist.at(r)
+		}
+	}
 }
 
 // readOverlay decodes node row r's overlay blocks, newest first, into rs
@@ -201,9 +258,11 @@ func (s *Snapshot) readOverlay(r uint32, rs *rowSet, first int) (uint64, error) 
 		if first >= 0 {
 			lazy = rs.lazyBlock(first, chainBlock{ov: int32(i)})
 		}
+		at := rs.len()
 		if _, err := decodeBlock(data, id, Ref{Len: uint32(len(data))}, s.segs.len(), rs, lazy); err != nil {
 			return 0, &StoreError{Err: err}
 		}
+		rs.addSpan(at, h)
 		h = s.ov.blocks.at(i).prev
 	}
 	return h, nil
@@ -261,10 +320,13 @@ func decodeAnyBlock(b []byte, ref Ref, rs *rowSet) error {
 // appender hands blocks to the Store's Append in batches of at most
 // appendBatchBytes, so the Store's one write never needs a large second
 // buffer (condition LR-4). A batch holds at most one block of a node.
+// Once a node's block is in the Store, the heads whose chunk lists it took
+// from the overlay name it (placeHeads).
 type appender struct {
 	s     *Snapshot
 	batch [][]byte
 	nodes []uint32
+	moved []movedHead // of the nodes of the batch
 	size  int
 	// spill marks Spill's appender, which calls peakHook whenever blocks it
 	// has built are about to go to the Store (condition LR-15).
@@ -279,19 +341,21 @@ func (a *appender) built() {
 	}
 }
 
-// add appends blocks of node row r, each naming the one before it. A node
-// with several blocks appends them one at a time, since each must name
-// the place of the one before, which only the Store knows.
-func (a *appender) add(r uint32, blocks [][]byte) error {
+// add appends blocks of node row r, each naming the one before it, and
+// then gives the heads of moved, whose chunk lists their rows hold, their
+// blocks. A node with several blocks appends them one at a time, since
+// each must name the place of the one before, which only the Store knows.
+func (a *appender) add(r uint32, blocks [][]byte, moved []movedHead) error {
 	if len(blocks) > 1 {
 		if err := a.send(); err != nil {
 			return err
 		}
 		a.built()
-		for _, blk := range blocks {
+		for j, blk := range blocks {
 			if err := a.s.appendBlocks([][]byte{blk}, []uint32{r}); err != nil {
 				return err
 			}
+			a.s.placeHeads(r, moved, j)
 		}
 		return nil
 	}
@@ -302,17 +366,25 @@ func (a *appender) add(r uint32, blocks [][]byte) error {
 	}
 	a.batch = append(a.batch, blocks[0])
 	a.nodes = append(a.nodes, r)
+	a.moved = append(a.moved, moved...)
 	a.size += len(blocks[0])
 	return nil
 }
 
-// send appends the batch.
+// send appends the batch, and gives the heads whose chunk lists its blocks
+// hold their blocks.
 func (a *appender) send() error {
 	if len(a.batch) == 0 {
 		return nil
 	}
 	a.built()
 	err := a.s.appendBlocks(a.batch, a.nodes)
-	a.batch, a.nodes, a.size = a.batch[:0], a.nodes[:0], 0
+	if err == nil {
+		// Each node of a batch has one block, now its newest.
+		for _, m := range a.moved {
+			*a.s.crefs.mut(m.h) = *a.s.hist.at(m.r)
+		}
+	}
+	a.batch, a.nodes, a.moved, a.size = a.batch[:0], a.nodes[:0], a.moved[:0], 0
 	return err
 }

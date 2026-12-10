@@ -535,6 +535,7 @@ func snapshotTables(s *Snapshot) []tableBytes {
 		{"node rows", pages(len(s.nodes.pages), reflect.TypeFor[nodeRow]())},
 		{"hist", pages(len(s.hist.pages), reflect.TypeFor[uint64]())},
 		{"head rows", pages(len(s.heads.pages), reflect.TypeFor[headRow]())},
+		{"content blocks", pages(len(s.crefs.pages), reflect.TypeFor[uint64]())},
 		{"chunk rows", pages(len(s.chunks.pages), reflect.TypeFor[chunkRow]())},
 		{"object rows", pages(len(s.objects.pages), reflect.TypeFor[[16]byte]())},
 		{"segment rows", pages(len(s.segs.pages), reflect.TypeFor[segRow]())},

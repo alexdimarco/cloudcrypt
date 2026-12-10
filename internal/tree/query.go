@@ -30,23 +30,37 @@ type liveHeads struct {
 	winner  int   // index of the winner's representative, or -1
 }
 
-// headsOf reads the head rows of node row r and runs step 6 over them.
+// headsOf reads the head rows of node row r and runs step 6's rules over
+// them, with the groups the merge derived and the list of heads holds
+// (hfGroupStart): a kept head that begins a group, and each kept head after
+// it in the list up to the next, are one group. It compares no chunk list,
+// since memory keeps only each chunk id's prefix (layout section 8, cut 1).
 func (s *Snapshot) headsOf(r uint32) liveHeads {
-	lh := liveHeads{rows: make([]uint32, 0, s.nodes.at(r).nheads)}
+	type listed struct {
+		h     uint32
+		group int32
+	}
+	list := make([]listed, 0, s.nodes.at(r).nheads)
+	group := int32(-1)
 	for h := s.nodes.at(r).head; h != 0; h = s.heads.at(h).next {
-		lh.rows = append(lh.rows, h)
-	}
-	slices.SortFunc(lh.rows, func(a, b uint32) int {
-		return bytes.Compare(s.heads.at(a).id[:], s.heads.at(b).id[:])
-	})
-	lh.members = make([]groupMember, len(lh.rows))
-	total := uint32(0)
-	for _, h := range lh.rows {
-		total += s.heads.at(h).nchunks
-	}
-	keys := make([]chunkKey, 0, total) // every member's list, in one array
-	for i, h := range lh.rows {
 		hr := s.heads.at(h)
+		g := int32(-1)
+		if hr.kind() != format.KindDelete && hr.sizeFlags&hfDiscarded == 0 {
+			if hr.sizeFlags&hfGroupStart != 0 || group < 0 {
+				group++
+			}
+			g = group
+		}
+		list = append(list, listed{h: h, group: g})
+	}
+	slices.SortFunc(list, func(a, b listed) int {
+		return bytes.Compare(s.heads.at(a.h).id[:], s.heads.at(b.h).id[:])
+	})
+	lh := liveHeads{rows: make([]uint32, len(list)), members: make([]groupMember, len(list))}
+	cls := make([]int32, len(list))
+	for i, e := range list {
+		lh.rows[i], cls[i] = e.h, e.group
+		hr := s.heads.at(e.h)
 		m := &lh.members[i]
 		m.id, m.written, m.kind = hr.id, hr.written, hr.kind()
 		m.discarded = hr.sizeFlags&hfDiscarded != 0
@@ -58,16 +72,10 @@ func (s *Snapshot) headsOf(r uint32) liveHeads {
 		}
 		m.size = hr.sizeFlags & hfSizeMask
 		m.exec = hr.sizeFlags&hfExec != 0
-		start := len(keys)
-		for c := hr.chunks; c < hr.chunks+hr.nchunks; c++ {
-			cr := s.chunks.at(c)
-			keys = append(keys, chunkKey{id: cr.id, plain: cr.plain()})
-		}
-		m.chunks = keys[start:len(keys):len(keys)]
 	}
 	lh.slots = make([]Slot, len(lh.rows))
 	lh.reps = make([]int, len(lh.rows))
-	lh.winner = groupHeads(lh.members, lh.slots, lh.reps)
+	lh.winner = groupClasses(lh.members, cls, lh.slots, lh.reps)
 	return lh
 }
 
@@ -214,8 +222,10 @@ func (s *Snapshot) missingOf(r uint32) format.NodeID {
 }
 
 // Heads returns every head of node n with its slot, in ascending byte order
-// of version id, delete heads included (F-201). It reads the Store only for
-// a deleted node, whose heads are not in memory (layout L-7); an error
+// of version id, delete heads included (F-201). For a live node it reads,
+// for each head with a chunk list, the one block that holds the list
+// (layout section 8, cut 1), each block once; for a deleted node, whose
+// heads are not in memory (layout L-7), the node's whole history. An error
 // wraps ErrStore.
 func (s *Snapshot) Heads(n format.NodeID) ([]Head, error) {
 	r, ok := s.nodeRowOf(n)
@@ -226,8 +236,13 @@ func (s *Snapshot) Heads(n format.NodeID) ([]Head, error) {
 	case StateLive:
 		lh := s.headsOf(r)
 		out := make([]Head, len(lh.rows))
+		reads := blockReads{s: s}
 		for i, h := range lh.rows {
-			out[i].VersionView = s.headView(h, lh.slots[i])
+			v, err := s.headView(h, lh.slots[i], &reads)
+			if err != nil {
+				return nil, err
+			}
+			out[i].VersionView = v
 			if rep := lh.reps[i]; rep >= 0 {
 				out[i].Representative = lh.members[rep].id
 			}
@@ -253,11 +268,21 @@ func (s *Snapshot) Heads(n format.NodeID) ([]Head, error) {
 // HeadSetDigest returns the SHA-256 of node n's heads in ascending byte
 // order, each followed by one byte that is 1 when an applied discard names
 // it, delete heads included (M2 design 3.4), for the stale check of a
-// commit (F-229). It reads the Store as Heads does.
+// commit (F-229). For a live node it reads only memory; for a deleted node
+// it reads the Store as Heads does.
 func (s *Snapshot) HeadSetDigest(n format.NodeID) ([32]byte, error) {
-	heads, err := s.Heads(n)
-	if err != nil {
-		return [32]byte{}, err
+	var heads []Head
+	if r, ok := s.nodeRowOf(n); ok && s.nodes.at(r).state() == StateLive {
+		lh := s.headsOf(r)
+		heads = make([]Head, len(lh.rows))
+		for i, h := range lh.rows {
+			heads[i].ID, heads[i].Slot = s.heads.at(h).id, lh.slots[i]
+		}
+	} else {
+		var err error
+		if heads, err = s.Heads(n); err != nil {
+			return [32]byte{}, err
+		}
 	}
 	h := sha256.New()
 	for _, hd := range heads {
@@ -366,25 +391,51 @@ func (s *Snapshot) MaxRaiseLevel() uint16 { return s.maxRaise }
 // Chunk returns where a chunk that some head of a node that is not deleted
 // names lives (M2 design 3.4), for dedup. When several heads name it, it
 // returns the least location, comparing location, object, offset, plain
-// length and key id, so the answer never depends on row numbers.
-func (s *Snapshot) Chunk(id format.ChunkID) (Location, bool) {
-	var best Location
-	found := false
-	s.chunkIdx.each(hashBytes(id[:]), func(c uint32) bool {
-		if cr := s.chunks.at(c); cr.id == id {
-			l := s.location(cr)
-			if !found || locationCompare(&l, &best) < 0 {
-				best, found = l, true
-			}
+// length and key id, so the answer never depends on row numbers. Memory
+// keeps each chunk id's first 8 bytes (layout section 8, cut 1): Chunk
+// takes the entries whose prefix matches, least location first, and
+// confirms each against the whole id in the one block that holds its
+// head's chunk list, so a hit reads one block, and an id that only shares
+// another's prefix is never taken for it; an id no entry's prefix matches
+// reads nothing. An error wraps ErrStore.
+func (s *Snapshot) Chunk(id format.ChunkID) (Location, bool, error) {
+	type candidate struct {
+		loc Location
+		c   uint32
+	}
+	var cands []candidate
+	s.chunkIdx.each(hashBytes(id[:chunkPrefix]), func(c uint32) bool {
+		if cr := s.chunks.at(c); bytes.Equal(cr.prefix[:], id[:chunkPrefix]) {
+			cands = append(cands, candidate{loc: s.location(cr), c: c})
 		}
 		return true
 	})
-	return best, found
+	slices.SortFunc(cands, func(a, b candidate) int { return locationCompare(&a.loc, &b.loc) })
+	reads := blockReads{s: s}
+	for _, cd := range cands {
+		h := s.chunks.at(cd.c).head
+		hr := s.heads.at(h)
+		v, seg, index := s.contentOf(h)
+		at := *s.crefs.at(h)
+		got, list, err := reads.list(at, hr.node, v, seg, index)
+		if err != nil {
+			return Location{}, false, err
+		}
+		if !s.holdsList(h, list, got.objects) {
+			return Location{}, false, &StoreError{Ref: refOf(at), Err: errBlockContent}
+		}
+		if list[cd.c-hr.chunks].id == id {
+			return cd.loc, true, nil
+		}
+	}
+	return Location{}, false, nil
 }
 
-// location returns the Location of a chunk row.
+// location returns the Location of a chunk row, from its own fields and
+// its head's content home.
 func (s *Snapshot) location(cr *chunkRow) Location {
-	home := s.segs.at(cr.home)
+	_, seg, _ := s.contentOf(cr.head)
+	home := s.segs.at(seg)
 	l := Location{Location: cr.loc(), PlainLen: cr.plain(), KeyID: s.small.keys[home.key]}
 	switch l.Location {
 	case format.InPack:
@@ -414,9 +465,10 @@ func locationCompare(a, b *Location) int {
 	return bytes.Compare(a.KeyID[:], b.KeyID[:])
 }
 
-// headView returns the VersionView of head row h with its slot. Bases is
-// nil: counted bases live in the history, not in a head row.
-func (s *Snapshot) headView(h uint32, slot Slot) VersionView {
+// headView returns the VersionView of head row h with its slot, its chunk
+// list read from its block (headList). Bases is nil: counted bases live in
+// the history, not in a head row. An error wraps ErrStore.
+func (s *Snapshot) headView(h uint32, slot Slot, reads *blockReads) (VersionView, error) {
 	hr := s.heads.at(h)
 	v := VersionView{
 		ID: hr.id, Node: s.nodes.at(hr.node).id, Kind: hr.kind(), Written: hr.written,
@@ -438,17 +490,13 @@ func (s *Snapshot) headView(h uint32, slot Slot) VersionView {
 		if src, ok := s.small.moveSrc[h]; ok {
 			v.ContentHome = s.homeOf(src.seg, src.index)
 		}
-		for c := hr.chunks; c < hr.chunks+hr.nchunks; c++ {
-			cr := s.chunks.at(c)
-			l := s.location(cr)
-			ref := format.ChunkRef{Location: l.Location, ChunkID: cr.id, PlainLen: l.PlainLen, Offset: l.Offset, SealedLen: l.SealedLen}
-			if l.Location != format.InlineHere {
-				ref.Object = l.Object
-			}
-			v.Chunks = append(v.Chunks, ref)
+		chunks, err := s.headList(h, reads)
+		if err != nil {
+			return VersionView{}, err
 		}
+		v.Chunks = chunks
 	}
-	return v
+	return v, nil
 }
 
 // deriveRow reads node row r's history and derives it (steps 1 to 6). An
