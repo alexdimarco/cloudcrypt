@@ -9,6 +9,8 @@ package platform
 import (
 	"bytes"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -35,7 +37,7 @@ func recordFlushes(t *testing.T, ret error) *[]string {
 // EINVAL or ENOTSUP; the file is already renamed into place, so
 // WriteFileAtomic reports success and the bytes are on disk. The write also
 // creates a parent folder, so the flush of that folder's parent fails too.
-// Break it by: in WriteFileAtomic, return every fsyncDir error, the
+// Break it by: in WriteFileAtomicFunc, return every fsyncDir error, the
 // unsupported ones included.
 func TestWriteFileAtomicSucceedsWhenDirFsyncUnsupported(t *testing.T) {
 	dirs := recordFlushes(t, syscall.EINVAL)
@@ -64,7 +66,7 @@ func TestWriteFileAtomicSucceedsWhenDirFsyncUnsupported(t *testing.T) {
 // it names). A write into base/a/b/file, where a and b are new, must flush
 // base, then base/a, then base/a/b, each exactly once. A second write into the
 // now existing folder flushes only base/a/b.
-// Break it by: in WriteFileAtomic, skip the flushes of the new folders'
+// Break it by: in WriteFileAtomicFunc, skip the flushes of the new folders'
 // parents.
 func TestWriteFileAtomicFlushesNewParentFolders(t *testing.T) {
 	base := t.TempDir()
@@ -96,7 +98,7 @@ func TestWriteFileAtomicFlushesNewParentFolders(t *testing.T) {
 // TestWriteFileAtomicLeavesNoTempOnFailedRename checks that when the rename
 // fails, WriteFileAtomic returns the error, removes its temporary file and
 // does not flush the folder, so nothing half-written stays behind.
-// Break it by: in WriteFileAtomic, set ok = true before the rename.
+// Break it by: in WriteFileAtomicFunc, set ok = true before the rename.
 func TestWriteFileAtomicLeavesNoTempOnFailedRename(t *testing.T) {
 	fail := errors.New("rename refused")
 	withRenameSeam(t, nil)
@@ -125,7 +127,7 @@ func TestWriteFileAtomicLeavesNoTempOnFailedRename(t *testing.T) {
 // parent. Until the folder is flushed a crash can undo the rename, so the
 // write is not durable and must not report success (design 6.1 principle 1).
 // Only the errors that say a folder flush is unsupported are ignored.
-// Break it by: in WriteFileAtomic, ignore every fsyncDir error.
+// Break it by: in WriteFileAtomicFunc, ignore every fsyncDir error.
 func TestWriteFileAtomicFailsOnFolderFlushError(t *testing.T) {
 	orig := fsyncDir
 	t.Cleanup(func() { fsyncDir = orig })
@@ -169,7 +171,7 @@ func TestWriteFileAtomicFailsOnFolderFlushError(t *testing.T) {
 // before the rename publishes it, so a crash never leaves a published file
 // with unflushed bytes or mode (design 6.1 principle 1). A flush error fails
 // the write and removes the temporary file.
-// Break it by: in WriteFileAtomic, delete the syncFile call, or move the
+// Break it by: in WriteFileAtomicFunc, delete the syncFile call, or move the
 // Chmod below it.
 func TestWriteFileAtomicSyncsBeforeRename(t *testing.T) {
 	withRenameSeam(t, nil)
@@ -222,7 +224,8 @@ func TestWriteFileAtomicSyncsBeforeRename(t *testing.T) {
 // TestWriteFileAtomicRefusesFolderPath checks that a path whose last element
 // is empty or "." is refused before anything is created, so no folder is left
 // behind by a write that could never publish a file.
-// Break it by: in WriteFileAtomic, drop the check of the last path element.
+// Break it by: in WriteFileAtomicFunc, drop the check of the last path
+// element.
 func TestWriteFileAtomicRefusesFolderPath(t *testing.T) {
 	base := t.TempDir()
 	sep := string(filepath.Separator)
@@ -242,5 +245,105 @@ func TestWriteFileAtomicRefusesFolderPath(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Fatalf("refused writes left %v behind", entries)
+	}
+}
+
+// TestWriteFileAtomicFuncStreams checks that WriteFileAtomicFunc publishes
+// exactly the bytes its write function streams, about 3 MB in a thousand
+// writes, in place of an existing file, and that all of them are in the
+// temporary file before it is flushed and renamed into place (M2 design
+// 6.1): the flush sees the whole length. No temporary file is left.
+// Break it by: in WriteFileAtomicFunc, call syncFile before write, or pass
+// write io.Discard instead of the temporary file.
+func TestWriteFileAtomicFuncStreams(t *testing.T) {
+	withRenameSeam(t, nil)
+	origSync := syncFile
+	t.Cleanup(func() { syncFile = origSync })
+
+	dir := t.TempDir()
+	p := filepath.Join(dir, "cache")
+	if err := os.WriteFile(p, []byte("the old content"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const pieces, size = 1000, 3000
+	want := make([]byte, 0, pieces*size)
+	for i := range pieces {
+		want = append(want, bytes.Repeat([]byte{byte(i)}, size)...)
+	}
+	var events []string
+	syncFile = func(f *os.File) error {
+		fi, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		events = append(events, fmt.Sprintf("sync %d bytes", fi.Size()))
+		return origSync(f)
+	}
+	renameFn = func(oldpath, newpath string) error {
+		events = append(events, "rename")
+		return os.Rename(oldpath, newpath)
+	}
+	err := WriteFileAtomicFunc(p, 0o600, func(w io.Writer) error {
+		for i := 0; i < len(want); i += size {
+			if _, err := w.Write(want[i : i+size]); err != nil {
+				return err
+			}
+		}
+		events = append(events, "written")
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wantEvents := []string{"written", fmt.Sprintf("sync %d bytes", len(want)), "rename"}; !slices.Equal(events, wantEvents) {
+		t.Fatalf("events = %q, want %q", events, wantEvents)
+	}
+	got, err := os.ReadFile(p)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("published %d bytes (err %v), want the %d streamed", len(got), err, len(want))
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "cache" {
+		t.Fatalf("folder holds %v, want only the published file", entries)
+	}
+}
+
+// TestWriteFileAtomicFuncWriteErrorKeepsFile checks that an error from the
+// write function, after it has written part of the new bytes, fails the
+// write: WriteFileAtomicFunc returns that error, the existing file keeps its
+// old bytes, no folder is flushed, and no temporary file is left.
+// Break it by: in WriteFileAtomicFunc, ignore the error that write returns.
+func TestWriteFileAtomicFuncWriteErrorKeepsFile(t *testing.T) {
+	dirs := recordFlushes(t, nil)
+	dir := t.TempDir()
+	p := filepath.Join(dir, "state")
+	if err := os.WriteFile(p, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fail := errors.New("the encoder failed")
+	err := WriteFileAtomicFunc(p, 0o600, func(w io.Writer) error {
+		if _, err := io.WriteString(w, "half of the new bytes"); err != nil {
+			return err
+		}
+		return fail
+	})
+	if !errors.Is(err, fail) {
+		t.Fatalf("got %v, want the write function's error", err)
+	}
+	if got, err := os.ReadFile(p); err != nil || string(got) != "old" {
+		t.Fatalf("existing file holds %q (err %v), want %q", got, err, "old")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "state" {
+		t.Fatalf("folder holds %v after a failed write, want only the old file", entries)
+	}
+	if len(*dirs) != 0 {
+		t.Fatalf("flushed %q after a failed write", *dirs)
 	}
 }

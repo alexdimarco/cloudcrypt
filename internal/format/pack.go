@@ -139,25 +139,11 @@ func ParsePack(file []byte) (*PackLayout, error) {
 // which must authenticate and hash to its chunk id (F-095). Any failure
 // refuses the whole pack, with no partial result.
 func OpenPack(file []byte, vaultKey *seal.Key) (*Pack, error) {
-	lay, err := ParsePack(file)
+	h, entries, err := OpenPackFooter(file, vaultKey)
 	if err != nil {
 		return nil, err
 	}
-	fk, err := seal.FileKey(vaultKey, lay.Header.Salt[:], seal.PurposeFooter)
-	if err != nil {
-		return nil, fmt.Errorf("format: %w", err)
-	}
-	defer fk.Wipe()
-	footerAt := ObjectHeaderSize + len(lay.Frames)
-	plain, err := seal.Open(&fk, lay.Footer, headerAD(packFooterADLabel, file[:ObjectHeaderSize]))
-	if err != nil {
-		return nil, openRefusal(footerAt, err)
-	}
-	entries, err := decodePackFooter(plain, len(lay.Frames))
-	if err != nil {
-		return nil, err
-	}
-	pk, idk, err := packFrameKeys(vaultKey, lay.Header)
+	pk, idk, err := packFrameKeys(vaultKey, h)
 	if err != nil {
 		return nil, err
 	}
@@ -169,7 +155,46 @@ func OpenPack(file []byte, vaultKey *seal.Key) (*Pack, error) {
 			return nil, err
 		}
 	}
-	return &Pack{Header: lay.Header, Entries: entries}, nil
+	return &Pack{Header: h, Entries: entries}, nil
+}
+
+// OpenPackFooter checks a whole pack outside its frames under vaultKey, the
+// vault key its header's key id names (F-042): its layout, header and
+// trailer (ParsePack), and its footer, which must authenticate (F-048) and
+// follow F-090 to F-092, so its entries tile the frames exactly (F-089). It
+// opens no frame, so a frame that does not authenticate or does not hash to
+// its chunk id is not found here; OpenPack finds it. Any failure refuses the
+// pack with no partial result; the refusal is the one OpenPack gives.
+//
+// It is the check that verified dedup runs, once per commit, on every pack
+// it reuses a chunk from (F-096; design M2 4.4). Of F-096's conditions it
+// checks one: the pack's footer authenticates. The caller checks the
+// others: that the pack is present and file is all of its bytes, which hash
+// to the pack id the chunk-list entry names (wire.ObjectIDOf); that the
+// returned entries list the chunk id with the same offset, sealed length
+// and plain length as the entry it reuses; and that the returned header's
+// key id is the key under which it computed the chunk id. If any check
+// fails, the writer stores the chunk again.
+func OpenPackFooter(file []byte, vaultKey *seal.Key) (ObjectHeader, []PackEntry, error) {
+	lay, err := ParsePack(file)
+	if err != nil {
+		return ObjectHeader{}, nil, err
+	}
+	fk, err := seal.FileKey(vaultKey, lay.Header.Salt[:], seal.PurposeFooter)
+	if err != nil {
+		return ObjectHeader{}, nil, fmt.Errorf("format: %w", err)
+	}
+	defer fk.Wipe()
+	footerAt := ObjectHeaderSize + len(lay.Frames)
+	plain, err := seal.Open(&fk, lay.Footer, headerAD(packFooterADLabel, file[:ObjectHeaderSize]))
+	if err != nil {
+		return ObjectHeader{}, nil, openRefusal(footerAt, err)
+	}
+	entries, err := decodePackFooter(plain, len(lay.Frames))
+	if err != nil {
+		return ObjectHeader{}, nil, err
+	}
+	return lay.Header, entries, nil
 }
 
 // OpenPackFrame opens one frame read by its offset and sealed length,

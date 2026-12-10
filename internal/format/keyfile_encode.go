@@ -72,6 +72,30 @@ type KeyFileSpec struct {
 // block's salt and nonce in the order given, then the keycheck block's
 // nonce.
 func EncodeKeyFile(src *seal.Source, floor seal.Floor, spec *KeyFileSpec) ([]byte, error) {
+	return encodeKeyFile(src, floor, spec, kfMinWriter)
+}
+
+// TestOnlyEncodeKeyFileWithMinWriter is EncodeKeyFile with minWriter
+// written in the header instead of this build's level, for the tests of the
+// effective minWriter's read-only branch (F-189; design M2 4.10): no key
+// file this build writes has a minWriter above 1. It checks spec as
+// EncodeKeyFile does and draws from src in the same order, so with
+// minWriter 1 it writes EncodeKeyFile's bytes. A minWriter of 0, which a
+// reader refuses as malformed (F-031), returns an error wrapping
+// ErrKeyFileSpec before anything is drawn or sealed (F-177).
+//
+// It is for tests only (design M2 2.2). It stays in a non-test file so
+// other packages' tests can use it; the internal/archtest rule fails any
+// non-test file that refers to it.
+func TestOnlyEncodeKeyFileWithMinWriter(src *seal.Source, floor seal.Floor, spec *KeyFileSpec, minWriter uint16) ([]byte, error) {
+	return encodeKeyFile(src, floor, spec, minWriter)
+}
+
+// encodeKeyFile is EncodeKeyFile with minWriter in the header (F-031).
+func encodeKeyFile(src *seal.Source, floor seal.Floor, spec *KeyFileSpec, minWriter uint16) ([]byte, error) {
+	if minWriter < 1 {
+		return nil, kfSpecErr("minWriter is 0 (F-031)")
+	}
 	if err := kfCheckSpec(floor, spec); err != nil {
 		return nil, err
 	}
@@ -113,7 +137,7 @@ func EncodeKeyFile(src *seal.Source, floor seal.Floor, spec *KeyFileSpec) ([]byt
 	h := KeyFileHeader{
 		FormatMinor:  kfFormatMinor,
 		MinReader:    kfMinReader,
-		MinWriter:    kfMinWriter,
+		MinWriter:    minWriter,
 		VaultID:      spec.VaultID,
 		FileSalt:     fileSalt,
 		FileGen:      spec.FileGen,

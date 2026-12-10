@@ -529,3 +529,107 @@ func TestOpenPackFrame(t *testing.T) {
 		t.Fatalf("frame one byte longer: %v, want ErrTrailing", err)
 	}
 }
+
+// TestOpenPackFooter checks the footer-only opener that verified dedup runs
+// on each pack it reuses (design M2 4.4). It gives the header and entries
+// that OpenPack gives. It opens no frame, so a pack with a changed bit in
+// any frame, or with a frame whose plaintext does not hash to its chunk
+// id, still gives its entries. It refuses a changed bit anywhere outside
+// the frames, any cut, an added byte and another vault key, with a typed
+// error and no entries, and it refuses a footer that authenticates but
+// breaks one rule of the footer index with that rule's class.
+// Rules: F-008, F-048, F-087, F-089, F-090, F-091, F-092, F-093.
+// Break it by: in OpenPackFooter, open every frame as OpenPack does (a pack
+// with a changed frame byte is then refused).
+func TestOpenPackFooter(t *testing.T) {
+	vk := objTestVaultKey()
+	file := packTestSmall(t)
+	p, err := OpenPack(file, vk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, entries, err := OpenPackFooter(file, vk)
+	if err != nil || h != p.Header || !slices.Equal(entries, p.Entries) {
+		t.Fatalf("OpenPackFooter = %+v, %+v, %v; want OpenPack's header and entries", h, entries, err)
+	}
+
+	last := entries[len(entries)-1]
+	framesEnd := int(last.Offset) + int(last.SealedLen)
+	for i := range file {
+		for _, bit := range []byte{0x01, 0x80} {
+			c := slices.Clone(file)
+			c[i] ^= bit
+			h, got, err := OpenPackFooter(c, vk)
+			if i >= ObjectHeaderSize && i < framesEnd {
+				if err != nil || h != p.Header || !slices.Equal(got, entries) {
+					t.Fatalf("flipping bit %#x of frame byte %d: %+v, %v; want the entries", bit, i, got, err)
+				}
+				if _, err := OpenPack(c, vk); err == nil {
+					t.Fatalf("OpenPack accepted a changed frame byte %d", i)
+				}
+				continue
+			}
+			if err == nil || got != nil || wire.ClassOf(err) == 0 {
+				t.Fatalf("flipping bit %#x of byte %d outside the frames: %+v, %v", bit, i, got, err)
+			}
+		}
+	}
+	for n := range len(file) {
+		if _, got, err := OpenPackFooter(file[:n], vk); err == nil || got != nil || wire.ClassOf(err) == 0 {
+			t.Fatalf("pack cut to %d bytes: %+v, %v", n, got, err)
+		}
+	}
+	if _, got, err := OpenPackFooter(append(slices.Clone(file), 0), vk); err == nil || got != nil {
+		t.Fatalf("pack with a byte added: %+v, %v", got, err)
+	}
+	if _, got, err := OpenPackFooter(file, objTestOtherKey()); !errors.Is(err, wire.NotAuthentic) || got != nil {
+		t.Fatalf("pack under another vault key: %+v, %v; want not authentic", got, err)
+	}
+
+	a := packTestFrameOf(t, []byte("first chunk"))
+	b := packTestFrameOf(t, []byte("second chunk"))
+	mismatch := packTestBuild(t, []packTestFrame{{id: a.id, plain: b.plain}}, nil)
+	if _, err := OpenPack(mismatch, vk); !errors.Is(err, ErrChunkIDMismatch) {
+		t.Fatalf("OpenPack of a frame that does not hash to its id: %v", err)
+	}
+	if _, got, err := OpenPackFooter(mismatch, vk); err != nil || len(got) != 1 || got[0].ChunkID != a.id {
+		t.Fatalf("OpenPackFooter of a frame that does not hash to its id: %+v, %v; want its entry", got, err)
+	}
+
+	pair := []packTestFrame{a, b}
+	edit := func(f func([]PackEntry) []PackEntry) func([]PackEntry) []byte {
+		return func(e []PackEntry) []byte { return packTestFooter(f(slices.Clone(e))) }
+	}
+	cases := []struct {
+		name   string
+		frames []packTestFrame
+		footer func([]PackEntry) []byte
+		class  wire.Class
+		reason error
+	}{
+		{"no entries", pair, func([]PackEntry) []byte { return make([]byte, 4+packEntrySize) }, wire.Malformed, errPackFooterEmpty},
+		{"first offset not 42", pair, edit(func(e []PackEntry) []PackEntry { e[0].Offset = 43; return e }), wire.Malformed, errPackOffset},
+		{"gap between frames", pair, edit(func(e []PackEntry) []PackEntry { e[1].Offset++; return e }), wire.Malformed, errPackOffset},
+		{"sealed length not plain + 40", pair, edit(func(e []PackEntry) []PackEntry { e[1].SealedLen--; return e }), wire.Malformed, errPackSealedLen},
+		{"plain length 0", []packTestFrame{a, {id: b.id}}, nil, wire.Malformed, errPackPlainLen},
+		{"plain length above 16 MiB", pair, edit(func(e []PackEntry) []PackEntry { e[1].PlainLen = MaxChunkSize + 1; return e }), wire.TooLarge, wire.ErrOverCap},
+		{"chunk id twice", []packTestFrame{a, a}, nil, wire.Malformed, errPackDuplicate},
+		{"a frame the footer does not list", pair, edit(func(e []PackEntry) []PackEntry { return e[:1] }), wire.Malformed, errPackLength},
+		{"byte after the last entry", pair, func(e []PackEntry) []byte { return append(packTestFooter(e), 0) }, wire.Malformed, wire.ErrTrailing},
+		{"count above 65,536", pair, func(e []PackEntry) []byte {
+			f := packTestFooter(e)
+			binary.BigEndian.PutUint32(f, packMaxEntries+1)
+			return f
+		}, wire.TooLarge, wire.ErrOverCap},
+	}
+	for _, c := range cases {
+		_, got, err := OpenPackFooter(packTestBuild(t, c.frames, c.footer), vk)
+		if got != nil {
+			t.Fatalf("%s: entries with the refusal", c.name)
+		}
+		wantClass(t, err, c.class)
+		if !errors.Is(err, c.reason) {
+			t.Fatalf("%s: error %v, want reason %v", c.name, err, c.reason)
+		}
+	}
+}

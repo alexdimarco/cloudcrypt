@@ -16,7 +16,6 @@ import (
 	"os"
 	"path"
 	"slices"
-	"strconv"
 	"strings"
 	"syscall"
 
@@ -444,7 +443,7 @@ func (f *vaultFile) classifyKeyFile(b []byte, floor seal.Floor) {
 		return
 	}
 	id := wire.ObjectIDOf(b)
-	named, fits := parseKeyFileName(f.path)
+	_, named, fits := format.ParseKeyFilePath(f.path)
 	f.fits = fits
 	if fits && named != id {
 		f.err = &wire.Error{Class: wire.NotDelivered, Offset: -1, Err: errNotItsName}
@@ -455,7 +454,7 @@ func (f *vaultFile) classifyKeyFile(b []byte, floor seal.Floor) {
 		f.err = err
 		return
 	}
-	f.id, f.canon = id, keyFilePath(kf.Unverified.FileGen, id)
+	f.id, f.canon = id, format.KeyFilePath(kf.Unverified.FileGen, id)
 	f.kf = &keyHeader{Unverified: kf.Unverified, refused: kf.PasswordRefused()}
 }
 
@@ -487,30 +486,6 @@ func objectKeyID(kind Kind, b []byte) ([seal.IDSize]byte, error) {
 		return [seal.IDSize]byte{}, err
 	}
 	return h.KeyID, nil
-}
-
-// parseKeyFileName returns the object id that rel names when rel is
-// exactly keys/<fileGen>-<hash32>.cck (F-015): a fileGen in decimal with no
-// leading zero and below 2^63 (F-166), and 32 lower-case hex characters.
-func parseKeyFileName(rel string) (wire.ObjectID, bool) {
-	name, ok := strings.CutPrefix(rel, "keys/")
-	if ok {
-		name, ok = strings.CutSuffix(name, ".cck")
-	}
-	gen, hash, cut := strings.Cut(name, "-")
-	if !ok || !cut || gen == "" || (gen[0] == '0' && len(gen) > 1) {
-		return wire.ObjectID{}, false
-	}
-	if _, err := strconv.ParseUint(gen, 10, 63); err != nil {
-		return wire.ObjectID{}, false
-	}
-	return wire.ParseHash32(hash)
-}
-
-// keyFilePath returns the name of the key file of fileGen whose object id
-// is id, relative to the vault folder: keys/<fileGen>-<hash32>.cck (F-015).
-func keyFilePath(fileGen uint64, id wire.ObjectID) string {
-	return "keys/" + strconv.FormatUint(fileGen, 10) + "-" + id.String() + ".cck"
 }
 
 // objectName returns the name the file's content gives it, if the file
@@ -607,9 +582,12 @@ func capOf(kind Kind) int {
 // (F-016, F-017).
 func hiddenName(name string) bool { return strings.HasPrefix(name, ".") }
 
-// plainFolder reports whether fi is a folder and nothing else: not a link,
-// and not a Windows junction or other reparse point.
-func plainFolder(fi fs.FileInfo) bool { return fi.Mode().Type() == fs.ModeDir }
+// plainFolder reports whether fi, from Lstat, is a folder and not a link
+// (F-017, proposed F-198), as store.Folder takes one. Go never gives a
+// symbolic link, a Windows junction or another name surrogate the folder
+// bit, so a folder that is also another kind of reparse point, such as a
+// cloud-file folder on Windows, counts as a folder.
+func plainFolder(fi fs.FileInfo) bool { return fi.IsDir() }
 
 // folderPath returns rel as a report line shows it: ending in "/" for a
 // plain folder.

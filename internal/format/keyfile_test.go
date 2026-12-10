@@ -173,7 +173,7 @@ func TestKeyFileReplacementRoundTrip(t *testing.T) {
 // that opens with the password, the recovery key or the vault key.
 // Rules: F-009, F-048, F-052, F-062, F-072, F-073, F-080.
 // Break it by: make the keycheck block's associated data hash only the
-// header, in both authenticate and EncodeKeyFile.
+// header, in both authenticate and encodeKeyFile.
 func TestKeyFileTamperFailsClosed(t *testing.T) {
 	r := newKFTestReplaced(t)
 	header, blocks := kfTestSplit(t, r.replacing)
@@ -596,7 +596,7 @@ func TestKeyFileHandSealedCutoffOpens(t *testing.T) {
 // still parses, but opens with no credential.
 // Rules: F-069, F-072, F-073.
 // Break it by: make the keycheck's associated data skip the cutoff blocks,
-// in both authenticate and EncodeKeyFile.
+// in both authenticate and encodeKeyFile.
 func TestKeyFileCutoffRemovalRefused(t *testing.T) {
 	r := newKFTestReplaced(t)
 	later := r.run
@@ -773,7 +773,7 @@ func TestKeyFileZeroValuesRefused(t *testing.T) {
 // history key or edited fields cannot let the encoder write a file the
 // reader refuses.
 // Rules: F-053, F-058, F-062, F-063, F-065, F-067, F-068, F-075, F-166, F-168, F-170, F-177.
-// Break it by: in EncodeKeyFile, trust a copied cutoff's exported fields
+// Break it by: in encodeKeyFile, trust a copied cutoff's exported fields
 // instead of opening its body again.
 func TestEncodeKeyFileRefuses(t *testing.T) {
 	r := newKFTestReplaced(t)
@@ -1067,5 +1067,79 @@ func TestKeyForkWinner(t *testing.T) {
 	}
 	if KeyForkWinner(oa, ob) != want || KeyForkWinner(ob, oa) != want {
 		t.Error("an equal fileGen is not broken by the larger file hash")
+	}
+}
+
+// TestEncodeKeyFileWithMinWriter checks the test-only writer of a key file
+// with a chosen minWriter, which the tests of the effective minWriter need
+// (design M2 4.10). The header holds the chosen value at offset 10; the
+// file parses and opens with the password, the recovery key and the vault
+// key, and the opened header carries the value. The slots and the keycheck
+// block bind the header (F-052), so writing minWriter 1 back makes every
+// unlock fail. With minWriter 1 it writes the same bytes as EncodeKeyFile
+// from the same random stream, and minWriter 0, which a reader refuses as
+// malformed (F-031), is refused before anything is drawn (F-177).
+// Rules: F-031, F-051, F-052, F-177.
+// Break it by: in encodeKeyFile, write kfMinWriter into the header instead
+// of minWriter.
+func TestEncodeKeyFileWithMinWriter(t *testing.T) {
+	v := newKFTestVault(t)
+	for _, mw := range []uint16{2, 0xffff} {
+		b, err := TestOnlyEncodeKeyFileWithMinWriter(seal.SystemSource(), kfTestFloor, v.spec(3), mw)
+		if err != nil {
+			t.Fatalf("minWriter %d: %v", mw, err)
+		}
+		if got := binary.BigEndian.Uint16(b[10:]); got != mw {
+			t.Fatalf("minWriter at offset 10 = %d, want %d", got, mw)
+		}
+		kf := kfTestParse(t, b)
+		if kf.Unverified.MinWriter != mw {
+			t.Fatalf("parsed minWriter = %d, want %d", kf.Unverified.MinWriter, mw)
+		}
+		opens := map[string]func() (*OpenedKeyFile, error){
+			"password":  func() (*OpenedKeyFile, error) { return kf.UnlockPassword(v.password) },
+			"recovery":  func() (*OpenedKeyFile, error) { return kf.UnlockRecovery(v.recovery(t)) },
+			"vault key": func() (*OpenedKeyFile, error) { return kf.UnlockWithVaultKey(&v.vk) },
+		}
+		for name, open := range opens {
+			o, err := open()
+			if err != nil || o.Header.MinWriter != mw || o.Header.FileGen != 3 || o.VaultKey != v.vk {
+				t.Fatalf("minWriter %d, %s: %+v, %v", mw, name, o, err)
+			}
+		}
+
+		c := slices.Clone(b)
+		binary.BigEndian.PutUint16(c[10:], 1)
+		kc := kfTestParse(t, c)
+		if _, err := kc.UnlockPassword(v.password); !errors.Is(err, ErrUnlock) {
+			t.Fatalf("minWriter %d written back to 1, password: %v; want ErrUnlock", mw, err)
+		}
+		if _, err := kc.UnlockRecovery(v.recovery(t)); !errors.Is(err, ErrUnlock) {
+			t.Fatalf("minWriter %d written back to 1, recovery key: %v; want ErrUnlock", mw, err)
+		}
+		if _, err := kc.UnlockWithVaultKey(&v.vk); !errors.Is(err, ErrUnlock) {
+			t.Fatalf("minWriter %d written back to 1, vault key: %v; want ErrUnlock", mw, err)
+		}
+	}
+
+	plain, err := EncodeKeyFile(seal.TestOnlySource("format-keyfile-min-writer"), kfTestFloor, v.spec(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	one, err := TestOnlyEncodeKeyFileWithMinWriter(seal.TestOnlySource("format-keyfile-min-writer"), kfTestFloor, v.spec(0), 1)
+	if err != nil || !bytes.Equal(one, plain) {
+		t.Fatalf("minWriter 1 differs from EncodeKeyFile's bytes from the same stream (%v)", err)
+	}
+
+	src := seal.TestOnlySource("format-keyfile-min-writer-0")
+	if b, err := TestOnlyEncodeKeyFileWithMinWriter(src, kfTestFloor, v.spec(0), 0); !errors.Is(err, ErrKeyFileSpec) || b != nil {
+		t.Fatalf("minWriter 0: %d bytes, %v; want ErrKeyFileSpec", len(b), err)
+	}
+	fresh, err := seal.TestOnlySource("format-keyfile-min-writer-0").Salt()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next, _ := src.Salt(); next != fresh {
+		t.Fatal("the refused encode drew from the random source")
 	}
 }

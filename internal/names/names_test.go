@@ -186,3 +186,22 @@ func TestProfileID(t *testing.T) {
 		t.Errorf("ProfileID = %d, want 1", ProfileID)
 	}
 }
+
+// TestUnicodeTables checks that UnicodeTables names the Unicode version of
+// each table set CollisionKey uses, each beside its own label: the norm
+// package's, which the Go toolchain picks by build tag, and the standard
+// library's, which unicode.SimpleFold and the Mn category follow. So a
+// change of either changes the string a cache of collision keys records
+// (design M2 6.2), and the two cannot be mistaken for each other.
+// Break it by: leave unicode.Version out of UnicodeTables.
+func TestUnicodeTables(t *testing.T) {
+	got := UnicodeTables()
+	for _, want := range []string{"norm " + norm.Version, "unicode " + unicode.Version} {
+		if !strings.Contains(got, want) {
+			t.Errorf("UnicodeTables() = %q, which does not name %q", got, want)
+		}
+	}
+	if again := UnicodeTables(); again != got {
+		t.Fatalf("UnicodeTables() gave %q, then %q", got, again)
+	}
+}
