@@ -32,7 +32,7 @@ type liveHeads struct {
 
 // headsOf reads the head rows of node row r and runs step 6 over them.
 func (s *Snapshot) headsOf(r uint32) liveHeads {
-	var lh liveHeads
+	lh := liveHeads{rows: make([]uint32, 0, s.nodes.at(r).nheads)}
 	for h := s.nodes.at(r).head; h != 0; h = s.heads.at(h).next {
 		lh.rows = append(lh.rows, h)
 	}
@@ -40,6 +40,11 @@ func (s *Snapshot) headsOf(r uint32) liveHeads {
 		return bytes.Compare(s.heads.at(a).id[:], s.heads.at(b).id[:])
 	})
 	lh.members = make([]groupMember, len(lh.rows))
+	total := uint32(0)
+	for _, h := range lh.rows {
+		total += s.heads.at(h).nchunks
+	}
+	keys := make([]chunkKey, 0, total) // every member's list, in one array
 	for i, h := range lh.rows {
 		hr := s.heads.at(h)
 		m := &lh.members[i]
@@ -53,10 +58,12 @@ func (s *Snapshot) headsOf(r uint32) liveHeads {
 		}
 		m.size = hr.sizeFlags & hfSizeMask
 		m.exec = hr.sizeFlags&hfExec != 0
+		start := len(keys)
 		for c := hr.chunks; c < hr.chunks+hr.nchunks; c++ {
 			cr := s.chunks.at(c)
-			m.chunks = append(m.chunks, chunkKey{id: cr.id, plain: cr.plain()})
+			keys = append(keys, chunkKey{id: cr.id, plain: cr.plain()})
 		}
+		m.chunks = keys[start:len(keys):len(keys)]
 	}
 	lh.slots = make([]Slot, len(lh.rows))
 	lh.reps = make([]int, len(lh.rows))
@@ -67,26 +74,46 @@ func (s *Snapshot) headsOf(r uint32) liveHeads {
 // groups returns lh's kept groups: the winner's, and the others in
 // ascending byte order of representative.
 func (lh *liveHeads) groups() (winner GroupView, others []GroupView) {
-	byRep := make(map[int]*GroupView)
-	var reps []int
+	// Members are ascending by id, so representatives, by index, are too.
+	// Every group's members go in one array, each group's part of it with
+	// no room past its end.
+	count := make([]int32, 2*len(lh.members))
+	end := count[len(lh.members):]
+	count = count[:len(lh.members)]
+	n, groups := 0, 0
+	for _, rep := range lh.reps {
+		if rep >= 0 {
+			if count[rep] == 0 {
+				groups++
+			}
+			count[rep]++
+			n++
+		}
+	}
+	off := int32(0)
+	for i, c := range count {
+		end[i] = off
+		off += c
+	}
+	ids := make([]format.VersionID, n)
 	for i, rep := range lh.reps {
-		if rep < 0 {
+		if rep >= 0 {
+			ids[end[rep]] = lh.members[i].id
+			end[rep]++
+		}
+	}
+	if groups > 1 {
+		others = make([]GroupView, 0, groups-1)
+	}
+	for i, c := range count {
+		if c == 0 {
 			continue
 		}
-		g := byRep[rep]
-		if g == nil {
-			g = &GroupView{Representative: lh.members[rep].id}
-			byRep[rep] = g
-			reps = append(reps, rep)
-		}
-		g.Members = append(g.Members, lh.members[i].id)
-	}
-	slices.Sort(reps) // members are ascending by id, so reps are too
-	for _, rep := range reps {
-		if rep == lh.winner {
-			winner = *byRep[rep]
+		g := GroupView{Representative: lh.members[i].id, Members: ids[end[i]-c : end[i] : end[i]]}
+		if i == lh.winner {
+			winner = g
 		} else {
-			others = append(others, *byRep[rep])
+			others = append(others, g)
 		}
 	}
 	return winner, others
@@ -99,17 +126,26 @@ func (s *Snapshot) Node(id format.NodeID) (NodeView, bool) {
 	if !ok {
 		return NodeView{}, false
 	}
-	n := s.nodes.at(r)
-	if n.state() == StateUnknown {
+	if s.nodes.at(r).state() == StateUnknown {
 		return NodeView{}, false
 	}
+	return s.nodeView(r, nil), true
+}
+
+// nodeView returns what Node shows of node row r, which has a version; lh,
+// when not nil, is the node's heads as headsOf gives them.
+func (s *Snapshot) nodeView(r uint32, lh *liveHeads) NodeView {
+	n := s.nodes.at(r)
 	v := NodeView{
-		ID: id, Kind: n.kind(), State: n.state(),
+		ID: n.id, Kind: n.kind(), State: n.state(),
 		DiscardsVoid: n.flags&nfVoid != 0, ContentWaiting: n.flags&nfWaiting != 0,
 	}
 	switch {
 	case n.state() == StateLive:
-		lh := s.headsOf(r)
+		if lh == nil {
+			h := s.headsOf(r)
+			lh = &h
+		}
 		if lh.winner >= 0 {
 			w := &lh.members[lh.winner]
 			v.Parent, v.Name = w.parent, w.name
@@ -137,7 +173,7 @@ func (s *Snapshot) Node(id format.NodeID) (NodeView, bool) {
 	if n.flags&nfWaits != 0 {
 		v.Waiting, v.Missing = true, s.missingOf(r)
 	}
-	return v, true
+	return v
 }
 
 // shown reports whether node row r shows: it is live or kept for its
@@ -204,7 +240,9 @@ func (s *Snapshot) Heads(n format.NodeID) ([]Head, error) {
 		}
 		out := make([]Head, len(d.heads))
 		for i, x := range d.heads {
-			out[i].VersionView = s.versionView(n, d, rs, x)
+			if out[i].VersionView, err = s.versionView(n, d, rs, x, true); err != nil {
+				return nil, err
+			}
 			out[i].Bases = nil
 		}
 		return out, nil
@@ -314,7 +352,11 @@ func (s *Snapshot) Version(n format.NodeID, v format.VersionID) (VersionView, bo
 	if !ok || !d.recs[x].version {
 		return VersionView{}, false, nil
 	}
-	return s.versionView(n, d, rs, x), true, nil
+	view, err := s.versionView(n, d, rs, x, true)
+	if err != nil {
+		return VersionView{}, false, err
+	}
+	return view, true, nil
 }
 
 // MaxRaiseLevel returns the highest level of the merged raise-min-writer
@@ -416,28 +458,33 @@ func (s *Snapshot) deriveRow(r uint32) (*derived, *rowSet, error) {
 	if err := s.readChain(r, rs); err != nil {
 		return nil, nil, err
 	}
-	id := s.nodes.at(r).id
-	return deriveNode(rs, s.small.refusedOf(id), s.segID), rs, nil
+	d, err := deriveNode(rs, s.small.refusedOf(s.nodes.at(r).id), s.segID)
+	if err != nil {
+		return nil, nil, err
+	}
+	return d, rs, nil
 }
 
 // find returns the rec of d whose id is v.
 func (d *derived) find(rs *rowSet, v format.VersionID) (int32, bool) {
 	i, ok := slices.BinarySearchFunc(d.recs, v, func(r drec, v format.VersionID) int {
-		return bytes.Compare(rs.rows[r.row].id[:], v[:])
+		return bytes.Compare(rs.row(int(r.row)).id[:], v[:])
 	})
 	return int32(i), ok
 }
 
-// versionView returns the VersionView of rec x of d, a version of node.
-func (s *Snapshot) versionView(node format.NodeID, d *derived, rs *rowSet, x int32) VersionView {
+// versionView returns the VersionView of rec x of d, a version of node,
+// with its chunk list when chunks is true, which may read the list from
+// its block (rowSet.load); an error wraps ErrStore.
+func (s *Snapshot) versionView(node format.NodeID, d *derived, rs *rowSet, x int32, chunks bool) (VersionView, error) {
 	rec := &d.recs[x]
-	w := &rs.rows[rec.row]
+	w := rs.row(int(rec.row))
 	v := VersionView{
 		ID: w.id, Node: node, Kind: w.kind, Written: w.written,
 		Home: s.homeOf(w.seg, w.index), Slot: rec.slot, PlacementSince: rec.psince,
 	}
 	for _, c := range d.cbase[rec.cbase : rec.cbase+rec.ncbase] {
-		v.Bases = append(v.Bases, rs.rows[d.recs[c].row].id)
+		v.Bases = append(v.Bases, rs.row(int(d.recs[c].row)).id)
 	}
 	if hasPlacement(w.kind) {
 		v.Parent, v.Name = rs.parents[w.parent], rs.names[w.name]
@@ -447,10 +494,15 @@ func (s *Snapshot) versionView(node format.NodeID, d *derived, rs *rowSet, x int
 	case rec.content < 0:
 		v.ContentWaiting = true
 	default:
-		src := &rs.rows[d.recs[rec.content].row]
+		src := rs.row(int(d.recs[rec.content].row))
 		v.NodeKind, v.Size, v.Modified, v.Executable = src.nodeKind, src.size, src.modified, src.exec
 		v.ContentHome = s.homeOf(src.seg, src.index)
-		v.Chunks = rs.chunkRefs(src)
+		if chunks {
+			if err := rs.load(int(d.recs[rec.content].row)); err != nil {
+				return VersionView{}, err
+			}
+			v.Chunks = rs.chunkRefs(src)
+		}
 	}
-	return v
+	return v, nil
 }

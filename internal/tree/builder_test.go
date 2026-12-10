@@ -453,25 +453,36 @@ func TestRowSetResetLetsLargeSetsGo(t *testing.T) {
 			rs.addEntry(&e, 0, 2)
 		}
 	}
+	// caps returns the room the set's rows and ids hold, over their pages.
+	caps := func(rs *rowSet) (rows, ids int) {
+		for _, pg := range rs.rows.pages {
+			rows += cap(pg)
+		}
+		for _, pg := range rs.ids.pages {
+			ids += cap(pg)
+		}
+		return rows, ids
+	}
 	var rs rowSet
 	fill(&rs, 10)
-	rows, ids, chunks := cap(rs.rows), cap(rs.ids), cap(rs.chunks)
+	rows, ids := caps(&rs)
+	chunks := cap(rs.chunks)
 	rs.reset()
-	if len(rs.rows) != 0 || cap(rs.rows) != rows || cap(rs.ids) != ids || cap(rs.chunks) != chunks {
+	if r, i := caps(&rs); rs.len() != 0 || r != rows || i != ids || cap(rs.chunks) != chunks {
 		t.Errorf("a set of 10 rows: after reset, %d rows held in %d, ids in %d, chunks in %d; want none held in %d, %d and %d",
-			len(rs.rows), cap(rs.rows), cap(rs.ids), cap(rs.chunks), rows, ids, chunks)
+			rs.len(), r, i, cap(rs.chunks), rows, ids, chunks)
 	}
 	fill(&rs, 20000)
 	if held := rs.held(); held <= rowSetKeep {
 		t.Fatalf("a set of 20,000 rows holds %d bytes by its estimate, not more than %d", held, rowSetKeep)
 	}
 	rs.reset()
-	if cap(rs.rows) != 0 || cap(rs.ids) != 0 || cap(rs.chunks) != 0 || cap(rs.names) != 0 || rs.nameAt != nil {
+	if r, i := caps(&rs); r != 0 || i != 0 || cap(rs.chunks) != 0 || cap(rs.names) != 0 || rs.nameAt != nil {
 		t.Errorf("a set of 20,000 rows: after reset, rows %d, ids %d, chunks %d, names %d and a name map %v still held; want none",
-			cap(rs.rows), cap(rs.ids), cap(rs.chunks), cap(rs.names), rs.nameAt != nil)
+			r, i, cap(rs.chunks), cap(rs.names), rs.nameAt != nil)
 	}
 	fill(&rs, 3)
-	if len(rs.rows) != 3 || rs.refs(&rs.rows[2])[0] != vid("r1") {
+	if rs.len() != 3 || rs.refs(rs.row(2))[0] != vid("r1") {
 		t.Error("a set let go by reset does not take new rows")
 	}
 }

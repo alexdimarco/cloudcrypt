@@ -77,7 +77,7 @@ func TestBlockRoundTrip(t *testing.T) {
 		entries[i].Home = home(1, i)
 		rs.addEntry(&entries[i], 3, 0)
 	}
-	idx := make([]int, len(rs.rows))
+	idx := make([]int, rs.len())
 	for i := range idx {
 		idx[i] = i
 	}
@@ -86,15 +86,15 @@ func TestBlockRoundTrip(t *testing.T) {
 		t.Fatalf("encodeBlocks: %d blocks, %v; want 1", len(blocks), err)
 	}
 	var out rowSet
-	prev, err := decodeBlock(blocks[0], n, Ref{Off: 1000, Len: uint32(len(blocks[0]))}, 4, &out)
+	prev, err := decodeBlock(blocks[0], n, Ref{Off: 1000, Len: uint32(len(blocks[0]))}, 4, &out, -1)
 	if err != nil || prev != (Ref{}) {
 		t.Fatalf("decodeBlock: previous %+v, %v; want none", prev, err)
 	}
-	if len(out.rows) != len(rs.rows) {
-		t.Fatalf("got %d rows, want %d", len(out.rows), len(rs.rows))
+	if out.len() != rs.len() {
+		t.Fatalf("got %d rows, want %d", out.len(), rs.len())
 	}
-	for i := range rs.rows {
-		if got, want := factsOf(&out, &out.rows[i]), factsOf(&rs, &rs.rows[i]); !reflect.DeepEqual(got, want) {
+	for i := range rs.len() {
+		if got, want := factsOf(&out, out.row(i)), factsOf(&rs, rs.row(i)); !reflect.DeepEqual(got, want) {
 			t.Errorf("row %d:\ngot  %+v\nwant %+v", i, got, want)
 		}
 	}
@@ -105,7 +105,7 @@ func TestBlockRoundTrip(t *testing.T) {
 		e := del("d", n, int64(i), "x")
 		many.addEntry(&e, 0, 0)
 	}
-	idx = make([]int, len(many.rows))
+	idx = make([]int, many.len())
 	for i := range idx {
 		idx[i] = i
 	}
@@ -245,7 +245,7 @@ func TestBlockDecodeRefusals(t *testing.T) {
 			var rs rowSet
 			r := at
 			r.Len = uint32(len(tc.block))
-			_, err := decodeBlock(tc.block, tc.walk, r, 3, &rs)
+			_, err := decodeBlock(tc.block, tc.walk, r, 3, &rs, -1)
 			if !errors.Is(err, tc.want) || (tc.want == nil) != (err == nil) {
 				t.Errorf("got %v, want %v", err, tc.want)
 			}
@@ -266,13 +266,13 @@ func TestBlockDecodeRefusals(t *testing.T) {
 	good := blocks[0]
 	for i := range len(good) {
 		var out rowSet
-		if _, err := decodeBlock(good[:i], n, Ref{Off: 1000, Len: uint32(i)}, 1, &out); err == nil {
+		if _, err := decodeBlock(good[:i], n, Ref{Off: 1000, Len: uint32(i)}, 1, &out, -1); err == nil {
 			t.Fatalf("a prefix of %d bytes of a %d-byte block decoded", i, len(good))
 		}
 		for _, v := range []byte{0x00, 0x01, 0x7f, 0x80, 0xff} {
 			b := append([]byte(nil), good...)
 			b[i] = v
-			_, _ = decodeBlock(b, n, Ref{Off: 1000, Len: uint32(len(b))}, 1, &out)
+			_, _ = decodeBlock(b, n, Ref{Off: 1000, Len: uint32(len(b))}, 1, &out, -1)
 		}
 	}
 }

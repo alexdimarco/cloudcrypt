@@ -79,7 +79,13 @@ func (s *Snapshot) History(n format.NodeID, chunks bool) iter.Seq2[VersionView, 
 			yield(VersionView{}, err)
 			return
 		}
-		var order []int32
+		versions := 0
+		for x := range d.recs {
+			if d.recs[x].version {
+				versions++
+			}
+		}
+		order := make([]int32, 0, versions)
 		for x := range d.recs {
 			if d.recs[x].version {
 				order = append(order, int32(x))
@@ -87,9 +93,10 @@ func (s *Snapshot) History(n format.NodeID, chunks bool) iter.Seq2[VersionView, 
 		}
 		slices.SortFunc(order, func(a, b int32) int { return d.later(rs, a, b) })
 		for _, x := range order {
-			v := s.versionView(n, d, rs, x)
-			if !chunks {
-				v.Chunks = nil
+			v, err := s.versionView(n, d, rs, x, chunks)
+			if err != nil {
+				yield(VersionView{}, err)
+				return
 			}
 			if !yield(v, nil) {
 				return

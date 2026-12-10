@@ -100,24 +100,25 @@ func (b *Builder) Add(entries []Entry) error {
 // node's previous one.
 func (b *Builder) flush() error {
 	rs := &b.buf
-	if len(rs.rows) == 0 {
+	if rs.len() == 0 {
 		return nil
 	}
-	order := make([]int, len(rs.rows))
+	order := make([]int, rs.len())
 	for i := range order {
 		order[i] = i
 	}
-	slices.SortStableFunc(order, func(x, y int) int { return cmp.Compare(rs.rows[x].node, rs.rows[y].node) })
+	slices.SortStableFunc(order, func(x, y int) int { return cmp.Compare(rs.row(x).node, rs.row(y).node) })
 
 	ap := appender{s: b.s}
+	enc := newBlockEncoder(rs)
 	for i := 0; i < len(order); {
-		node := rs.rows[order[i]].node
+		node := rs.row(order[i]).node
 		j := i
-		for j < len(order) && rs.rows[order[j]].node == node {
+		for j < len(order) && rs.row(order[j]).node == node {
 			j++
 		}
-		blocks, err := encodeBlocks(b.s.nodes.at(node).id, rs, order[i:j])
-		if err != nil {
+		var blocks [][]byte
+		if err := enc.each(b.s.nodes.at(node).id, order[i:j], func(blk []byte) { blocks = append(blocks, bytes.Clone(blk)) }); err != nil {
 			return err
 		}
 		if err := ap.add(node, blocks); err != nil {
@@ -194,10 +195,14 @@ func (b *Builder) Finish(refused map[format.VersionID]Refused, release map[forma
 		if err := s.readChain(r, &rs); err != nil {
 			return nil, err
 		}
-		for i := range rs.rows {
-			s.bloom.add(&rs.rows[i].id)
+		for i := range rs.len() {
+			s.bloom.add(&rs.row(i).id)
 		}
-		s.storeNode(r, deriveNode(&rs, s.small.refusedOf(s.nodes.at(r).id), s.segID), &rs, nil, false)
+		d, err := deriveNode(&rs, s.small.refusedOf(s.nodes.at(r).id), s.segID)
+		if err != nil {
+			return nil, err
+		}
+		s.storeNode(r, d, &rs, nil, false)
 	}
 	s.maxRaise = 0
 	for i := range s.segs.len() {
@@ -206,9 +211,7 @@ func (b *Builder) Finish(refused map[format.VersionID]Refused, release map[forma
 		}
 	}
 	s.small.release = maps.Clone(release)
-	if err := s.place(nil); err != nil {
-		return nil, err
-	}
+	s.place()
 	return s, nil
 }
 
@@ -233,47 +236,20 @@ func (t *smallTables) refusedOf(id format.NodeID) map[format.VersionID][]format.
 	return t.refusedBy[id]
 }
 
-// rowSetKeep is the most memory, by held's estimate, that reset keeps for
-// the next node [judgement]: a node of a few thousand rows. Finish derives
-// the largest nodes first, so the set that grew for one of them is let go
-// rather than kept while the rest of Finish fills the tables (layout
-// section 5).
-const rowSetKeep = 1 << 20
-
-// held estimates the memory rs's slices and maps hold, by their capacities
-// and the sizes the Builder's buffer counts.
-func (rs *rowSet) held() int {
-	return cap(rs.rows)*rowBytes + cap(rs.chunks)*chunkBytes + cap(rs.ids)*len(format.VersionID{}) +
-		(cap(rs.parents)+cap(rs.objects)+cap(rs.names))*len(format.NodeID{}) +
-		(len(rs.parentAt)+len(rs.nameAt)+len(rs.objectAt))*mapEntryBytes
-}
-
-// reset empties rs and keeps its memory for the next node, unless it holds
-// more than rowSetKeep, which it lets go.
-func (rs *rowSet) reset() {
-	if rs.held() > rowSetKeep {
-		*rs = rowSet{}
-		return
-	}
-	rs.rows, rs.ids, rs.chunks = rs.rows[:0], rs.ids[:0], rs.chunks[:0]
-	rs.parents, rs.names, rs.objects = rs.parents[:0], rs.names[:0], rs.objects[:0]
-	clear(rs.parentAt)
-	clear(rs.nameAt)
-	clear(rs.objectAt)
-	rs.bytes = 0
-}
-
 // readChain reads node row r's chain, newest block first, into rs after
 // the rows it holds: its overlay blocks, then its blocks in the Store. It
 // keeps only the rows whose segment has not left the set: a row holds
 // where one holder read its record, so these are exactly the copies of the
 // node's records that the set holds, and a removal needs no tombstone
-// (layout section 6, conditions LR-1 and LR-19). An error wraps ErrStore.
+// (layout section 6, conditions LR-1 and LR-19). Past the chain's newest
+// eagerRows rows it leaves each row's chunk list in its block, for
+// rs.load (condition LR-17). An error wraps ErrStore.
 func (s *Snapshot) readChain(r uint32, rs *rowSet) error {
 	id := s.nodes.at(r).id
 	segs := s.segs.len()
-	first := len(rs.rows)
-	h, err := s.readOverlay(r, rs)
+	first := rs.len()
+	rs.src = s
+	h, err := s.readOverlay(r, rs, first)
 	if err != nil {
 		return err
 	}
@@ -282,20 +258,20 @@ func (s *Snapshot) readChain(r uint32, rs *rowSet) error {
 		if err != nil {
 			return &StoreError{Ref: ref, Err: err}
 		}
-		prev, err := decodeBlock(b, id, ref, segs, rs)
+		prev, err := decodeBlock(b, id, ref, segs, rs, rs.lazyBlock(first, chainBlock{ref: ref, ov: -1}))
 		if err != nil {
 			return &StoreError{Ref: ref, Err: err}
 		}
 		ref = prev
 	}
 	w := first
-	for i := first; i < len(rs.rows); i++ {
-		if s.segs.at(rs.rows[i].seg).flags&sfRemoved == 0 {
-			rs.rows[w] = rs.rows[i]
-			rs.rows[w].node = r
+	for i := first; i < rs.len(); i++ {
+		if s.segs.at(rs.row(i).seg).flags&sfRemoved == 0 {
+			*rs.row(w) = *rs.row(i)
+			rs.row(w).node = r
 			w++
 		}
 	}
-	rs.rows = rs.rows[:w]
+	rs.truncate(w)
 	return nil
 }

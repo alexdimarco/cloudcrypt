@@ -50,5 +50,6 @@ func fuzzDecode(r io.Reader, max int64, st Store) (*Snapshot, CacheKey, error) {
 		}
 	}
 	s.recShown = s.recoveredShown()
+	s.deriveRowLists()
 	return s, key, nil
 }

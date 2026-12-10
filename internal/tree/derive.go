@@ -37,21 +37,21 @@ type derived struct {
 	holders         []extraHolder
 }
 
-// drec is one distinct record of a node.
+// drec is one distinct record of a node, 32 bytes.
 type drec struct {
-	row     int32 // its canonical row in the rowSet: the one its Home reads
-	version bool  // a version: a put, a delete, or a move whose chain reaches no delete
+	psince int64 // placement-since (step 9's input)
+	row    int32 // its canonical row in the rowSet: the one its Home reads
 	// content is, for a put, itself; for a move that is a version, the put
 	// whose content it takes, or -1 while that content waits (F-202); for
 	// a delete or a record that is no version, -1.
 	content   int32
 	cbase     int32 // its counted bases: derived.cbase[cbase : cbase+ncbase]
 	ncbase    int32
-	head      bool
-	discarded bool  // a head that an applied discard names
-	slot      Slot  // step 6
 	rep       int32 // a kept head's group representative, or -1
-	psince    int64 // placement-since (step 9's input)
+	version   bool  // a version: a put, a delete, or a move whose chain reaches no delete
+	head      bool
+	discarded bool // a head that an applied discard names
+	slot      Slot // step 6
 }
 
 // namedID is an id that a version or discard names.
@@ -70,7 +70,7 @@ type extraHolder struct {
 // as a signed integer, then version id as an unsigned number. It returns
 // +1 when a is the later.
 func (d *derived) later(rs *rowSet, a, b int32) int {
-	return laterOf(&rs.rows[d.recs[a].row], &rs.rows[d.recs[b].row])
+	return laterOf(rs.row(int(d.recs[a].row)), rs.row(int(d.recs[b].row)))
 }
 
 // laterOf compares two rows in step 6's order.
@@ -98,7 +98,10 @@ func versionOrder(wa int64, a *format.VersionID, wb int64, b *format.VersionID) 
 // gives the tree a fresh merge gives (layout 3.1, decision L-4). Step 3 runs
 // between step 2's replacement and its counting, since a base counts only
 // when it names a version, and whether a move is one is step 3's to say.
-func deriveNode(rs *rowSet, refused map[format.VersionID][]format.VersionID, segID func(uint32) wire.ObjectID) *derived {
+// It reads from rs's blocks only the chunk lists a chain read left there
+// that the result needs (rowSet.load): those of the heads' content, and of
+// copies that tie but for them; an error wraps ErrStore.
+func deriveNode(rs *rowSet, refused map[format.VersionID][]format.VersionID, segID func(uint32) wire.ObjectID) (*derived, error) {
 	return deriveSeeded(rs, refused, segID, nil)
 }
 
@@ -117,21 +120,33 @@ type seed struct {
 // it inherits) and its new rows, not all its rows: each head whose id
 // seeds names keeps the placement-since its seed gives, and counts as a
 // discard's target when its seed says so. With no seeds it is deriveNode.
-func deriveSeeded(rs *rowSet, refused map[format.VersionID][]format.VersionID, segID func(uint32) wire.ObjectID, seeds map[format.VersionID]seed) *derived {
+func deriveSeeded(rs *rowSet, refused map[format.VersionID][]format.VersionID, segID func(uint32) wire.ObjectID, seeds map[format.VersionID]seed) (*derived, error) {
 	d := &derived{winner: -1, kept: -1}
-	if len(rs.rows) == 0 {
-		return d
+	if rs.len() == 0 {
+		return d, nil
 	}
 	dv := &deriving{d: d, rs: rs, refused: refused, seeds: seeds}
-	dv.step1(segID)
+	if err := dv.step1(segID); err != nil {
+		return nil, err
+	}
 	dv.resolveBases()
 	dv.step3()
 	dv.step2()
 	dv.step4()
 	dv.step5()
 	dv.placementSince()
+	// Step 6 compares the heads' content, and the tables keep it.
+	var content []int
+	for _, h := range d.heads {
+		if c := d.recs[h].content; c >= 0 {
+			content = append(content, int(d.recs[c].row))
+		}
+	}
+	if err := rs.load(content...); err != nil {
+		return nil, err
+	}
 	dv.step6()
-	return d
+	return d, nil
 }
 
 // deriving is the working state of one deriveNode call.
@@ -140,20 +155,30 @@ type deriving struct {
 	rs      *rowSet
 	refused map[format.VersionID][]format.VersionID
 	seeds   map[format.VersionID]seed
-	// bases holds each rec's base ids after step 2's replacement through
-	// the refused versions, or a discard's target.
-	bases [][]format.VersionID
+	// replaced holds, for the recs whose base ids step 2's replacement
+	// through the refused versions changed, the ids it gives; every other
+	// rec's are its row's own (basesOf).
+	replaced map[int32][]format.VersionID
 	// targeted marks the versions that a discard names and would apply to.
 	targeted []bool
 }
 
-func (dv *deriving) row(x int32) *row { return &dv.rs.rows[dv.d.recs[x].row] }
+func (dv *deriving) row(x int32) *row { return dv.rs.row(int(dv.d.recs[x].row)) }
+
+// basesOf returns rec x's base ids after step 2's replacement, or a
+// discard's target.
+func (dv *deriving) basesOf(x int32) []format.VersionID {
+	if b, ok := dv.replaced[x]; ok {
+		return b
+	}
+	return dv.rs.refs(dv.row(x))
+}
 
 // find returns the rec whose id is id, or -1.
 func (dv *deriving) find(id format.VersionID) int32 {
 	recs := dv.d.recs
 	i, ok := slices.BinarySearchFunc(recs, id, func(r drec, id format.VersionID) int {
-		return bytes.Compare(dv.rs.rows[r.row].id[:], id[:])
+		return bytes.Compare(dv.rs.row(int(r.row)).id[:], id[:])
 	})
 	if !ok {
 		return -1
@@ -164,27 +189,62 @@ func (dv *deriving) find(id format.VersionID) int32 {
 // step1 keeps one record per id (F-199): equal ids are equal bytes, so the
 // copies are one version, read from the holding segment with the smallest
 // object id, then the smallest record index; the other holders are kept
-// for removal.
-func (dv *deriving) step1(segID func(uint32) wire.ObjectID) {
+// for removal. Copies that tie on all but chunk lists that a chain read
+// left in their blocks are ordered again once those lists are loaded.
+func (dv *deriving) step1(segID func(uint32) wire.ObjectID) error {
 	rs, d := dv.rs, dv.d
-	order := make([]int32, len(rs.rows))
+	order := make([]int32, rs.len())
 	for i := range order {
 		order[i] = int32(i)
 	}
-	slices.SortFunc(order, func(a, b int32) int {
-		ra, rb := &rs.rows[a], &rs.rows[b]
+	compare := func(a, b int32) int {
+		ra, rb := rs.row(int(a)), rs.row(int(b))
 		if c := bytes.Compare(ra.id[:], rb.id[:]); c != 0 {
 			return c
 		}
 		return holderCompare(rs, ra, rb, segID)
-	})
+	}
+	slices.SortFunc(order, compare)
+	// Ties with a chunk list not loaded: their lists are loaded at once, a
+	// block read once, and each tie is ordered again.
+	var ties [][2]int
+	var tied []int
 	for i := 0; i < len(order); {
-		first := &rs.rows[order[i]]
+		j, lazy := i+1, rs.row(int(order[i])).lazy
+		for j < len(order) && compare(order[i], order[j]) == 0 {
+			lazy = lazy || rs.row(int(order[j])).lazy
+			j++
+		}
+		if lazy && j-i > 1 {
+			ties = append(ties, [2]int{i, j})
+			for _, x := range order[i:j] {
+				tied = append(tied, int(x))
+			}
+		}
+		i = j
+	}
+	if len(ties) > 0 {
+		if err := rs.load(tied...); err != nil {
+			return err
+		}
+		for _, t := range ties {
+			slices.SortFunc(order[t[0]:t[1]], compare)
+		}
+	}
+	distinct := 0
+	for i := range order {
+		if i == 0 || rs.row(int(order[i])).id != rs.row(int(order[i-1])).id {
+			distinct++
+		}
+	}
+	d.recs = make([]drec, 0, distinct)
+	for i := 0; i < len(order); {
+		first := rs.row(int(order[i]))
 		d.recs = append(d.recs, drec{row: order[i], content: -1, rep: -1})
 		seg, index := first.seg, first.index
 		j := i + 1
-		for ; j < len(order) && rs.rows[order[j]].id == first.id; j++ {
-			r := &rs.rows[order[j]]
+		for ; j < len(order) && rs.row(int(order[j])).id == first.id; j++ {
+			r := rs.row(int(order[j]))
 			if r.seg != seg || r.index != index {
 				d.holders = append(d.holders, extraHolder{id: r.id, seg: r.seg, index: r.index})
 				seg, index = r.seg, r.index
@@ -192,11 +252,13 @@ func (dv *deriving) step1(segID func(uint32) wire.ObjectID) {
 		}
 		i = j
 	}
+	return nil
 }
 
 // holderCompare orders two copies of one record: by their segment's object
 // id, then their record index, then their contents, which equal ids make
-// equal but which a test may set apart.
+// equal but which a test may set apart. Chunk lists not loaded compare as
+// equal; step1 loads them where that leaves a tie.
 func holderCompare(rs *rowSet, a, b *row, segID func(uint32) wire.ObjectID) int {
 	if a.seg != b.seg {
 		sa, sb := segID(a.seg), segID(b.seg)
@@ -212,12 +274,21 @@ func holderCompare(rs *rowSet, a, b *row, segID func(uint32) wire.ObjectID) int 
 		cmp.Compare(a.written, b.written), cmp.Compare(a.modified, b.modified), cmp.Compare(a.size, b.size),
 		placementCompare(rs, a, b),
 		slices.CompareFunc(rs.refs(a), rs.refs(b), func(x, y format.VersionID) int { return bytes.Compare(x[:], y[:]) }),
-		slices.CompareFunc(rs.chunkList(a), rs.chunkList(b), func(x, y chunkEntry) int {
-			ox, oy := rs.objectOf(&x), rs.objectOf(&y)
-			return cmp.Or(bytes.Compare(x.id[:], y.id[:]), cmp.Compare(x.loc, y.loc), cmp.Compare(x.plain, y.plain),
-				cmp.Compare(x.offset, y.offset), bytes.Compare(ox[:], oy[:]))
-		}),
+		chunkListCompare(rs, a, b),
 	)
+}
+
+// chunkListCompare orders two rows' chunk lists, 0 when either is not
+// loaded.
+func chunkListCompare(rs *rowSet, a, b *row) int {
+	if a.lazy || b.lazy {
+		return 0
+	}
+	return slices.CompareFunc(rs.chunkList(a), rs.chunkList(b), func(x, y chunkEntry) int {
+		ox, oy := rs.objectOf(&x), rs.objectOf(&y)
+		return cmp.Or(bytes.Compare(x.id[:], y.id[:]), cmp.Compare(x.loc, y.loc), cmp.Compare(x.plain, y.plain),
+			cmp.Compare(x.offset, y.offset), bytes.Compare(ox[:], oy[:]))
+	})
 }
 
 // placementCompare orders two rows by parent id and name, a row without
@@ -247,12 +318,10 @@ func cmpBool(a, b bool) int {
 // present. A discard's "bases" are its target, never replaced.
 func (dv *deriving) resolveBases() {
 	d, rs := dv.d, dv.rs
-	dv.bases = make([][]format.VersionID, len(d.recs))
 	for x := range d.recs {
-		r := &rs.rows[d.recs[x].row]
+		r := dv.row(int32(x))
 		raw := rs.refs(r)
 		if r.kind == format.KindDiscard || !dv.replaces(raw) {
-			dv.bases[x] = raw
 			continue
 		}
 		var out []format.VersionID
@@ -274,7 +343,10 @@ func (dv *deriving) resolveBases() {
 			out = append(out, id)
 		}
 		slices.SortFunc(out, func(a, b format.VersionID) int { return bytes.Compare(a[:], b[:]) })
-		dv.bases[x] = slices.Compact(out)
+		if dv.replaced == nil {
+			dv.replaced = make(map[int32][]format.VersionID)
+		}
+		dv.replaced[int32(x)] = slices.Compact(out)
 	}
 }
 
@@ -337,7 +409,7 @@ func (dv *deriving) step3() {
 			state[cur] = walking
 			path = append(path, cur)
 			next := int32(-1)
-			for _, id := range dv.bases[cur] {
+			for _, id := range dv.basesOf(cur) {
 				if y := dv.find(id); y >= 0 && isVersionKind(dv.row(y).kind) && (next < 0 || dv.d.later(dv.rs, y, next) > 0) {
 					next = y
 				}
@@ -369,13 +441,20 @@ func (dv *deriving) step3() {
 // that id is present (layout 3.1, condition LR-11).
 func (dv *deriving) step2() {
 	d := dv.d
+	total := 0
+	for x := range d.recs {
+		if d.recs[x].version {
+			total += len(dv.basesOf(int32(x)))
+		}
+	}
+	d.cbase = make([]int32, 0, total)
 	for x := range d.recs {
 		if !d.recs[x].version {
 			continue
 		}
 		start := int32(len(d.cbase))
 		self := dv.row(int32(x)).id
-		for _, id := range dv.bases[x] {
+		for _, id := range dv.basesOf(int32(x)) {
 			if id == self {
 				continue
 			}
@@ -430,7 +509,7 @@ func (dv *deriving) step5() {
 		if r.kind != format.KindDiscard {
 			continue
 		}
-		target := dv.bases[x][0]
+		target := dv.basesOf(int32(x))[0]
 		switch y := dv.find(target); {
 		case target == format.VersionID{}:
 		case y < 0 || !d.recs[y].version:
@@ -483,7 +562,9 @@ func (dv *deriving) placementSince() {
 			d.recs[x].psince, state[x] = sd.psince, done
 		}
 	}
-	var stack []int32
+	// A walk can go as deep as the node's versions, as a file saved again
+	// and again in one place goes, so the stack has room for them all.
+	stack := make([]int32, 0, len(d.recs))
 	for x := range d.recs {
 		if !d.recs[x].version || state[x] != unseen {
 			continue
@@ -516,7 +597,7 @@ func (dv *deriving) placementSince() {
 }
 
 // member returns what step 6 reads of head x.
-func (dv *deriving) member(x int32) groupMember {
+func (dv *deriving) member(x int32, keys *[]chunkKey) groupMember {
 	rec, r := &dv.d.recs[x], dv.row(x)
 	m := groupMember{id: r.id, written: r.written, kind: r.kind, discarded: rec.discarded}
 	if hasPlacement(r.kind) {
@@ -529,9 +610,11 @@ func (dv *deriving) member(x int32) groupMember {
 	default:
 		src := dv.row(rec.content)
 		m.nodeKind, m.size, m.exec = src.nodeKind, src.size, src.exec
+		start := len(*keys)
 		for _, c := range dv.rs.chunkList(src) {
-			m.chunks = append(m.chunks, chunkKey{id: c.id, plain: c.plain})
+			*keys = append(*keys, chunkKey{id: c.id, plain: c.plain})
 		}
+		m.chunks = (*keys)[start:len(*keys):len(*keys)]
 	}
 	return m
 }
@@ -545,8 +628,15 @@ func (dv *deriving) member(x int32) groupMember {
 func (dv *deriving) step6() {
 	d := dv.d
 	ms := make([]groupMember, len(d.heads))
+	total := 0
+	for _, h := range d.heads {
+		if c := d.recs[h].content; c >= 0 && dv.row(h).kind != format.KindDelete {
+			total += int(dv.row(c).nchunk)
+		}
+	}
+	keys := make([]chunkKey, 0, total) // every member's list, in one array
 	for i, h := range d.heads {
-		ms[i] = dv.member(h)
+		ms[i] = dv.member(h, &keys)
 	}
 	slots := make([]Slot, len(ms))
 	reps := make([]int, len(ms))

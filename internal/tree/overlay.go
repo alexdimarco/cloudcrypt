@@ -7,6 +7,7 @@
 package tree
 
 import (
+	"bytes"
 	"math"
 	"slices"
 	"sync/atomic"
@@ -97,9 +98,15 @@ type overlay struct {
 // fork returns an overlay that shares every page of o.
 func (o *overlay) fork() overlay { return overlay{log: o.log.fork(), blocks: o.blocks.fork()} }
 
-// bytesOf returns the bytes of overlay block i.
+// bytesOf returns the bytes of overlay block i, which the caller must not
+// change: the log's own bytes when the block lies in one page, since those
+// never change below any snapshot's length, else a copy.
 func (o *overlay) bytesOf(i uint32) []byte {
 	b := o.blocks.at(i)
+	if at := b.off % logPageSize; at+int64(b.n) <= logPageSize {
+		pg := o.log.pages[b.off/logPageSize]
+		return pg.data[at : at+int64(b.n) : at+int64(b.n)]
+	}
 	return o.log.read(b.off, b.n)
 }
 
@@ -148,9 +155,10 @@ func (s *Snapshot) Spill() (*Snapshot, error) {
 	slices.Sort(nodes)
 	ap := appender{s: t}
 	var rs rowSet
+	enc := newBlockEncoder(&rs)
 	for _, r := range nodes {
 		rs.reset()
-		base, err := t.readOverlay(r, &rs)
+		base, err := t.readOverlay(r, &rs, -1)
 		if err != nil {
 			return nil, err
 		}
@@ -159,8 +167,8 @@ func (s *Snapshot) Spill() (*Snapshot, error) {
 		if len(live) == 0 {
 			continue
 		}
-		blocks, err := encodeBlocks(t.nodes.at(r).id, &rs, live)
-		if err != nil {
+		var blocks [][]byte
+		if err := enc.each(t.nodes.at(r).id, live, func(b []byte) { blocks = append(blocks, bytes.Clone(b)) }); err != nil {
 			return nil, &StoreError{Err: err}
 		}
 		if err := ap.add(r, blocks); err != nil {
@@ -180,14 +188,20 @@ func (s *Snapshot) Spill() (*Snapshot, error) {
 }
 
 // readOverlay decodes node row r's overlay blocks, newest first, into rs
-// and returns the hist value its chain goes on with in the Store.
-func (s *Snapshot) readOverlay(r uint32, rs *rowSet) (uint64, error) {
+// and returns the hist value its chain goes on with in the Store. With
+// first not -1, the row a chain read began at, it may leave chunk lists in
+// their blocks, as readChain does; with -1 it keeps every row whole.
+func (s *Snapshot) readOverlay(r uint32, rs *rowSet, first int) (uint64, error) {
 	id := s.nodes.at(r).id
 	h := *s.hist.at(r)
 	for isOvTag(h) {
 		i := ovIndex(h)
 		data := s.ov.bytesOf(i)
-		if _, err := decodeBlock(data, id, Ref{Len: uint32(len(data))}, s.segs.len(), rs); err != nil {
+		lazy := int32(-1)
+		if first >= 0 {
+			lazy = rs.lazyBlock(first, chainBlock{ov: int32(i)})
+		}
+		if _, err := decodeBlock(data, id, Ref{Len: uint32(len(data))}, s.segs.len(), rs, lazy); err != nil {
 			return 0, &StoreError{Err: err}
 		}
 		h = s.ov.blocks.at(i).prev
@@ -199,8 +213,8 @@ func (s *Snapshot) readOverlay(r uint32, rs *rowSet) (uint64, error) {
 // has not left the set.
 func (s *Snapshot) liveRows(rs *rowSet, first int) []int {
 	var out []int
-	for i := first; i < len(rs.rows); i++ {
-		if s.segs.at(rs.rows[i].seg).flags&sfRemoved == 0 {
+	for i := first; i < rs.len(); i++ {
+		if s.segs.at(rs.row(i).seg).flags&sfRemoved == 0 {
 			out = append(out, i)
 		}
 	}
@@ -219,8 +233,8 @@ func (s *Snapshot) rebuildBloom() error {
 		if err := decodeAnyBlock(b, ref, &rs); err != nil {
 			return &StoreError{Ref: ref, Err: err}
 		}
-		for i := range rs.rows {
-			f.add(&rs.rows[i].id)
+		for i := range rs.len() {
+			f.add(&rs.row(i).id)
 		}
 		return nil
 	})
@@ -240,7 +254,7 @@ func decodeAnyBlock(b []byte, ref Ref, rs *rowSet) error {
 	}
 	var node [16]byte
 	copy(node[:], b[blockPrevAt-16:blockPrevAt])
-	_, err := decodeBlock(b, node, ref, math.MaxInt32, rs)
+	_, err := decodeBlock(b, node, ref, math.MaxInt32, rs, -1)
 	return err
 }
 

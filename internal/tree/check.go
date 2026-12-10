@@ -50,6 +50,7 @@ func checkSnapshot(s *Snapshot, key *CacheKey) error {
 		}
 	}
 	s.recShown = s.recoveredShown()
+	s.deriveRowLists()
 	return nil
 }
 
@@ -130,7 +131,7 @@ func (k *checker) overlay() {
 		}
 		data := s.ov.bytesOf(i)
 		rs.reset()
-		if _, err := decodeBlock(data, s.nodes.at(b.node).id, Ref{Len: uint32(len(data))}, s.segs.len(), &rs); err != nil {
+		if _, err := decodeBlock(data, s.nodes.at(b.node).id, Ref{Len: uint32(len(data))}, s.segs.len(), &rs, -1); err != nil {
 			k.fail("overlay block %d: %v", i, err)
 			return
 		}

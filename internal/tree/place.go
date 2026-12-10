@@ -42,6 +42,18 @@ const (
 // The suffix lengths of F-209, in hex characters.
 var suffixLengths = [...]uint8{8, 16, 32}
 
+// placeVisit, when not nil, is called with each node row that a merge's
+// placement (3.3 steps 7 to 9) or its Changes computation reads. Only
+// tests set it (export_test.go), to count what a merge visits.
+var placeVisit func(r uint32)
+
+// visit reports node row r to placeVisit.
+func visit(r uint32) {
+	if placeVisit != nil {
+		placeVisit(r)
+	}
+}
+
 // placeVersion is what places a rendered node (3.3 step 8): the version it
 // is placed from, with its parent row, its name's arena offset and its
 // placement-since.
@@ -145,52 +157,36 @@ type placer struct {
 	edge    []uint32 // howFolder: the parent folder's row
 	status  []uint8
 	suffix  []uint8
-	// dirty marks the node rows whose stored placement may have changed
-	// since the folder index was made: nil when the index holds nothing
-	// to keep, as in the Builder.
-	dirty []bool
 }
 
 // place runs 3.3 steps 7 to 9 over the whole snapshot, once every node's
-// steps 1 to 6 are in its rows: node states (a deleted folder kept for its
-// children becomes StateKept), placement (rendered parents, Recovered,
-// orphan roots and their release by the release set, cycles) and the
-// names in each folder (collision suffixes), filling each node row's
-// state, rparent, suffix and placement flags, and the folder index. It
-// reads node rows, head rows, the kept placements of deleted folders and
-// the release set, and never the Store (layout 3.1, 3.2).
-//
-// dirty, when not nil, marks the node rows whose steps 1 to 6 changed since
-// the folder index was made (the incremental merge's): the stored name and
-// placement-since of every other row are as the index has them, so step 9
-// computes collision keys only for the rows that are dirty or show in
-// another folder, or no longer or newly show, and names again only the
-// folders those leave or enter (design 3.6: "the collision groups of the
-// folders touched"). Steps 7 and 8 run over every node.
+// steps 1 to 6 are in its rows, as the Builder's Finish does: node states
+// (a deleted folder kept for its children becomes StateKept), placement
+// (rendered parents, Recovered, orphan roots and their release by the
+// release set, cycles) and the names in each folder (collision suffixes),
+// filling each node row's state, rparent, suffix and placement flags, and
+// the folder index, and deriving recShown, waits and multi. It reads node
+// rows, head rows, the kept placements of deleted folders and the release
+// set, and never the Store (layout 3.1, 3.2). A merge runs the same steps
+// only where its records can change them (placeIncremental), with the same
+// result.
 //
 // It derives everything from those tables, so its result depends only on
 // the record set, never on row numbers: every order it uses is by node id,
 // version order or bytes.
-func (s *Snapshot) place(dirty []bool) error {
+func (s *Snapshot) place() {
 	n := s.nodes.len()
 	p := &placer{
 		s: s, visited: make([]bool, n), kept: make([]bool, n), how: make([]uint8, n),
 		why: make([]Why, n), edge: make([]uint32, n), status: make([]uint8, n), suffix: make([]uint8, n),
-		dirty: dirty,
 	}
 	p.step7()
 	p.step8()
 	p.cycles()
 	p.resolve()
-	var entries []folderEntry
-	if dirty == nil {
-		entries = p.names()
-	} else {
-		entries = p.renames()
-	}
-	p.write(entries)
+	p.write(p.names())
 	s.recShown = s.recoveredShown()
-	return nil
+	s.deriveRowLists()
 }
 
 // step7 finds the deleted folders kept for their children (F-206): a walk
@@ -202,6 +198,7 @@ func (s *Snapshot) place(dirty []bool) error {
 func (p *placer) step7() {
 	s := p.s
 	for r := uint32(rowRecovered + 1); r < s.nodes.len(); r++ {
+		visit(r)
 		n := s.nodes.at(r)
 		if n.state() != StateLive {
 			continue
@@ -427,70 +424,7 @@ func (p *placer) names() []folderEntry {
 		for hi < len(entries) && entries[hi].folder == entries[lo].folder {
 			hi++
 		}
-		p.nameFolder(entries[lo:hi])
-		lo = hi
-	}
-	return entries
-}
-
-// renames is names for the incremental merge: it keeps the entry of each
-// node row that is not dirty and shows where it showed, with the key hash
-// the index has, computes the entries of the others, and runs step 9 again
-// only in the folders a row entered or left; every other row keeps its
-// suffix. The entries it returns are those names would give.
-func (p *placer) renames() []folderEntry {
-	s := p.s
-	n := s.nodes.len()
-	had, from := make([]bool, n), make([]uint32, n)
-	for i := range s.folders.len() {
-		e := s.folders.at(i)
-		had[e.node], from[e.node] = true, e.folder
-	}
-	changed := make([]bool, n)
-	touched := make(map[uint32]bool)
-	var fresh []folderEntry
-	for r := uint32(rowRecovered + 1); r < n; r++ {
-		shown := p.status[r] == statusShown
-		f := uint32(0)
-		if shown {
-			f = p.folderOf(r)
-		}
-		if !p.dirty[r] && had[r] == shown && (!shown || from[r] == f) {
-			continue
-		}
-		changed[r] = true
-		if had[r] {
-			touched[from[r]] = true
-		}
-		if shown {
-			touched[f] = true
-			fresh = append(fresh, folderEntry{folder: f, node: r, hash: keyHash(names.CollisionKey(s.storedName(r)))})
-		}
-	}
-	slices.SortFunc(fresh, s.folderEntryCompare)
-	entries := make([]folderEntry, 0, int(s.folders.len())+len(fresh))
-	for i := range s.folders.len() {
-		e := *s.folders.at(i)
-		if changed[e.node] {
-			continue
-		}
-		for len(fresh) > 0 && s.folderEntryCompare(fresh[0], e) < 0 {
-			entries, fresh = append(entries, fresh[0]), fresh[1:]
-		}
-		entries = append(entries, e)
-		if !touched[e.folder] {
-			p.suffix[e.node] = s.nodes.at(e.node).suffix
-		}
-	}
-	entries = append(entries, fresh...)
-	for lo := 0; lo < len(entries); {
-		hi := lo + 1
-		for hi < len(entries) && entries[hi].folder == entries[lo].folder {
-			hi++
-		}
-		if touched[entries[lo].folder] {
-			p.nameFolder(entries[lo:hi])
-		}
+		nameFolder(s, entries[lo:hi], func(r uint32, n uint8) { p.suffix[r] = n })
 		lo = hi
 	}
 	return entries
@@ -509,10 +443,9 @@ func (s *Snapshot) since(a, b uint32) int {
 }
 
 // nameFolder names the children of one folder, given as its index entries
-// in index order, setting the suffix of each member that does not keep its
-// stored name.
-func (p *placer) nameFolder(es []folderEntry) {
-	s := p.s
+// in index order, calling set with the suffix of each member that does not
+// keep its stored name; every other child's suffix is 0.
+func nameFolder(s *Snapshot, es []folderEntry, set func(r uint32, n uint8)) {
 	var others []uint32
 	for lo := 0; lo < len(es); {
 		hi := lo + 1
@@ -549,7 +482,8 @@ func (p *placer) nameFolder(es []folderEntry) {
 			name := withSuffix(stored, hex.EncodeToString(id[:])[:n])
 			key := names.CollisionKey(name)
 			if n == 32 || !given[key] && !hasKey(s, es, key) {
-				p.suffix[r], given[key] = n, true
+				set(r, n)
+				given[key] = true
 				break
 			}
 		}
@@ -592,56 +526,67 @@ func lastDot(name string) int {
 	return i
 }
 
+// placedFields returns the placement flags and rendered parent of a node
+// placed by how, why, edge and status, a cut cycle edge being howRecovered
+// with WhyCycle (3.3 steps 7 and 8).
+func placedFields(how uint8, why Why, edge uint32, status uint8) (flags uint16, rparent uint32) {
+	switch {
+	case how == howNone:
+	case status == statusShown:
+		rparent = folderOfHow(how, edge)
+		if how == howOrphan {
+			flags |= nfOrphan
+			why = WhyReleased
+		}
+		flags |= uint16(why) << nfWhyShift
+	case status == statusWaits:
+		flags |= nfWaits
+		if how == howOrphan {
+			flags |= nfOrphan
+		} else {
+			rparent = edge
+		}
+	}
+	return flags, rparent
+}
+
+// folderOfHow returns the folder row a shown node placed by how shows in:
+// its edge, the root or Recovered.
+func folderOfHow(how uint8, edge uint32) uint32 {
+	switch how {
+	case howFolder:
+		return edge
+	case howRoot:
+		return rowRoot
+	}
+	return rowRecovered
+}
+
+// stateAfter returns the state node row n has once step 7 has run: a
+// deleted folder is StateKept when kept is true, StateDeleted otherwise.
+func stateAfter(n *nodeRow, kept bool) State {
+	switch st := n.state(); {
+	case st != StateDeleted && st != StateKept:
+		return st
+	case kept:
+		return StateKept
+	}
+	return StateDeleted
+}
+
 // write stores what steps 7 to 9 gave: each node row's state, rendered
 // parent, suffix and placement flags, changing only the rows that differ,
-// and the folder index.
+// and the folder index, built whole.
 func (p *placer) write(entries []folderEntry) {
 	s := p.s
 	for r := uint32(rowRecovered + 1); r < s.nodes.len(); r++ {
 		n := s.nodes.at(r)
-		state := n.state()
-		if state == StateKept {
-			state = StateDeleted
-		}
-		if state == StateDeleted && p.kept[r] {
-			state = StateKept
-		}
-		var flags uint16
-		var rparent uint32
-		switch {
-		case p.how[r] == howNone:
-		case p.status[r] == statusShown:
-			rparent = p.folderOf(r)
-			why := p.why[r]
-			if p.how[r] == howOrphan {
-				flags |= nfOrphan
-				why = WhyReleased
-			}
-			flags |= uint16(why) << nfWhyShift
-		case p.status[r] == statusWaits:
-			flags |= nfWaits
-			if p.how[r] == howOrphan {
-				flags |= nfOrphan
-			} else {
-				rparent = p.edge[r]
-			}
-		}
-		flags |= n.flags&^(nfState|nfPlaced) | uint16(state)
+		flags, rparent := placedFields(p.how[r], p.why[r], p.edge[r], p.status[r])
+		flags |= n.flags&^(nfState|nfPlaced) | uint16(stateAfter(n, p.kept[r]))
 		if n.flags != flags || n.rparent != rparent || n.suffix != p.suffix[r] {
 			m := s.nodes.mut(r)
 			m.flags, m.rparent, m.suffix = flags, rparent, p.suffix[r]
 		}
 	}
-	// Only entries that differ change, so a merge that changes no entry,
-	// or none before the last pages, copies no page, or only those.
-	f := &s.folders
-	for i, e := range entries {
-		switch {
-		case uint32(i) >= f.len():
-			f.add(e)
-		case *f.at(uint32(i)) != e:
-			*f.mut(uint32(i)) = e
-		}
-	}
-	f.truncate(uint32(len(entries)))
+	s.folders = newFolderIndex(entries)
 }

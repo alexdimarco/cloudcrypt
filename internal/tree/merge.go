@@ -23,9 +23,12 @@ import (
 // fast path when its new rows need no row outside memory: they derive with
 // its current heads alone, with deriveSeeded, the function the Builder
 // uses. Otherwise it takes the slow path, which reads its chain and derives
-// it from all its rows with deriveNode. Steps 7 to 9 then run over the
-// whole snapshot. For any record set, the result answers every query as
-// the fresh merge of that set does (design 3.5; layout 3.5).
+// it from all its rows with deriveNode. Steps 7 to 9 then run again only
+// where those nodes can change them (placeIncremental: the folders the call
+// touches, their ancestors and their collision groups, design 3.5), and
+// Changes compares only the nodes that can differ. For any record set, the
+// result answers every query as the fresh merge of that set does (design
+// 3.5; layout 3.5).
 
 // forceSlow sends every node down the slow path. Only tests set it, to
 // compare the fast path with the slow path (layout 3.5).
@@ -87,10 +90,13 @@ type merger struct {
 	affected map[uint32]bool
 	// refusedChanged holds the nodes whose refused versions changed.
 	refusedChanged map[format.NodeID]bool
-	// derived holds the node rows derived again in this call.
-	derived map[uint32]bool
+	// derived holds the node rows derived again in this call, and written
+	// the rows whose placement the incremental placement changed.
+	derived, written map[uint32]bool
 	// fast and slow count the nodes each path derived, for tests.
 	fast, slow int
+	// enc encodes the new rows of each node in turn, keeping its memory.
+	enc blockEncoder
 }
 
 // added is one entry of a merge's Add, with its node and segment rows.
@@ -136,10 +142,14 @@ func (m *merger) run(in *Input) error {
 		}
 	}
 
-	refused := cloneRefused(in.Refused)
-	refusedBy := refusedByNode(refused)
-	m.refusedChanged = refusedDiff(s.small.refusedBy, refusedBy)
-	s.small.refused, s.small.refusedBy = refused, refusedBy
+	// The refused-version map is replaced whole; one equal to prev's keeps
+	// prev's tables, which no snapshot changes, instead of copying them.
+	if !sameRefused(in.Refused, s.small.refused) {
+		refused := cloneRefused(in.Refused)
+		refusedBy := refusedByNode(refused)
+		m.refusedChanged = refusedDiff(s.small.refusedBy, refusedBy)
+		s.small.refused, s.small.refusedBy = refused, refusedBy
+	}
 
 	byNode := make(map[uint32][]added)
 	for _, a := range adds {
@@ -177,11 +187,8 @@ func (m *merger) run(in *Input) error {
 		}
 	}
 	s.small.release = maps.Clone(in.Release)
-	dirty := make([]bool, s.nodes.len())
-	for r := range dirty {
-		dirty[r] = m.derived[uint32(r)] || uint32(r) >= m.prev.nodes.len()
-	}
-	return s.place(dirty)
+	m.written = s.placeIncremental(m.prev, m.derived)
+	return nil
 }
 
 // findAffected finds the nodes that held a row of a removed segment: a
@@ -199,8 +206,8 @@ func (m *merger) findAffected() error {
 		if err := decodeAnyBlock(b, ref, &rs); err != nil {
 			return &StoreError{Ref: ref, Err: err}
 		}
-		for i := range rs.rows {
-			if m.removed[rs.rows[i].seg] {
+		for i := range rs.len() {
+			if m.removed[rs.row(i).seg] {
 				ids[format.NodeID(b[blockPrevAt-16:blockPrevAt])] = true
 				break
 			}
@@ -232,6 +239,12 @@ func cloneRefused(m map[format.VersionID]Refused) map[format.VersionID]Refused {
 		out[id] = Refused{Node: r.Node, Base: slices.Clone(r.Base)}
 	}
 	return out
+}
+
+// sameRefused reports whether two refused-version maps hold the same
+// versions, each with the same node and base ids.
+func sameRefused(a, b map[format.VersionID]Refused) bool {
+	return maps.EqualFunc(a, b, func(x, y Refused) bool { return x.Node == y.Node && slices.Equal(x.Base, y.Base) })
 }
 
 // storeErr wraps err in a *StoreError unless it already is one.
@@ -269,26 +282,51 @@ func refusedDiff(a, b map[format.NodeID]map[format.VersionID][]format.VersionID)
 func (m *merger) node(r uint32, adds []added) error {
 	s := m.s
 	refused := s.small.refusedOf(s.nodes.at(r).id)
+	// Room for the new rows, so the set does not grow while they come.
+	ids, chunks := 0, 0
+	for _, a := range adds {
+		ids += max(len(a.e.Base), 1)
+		chunks += len(a.e.Chunks)
+	}
 	var rs rowSet
+	rs.rows.reserve(len(adds))
+	rs.ids.reserve(ids)
+	rs.chunks = make([]chunkEntry, 0, chunks)
 	for _, a := range adds {
 		rs.addEntry(a.e, a.seg, r)
 	}
-	k := len(rs.rows)
+	k := rs.len()
 	if m.fastOK(r, &rs, k) {
+		// Room for the heads the fast path seeds: a move head with the put
+		// it takes its content from.
+		rows, ids, chunks := 0, 0, 0
+		for h := s.nodes.at(r).head; h != 0; h = s.heads.at(h).next {
+			rows, ids, chunks = rows+2, ids+1, chunks+2*int(s.heads.at(h).nchunks)
+		}
+		rs.rows.reserve(rows)
+		rs.ids.reserve(ids)
+		rs.chunks = slices.Grow(rs.chunks, chunks)
 		seeds := s.seedHeads(r, &rs)
-		if d := deriveSeeded(&rs, refused, s.segID, seeds); d.state == StateLive {
+		d, err := deriveSeeded(&rs, refused, s.segID, seeds)
+		if err != nil {
+			return err
+		}
+		if d.state == StateLive {
 			s.storeNode(r, d, &rs, s.release(r, true), !plantTreeBug)
 			m.fast++
 			return m.finish(r, &rs, k)
 		}
 		// The node would stop being live: the slow path derives its kind
 		// and kept placement from its chain (condition LR-3).
-		rs.rows = rs.rows[:k]
+		rs.truncate(k)
 	}
 	if err := s.readChain(r, &rs); err != nil {
 		return err
 	}
-	d := deriveNode(&rs, refused, s.segID)
+	d, err := deriveNode(&rs, refused, s.segID)
+	if err != nil {
+		return err
+	}
 	s.storeNode(r, d, &rs, s.release(r, false), false)
 	m.slow++
 	return m.finish(r, &rs, k)
@@ -306,15 +344,14 @@ func (m *merger) finish(r uint32, rs *rowSet, k int) error {
 	for i := range rows {
 		rows[i] = i
 	}
-	blocks, err := encodeBlocks(s.nodes.at(r).id, rs, rows)
-	if err != nil {
+	// The overlay copies each block, so the encoder's memory serves them
+	// all.
+	m.enc.rs = rs
+	if err := m.enc.each(s.nodes.at(r).id, rows, func(b []byte) { s.addOverlay(r, b) }); err != nil {
 		return err
 	}
-	for _, b := range blocks {
-		s.addOverlay(r, b)
-	}
 	for i := range k {
-		s.bloom.add(&rs.rows[i].id)
+		s.bloom.add(&rs.row(i).id)
 	}
 	return nil
 }
@@ -342,7 +379,7 @@ func (m *merger) fastOK(r uint32, rs *rowSet, k int) bool {
 	refused := t.refusedOf(nd.id)
 	fresh := make(map[format.VersionID]bool, k)
 	for i := range k {
-		fresh[rs.rows[i].id] = true
+		fresh[rs.row(i).id] = true
 	}
 	for id := range fresh {
 		if _, ok := refused[id]; ok || s.isHead(r, id) || s.bloom.mayContain(&id) || namesID(t.pending[r], id) || namesID(t.waiting[r], id) {
@@ -351,7 +388,7 @@ func (m *merger) fastOK(r uint32, rs *rowSet, k int) bool {
 	}
 	known := func(id format.VersionID) bool { return fresh[id] || s.isHead(r, id) || !s.bloom.mayContain(&id) }
 	for i := range k {
-		w := &rs.rows[i]
+		w := rs.row(i)
 		refs := rs.refs(w)
 		if w.kind == format.KindDiscard {
 			if refs[0] != (format.VersionID{}) && !known(refs[0]) {
@@ -407,7 +444,7 @@ func (s *Snapshot) seedHeads(r uint32, rs *rowSet) map[format.VersionID]seed {
 		hr := s.heads.at(h)
 		w := row{
 			id: hr.id, written: hr.written, seg: uint32(hr.home >> 32), index: uint32(hr.home), node: r,
-			kind: hr.kind(), ref: uint32(len(rs.ids)),
+			kind: hr.kind(),
 		}
 		if hasPlacement(w.kind) {
 			w.parent = rs.parentIndex(s.nodes.at(hr.parent).id)
@@ -418,19 +455,18 @@ func (s *Snapshot) seedHeads(r uint32, rs *rowSet) map[format.VersionID]seed {
 			s.headContent(hr, &w, rs)
 		case w.kind == format.KindMove && hr.sizeFlags&hfWaiting == 0:
 			src := s.small.moveSrc[h]
-			rs.ids = append(rs.ids, src.put)
-			w.nref = 1
+			w.ref, w.nref = rs.addIDs(src.put), 1
 			if !puts[src.put] {
 				puts[src.put] = true
 				p := row{
 					id: src.put, written: hr.written, seg: src.seg, index: src.index, node: r,
-					kind: format.KindPut, parent: w.parent, name: w.name, ref: uint32(len(rs.ids)),
+					kind: format.KindPut, parent: w.parent, name: w.name,
 				}
 				s.headContent(hr, &p, rs)
-				rs.rows = append(rs.rows, p)
+				rs.push(p)
 			}
 		}
-		rs.rows = append(rs.rows, w)
+		rs.push(w)
 		seeds[hr.id] = seed{psince: hr.psince, targeted: hr.sizeFlags&hfDiscarded != 0}
 	}
 	return seeds
@@ -461,13 +497,25 @@ type rendering struct {
 	copies []Copy
 }
 
-// renderingOf returns what s shows of node id.
+// renderingOf returns what s shows of node id, reading a live node's heads
+// once for both its view and its copies.
 func (s *Snapshot) renderingOf(id format.NodeID) rendering {
 	var g rendering
-	g.view, g.ok = s.Node(id)
-	if r, ok := s.nodeRowOf(id); ok {
-		for _, h := range s.copiesOf(r) {
-			g.copies = append(g.copies, s.copyView(r, h))
+	r, ok := s.nodeRowOf(id)
+	if !ok || s.nodes.at(r).state() == StateUnknown {
+		return g
+	}
+	var lh *liveHeads
+	if s.nodes.at(r).state() == StateLive {
+		h := s.headsOf(r)
+		lh = &h
+	}
+	g.view, g.ok = s.nodeView(r, lh), true
+	if lh != nil && s.nodes.at(r).nheads >= 2 {
+		for i, h := range lh.rows {
+			if lh.slots[i] == SlotConflict {
+				g.copies = append(g.copies, s.copyView(r, h))
+			}
 		}
 	}
 	return g
@@ -489,69 +537,89 @@ func (a *rendering) equal(b *rendering) bool {
 
 // changes returns the nodes whose rendering differs between m.prev and
 // m.s: what Node shows of them, or their conflict copies. It compares only
-// candidates, which hold every node that can differ: a node derived again,
-// a node whose row the placement steps changed, a new row, a node whose
-// release changed; a node waiting for data under a row on its way up that
-// is one of those, since its missing parent id comes from there; and a
-// node with a conflict copy in such a folder.
+// candidates, which hold every node that can differ: a node derived again
+// or new, a node whose row the placement changed, a node whose release
+// changed; a node waiting for data under such a row on its way up, since
+// its missing parent id comes from there; and a node with a conflict copy
+// placed in such a row, or waiting under one. Waiting nodes and nodes with
+// two or more heads come from s's lists, so it reads no other row. A new
+// node has no rendering in m.prev, so it changed when it has a version.
 func (m *merger) changes() Changes {
 	s, prev := m.s, m.prev
-	n := s.nodes.len()
-	dirty := make([]bool, n)
-	for r := uint32(rowRecovered + 1); r < n; r++ {
-		dirty[r] = r >= prev.nodes.len() || m.derived[r] || *s.nodes.at(r) != *prev.nodes.at(r)
-	}
+	released := make(map[uint32]bool)
 	for _, rel := range []map[format.NodeID]bool{prev.small.release, s.small.release} {
 		for id := range rel {
 			if prev.small.release[id] != s.small.release[id] {
 				if r, ok := s.nodeRowOf(id); ok {
-					dirty[r] = true
+					released[r] = true
 				}
 			}
 		}
 	}
+	dirty := func(r uint32) bool { return r >= prev.nodes.len() || m.derived[r] || m.written[r] || released[r] }
 	// up says whether a row, or a row on the way up that its missing
-	// parent id reads, is dirty: 1 no, 2 yes.
-	up := make([]uint8, n)
+	// parent id reads, is dirty.
+	up := make(map[uint32]bool)
 	var path []uint32
 	dirtyUp := func(r uint32) bool {
 		path = path[:0]
 		res := false
-		for x := r; x > rowRecovered && len(path) <= int(n); {
-			if up[x] != 0 {
-				res = up[x] == 2
+		for x := r; x > rowRecovered && len(path) <= int(s.nodes.len()); {
+			if v, ok := up[x]; ok {
+				res = v
 				break
 			}
+			visit(x)
 			path = append(path, x)
 			nd := s.nodes.at(x)
-			if dirty[x] || nd.flags&nfWaits == 0 || nd.flags&nfOrphan != 0 {
-				res = dirty[x]
+			if dirty(x) || nd.flags&nfWaits == 0 || nd.flags&nfOrphan != 0 {
+				res = dirty(x)
 				break
 			}
 			x = nd.rparent
 		}
-		v := uint8(1)
-		if res {
-			v = 2
-		}
 		for _, y := range path {
-			up[y] = v
+			up[y] = res
 		}
 		return res
 	}
-	var out []format.NodeID
-	for r := uint32(rowRecovered + 1); r < n; r++ {
-		nd := s.nodes.at(r)
-		c := dirty[r] || nd.flags&nfWaits != 0 && dirtyUp(r)
-		if !c && nd.nheads >= 2 {
-			for _, h := range s.copiesOf(r) {
-				if dirtyUp(s.heads.at(h).parent) {
-					c = true
-					break
-				}
+	cands := make(map[uint32]bool)
+	for _, set := range []map[uint32]bool{m.derived, m.written, released} {
+		for r := range set {
+			cands[r] = true
+		}
+	}
+	for r := prev.nodes.len(); r < s.nodes.len(); r++ {
+		cands[r] = true
+	}
+	for _, r := range s.waits {
+		if !cands[r] && dirtyUp(r) {
+			cands[r] = true
+		}
+	}
+	for _, r := range s.multi {
+		if cands[r] || s.nodes.at(r).state() != StateLive {
+			continue
+		}
+		visit(r)
+		for h := s.nodes.at(r).head; h != 0; h = s.heads.at(h).next {
+			if hr := s.heads.at(h); hasPlacement(hr.kind()) && dirtyUp(hr.parent) {
+				cands[r] = true
+				break
 			}
 		}
-		if !c {
+	}
+	var out []format.NodeID
+	for r := range cands {
+		if r <= rowRecovered {
+			continue
+		}
+		visit(r)
+		nd := s.nodes.at(r)
+		if r >= prev.nodes.len() {
+			if nd.state() != StateUnknown {
+				out = append(out, nd.id)
+			}
 			continue
 		}
 		a, b := prev.renderingOf(nd.id), s.renderingOf(nd.id)

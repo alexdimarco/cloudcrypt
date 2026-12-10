@@ -80,6 +80,12 @@ func fuzzMergeID(i int) format.VersionID { return vid(fmt.Sprint("fz", i)) }
 // decodeFuzzMergeSet turns data into a record set and a plan; any input of
 // at least a header gives one, and every entry is one a record can be.
 func decodeFuzzMergeSet(data []byte) *fuzzMergeSet {
+	return decodeFuzzMergeSetUpTo(data, fuzzMergeMaxRecords)
+}
+
+// decodeFuzzMergeSetUpTo is decodeFuzzMergeSet with at most most records,
+// for the tests of merges larger than the fuzzer's.
+func decodeFuzzMergeSetUpTo(data []byte, most int) *fuzzMergeSet {
 	if len(data) < fuzzMergeHeader {
 		return nil
 	}
@@ -93,7 +99,7 @@ func decodeFuzzMergeSet(data []byte) *fuzzMergeSet {
 		}
 	}
 	fs.nodes = append(fs.nodes, fuzzMergeGhost, root)
-	count := min((len(data)-fuzzMergeHeader)/fuzzMergeRecord, fuzzMergeMaxRecords)
+	count := min((len(data)-fuzzMergeHeader)/fuzzMergeRecord, most)
 	before := make(map[format.NodeID][]int) // each node's records so far
 	ref := func(b byte, node format.NodeID) (format.VersionID, bool) {
 		switch b & 3 {
@@ -256,7 +262,11 @@ func recordBytes(e *Entry) int {
 	return 1 + uvarintLen(uint64(body)) + body
 }
 
-func uvarintLen(x uint64) int { return len(binary.AppendUvarint(nil, x)) }
+// uvarintLen returns the length of x as a uvarint, allocating nothing.
+func uvarintLen(x uint64) int {
+	var b [binary.MaxVarintLen64]byte
+	return binary.PutUvarint(b[:], x)
+}
 
 // fuzzMergeSlack is the fixed part of FuzzMerge's allocation bound (M2
 // design 11.5: "a fixed amount for the first pages and indexes"): a merge
@@ -349,8 +359,10 @@ func fuzzMergeRoundTrip(t *testing.T, s *Snapshot, st *memStore) *Snapshot {
 // Merge of the set allocates at most 16 times the records' size plus a
 // fixed amount (mergeAllocBound), and each step of the plan likewise for
 // the set it gives; and that the plan's result answers every query as the
-// one Merge of the set does, and as the Builder's fresh merge does. Its
-// signal (M2 design 11.5): built with the tag cloudcrypt_plant_tree_bug
+// one Merge of the set does, and as the Builder's fresh merge does; and
+// that after each step the incremental placement holds exactly what the
+// full placement gives (wantPlacedAsFull). Its signal (M2 design 11.5):
+// built with the tag cloudcrypt_plant_tree_bug
 // (plant_tree_bug_test.go), the fast path drops a node's pending names,
 // waiting discards and holders, which no seed shows, and one 30-second run
 // of the fuzzer must find an input that shows it.
@@ -384,6 +396,7 @@ func FuzzMerge(f *testing.F) {
 			if got, bound := mergeAllocated(func() { next, _, err = Merge(s, in) }), mergeAllocBound(merged); err != nil || got > bound {
 				t.Fatalf("step %d: %v, %d bytes allocated, bound %d", i, err, got, bound)
 			}
+			wantPlacedAsFull(t, fmt.Sprintf("step %d", i), next)
 			s = next
 			if fs.sched[i]&1 != 0 {
 				if s, err = s.Spill(); err != nil {

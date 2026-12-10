@@ -77,8 +77,8 @@ func TestMergeKeptPlacementWhateverDeleteOrder(t *testing.T) {
 // suffix back when the earlier file moves away; a folder renamed keeps its
 // children's names; and a merge in another folder changes no name. Each
 // step is merged alone, and answers as the fresh merge of the set so far.
-// Break it by: in placer.renames, keep the suffix of every node that is
-// not dirty, even in a folder a node entered or left.
+// Break it by: in incPlacer.write, keep the suffix of every node outside
+// the region, even in a folder a node entered or left.
 func TestMergeNamesInTouchedFolders(t *testing.T) {
 	A, B, F, c1, c2, x := nid(1), nid(2), nid(3), nid(4), nid(5), nid(6)
 	steps := []struct {
@@ -718,10 +718,10 @@ func TestCacheDecodeRefusesOverlay(t *testing.T) {
 		{"a block of another node's rows", func(c *Snapshot) { reblock(c, 1, c.ov.bytesOf(0)) }},
 		{"a segment row out of range", func(c *Snapshot) {
 			var rs rowSet
-			if _, err := decodeBlock(c.ov.bytesOf(1), b, Ref{Len: c.ov.blocks.at(1).n}, c.segs.len(), &rs); err != nil {
+			if _, err := decodeBlock(c.ov.bytesOf(1), b, Ref{Len: c.ov.blocks.at(1).n}, c.segs.len(), &rs, -1); err != nil {
 				t.Fatal(err)
 			}
-			rs.rows[0].seg = 99
+			rs.row(0).seg = 99
 			reblock(c, 1, encodeBlock(b, &rs, []int{0}))
 		}},
 		{"a block on two chains", func(c *Snapshot) { *c.hist.mut(rb) = ovTag(2) }},

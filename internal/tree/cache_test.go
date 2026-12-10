@@ -339,10 +339,7 @@ func TestCacheDecodeRefusals(t *testing.T) {
 			return cmp.Or(cmp.Compare(a.folder, b.folder), cmp.Compare(a.hash, b.hash),
 				bytes.Compare(c.nodes.at(a.node).id[:], c.nodes.at(b.node).id[:]))
 		})
-		c.folders = table[folderEntry]{}
-		for _, e := range es {
-			c.folders.add(e)
-		}
+		c.folders = newFolderIndex(es)
 	}
 	cases := []struct {
 		name string

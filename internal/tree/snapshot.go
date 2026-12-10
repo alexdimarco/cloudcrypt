@@ -37,7 +37,7 @@ type Snapshot struct {
 	objects table[wire.ObjectID]
 	segs    table[segRow]
 	names   arena
-	folders table[folderEntry]
+	folders folderIndex
 
 	nodeIdx  hashIndex // node id -> node row
 	headIdx  hashIndex // head version id -> head row
@@ -53,6 +53,13 @@ type Snapshot struct {
 	// which then shows in the root (F-210); place sets it, and Decode
 	// derives it again.
 	recShown bool
+	// waits holds, in ascending order, the node rows that wait for data,
+	// and multi those with two or more heads, which alone can have
+	// conflict copies. Neither is in the cache: the placement keeps them,
+	// and the Builder and Decode derive them, so that a merge finds the
+	// waiting children of a folder, and the conflict copies a change may
+	// move, without reading every node row.
+	waits, multi []uint32
 
 	small *smallTables
 	ov    overlay // rows merged since the last spill (layout 2.2)
@@ -69,7 +76,23 @@ func (s *Snapshot) fork() *Snapshot {
 		nodeIdx: s.nodeIdx.fork(), headIdx: s.headIdx.fork(), chunkIdx: s.chunkIdx.fork(),
 		segIdx: s.segIdx.fork(), objIdx: s.objIdx.fork(),
 		bloom: s.bloom.fork(), maxRaise: s.maxRaise, recShown: s.recShown,
+		waits: s.waits, multi: s.multi,
 		small: s.small.fork(), ov: s.ov.fork(),
+	}
+}
+
+// deriveRowLists sets waits and multi from the node rows, as the Builder
+// and Decode do once; a merge keeps them up to date.
+func (s *Snapshot) deriveRowLists() {
+	s.waits, s.multi = nil, nil
+	for r := uint32(rowRecovered + 1); r < s.nodes.len(); r++ {
+		n := s.nodes.at(r)
+		if n.flags&nfWaits != 0 {
+			s.waits = append(s.waits, r)
+		}
+		if n.nheads >= 2 {
+			s.multi = append(s.multi, r)
+		}
 	}
 }
 
@@ -217,6 +240,10 @@ type smallTables struct {
 	// 2.2), and Encode leaves them out.
 	freeHeads  []uint32
 	freeChunks map[uint32][]uint32
+	// freeMine holds the lengths whose free list in freeChunks this
+	// snapshot made since it was forked, so it may change them in place:
+	// a shared list is copied once per call, not at every change.
+	freeMine map[uint32]bool
 
 	// owned marks the fields this snapshot may change in place: those it
 	// made or copied since it was forked.
@@ -239,8 +266,22 @@ const (
 // none.
 func (t *smallTables) fork() *smallTables {
 	c := *t
-	c.owned = 0
+	c.owned, c.freeMine = 0, nil
 	return &c
+}
+
+// freeList returns the free list of chunk ranges of length l for changing
+// in place, copying it first unless this snapshot made it.
+func (t *smallTables) freeList(l uint32) []uint32 {
+	t.own(ownFree)
+	if !t.freeMine[l] {
+		if t.freeMine == nil {
+			t.freeMine = make(map[uint32]bool)
+		}
+		t.freeMine[l] = true
+		t.freeChunks[l] = slices.Clone(t.freeChunks[l])
+	}
+	return t.freeChunks[l]
 }
 
 // own copies the group of tables bit names, unless t already owns it, so
@@ -474,8 +515,8 @@ func (s *Snapshot) storeNode(r uint32, d *derived, rs *rowSet, names map[string]
 			for c := hr.chunks; c < hr.chunks+hr.nchunks; c++ {
 				s.chunkIdx.insert(hashBytes(s.chunks.at(c).id[:]), c, s.chunkHash)
 			}
-			if rec := &d.recs[x]; rs.rows[rec.row].kind == format.KindMove && rec.content >= 0 {
-				src := &rs.rows[d.recs[rec.content].row]
+			if rec := &d.recs[x]; rs.row(int(rec.row)).kind == format.KindMove && rec.content >= 0 {
+				src := rs.row(int(d.recs[rec.content].row))
 				t.own(ownMoveSrc)
 				t.moveSrc[h] = contentSource{put: src.id, seg: src.seg, index: src.index}
 			}
@@ -490,7 +531,7 @@ func (s *Snapshot) storeNode(r uint32, d *derived, rs *rowSet, names map[string]
 		n.nheads = uint8(min(len(order), 255))
 	}
 	if d.state == StateDeleted && d.kind == format.NodeFolder && d.kept >= 0 {
-		k := &rs.rows[d.recs[d.kept].row]
+		k := rs.row(int(d.recs[d.kept].row))
 		t.own(ownKept)
 		t.kept[r] = keptPlacement{
 			id: k.id, written: k.written, psince: d.recs[d.kept].psince,
@@ -567,8 +608,7 @@ func (s *Snapshot) allocChunks(n uint32) uint32 {
 		case best != 0:
 			start = t.takeChunks(best, 0)
 			if best > n {
-				rest := t.freeChunks[best-n]
-				t.freeChunks[best-n] = append(rest[:len(rest):len(rest)], start+n)
+				t.freeChunks[best-n] = append(t.freeList(best-n), start+n)
 			}
 			return start
 		case tail != 0:
@@ -588,8 +628,7 @@ func (s *Snapshot) allocChunks(n uint32) uint32 {
 // takeChunks takes a free chunk range of length l out of the free list and
 // returns its start: the one starting at at, or with at 0 the last listed.
 func (t *smallTables) takeChunks(l, at uint32) uint32 {
-	t.own(ownFree)
-	free := t.freeChunks[l]
+	free := t.freeList(l)
 	i := len(free) - 1
 	if at != 0 {
 		i = slices.Index(free, at)
@@ -598,7 +637,7 @@ func (t *smallTables) takeChunks(l, at uint32) uint32 {
 	if len(free) == 1 {
 		delete(t.freeChunks, l)
 	} else {
-		t.freeChunks[l] = slices.Delete(slices.Clone(free), i, i+1)
+		t.freeChunks[l] = slices.Delete(free, i, i+1)
 	}
 	return start
 }
@@ -611,7 +650,7 @@ func (t *smallTables) takeChunks(l, at uint32) uint32 {
 // and holders, which deriving it from all its rows gives again.
 func (s *Snapshot) release(r uint32, keepSmall bool) map[string]uint32 {
 	t := s.small
-	names := make(map[string]uint32)
+	names := make(map[string]uint32, s.nodes.at(r).nheads)
 	for h := s.nodes.at(r).head; h != 0; {
 		hr := *s.heads.at(h)
 		s.headIdx.remove(hashBytes(hr.id[:]), h, s.headHash)
@@ -621,8 +660,7 @@ func (s *Snapshot) release(r uint32, keepSmall bool) map[string]uint32 {
 		}
 		t.own(ownFree)
 		if hr.nchunks > 0 {
-			free := t.freeChunks[hr.nchunks]
-			t.freeChunks[hr.nchunks] = append(free[:len(free):len(free)], hr.chunks)
+			t.freeChunks[hr.nchunks] = append(t.freeList(hr.nchunks), hr.chunks)
 		}
 		t.freeHeads = append(t.freeHeads, h)
 		if _, ok := t.moveSrc[h]; ok {
@@ -654,7 +692,7 @@ func (s *Snapshot) release(r uint32, keepSmall bool) map[string]uint32 {
 // rows; nameOf gives the arena offset of a name of rs.
 func (s *Snapshot) headRowFor(r uint32, d *derived, rs *rowSet, x int32, nameOf func(uint32) uint32) headRow {
 	rec := &d.recs[x]
-	w := &rs.rows[rec.row]
+	w := rs.row(int(rec.row))
 	hr := headRow{
 		id: w.id, written: w.written, psince: rec.psince, node: r,
 		home:      uint64(w.seg)<<32 | uint64(w.index),
@@ -672,7 +710,7 @@ func (s *Snapshot) headRowFor(r uint32, d *derived, rs *rowSet, x int32, nameOf 
 	case rec.content < 0:
 		hr.sizeFlags |= hfWaiting
 	default:
-		src := &rs.rows[d.recs[rec.content].row]
+		src := rs.row(int(d.recs[rec.content].row))
 		hr.sizeFlags |= uint64(src.nodeKind) << hfNodeKindShift
 		hr.sizeFlags |= src.size & hfSizeMask
 		if src.exec {

@@ -7,9 +7,11 @@
 package tree
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
 	"github.com/alexdimarco/cloudcrypt/internal/names"
@@ -71,116 +73,6 @@ var (
 	errBlockPrev      = errors.New("block's previous block does not lie before it")
 	errBlockRange     = errors.New("block names a row number out of range")
 )
-
-// row is one stored row in the working form that the Builder buffers and a
-// chain read gives: fixed-size and free of Go pointers, its variable parts
-// held by range in its rowSet.
-type row struct {
-	id       format.VersionID
-	written  int64
-	modified int64
-	size     uint64
-	seg      uint32 // Home: the segment's row number
-	index    uint32 // Home: the record's index in its segment
-	parent   uint32 // put, move: index in rowSet.parents
-	name     uint32 // put, move: index in rowSet.names
-	ref      uint32 // first id in rowSet.ids: the base ids, or a discard's target
-	nref     uint32
-	chunk    uint32 // first entry in rowSet.chunks
-	nchunk   uint32
-	node     uint32 // the node's row number, for the Builder's buffer
-	kind     format.RecordKind
-	nodeKind format.NodeKind
-	exec     bool
-}
-
-// chunkEntry is one chunk-list entry of a row.
-type chunkEntry struct {
-	id     format.ChunkID
-	object uint32 // index in rowSet.objects, for locations 0x01 and 0x03
-	offset uint32 // location 0x01 only
-	plain  uint32
-	loc    format.ChunkLocation
-}
-
-// rowSet holds rows and their variable parts. Parent ids, names and object
-// ids are kept once each.
-type rowSet struct {
-	rows    []row
-	ids     []format.VersionID
-	chunks  []chunkEntry
-	parents []format.NodeID
-	names   []string
-	objects []wire.ObjectID
-
-	parentAt map[format.NodeID]uint32
-	nameAt   map[string]uint32
-	objectAt map[wire.ObjectID]uint32
-
-	// bytes estimates the memory the set holds, for the Builder's buffer.
-	bytes int
-}
-
-// Sizes the rowSet's estimate counts [judgement]: a row takes 96 bytes and
-// a chunk entry 48 on a 64-bit system, and a map entry about 48 bytes
-// beside its key.
-const (
-	rowBytes      = 96
-	chunkBytes    = 48
-	mapEntryBytes = 48
-)
-
-func (rs *rowSet) parentIndex(id format.NodeID) uint32 {
-	if i, ok := rs.parentAt[id]; ok {
-		return i
-	}
-	if rs.parentAt == nil {
-		rs.parentAt = make(map[format.NodeID]uint32)
-	}
-	i := uint32(len(rs.parents))
-	rs.parents = append(rs.parents, id)
-	rs.parentAt[id] = i
-	rs.bytes += 2*len(id) + mapEntryBytes
-	return i
-}
-
-func (rs *rowSet) nameIndex(name string) uint32 {
-	if i, ok := rs.nameAt[name]; ok {
-		return i
-	}
-	if rs.nameAt == nil {
-		rs.nameAt = make(map[string]uint32)
-	}
-	i := uint32(len(rs.names))
-	rs.names = append(rs.names, name)
-	rs.nameAt[name] = i
-	rs.bytes += 16 + len(name) + mapEntryBytes
-	return i
-}
-
-func (rs *rowSet) objectIndex(id wire.ObjectID) uint32 {
-	if i, ok := rs.objectAt[id]; ok {
-		return i
-	}
-	if rs.objectAt == nil {
-		rs.objectAt = make(map[wire.ObjectID]uint32)
-	}
-	i := uint32(len(rs.objects))
-	rs.objects = append(rs.objects, id)
-	rs.objectAt[id] = i
-	rs.bytes += 2*len(id) + mapEntryBytes
-	return i
-}
-
-// refs returns the ids a row names: its base ids, or a discard's target.
-func (rs *rowSet) refs(r *row) []format.VersionID {
-	return rs.ids[r.ref : r.ref+r.nref]
-}
-
-// chunkList returns a row's chunk-list entries.
-func (rs *rowSet) chunkList(r *row) []chunkEntry {
-	return rs.chunks[r.chunk : r.chunk+r.nchunk]
-}
 
 // objectOf returns the pack or segment id a chunk-list entry names, zero for
 // location 0x02, which names none.
@@ -267,53 +159,6 @@ func checkEntry(e *Entry) error {
 	return nil
 }
 
-// addEntry appends the row of e, a put, move, delete or discard that
-// checkEntry accepted, read from the segment whose row number is seg, to
-// rs, for the node whose row number is node.
-func (rs *rowSet) addEntry(e *Entry, seg, node uint32) {
-	r := row{
-		id: e.Version, written: e.Written, seg: seg, index: uint32(e.Home.Index),
-		node: node, kind: e.Kind,
-	}
-	if hasPlacement(e.Kind) {
-		r.parent = rs.parentIndex(e.Parent)
-		r.name = rs.nameIndex(e.Name)
-	}
-	if e.Kind == format.KindPut {
-		r.nodeKind, r.modified = e.NodeKind, e.Modified
-		if e.NodeKind == format.NodeFile {
-			r.size, r.exec = e.Size, e.Executable
-		}
-	}
-	r.ref = uint32(len(rs.ids))
-	switch {
-	case isVersionKind(e.Kind):
-		rs.ids = append(rs.ids, e.Base...)
-		r.nref = uint32(len(e.Base))
-	case e.Kind == format.KindDiscard:
-		rs.ids = append(rs.ids, e.Target)
-		r.nref = 1
-	}
-	rs.bytes += int(r.nref) * len(format.VersionID{})
-	if r.kind == format.KindPut && r.nodeKind == format.NodeFile {
-		r.chunk = uint32(len(rs.chunks))
-		for _, c := range e.Chunks {
-			ce := chunkEntry{id: c.ChunkID, plain: c.PlainLen, loc: c.Location}
-			if c.Location == format.InPack || c.Location == format.InlineElsewhere {
-				ce.object = rs.objectIndex(c.Object)
-			}
-			if c.Location == format.InPack {
-				ce.offset = uint32(c.Offset)
-			}
-			rs.chunks = append(rs.chunks, ce)
-		}
-		r.nchunk = uint32(len(e.Chunks))
-		rs.bytes += len(e.Chunks) * chunkBytes
-	}
-	rs.rows = append(rs.rows, r)
-	rs.bytes += rowBytes
-}
-
 // checkChunkRef refuses a chunk-list entry the record decoder never gives
 // (F-126, F-127): an unknown location, a plain length of 0 or above 16 MiB,
 // a pack entry whose sealed length is not the plain length plus 40 or
@@ -382,78 +227,117 @@ func (rs *rowSet) rowBound(r *row) int {
 }
 
 // encodeBlocks encodes rows (indexes into rs, all of node) as blocks of at
-// most blockMaxRows rows and MaxBlock bytes, in the order given. Each
-// block's previous-block field is 0; setPrev fills it before the block is
-// appended.
+// most blockMaxRows rows and MaxBlock bytes, in the order given, each in
+// memory of its own. Each block's previous-block field is 0; setPrev fills
+// it before the block is appended.
 func encodeBlocks(node format.NodeID, rs *rowSet, rows []int) ([][]byte, error) {
 	var blocks [][]byte
+	err := newBlockEncoder(rs).each(node, rows, func(b []byte) {
+		blocks = append(blocks, bytes.Clone(b))
+	})
+	return blocks, err
+}
+
+// encodeBlock encodes rows (indexes into rs) as one block of node, in
+// memory of its own.
+func encodeBlock(node format.NodeID, rs *rowSet, rows []int) []byte {
+	return bytes.Clone(newBlockEncoder(rs).encode(node, rows))
+}
+
+// blockEncoder encodes blocks of rows of one rowSet. It numbers each
+// block's parents, names and objects in order of first use by arrays over
+// the rowSet's tables, not maps, and keeps its memory from block to block,
+// so encoding allocates only what grows.
+type blockEncoder struct {
+	rs *rowSet
+	// parentNo, nameNo and objectNo hold, by the rowSet's index, the
+	// block's number for it plus one, 0 when the block has none; parents,
+	// names and objects are the block's tables, as the rowSet's indexes.
+	parentNo, nameNo, objectNo []uint32
+	parents, names, objects    []uint32
+	buf                        []byte
+}
+
+func newBlockEncoder(rs *rowSet) *blockEncoder { return &blockEncoder{rs: rs} }
+
+// each encodes rows as blocks of at most blockMaxRows rows and MaxBlock
+// bytes, in the order given, calling fn with each block, which is valid
+// only until fn returns.
+func (enc *blockEncoder) each(node format.NodeID, rows []int, fn func(block []byte)) error {
+	rs := enc.rs
 	for len(rows) > 0 {
 		n, size := 0, blockHeaderBound
 		for n < len(rows) && n < blockMaxRows {
-			size += rs.rowBound(&rs.rows[rows[n]])
+			size += rs.rowBound(rs.row(rows[n]))
 			if size > MaxBlock {
 				break
 			}
 			n++
 		}
 		if n == 0 {
-			return nil, fmt.Errorf("%w: a row too large for one block", ErrEntry)
+			return fmt.Errorf("%w: a row too large for one block", ErrEntry)
 		}
-		blocks = append(blocks, encodeBlock(node, rs, rows[:n]))
+		if size > cap(enc.buf) {
+			enc.buf = make([]byte, 0, size)
+		}
+		fn(enc.encode(node, rows[:n]))
 		rows = rows[n:]
 	}
-	return blocks, nil
+	return nil
 }
 
-// encodeBlock encodes rows (indexes into rs) as one block of node.
-func encodeBlock(node format.NodeID, rs *rowSet, rows []int) []byte {
-	parents := make(map[uint32]uint64)
-	names := make(map[uint32]uint64)
-	objects := make(map[uint32]uint64)
-	var parentList, nameList, objectList []uint32
+// number returns idx's number in a block's table, adding it at the end
+// when the block has none yet.
+func number(no *[]uint32, table *[]uint32, size int, idx uint32) uint64 {
+	if len(*no) < size {
+		*no = append(*no, make([]uint32, size-len(*no))...)
+	}
+	if (*no)[idx] == 0 {
+		*table = append(*table, idx)
+		(*no)[idx] = uint32(len(*table))
+	}
+	return uint64((*no)[idx] - 1)
+}
+
+// encode encodes rows (indexes into the rowSet) as one block of node, in
+// the encoder's memory, which the next call reuses.
+func (enc *blockEncoder) encode(node format.NodeID, rows []int) []byte {
+	rs := enc.rs
+	enc.parents, enc.names, enc.objects = enc.parents[:0], enc.names[:0], enc.objects[:0]
 	for _, i := range rows {
-		r := &rs.rows[i]
+		r := rs.row(i)
 		if hasPlacement(r.kind) {
-			if _, ok := parents[r.parent]; !ok {
-				parents[r.parent] = uint64(len(parentList))
-				parentList = append(parentList, r.parent)
-			}
-			if _, ok := names[r.name]; !ok {
-				names[r.name] = uint64(len(nameList))
-				nameList = append(nameList, r.name)
-			}
+			number(&enc.parentNo, &enc.parents, len(rs.parents), r.parent)
+			number(&enc.nameNo, &enc.names, len(rs.names), r.name)
 		}
 		for _, c := range rs.chunkList(r) {
 			if c.loc == format.InPack || c.loc == format.InlineElsewhere {
-				if _, ok := objects[c.object]; !ok {
-					objects[c.object] = uint64(len(objectList))
-					objectList = append(objectList, c.object)
-				}
+				number(&enc.objectNo, &enc.objects, len(rs.objects), c.object)
 			}
 		}
 	}
 
-	b := make([]byte, 0, 256)
+	b := enc.buf[:0]
 	b = append(b, blockMagic...)
 	b = append(b, blockVersion)
 	b = append(b, node[:]...)
 	b = binary.BigEndian.AppendUint64(b, 0)
 	b = binary.AppendUvarint(b, uint64(len(rows)))
-	b = binary.AppendUvarint(b, uint64(len(parentList)))
-	for _, p := range parentList {
+	b = binary.AppendUvarint(b, uint64(len(enc.parents)))
+	for _, p := range enc.parents {
 		b = append(b, rs.parents[p][:]...)
 	}
-	b = binary.AppendUvarint(b, uint64(len(nameList)))
-	for _, n := range nameList {
+	b = binary.AppendUvarint(b, uint64(len(enc.names)))
+	for _, n := range enc.names {
 		b = binary.AppendUvarint(b, uint64(len(rs.names[n])))
 		b = append(b, rs.names[n]...)
 	}
-	b = binary.AppendUvarint(b, uint64(len(objectList)))
-	for _, o := range objectList {
+	b = binary.AppendUvarint(b, uint64(len(enc.objects)))
+	for _, o := range enc.objects {
 		b = append(b, rs.objects[o][:]...)
 	}
 	for _, i := range rows {
-		r := &rs.rows[i]
+		r := rs.row(i)
 		var flags byte
 		if r.kind == format.KindPut {
 			flags = byte(r.nodeKind)
@@ -465,8 +349,8 @@ func encodeBlock(node format.NodeID, rs *rowSet, rows []int) []byte {
 		b = append(b, r.id[:]...)
 		b = binary.BigEndian.AppendUint64(b, uint64(r.written))
 		if hasPlacement(r.kind) {
-			b = binary.AppendUvarint(b, parents[r.parent])
-			b = binary.AppendUvarint(b, names[r.name])
+			b = binary.AppendUvarint(b, uint64(enc.parentNo[r.parent]-1))
+			b = binary.AppendUvarint(b, uint64(enc.nameNo[r.name]-1))
 		}
 		if r.kind == format.KindPut {
 			if r.nodeKind == format.NodeFile {
@@ -477,7 +361,7 @@ func encodeBlock(node format.NodeID, rs *rowSet, rows []int) []byte {
 					b = append(b, byte(c.loc))
 					b = append(b, c.id[:]...)
 					if c.loc == format.InPack || c.loc == format.InlineElsewhere {
-						b = binary.AppendUvarint(b, objects[c.object])
+						b = binary.AppendUvarint(b, uint64(enc.objectNo[c.object]-1))
 					}
 					if c.loc == format.InPack {
 						b = binary.AppendUvarint(b, uint64(c.offset))
@@ -497,6 +381,17 @@ func encodeBlock(node format.NodeID, rs *rowSet, rows []int) []byte {
 		b = binary.AppendUvarint(b, uint64(r.seg))
 		b = binary.AppendUvarint(b, uint64(r.index))
 	}
+	// The next block numbers afresh.
+	for _, p := range enc.parents {
+		enc.parentNo[p] = 0
+	}
+	for _, n := range enc.names {
+		enc.nameNo[n] = 0
+	}
+	for _, o := range enc.objects {
+		enc.objectNo[o] = 0
+	}
+	enc.buf = b
 	return b
 }
 
@@ -595,8 +490,11 @@ func (r *blockReader) u32(what string) uint32 {
 // name one below it. It never panics, allocates no more than b's size
 // justifies, and refuses (layout condition LR-9) a block of another node,
 // a previous block that does not lie wholly before ref, so that a walk
-// always ends, and a row number out of range.
-func decodeBlock(b []byte, node format.NodeID, ref Ref, segs uint32, rs *rowSet) (Ref, error) {
+// always ends, and a row number out of range. With lazy not -1, the
+// block's number in rs.blocks, it checks every chunk-list entry but keeps
+// none: each row of a file put is lazy and names where its list starts, for
+// rs.load.
+func decodeBlock(b []byte, node format.NodeID, ref Ref, segs uint32, rs *rowSet, lazy int32) (Ref, error) {
 	r := &blockReader{b: b}
 	if uint64(len(b)) != uint64(ref.Len) || len(b) > MaxBlock {
 		return Ref{}, fmt.Errorf("%w: %d bytes read for a block of %d", errBlockMalformed, len(b), ref.Len)
@@ -634,7 +532,11 @@ func decodeBlock(b []byte, node format.NodeID, ref Ref, segs uint32, rs *rowSet)
 			r.fail(errBlockMalformed, "name length")
 		}
 		if s := r.take(int(n), "name"); s != nil {
-			nameIdx[i] = rs.nameIndex(string(s))
+			if k, ok := rs.nameAt[string(s)]; ok {
+				nameIdx[i] = k
+			} else {
+				nameIdx[i] = rs.nameIndex(string(s))
+			}
 		}
 	}
 	no := r.count(uint64(len(b)), 16, "object count")
@@ -644,12 +546,20 @@ func decodeBlock(b []byte, node format.NodeID, ref Ref, segs uint32, rs *rowSet)
 			objects[i] = rs.objectIndex(wire.ObjectID(s))
 		}
 	}
+	if lazy >= 0 {
+		rs.blocks[lazy].objects = objects
+	}
 
+	rs.rows.reserve(nrows)
+	rs.ids.reserve(nrows)
+	if lazy < 0 {
+		rs.chunks = slices.Grow(rs.chunks, nrows)
+	}
 	for range nrows {
 		if r.err != nil {
 			break
 		}
-		decodeRow(r, rs, parents, nameIdx, objects, segs)
+		decodeRow(r, rs, parents, nameIdx, objects, segs, lazy)
 	}
 	if r.err == nil && r.off != len(b) {
 		r.fail(errBlockMalformed, "bytes after the last row")
@@ -660,8 +570,9 @@ func decodeBlock(b []byte, node format.NodeID, ref Ref, segs uint32, rs *rowSet)
 	return prev, nil
 }
 
-// decodeRow decodes one row of a block into rs.
-func decodeRow(r *blockReader, rs *rowSet, parents, nameIdx, objects []uint32, segs uint32) {
+// decodeRow decodes one row of a block into rs, leaving the chunk list of
+// a file put in the block when lazy, the block's number, is not -1.
+func decodeRow(r *blockReader, rs *rowSet, parents, nameIdx, objects []uint32, segs uint32, lazy int32) {
 	kind := format.RecordKind(r.u8("row kind"))
 	flags := r.u8("row flags")
 	w := row{kind: kind}
@@ -704,12 +615,15 @@ func decodeRow(r *blockReader, rs *rowSet, parents, nameIdx, objects []uint32, s
 				r.fail(errBlockMalformed, "size")
 			}
 			w.modified = int64(r.u64("modified time"))
+			at := r.off
 			n := r.count(uint64(len(r.b)), 34, "chunk count")
-			w.chunk = uint32(len(rs.chunks))
-			for range n {
-				decodeChunk(r, rs, objects)
+			w.chunk, w.nchunk = uint32(len(rs.chunks)), uint32(n)
+			if lazy >= 0 && n > 0 {
+				w.chunk, w.nchunk, w.lazy = uint32(lazy), uint32(at), true
 			}
-			w.nchunk = uint32(n)
+			for range n {
+				decodeChunk(r, rs, objects, w.lazy)
+			}
 			if r.err != nil {
 				return
 			}
@@ -717,29 +631,31 @@ func decodeRow(r *blockReader, rs *rowSet, parents, nameIdx, objects []uint32, s
 			w.modified = int64(r.u64("modified time"))
 		}
 	}
-	w.ref = uint32(len(rs.ids))
 	if isVersionKind(kind) {
 		n := r.count(maxBases, 32, "base count")
-		for range n {
-			if s := r.take(32, "base id"); s != nil {
-				rs.ids = append(rs.ids, format.VersionID(s))
+		if r.err == nil && n > 0 {
+			pos, ids := rs.ids.alloc(n)
+			for i := range ids {
+				if s := r.take(32, "base id"); s != nil {
+					ids[i] = format.VersionID(s)
+				}
 			}
+			w.ref, w.nref = pos, uint32(n)
 		}
-		w.nref = uint32(n)
 	} else if s := r.take(32, "target"); s != nil {
-		rs.ids = append(rs.ids, format.VersionID(s))
-		w.nref = 1
+		w.ref, w.nref = rs.addIDs(format.VersionID(s)), 1
 	}
 	w.seg = r.index(int(segs), "segment row")
 	w.index = r.u32("record index")
 	if r.err != nil {
 		return
 	}
-	rs.rows = append(rs.rows, w)
+	rs.push(w)
 }
 
-// decodeChunk decodes one chunk-list entry into rs.
-func decodeChunk(r *blockReader, rs *rowSet, objects []uint32) {
+// decodeChunk decodes one chunk-list entry into rs, or, with skip, checks
+// it and keeps nothing.
+func decodeChunk(r *blockReader, rs *rowSet, objects []uint32, skip bool) {
 	c := chunkEntry{loc: format.ChunkLocation(r.u8("chunk location"))}
 	if r.err == nil && c.loc != format.InPack && c.loc != format.InlineHere && c.loc != format.InlineElsewhere {
 		r.fail(errBlockMalformed, "chunk location")
@@ -762,7 +678,7 @@ func decodeChunk(r *blockReader, rs *rowSet, objects []uint32) {
 	if r.err == nil && (plain == 0 || plain > format.MaxChunkSize) {
 		r.fail(errBlockMalformed, "plain length")
 	}
-	if r.err != nil {
+	if r.err != nil || skip {
 		return
 	}
 	c.plain = uint32(plain)
