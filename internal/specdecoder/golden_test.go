@@ -22,7 +22,7 @@ import (
 
 // goldenVaults are the vectors whose folder holds a vault folder, vault/,
 // and its listing, expected.txt (section 9).
-var goldenVaults = []string{"vault-small", "vault-conflict", "vault-replaced-key"}
+var goldenVaults = []string{"vault-small", "vault-conflict", "vault-replaced-key", "vault-merge"}
 
 // TestGoldenVaultSmall reads the golden vault of vector vault-small with the
 // recovery key of its inputs.txt, and checks that the listing of F-180
@@ -35,12 +35,13 @@ func TestGoldenVaultSmall(t *testing.T) {
 }
 
 // TestGoldenVaults reads the golden vaults of vectors vault-conflict (two
-// devices edited one file) and vault-replaced-key (two keys, so packs and
-// segments under each) the same way.
+// devices edited one file), vault-replaced-key (two keys, so packs and
+// segments under each) and vault-merge (two devices' moves, deletes and
+// discards, for the tree) the same way.
 // Rules: F-042, F-180.
 // Break it by: make listing number each segment's records from 1 instead of 0 (F-180).
 func TestGoldenVaults(t *testing.T) {
-	for _, name := range []string{"vault-conflict", "vault-replaced-key"} {
+	for _, name := range []string{"vault-conflict", "vault-replaced-key", "vault-merge"} {
 		t.Run(name, func(t *testing.T) { checkGolden(t, name) })
 	}
 }

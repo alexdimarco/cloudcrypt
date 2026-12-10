@@ -176,6 +176,12 @@ func (v *vecVault) remove(node format.NodeID, base format.VersionID) format.Reco
 	return format.Record{Kind: format.KindDelete, NodeID: node, Base: []format.VersionID{base}, Written: v.clock.next()}
 }
 
+// discard returns a discard of node's version target, a version the person
+// resolved away (F-203), asking the clock for its written time.
+func (v *vecVault) discard(node format.NodeID, target format.VersionID) format.Record {
+	return format.Record{Kind: format.KindDiscard, NodeID: node, Target: target, Written: v.clock.next()}
+}
+
 // inline returns the chunk-list entry and the inline-table entry of data, a
 // chunk stored inline in the segment that names it (F-110, F-126).
 func (v *vecVault) inline(k *vecKey, data []byte) (format.ChunkRef, format.InlineChunk) {
@@ -405,5 +411,143 @@ func vecVaultReplacedKey(t *testing.T, dir string) map[string][]byte {
 
 	ref, in = v.inline(k2, []byte(vecPlantContent+" report, the third draft, under the new key.\n"))
 	v.commit(d, k2, []format.Record{v.putFile(report, folder, name, false, []format.ChunkRef{ref}, vecVersion(t, put))}, in)
+	return v.files()
+}
+
+// vecVaultMerge is the vault-merge vector (M2 design 11.1, condition
+// M2R-37): a vault whose records exercise how records combine into a tree,
+// so that the independent decoder's tree listing (F-211) checks F-203 to
+// F-210 from the records alone. One key and two devices, a desk and a
+// phone, write five commits. Each device has merged exactly the segments
+// its seen list names, and every time comes from the vector's one clock, so
+// a later commit holds later written times (F-205). Every name carries a
+// planted marker except "recovered" and "Recovered (CloudCrypt)", which
+// must collide with the names Recovered tries (F-210).
+//
+//  1. Desk: in the root, the folders Docs, Projects, Clients (holding
+//     todo.txt), Drafts, Reports and Café; in Docs, the files Readme.TXT,
+//     plan.txt, budget.txt, notes.txt, Straße.txt and old.txt.
+//  2. Phone, having merged commit 1: README.txt and STRASSE.TXT in Docs and
+//     the folder CAFÉ in the root; its edits of plan.txt, budget.txt and
+//     notes.txt; Reports moved to "Old reports"; Clients moved into
+//     Projects; draft.txt put in Drafts; old.txt deleted; and the folder
+//     "recovered" in the root.
+//  3. Desk, not having merged commit 2: an edit of Readme.TXT; its own edits
+//     of plan.txt and budget.txt, and one of notes.txt with the bytes the
+//     phone saved; Reports moved to "Archive"; Projects moved into Clients;
+//     and Drafts deleted.
+//  4. Phone, having merged commit 3: a discard of the desk's plan.txt and
+//     one of the desk's budget.txt, keeping its own.
+//  5. Desk, having merged commit 2 but not 4: a discard of the phone's
+//     budget.txt, keeping its own; in Docs, a file named "readme (", the
+//     first 8 hex characters of README.txt's node id and ").TXT"; and in the
+//     root, a file named "Recovered (CloudCrypt)".
+//
+// So the tree shows: README.txt with a suffix of 16 hex characters, since
+// it collides with Readme.TXT, whose node held the name first (an edit at
+// the same place keeps its base's placement-since), and the 8-character
+// form collides with commit 5's file (F-209); CAFÉ with 8 hex characters at
+// its end, as it has no extension; Straße.txt and STRASSE.TXT under their
+// own names, since ß folds only with ẞ, never with ss; plan.txt at the
+// phone's version, the discard of the desk's later one applying; budget.txt
+// at the desk's version with the phone's as a conflict head, since its two
+// discards would leave no kept head and so are void (F-203, F-205);
+// notes.txt as one group of two equal edits (F-204); Reports only at its
+// later placement, Archive (F-205); Drafts deleted but kept for draft.txt
+// (F-206); old.txt deleted; and Projects in Recovered with Clients and
+// todo.txt under it, since the cycle's later edge, Projects into Clients,
+// is not used (F-208), Recovered showing as "Recovered (CloudCrypt 2)"
+// (F-210). Draws: vault_id, key_id, vault_key, recovery_key, the key
+// file's, device_tag.1, device_tag.2; then per commit its node ids, in
+// record order, and the segment's salt and nonce.
+func vecVaultMerge(t *testing.T, dir string) map[string][]byte {
+	v := newVecVault(t, "vault-merge", dir)
+	k := v.firstKey(vecPassword)
+	desk := v.newDevice(vecPlantLabel + " desk")
+	phone := v.newDevice(vecPlantLabel + " phone")
+	root := format.NodeID{}
+	fileName := func(name string) string { return vecPlantFile + " " + name }
+	folderName := func(name string) string { return vecPlantFolder + " " + name }
+	ver := func(rec format.Record) format.VersionID { return vecVersion(t, rec) }
+	// file returns a put of a file whose content is one inline chunk, a line
+	// that says what it is, kept for the commit being built.
+	var inline []format.InlineChunk
+	file := func(node, parent format.NodeID, name, what string, base ...format.VersionID) format.Record {
+		ref, in := v.inline(k, []byte(vecPlantContent+" "+what+".\n"))
+		inline = append(inline, in)
+		return v.putFile(node, parent, name, false, []format.ChunkRef{ref}, base...)
+	}
+	commit := func(d *vecDevice, recs ...format.Record) {
+		v.commit(d, k, recs, inline...)
+		inline = nil
+	}
+
+	docs := v.node()
+	putDocs := v.putFolder(docs, root, folderName("Docs"))
+	readme := v.node()
+	readme1 := file(readme, docs, fileName("Readme.TXT"), "readme, the first version")
+	plan := v.node()
+	plan1 := file(plan, docs, fileName("plan.txt"), "plan, the first version")
+	budget := v.node()
+	budget1 := file(budget, docs, fileName("budget.txt"), "budget, the first version")
+	notes := v.node()
+	notes1 := file(notes, docs, fileName("notes.txt"), "notes, the first version")
+	strasse := v.node()
+	putStrasse := file(strasse, docs, fileName("Stra\u00dfe.txt"), "Stra\u00dfe")
+	old := v.node()
+	old1 := file(old, docs, fileName("old.txt"), "old")
+	projects := v.node()
+	projects1 := v.putFolder(projects, root, folderName("Projects"))
+	clients := v.node()
+	clients1 := v.putFolder(clients, root, folderName("Clients"))
+	todo := v.node()
+	putTodo := file(todo, clients, fileName("todo.txt"), "todo")
+	drafts := v.node()
+	drafts1 := v.putFolder(drafts, root, folderName("Drafts"))
+	reports := v.node()
+	reports1 := v.putFolder(reports, root, folderName("Reports"))
+	cafe := v.node()
+	putCafe := v.putFolder(cafe, root, folderName("Caf\u00e9"))
+	commit(desk, putDocs, readme1, plan1, budget1, notes1, putStrasse, old1, projects1, clients1, putTodo, drafts1, reports1, putCafe)
+
+	phone.seen = []format.SeenEntry{{Tag: desk.tag, Seq: desk.seq}}
+	upper := v.node()
+	putUpper := file(upper, docs, fileName("README.txt"), "README, the phone's own file")
+	strasseUpper := v.node()
+	putStrasseUpper := file(strasseUpper, docs, fileName("STRASSE.TXT"), "STRASSE, the phone's own file")
+	cafeUpper := v.node()
+	putCafeUpper := v.putFolder(cafeUpper, root, folderName("CAF\u00c9"))
+	phonePlan := file(plan, docs, fileName("plan.txt"), "plan, as edited on the phone", ver(plan1))
+	phoneBudget := file(budget, docs, fileName("budget.txt"), "budget, as edited on the phone", ver(budget1))
+	phoneNotes := file(notes, docs, fileName("notes.txt"), "notes, as both devices saved them", ver(notes1))
+	phoneReports := v.move(reports, root, folderName("Old reports"), ver(reports1))
+	phoneClients := v.move(clients, projects, folderName("Clients"), ver(clients1))
+	draft := v.node()
+	putDraft := file(draft, drafts, fileName("draft.txt"), "draft")
+	deleteOld := v.remove(old, ver(old1))
+	recovered := v.node()
+	putRecovered := v.putFolder(recovered, root, "recovered")
+	commit(phone, putUpper, putStrasseUpper, putCafeUpper, phonePlan, phoneBudget, phoneNotes, phoneReports, phoneClients,
+		putDraft, deleteOld, putRecovered)
+
+	readme2 := file(readme, docs, fileName("Readme.TXT"), "readme, the second version", ver(readme1))
+	deskPlan := file(plan, docs, fileName("plan.txt"), "plan, as edited on the desk", ver(plan1))
+	deskBudget := file(budget, docs, fileName("budget.txt"), "budget, as edited on the desk", ver(budget1))
+	deskNotes := file(notes, docs, fileName("notes.txt"), "notes, as both devices saved them", ver(notes1))
+	deskReports := v.move(reports, root, folderName("Archive"), ver(reports1))
+	deskProjects := v.move(projects, clients, folderName("Projects"), ver(projects1))
+	deleteDrafts := v.remove(drafts, ver(drafts1))
+	commit(desk, readme2, deskPlan, deskBudget, deskNotes, deskReports, deskProjects, deleteDrafts)
+
+	phone.seen = []format.SeenEntry{{Tag: desk.tag, Seq: desk.seq}}
+	commit(phone, v.discard(plan, ver(deskPlan)), v.discard(budget, ver(deskBudget)))
+
+	desk.seen = []format.SeenEntry{{Tag: phone.tag, Seq: 1}}
+	keepDesk := v.discard(budget, ver(phoneBudget))
+	lookalike := v.node()
+	putLookalike := file(lookalike, docs, fileName(fmt.Sprintf("readme (%x).TXT", upper[:4])), "readme, named like the phone's README.txt")
+	recoveredFile := v.node()
+	putRecoveredFile := file(recoveredFile, root, "Recovered (CloudCrypt)", "a file named like Recovered")
+	commit(desk, keepDesk, putLookalike, putRecoveredFile)
 	return v.files()
 }

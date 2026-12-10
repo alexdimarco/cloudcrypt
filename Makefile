@@ -42,9 +42,14 @@ fuzz-smoke:
 # then checks the files it wrote. Doctor's report on the golden vault of
 # vault-small names that vault's files, so it then rewrites
 # cmd/cloudcrypt/testdata/doctor-vault-small.txt through
-# TestRunDoctorGoldenVault's -update-golden flag. Run it only when the
-# format changes, and say why in the commit; a plain go test checks the
-# vectors and the report without rewriting them.
+# TestRunDoctorGoldenVault's -update-golden flag. Last, it writes each vault
+# vector's tree listing, expected-tree.txt (F-211), from the reference
+# merge, through TestMergeGoldenVaults' -update-trees flag in
+# internal/tree, which internal/format sits below (M2 design 11.1). Run it
+# only when the format or the merge changes, and say why in the commit; a
+# plain go test checks the vectors, the report and the trees without
+# rewriting them.
 vectors:
 	go test ./internal/format -run '^TestVectors$$' -count=1 -args -update-vectors
 	go test ./cmd/cloudcrypt -run '^TestRunDoctorGoldenVault$$' -count=1 -args -update-golden
+	go test ./internal/tree -run '^TestMergeGoldenVaults$$' -count=1 -args -update-trees
