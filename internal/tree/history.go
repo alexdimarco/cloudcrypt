@@ -1,0 +1,99 @@
+// Copyright 2026 DiMarco Technology Solutions Inc
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+package tree
+
+import (
+	"iter"
+	"slices"
+
+	"github.com/alexdimarco/cloudcrypt/internal/format"
+)
+
+// The version queries that read a node's whole history from the Store
+// (layout 3.2): they take the node, since a version id belongs to one node
+// (layout decision L-2).
+
+// Descends reports whether version h of node n descends from b (M2 design
+// 3.4, design 7.2): h is b, or a chain of counted bases leads from h back
+// to b with every version on it present. Counted bases name only present
+// versions of n, after step 2's replacement through n's own refused
+// versions (F-200, condition LR-6), so a refused version on the path is
+// skipped, an absent one breaks the chain, and another node's version
+// never counts. One chain is enough. It reads n's history from the Store;
+// an error wraps ErrStore.
+func (s *Snapshot) Descends(n format.NodeID, h, b format.VersionID) (bool, error) {
+	if h == b {
+		return true, nil
+	}
+	r, ok := s.nodeRowOf(n)
+	if !ok {
+		return false, nil
+	}
+	d, rs, err := s.deriveRow(r)
+	if err != nil {
+		return false, err
+	}
+	from, ok1 := d.find(rs, h)
+	to, ok2 := d.find(rs, b)
+	if !ok1 || !ok2 || !d.recs[from].version || !d.recs[to].version {
+		return false, nil
+	}
+	seen := make([]bool, len(d.recs))
+	seen[from] = true
+	stack := []int32{from}
+	for len(stack) > 0 {
+		x := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		for _, y := range d.counted(x) {
+			if y == to {
+				return true, nil
+			}
+			if !seen[y] {
+				seen[y] = true
+				stack = append(stack, y)
+			}
+		}
+	}
+	return false, nil
+}
+
+// History returns an iterator over every present version of node n, oldest
+// first by written time and then version id (F-205's order), each with its
+// counted bases and slot; a version carries its chunk list only when
+// chunks is true. The caller holds one version at a time, not the whole
+// history (layout condition LR-20). The iterator reads n's history from
+// the Store each time it runs; a failed read is yielded once, as an error
+// wrapping ErrStore.
+func (s *Snapshot) History(n format.NodeID, chunks bool) iter.Seq2[VersionView, error] {
+	return func(yield func(VersionView, error) bool) {
+		r, ok := s.nodeRowOf(n)
+		if !ok {
+			return
+		}
+		d, rs, err := s.deriveRow(r)
+		if err != nil {
+			yield(VersionView{}, err)
+			return
+		}
+		var order []int32
+		for x := range d.recs {
+			if d.recs[x].version {
+				order = append(order, int32(x))
+			}
+		}
+		slices.SortFunc(order, func(a, b int32) int { return d.later(rs, a, b) })
+		for _, x := range order {
+			v := s.versionView(n, d, rs, x)
+			if !chunks {
+				v.Chunks = nil
+			}
+			if !yield(v, nil) {
+				return
+			}
+		}
+	}
+}

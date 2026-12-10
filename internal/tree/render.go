@@ -1,0 +1,428 @@
+// Copyright 2026 DiMarco Technology Solutions Inc
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+package tree
+
+import (
+	"bufio"
+	"bytes"
+	"cmp"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"slices"
+	"strings"
+
+	"github.com/alexdimarco/cloudcrypt/internal/format"
+	"github.com/alexdimarco/cloudcrypt/internal/names"
+)
+
+// The queries over the rendered tree (M2 design 3.2 and 3.4, as the layout
+// changes them). None reads the Store, and none gives an answer that
+// depends on row numbers: lists are ordered by node id, version id or
+// rendered name.
+
+// RecoveredName returns the name Recovered shows under in the root (F-210)
+// and whether it shows, which it does while a node or a conflict copy
+// shows directly in it.
+func (s *Snapshot) RecoveredName() (string, bool) { return s.recoveredName(), s.recShown }
+
+// recoveredName returns Recovered's name: "Recovered", unless a name shown
+// in the root has its collision key; then "Recovered (CloudCrypt)",
+// "Recovered (CloudCrypt 2)" and so on, the first that collides with no
+// name shown in the root (F-210). The root's children are named before it,
+// so a real node keeps the name.
+func (s *Snapshot) recoveredName() string {
+	for i := range s.folders.len() + 2 {
+		name := "Recovered"
+		switch {
+		case i == 1:
+			name = "Recovered (CloudCrypt)"
+		case i > 1:
+			name = fmt.Sprintf("Recovered (CloudCrypt %d)", i)
+		}
+		if !s.anyMatch(rowRoot, name, false) {
+			return name
+		}
+	}
+	return "Recovered" // not reached: each name has its own key, and the root has fewer children
+}
+
+// recoveredShown reports whether a node or a conflict copy shows directly
+// in Recovered; place keeps the answer in recShown.
+func (s *Snapshot) recoveredShown() bool {
+	if lo, hi := s.folderSpan(rowRecovered); hi > lo {
+		return true
+	}
+	for r := uint32(rowRecovered + 1); r < s.nodes.len(); r++ {
+		for _, h := range s.copiesOf(r) {
+			if c := s.copyView(r, h); c.Shown && c.InRecovered {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// suffixCut is a name with a collision suffix taken out: the name it may
+// have been rendered from, and the suffix's hex characters.
+type suffixCut struct{ base, hex string }
+
+// suffixCuts returns the names name may have been rendered from (F-209):
+// name with a " (" + 8, 16 or 32 hex characters + ")" taken out of its end,
+// or out of the place just before its last ".". A name whose collision key
+// equals a suffixed name's key carries the same suffix in ASCII, since no
+// other character folds to a space, a parenthesis, a dot or a hex digit
+// (TestSuffixLettersFoldOnlyFromASCII), so the cuts find every such name.
+func suffixCuts(name string) []suffixCut {
+	var out []suffixCut
+	cut := func(end, n int) {
+		start := end - n - 3
+		if start < 0 || name[start:start+2] != " (" || name[end-1] != ')' || !isHex(name[start+2:end-1]) {
+			return
+		}
+		out = append(out, suffixCut{base: name[:start] + name[end:], hex: name[start+2 : end-1]})
+	}
+	dot := strings.LastIndexByte(name, '.')
+	for _, n := range suffixLengths {
+		cut(len(name), int(n))
+		if dot > 0 {
+			cut(dot, int(n))
+		}
+	}
+	return out
+}
+
+func isHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; !('0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+// matches calls fn with each child shown in folder row f whose rendered
+// name equals name (exact) or whose shown name has name's collision key
+// (not exact), until fn returns false. It looks names up by collision key
+// in the folder index, then again with a suffix taken out (layout 2.2). In
+// the second mode a child whose stored name has the key counts even when it
+// shows with a suffix, since its group's first member shows that stored
+// name.
+func (s *Snapshot) matches(f uint32, name string, exact bool, fn func(r uint32) bool) {
+	key := names.CollisionKey(name)
+	lo, hi := s.hashSpan(f, keyHash(key))
+	for i := lo; i < hi; i++ {
+		r := s.folders.at(i).node
+		stored := s.storedName(r)
+		if names.CollisionKey(stored) != key || exact && (s.nodes.at(r).suffix != 0 || stored != name) {
+			continue
+		}
+		if !fn(r) {
+			return
+		}
+	}
+	for _, c := range suffixCuts(name) {
+		lo, hi := s.hashSpan(f, keyHash(names.CollisionKey(c.base)))
+		for i := lo; i < hi; i++ {
+			r := s.folders.at(i).node
+			if int(s.nodes.at(r).suffix) != len(c.hex) {
+				continue
+			}
+			rn := s.renderedName(r)
+			if exact && rn == name || !exact && names.CollisionKey(rn) == key {
+				if !fn(r) {
+					return
+				}
+			}
+		}
+	}
+}
+
+// anyMatch reports whether matches finds a child.
+func (s *Snapshot) anyMatch(f uint32, name string, exact bool) bool {
+	found := false
+	s.matches(f, name, exact, func(uint32) bool {
+		found = true
+		return false
+	})
+	return found
+}
+
+// shownFolderRow returns the row of a folder that shows, the root's for
+// the zero id.
+func (s *Snapshot) shownFolderRow(id format.NodeID) (uint32, bool) {
+	if id == (format.NodeID{}) {
+		return rowRoot, true
+	}
+	r, ok := s.nodeRowOf(id)
+	if !ok || !s.shown(r) || s.nodes.at(r).kind() != format.NodeFolder {
+		return 0, false
+	}
+	return r, true
+}
+
+// Stat returns the node that shows at path: rendered names, collision
+// suffixes and Recovered's name included, with "/" between them and an
+// optional "/" before the first. It matches each name exactly; it reports
+// false for the root and for Recovered, which have no version, and for a
+// path through a file. Should two children show under one name, which only
+// the 32-character suffix that collides can give (F-209), the one with the
+// smaller node id answers.
+func (s *Snapshot) Stat(path string) (NodeView, bool) {
+	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	f, cur := uint32(rowRoot), uint32(0)
+	for i, part := range parts {
+		if part == "" {
+			return NodeView{}, false
+		}
+		if f == rowRoot && s.recShown && part == s.recoveredName() {
+			if i == len(parts)-1 {
+				return NodeView{}, false
+			}
+			f = rowRecovered
+			continue
+		}
+		found := false
+		s.matches(f, part, true, func(r uint32) bool {
+			if !found || bytes.Compare(s.nodes.at(r).id[:], s.nodes.at(cur).id[:]) < 0 {
+				cur, found = r, true
+			}
+			return true
+		})
+		if !found {
+			return NodeView{}, false
+		}
+		if i < len(parts)-1 {
+			if s.nodes.at(cur).kind() != format.NodeFolder {
+				return NodeView{}, false
+			}
+			f = cur
+		}
+	}
+	return s.Node(s.nodes.at(cur).id)
+}
+
+// List returns the children that show in folder, the root for the zero id,
+// in byte order of rendered name and then node id; nil when folder is not
+// a folder that shows.
+func (s *Snapshot) List(folder format.NodeID) []NodeView {
+	f, ok := s.shownFolderRow(folder)
+	if !ok {
+		return nil
+	}
+	return s.listRow(f)
+}
+
+// ListRecovered returns the children that show directly in Recovered, which
+// has no node id, ordered as List orders them.
+func (s *Snapshot) ListRecovered() []NodeView { return s.listRow(rowRecovered) }
+
+// listRow returns the children that show in folder row f.
+func (s *Snapshot) listRow(f uint32) []NodeView {
+	lo, hi := s.folderSpan(f)
+	out := make([]NodeView, 0, hi-lo)
+	for i := lo; i < hi; i++ {
+		v, _ := s.Node(s.nodes.at(s.folders.at(i).node).id)
+		out = append(out, v)
+	}
+	slices.SortFunc(out, func(a, b NodeView) int {
+		return cmp.Or(cmp.Compare(a.RenderedName, b.RenderedName), bytes.Compare(a.ID[:], b.ID[:]))
+	})
+	return out
+}
+
+// Collides reports whether name's collision key equals that of a name
+// shown in folder, the root for the zero id: a stored name a child keeps,
+// a name with a collision suffix, or in the root Recovered's name while it
+// shows. The mirror checks the names it gives conflict copies with it
+// (M2 design 3.3 step 9). It reports false for a folder that does not
+// show.
+func (s *Snapshot) Collides(folder format.NodeID, name string) bool {
+	f, ok := s.shownFolderRow(folder)
+	if !ok {
+		return false
+	}
+	if f == rowRoot && s.recShown && names.CollisionKey(s.recoveredName()) == names.CollisionKey(name) {
+		return true
+	}
+	return s.anyMatch(f, name, false)
+}
+
+// CollidesRecovered is Collides for Recovered, which has no node id.
+func (s *Snapshot) CollidesRecovered(name string) bool { return s.anyMatch(rowRecovered, name, false) }
+
+// copyView returns where the conflict copy whose representative is head row
+// h of node row r shows: placed from its own parent id by step 8's cases
+// (condition M2R-2), and shown, or waiting, with the folder it is in.
+func (s *Snapshot) copyView(r, h uint32) Copy {
+	hr := s.heads.at(h)
+	c := Copy{Representative: hr.id}
+	switch s.parentCase(r, hr.parent) {
+	case caseRoot:
+		c.Shown = true
+	case caseRecovered:
+		c.Shown, c.InRecovered, c.Why = true, true, WhyParent
+	case caseOrphan:
+		c.OrphanRoot = true
+		if s.small.release[s.nodes.at(r).id] {
+			c.Shown, c.InRecovered, c.Why = true, true, WhyReleased
+		} else {
+			c.Waiting, c.Missing = true, s.nodes.at(hr.parent).id
+		}
+	default:
+		switch p := s.nodes.at(hr.parent); {
+		case s.shown(hr.parent):
+			c.Shown, c.Folder = true, p.id
+		case p.flags&nfWaits != 0:
+			c.Waiting, c.Missing = true, s.missingOf(hr.parent)
+		}
+	}
+	return c
+}
+
+// Conflicts returns the file nodes with conflict heads (F-205), in
+// ascending byte order of node id, each with its winner and its copies.
+func (s *Snapshot) Conflicts() []Conflict {
+	var out []Conflict
+	for r := uint32(rowRecovered + 1); r < s.nodes.len(); r++ {
+		hs := s.copiesOf(r)
+		if len(hs) == 0 {
+			continue
+		}
+		n := s.nodes.at(r)
+		c := Conflict{Node: n.id, Winner: s.heads.at(n.winner).id}
+		for _, h := range hs {
+			c.Copies = append(c.Copies, s.copyView(r, h))
+		}
+		out = append(out, c)
+	}
+	slices.SortFunc(out, func(a, b Conflict) int { return bytes.Compare(a.Node[:], b.Node[:]) })
+	return out
+}
+
+// Orphans returns every orphan root (F-207), a conflict copy's included,
+// released or not, in ascending byte order of node id and then version id,
+// so the engine can keep the clock that decides when to release each
+// (M2 design 5.3.1).
+func (s *Snapshot) Orphans() []Orphan {
+	var out []Orphan
+	for r := uint32(rowRecovered + 1); r < s.nodes.len(); r++ {
+		n := s.nodes.at(r)
+		if n.flags&nfOrphan != 0 {
+			o := Orphan{Node: n.id, Missing: n.id, Released: n.flags&nfWaits == 0}
+			if pv, ok := s.placementOf(r); ok {
+				o.Version, o.Missing = pv.id, s.nodes.at(pv.parent).id
+			}
+			out = append(out, o)
+		}
+		for _, h := range s.copiesOf(r) {
+			if c := s.copyView(r, h); c.OrphanRoot {
+				out = append(out, Orphan{Node: n.id, Version: c.Representative, Copy: true,
+					Missing: s.nodes.at(s.heads.at(h).parent).id, Released: !c.Waiting})
+			}
+		}
+	}
+	slices.SortFunc(out, func(a, b Orphan) int {
+		return cmp.Or(bytes.Compare(a.Node[:], b.Node[:]), bytes.Compare(a.Version[:], b.Version[:]))
+	})
+	return out
+}
+
+// Canonical writes the tree listing of F-211 to w: for each conflict head a
+// line "conflict", node id, representative, the path of the folder it
+// shows in or "-", the missing id it waits for or "-"; for each node with
+// a version a line "node", node id, state, kind, winner or "-", its path
+// or "-", the missing id it waits for or "-"; in ascending byte order,
+// which puts every conflict line first. A path is "/" for the root and
+// otherwise "/" before each name shown from the root down, in hex. It is
+// written line by line, so a caller at the year scale need not hold it
+// (layout condition LR-20).
+func (s *Snapshot) Canonical(w io.Writer) error {
+	bw := bufio.NewWriter(w)
+	// Only folders' paths are kept, about a tenth of the nodes.
+	folders := map[uint32]string{rowRoot: "/", rowRecovered: "/" + hex.EncodeToString([]byte(s.recoveredName()))}
+	join := func(parent string, r uint32) string {
+		if parent == "/" {
+			parent = ""
+		}
+		return parent + "/" + hex.EncodeToString([]byte(s.renderedName(r)))
+	}
+	var chain []uint32
+	folderPath := func(f uint32) string {
+		chain = chain[:0]
+		for x := f; len(chain) <= int(s.nodes.len()); x = s.nodes.at(x).rparent {
+			if _, ok := folders[x]; ok {
+				break
+			}
+			chain = append(chain, x)
+		}
+		for i := len(chain) - 1; i >= 0; i-- {
+			folders[chain[i]] = join(folders[s.nodes.at(chain[i]).rparent], chain[i])
+		}
+		return folders[f]
+	}
+	var rows []uint32
+	for r := uint32(rowRecovered + 1); r < s.nodes.len(); r++ {
+		if s.nodes.at(r).state() != StateUnknown {
+			rows = append(rows, r)
+		}
+	}
+	slices.SortFunc(rows, func(a, b uint32) int { return bytes.Compare(s.nodes.at(a).id[:], s.nodes.at(b).id[:]) })
+	for _, r := range rows {
+		id := s.nodes.at(r).id
+		for _, h := range s.copiesOf(r) {
+			c := s.copyView(r, h)
+			folder, missing := "-", "-"
+			switch {
+			case c.Shown && c.InRecovered:
+				folder = folders[rowRecovered]
+			case c.Shown:
+				folder = folderPath(s.heads.at(h).parent)
+			case c.Waiting:
+				missing = hex.EncodeToString(c.Missing[:])
+			}
+			fmt.Fprintf(bw, "conflict %x %x %s %s\n", id[:], c.Representative[:], folder, missing)
+		}
+	}
+	for _, r := range rows {
+		n := s.nodes.at(r)
+		winner, path, missing := "-", "-", "-"
+		if n.state() == StateLive {
+			winner = hex.EncodeToString(s.heads.at(n.winner).id[:])
+		}
+		if s.shown(r) {
+			path = join(folderPath(n.rparent), r)
+		}
+		if n.flags&nfWaits != 0 {
+			m := s.missingOf(r)
+			missing = hex.EncodeToString(m[:])
+		}
+		fmt.Fprintf(bw, "node %x %s %s %s %s %s\n", n.id[:], stateWord(n.state()), kindWord(n.kind()), winner, path, missing)
+	}
+	return bw.Flush()
+}
+
+// stateWord and kindWord are a node's state and kind as F-211 writes them.
+func stateWord(st State) string {
+	switch st {
+	case StateLive:
+		return "live"
+	case StateDeleted:
+		return "deleted"
+	}
+	return "kept"
+}
+
+func kindWord(k format.NodeKind) string {
+	switch k {
+	case format.NodeFile:
+		return "file"
+	case format.NodeFolder:
+		return "folder"
+	}
+	return "-"
+}

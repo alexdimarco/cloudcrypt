@@ -1,0 +1,435 @@
+// Copyright 2026 DiMarco Technology Solutions Inc
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+package tree
+
+import (
+	"bytes"
+	"fmt"
+	"slices"
+
+	"github.com/alexdimarco/cloudcrypt/internal/format"
+)
+
+// checker checks a decoded snapshot, keeping the first problem.
+type checker struct {
+	s   *Snapshot
+	key *CacheKey
+	err error
+}
+
+func (k *checker) fail(msg string, args ...any) {
+	if k.err == nil {
+		k.err = fmt.Errorf("%w: %s", ErrCache, fmt.Sprintf(msg, args...))
+	}
+}
+
+// checkSnapshot checks that the tables of a snapshot Decode read agree,
+// before any query reads them, and rebuilds the hash indexes (layout
+// section 7, condition LR-9). It refuses, with an error wrapping ErrCache:
+// a row number, name or chunk range out of range; undefined flags; a block
+// reference that ends past the key's StoreLen or is longer than MaxBlock; a
+// repeated node, segment or object id, a repeated tag, label or key id, or
+// a head id twice in one node; a head outside its node's list, a head or
+// chunk row nothing uses, or a winner that is not one of its kept heads; a
+// rendered parent that is not a folder that shows, the root or Recovered,
+// or a cycle of them; folder entries out of order or disagreeing with their
+// nodes; and small tables that name rows they may not. Each stage relies
+// on the ones before it, so it stops at the first problem.
+func checkSnapshot(s *Snapshot, key *CacheKey) error {
+	k := &checker{s: s, key: key}
+	for _, stage := range []func(){k.nodes, k.heads, k.chunks, k.segments, k.lists, k.small, k.placement, k.folders} {
+		if stage(); k.err != nil {
+			return k.err
+		}
+	}
+	s.recShown = s.recoveredShown()
+	return nil
+}
+
+// nodes checks each node row on its own and rebuilds the node index.
+func (k *checker) nodes() {
+	s := k.s
+	n, m := s.nodes.len(), s.heads.len()
+	if n < 2 || s.hist.len() != n || m < 1 || s.chunks.len() < 1 {
+		k.fail("tables too short for their fixed rows")
+		return
+	}
+	s.nodeIdx.insert(hashBytes(s.nodes.at(rowRoot).id[:]), rowRoot, s.nodeHash)
+	for r := range n {
+		nd, hist := s.nodes.at(r), *s.hist.at(r)
+		switch {
+		case r <= rowRecovered:
+			if *nd != (nodeRow{}) || hist != 0 {
+				k.fail("node row %d is not empty", r)
+			}
+			continue
+		case nd.id == format.NodeID{}:
+			k.fail("node row %d has the root's id", r)
+		case nd.flags&^nfDefined != 0 || nd.kind() == 3:
+			k.fail("node row %d has undefined flags %#x", r, nd.flags)
+		case nd.head >= m || nd.winner >= m || nd.rparent >= n:
+			k.fail("node row %d names a row out of range", r)
+		case nd.suffix != 0 && nd.suffix != 8 && nd.suffix != 16 && nd.suffix != 32:
+			k.fail("node row %d has a suffix of %d", r, nd.suffix)
+		case nd.state() == StateUnknown && (nd.flags != 0 || nd.head != 0 || nd.winner != 0 || nd.nheads != 0 || nd.rparent != 0 || nd.suffix != 0):
+			k.fail("node row %d has no version but placement or heads", r)
+		case nd.state() != StateUnknown && hist == 0:
+			k.fail("node row %d has versions but no history", r)
+		}
+		if hist != 0 {
+			if ref := unpackRef(hist); ref.Len == 0 || ref.Len > MaxBlock || ref.Off+int64(ref.Len) > k.key.StoreLen {
+				k.fail("node row %d names a block that ends past the store's length %d or is longer than MaxBlock", r, k.key.StoreLen)
+			}
+		}
+		if _, dup := s.nodeRowOf(nd.id); dup {
+			k.fail("node id %x twice", nd.id[:4])
+		}
+		if k.err != nil {
+			return
+		}
+		s.nodeIdx.insert(hashBytes(nd.id[:]), r, s.nodeHash)
+	}
+}
+
+// hfDefined is every head-row bit.
+const hfDefined = hfSizeMask | 3<<hfKindShift | 3<<hfNodeKindShift | hfExec | hfDiscarded | hfWaiting
+
+// heads checks each head row on its own.
+func (k *checker) heads() {
+	s := k.s
+	n, m, c, segs := s.nodes.len(), s.heads.len(), uint64(s.chunks.len()), s.segs.len()
+	if *s.heads.at(0) != (headRow{}) {
+		k.fail("head row 0 is not empty")
+		return
+	}
+	for h := uint32(1); h < m && k.err == nil; h++ {
+		hr := s.heads.at(h)
+		kind, nk := hr.kind(), hr.nodeKind()
+		waiting, exec := hr.sizeFlags&hfWaiting != 0, hr.sizeFlags&hfExec != 0
+		size := hr.sizeFlags & hfSizeMask
+		switch {
+		case hr.sizeFlags&^hfDefined != 0 || kind == 0 || nk == 3:
+			k.fail("head row %d has undefined flags", h)
+		case hr.node <= rowRecovered || hr.node >= n || hr.next >= m || uint64(hr.chunks)+uint64(hr.nchunks) > c ||
+			uint32(hr.home>>32) >= segs:
+			k.fail("head row %d names a row out of range", h)
+		case kind == format.KindDelete:
+			if hr.parent != 0 || hr.name != 0 || hr.chunks != 0 || hr.nchunks != 0 || hr.modified != 0 ||
+				hr.sizeFlags != uint64(kind)<<hfKindShift {
+				k.fail("delete head row %d holds placement or content", h)
+			}
+		case hr.parent >= n || hr.parent == rowRecovered:
+			k.fail("head row %d's parent is out of range", h)
+		case waiting && (kind != format.KindMove || nk != 0 || size != 0 || exec || hr.nchunks != 0):
+			k.fail("waiting head row %d holds content", h)
+		case !waiting && nk != format.NodeFile && nk != format.NodeFolder:
+			k.fail("head row %d has no node kind", h)
+		case !waiting && nk == format.NodeFolder && (size != 0 || exec || hr.nchunks != 0):
+			k.fail("folder head row %d holds file content", h)
+		}
+	}
+}
+
+// chunks checks each chunk row on its own.
+func (k *checker) chunks() {
+	s := k.s
+	objects, segs := s.objects.len(), s.segs.len()
+	if *s.chunks.at(0) != (chunkRow{}) {
+		k.fail("chunk row 0 is not empty")
+		return
+	}
+	for i := uint32(1); i < s.chunks.len() && k.err == nil; i++ {
+		cr := s.chunks.at(i)
+		ok := cr.plainLoc>>27 == 0 && cr.plain() != 0 && cr.plain() <= format.MaxChunkSize && cr.home < segs
+		switch cr.loc() {
+		case format.InPack:
+			ok = ok && cr.object < objects
+		case format.InlineHere:
+			ok = ok && cr.object == 0 && cr.offset == 0
+		case format.InlineElsewhere:
+			ok = ok && cr.object < objects && cr.offset == 0
+		default:
+			ok = false
+		}
+		if !ok {
+			k.fail("chunk row %d is malformed or out of range", i)
+		}
+	}
+}
+
+// segments checks the object, segment and value tables, rebuilds their
+// indexes and maps, and checks the highest level.
+func (k *checker) segments() {
+	s, t := k.s, k.s.small
+	for i := range s.objects.len() {
+		id := *s.objects.at(i)
+		if _, dup := s.objIdx.find(hashBytes(id[:]), func(r uint32) bool { return *s.objects.at(r) == id }); dup {
+			k.fail("object id %x twice", id[:4])
+			return
+		}
+		s.objIdx.insert(hashBytes(id[:]), i, s.objHash)
+	}
+	for i, v := range t.tags {
+		if _, dup := t.tagAt[v]; dup {
+			k.fail("a tag twice")
+			return
+		}
+		t.tagAt[v] = uint32(i)
+	}
+	for i, v := range t.labels {
+		if _, dup := t.labelAt[v]; dup {
+			k.fail("a label twice")
+			return
+		}
+		t.labelAt[v] = uint32(i)
+	}
+	for i, v := range t.keys {
+		if _, dup := t.keyAt[v]; dup {
+			k.fail("a key id twice")
+			return
+		}
+		t.keyAt[v] = uint32(i)
+	}
+	var level uint16
+	for i := range s.segs.len() {
+		sr := s.segs.at(i)
+		if sr.tag >= uint32(len(t.tags)) || sr.label >= uint32(len(t.labels)) || sr.key >= uint32(len(t.keys)) || sr.flags&^sfRemoved != 0 {
+			k.fail("segment row %d is malformed or out of range", i)
+			return
+		}
+		if _, dup := s.segRowOf(sr.id); dup {
+			k.fail("segment id %x twice", sr.id[:4])
+			return
+		}
+		s.segIdx.insert(hashBytes(sr.id[:]), i, s.segHash)
+		if sr.flags&sfRemoved == 0 {
+			level = max(level, sr.level)
+		}
+	}
+	if s.maxRaise != level {
+		k.fail("highest level %d, but the segments give %d", s.maxRaise, level)
+	}
+}
+
+// lists checks each live node's head list, its winner and the chunk
+// ranges, and rebuilds the head and chunk indexes.
+func (k *checker) lists() {
+	s := k.s
+	visited := make([]bool, s.heads.len())
+	covered := make([]bool, s.chunks.len())
+	var ids []format.VersionID
+	for r := uint32(rowRecovered + 1); r < s.nodes.len(); r++ {
+		nd := s.nodes.at(r)
+		if nd.state() != StateLive {
+			if nd.head != 0 || nd.winner != 0 || nd.nheads != 0 || nd.flags&(nfVoid|nfWaiting) != 0 {
+				k.fail("node row %d is not live but has heads", r)
+				return
+			}
+			continue
+		}
+		count, winner := 0, false
+		ids = ids[:0]
+		for h := nd.head; h != 0; h = s.heads.at(h).next {
+			hr := s.heads.at(h)
+			if visited[h] || hr.node != r {
+				k.fail("head row %d is not in node row %d's list alone", h, r)
+				return
+			}
+			visited[h] = true
+			winner = winner || h == nd.winner
+			ids = append(ids, hr.id)
+			for x := hr.chunks; x < hr.chunks+hr.nchunks; x++ {
+				if covered[x] || x == 0 {
+					k.fail("chunk row %d in two ranges", x)
+					return
+				}
+				covered[x] = true
+			}
+			count++
+		}
+		w := s.heads.at(nd.winner)
+		switch {
+		case count == 0 || !winner || nd.nheads != uint8(min(count, 255)):
+			k.fail("node row %d's winner is not one of its %d heads", r, count)
+		case !hasPlacement(w.kind()) || w.sizeFlags&hfDiscarded != 0:
+			k.fail("node row %d's winner is not a kept head", r)
+		case nd.kind() != w.nodeKind() || (nd.flags&nfWaiting != 0) != (w.sizeFlags&hfWaiting != 0):
+			k.fail("node row %d's kind is not its winner's", r)
+		}
+		slices.SortFunc(ids, func(a, b format.VersionID) int { return bytes.Compare(a[:], b[:]) })
+		if len(slices.Compact(ids)) != count {
+			k.fail("node row %d has a head id twice", r)
+		}
+		if k.err != nil {
+			return
+		}
+	}
+	for h := uint32(1); h < s.heads.len(); h++ {
+		if !visited[h] {
+			k.fail("head row %d is in no node's list", h)
+			return
+		}
+		s.headIdx.insert(hashBytes(s.heads.at(h).id[:]), h, s.headHash)
+	}
+	for x := uint32(1); x < s.chunks.len(); x++ {
+		if !covered[x] {
+			k.fail("chunk row %d is in no head's range", x)
+			return
+		}
+		s.chunkIdx.insert(hashBytes(s.chunks.at(x).id[:]), x, s.chunkHash)
+	}
+}
+
+// small checks that the small tables name only rows they may.
+func (k *checker) small() {
+	s, t := k.s, k.s.small
+	n, m, segs := s.nodes.len(), s.heads.len(), s.segs.len()
+	for key := range t.pending {
+		if key.node <= rowRecovered || key.node >= n {
+			k.fail("a pending name of node row %d", key.node)
+			return
+		}
+	}
+	for key := range t.waiting {
+		if key.node <= rowRecovered || key.node >= n {
+			k.fail("a waiting discard of node row %d", key.node)
+			return
+		}
+	}
+	for key, hs := range t.holders {
+		if key.node <= rowRecovered || key.node >= n {
+			k.fail("a holder of node row %d", key.node)
+			return
+		}
+		for _, h := range hs {
+			if h.seg >= segs {
+				k.fail("a holder names segment row %d", h.seg)
+				return
+			}
+		}
+	}
+	for r, kp := range t.kept {
+		if r <= rowRecovered || r >= n || s.nodes.at(r).flags&nfKeptPlacement == 0 || kp.parent >= n || kp.parent == rowRecovered {
+			k.fail("a kept placement of node row %d", r)
+			return
+		}
+	}
+	for r := uint32(rowRecovered + 1); r < n; r++ {
+		nd := s.nodes.at(r)
+		st := nd.state()
+		if _, ok := t.kept[r]; nd.flags&nfKeptPlacement != 0 &&
+			(!ok || st != StateDeleted && st != StateKept || nd.kind() != format.NodeFolder) {
+			k.fail("node row %d is marked with a kept placement it cannot have", r)
+			return
+		}
+	}
+	for h, src := range t.moveSrc {
+		if h == 0 || h >= m || s.heads.at(h).kind() != format.KindMove || s.heads.at(h).sizeFlags&hfWaiting != 0 || src.seg >= segs {
+			k.fail("a move source of head row %d", h)
+			return
+		}
+	}
+	for h := uint32(1); h < m; h++ {
+		if hr := s.heads.at(h); hr.kind() == format.KindMove && hr.sizeFlags&hfWaiting == 0 {
+			if _, ok := t.moveSrc[h]; !ok {
+				k.fail("move head row %d has no content source", h)
+				return
+			}
+		}
+	}
+}
+
+// placement checks the node states and rendered parents of steps 7 and 8.
+func (k *checker) placement() {
+	s := k.s
+	n := s.nodes.len()
+	rendered := func(r uint32) bool {
+		st := s.nodes.at(r).state()
+		return r > rowRecovered && (st == StateLive || st == StateKept)
+	}
+	waits := func(r uint32) bool { return s.nodes.at(r).flags&nfWaits != 0 }
+	folder := func(r uint32) bool { return rendered(r) && s.nodes.at(r).kind() == format.NodeFolder }
+	for r := uint32(rowRecovered + 1); r < n; r++ {
+		nd := s.nodes.at(r)
+		why, orphan, p := Why(nd.flags&nfWhy>>nfWhyShift), nd.flags&nfOrphan != 0, nd.rparent
+		switch {
+		case nd.state() == StateKept && nd.kind() != format.NodeFolder:
+			k.fail("node row %d is kept but no folder", r)
+		case !rendered(r):
+			if nd.flags&nfPlaced != 0 || p != 0 || nd.suffix != 0 {
+				k.fail("node row %d is not rendered but placed", r)
+			}
+		case why > WhyCycle:
+			k.fail("node row %d has an undefined reason", r)
+		case waits(r):
+			if why != WhyNone || nd.suffix != 0 || orphan && p != 0 || !orphan && (!folder(p) || !waits(p)) {
+				k.fail("node row %d waits, but its placement disagrees", r)
+			}
+		case p == rowRecovered:
+			if why == WhyNone || orphan != (why == WhyReleased) {
+				k.fail("node row %d is in Recovered with no reason", r)
+			}
+		case why != WhyNone || orphan:
+			k.fail("node row %d has a reason for Recovered but is not in it", r)
+		case p != rowRoot && (!folder(p) || waits(p)):
+			k.fail("node row %d's rendered parent is not a folder that shows", r)
+		}
+		if k.err != nil {
+			return
+		}
+	}
+	color := make([]uint8, n)
+	var path []uint32
+	for r := uint32(rowRecovered + 1); r < n; r++ {
+		if color[r] != 0 || !rendered(r) {
+			continue
+		}
+		path = path[:0]
+		x := r
+		for x > rowRecovered && color[x] == 0 {
+			color[x] = 1
+			path = append(path, x)
+			x = s.nodes.at(x).rparent
+		}
+		if x > rowRecovered && color[x] == 1 {
+			k.fail("rendered parents form a cycle through node row %d", x)
+			return
+		}
+		for _, y := range path {
+			color[y] = 2
+		}
+	}
+}
+
+// folders checks the folder index against the nodes that show.
+func (k *checker) folders() {
+	s := k.s
+	n := s.nodes.len()
+	shown := 0
+	for r := uint32(rowRecovered + 1); r < n; r++ {
+		if s.shown(r) {
+			shown++
+		}
+	}
+	if int(s.folders.len()) != shown {
+		k.fail("%d folder entries for %d shown nodes", s.folders.len(), shown)
+		return
+	}
+	seen := make([]bool, n)
+	for i := range s.folders.len() {
+		e := s.folders.at(i)
+		if e.node <= rowRecovered || e.node >= n || seen[e.node] || !s.shown(e.node) || s.nodes.at(e.node).rparent != e.folder {
+			k.fail("folder entry %d disagrees with its node", i)
+			return
+		}
+		seen[e.node] = true
+		if i > 0 && s.folderEntryCompare(*s.folders.at(i - 1), *e) >= 0 {
+			k.fail("folder entries %d and %d out of order", i-1, i)
+			return
+		}
+	}
+}

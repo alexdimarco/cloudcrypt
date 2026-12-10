@@ -22,10 +22,10 @@ import (
 //
 // In memory it keeps only what describes the current tree (layout 2.2):
 // node rows; the head rows of nodes that are not Deleted, with their chunk
-// lists; segment and object rows; the names heads use; hash indexes; a
-// Bloom filter over the record ids in the Store; and small tables. The row
-// of every version and discard, heads included, is in the Store, one chain
-// of blocks per node.
+// lists; segment and object rows; the names heads use; the folder index;
+// hash indexes; a Bloom filter over the record ids in the Store; and small
+// tables. The row of every version and discard, heads included, is in the
+// Store, one chain of blocks per node.
 type Snapshot struct {
 	st Store
 
@@ -36,6 +36,7 @@ type Snapshot struct {
 	objects table[wire.ObjectID]
 	segs    table[segRow]
 	names   arena
+	folders table[folderEntry]
 
 	nodeIdx  hashIndex // node id -> node row
 	headIdx  hashIndex // head version id -> head row
@@ -45,6 +46,10 @@ type Snapshot struct {
 
 	bloom    bloom // record ids in the Store
 	maxRaise uint16
+	// recShown says a node or a conflict copy shows directly in Recovered,
+	// which then shows in the root (F-210); place sets it, and Decode
+	// derives it again.
+	recShown bool
 
 	small *smallTables
 }

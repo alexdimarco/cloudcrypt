@@ -42,9 +42,7 @@ type bloom struct {
 // newBloom returns an empty filter built for capacity ids. A filter built
 // for none holds nothing and answers "absent" for every id.
 func newBloom(capacity uint64) bloom {
-	f := bloom{capacity: capacity}
-	blocks := (capacity*bloomBitsPerID + 511) / 512
-	f.perPage = (blocks + bloomPages - 1) / bloomPages
+	f := bloom{capacity: capacity, perPage: bloomPerPage(capacity)}
 	if f.perPage == 0 {
 		return f
 	}
@@ -53,6 +51,13 @@ func newBloom(capacity uint64) bloom {
 		f.owned[p] = true
 	}
 	return f
+}
+
+// bloomPerPage returns the blocks in each page of a filter built for
+// capacity ids.
+func bloomPerPage(capacity uint64) uint64 {
+	blocks := (capacity*bloomBitsPerID + 511) / 512
+	return (blocks + bloomPages - 1) / bloomPages
 }
 
 // fork returns a filter that shares every page of f and owns none.

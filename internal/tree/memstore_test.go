@@ -108,5 +108,12 @@ func (m *memStore) Scan(fn func(r Ref, block []byte) error) error {
 	return nil
 }
 
+// size returns the store's length, as a cache key's StoreLen records it.
+func (m *memStore) size() int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return int64(len(m.data))
+}
+
 // Interface check.
 var _ Store = (*memStore)(nil)

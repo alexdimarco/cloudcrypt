@@ -174,12 +174,28 @@ type NodeView struct {
 	// when there is one.
 	Parent format.NodeID
 	Name   string
-	// RenderedParent and RenderedName are where the node shows (3.3 steps 8
-	// and 9). InRecovered says it shows under Recovered, which has no node
-	// id. The placement steps fill them.
+	// Shown says the node shows in the tree: it is live or kept for its
+	// children, and it does not wait for data (3.3 steps 7 and 8).
+	Shown bool
+	// RenderedParent and RenderedName are where a shown node shows: the
+	// folder it is in, the root's zero id included, and its stored name
+	// with any collision suffix (3.3 steps 8 and 9, F-209). InRecovered
+	// says it shows directly under Recovered, which has no node id, and Why
+	// says why. All four are unset for a node that is not shown.
 	RenderedParent format.NodeID
 	RenderedName   string
 	InRecovered    bool
+	Why            Why
+	// OrphanRoot says the node is an orphan root (F-207): the parent id it
+	// is placed by names a node with no version, or one whose kind is not
+	// known yet, or it is a folder kept for its children with no version to
+	// place it from (F-206). Waiting says it waits for data: it is an
+	// orphan root that the release set does not name, or it is under one.
+	// Missing is then that orphan root's missing parent id, or in the
+	// second case the root's own id (F-211).
+	OrphanRoot bool
+	Waiting    bool
+	Missing    format.NodeID
 	// DiscardsVoid says the node's discards are void (F-203), so a new
 	// version that names every live head resolves it, not another discard
 	// (M2-D54).
@@ -241,25 +257,77 @@ type Head struct {
 	Representative format.VersionID
 }
 
+// Why says why a node, or a conflict copy, shows directly under Recovered
+// (M2 design 3.3 step 8).
+type Why uint8
+
+// The reasons.
+const (
+	// WhyNone: it does not show directly under Recovered.
+	WhyNone Why = iota
+	// WhyParent: the parent id it is placed by is its own node's id, or
+	// names a file node, live or deleted (F-207).
+	WhyParent
+	// WhyReleased: it is an orphan root whose node the release set names
+	// (F-207).
+	WhyReleased
+	// WhyCycle: it is the folder whose parent edge is the latest of a
+	// cycle (F-208).
+	WhyCycle
+)
+
 // Conflict is one file node with conflict heads (F-205).
 type Conflict struct {
 	Node format.NodeID
 	// Winner is the winner group's representative.
 	Winner format.VersionID
-	// Copies lists the representative of each conflict group, in ascending
-	// byte order.
-	Copies []format.VersionID
+	// Copies lists the node's conflict heads, in ascending byte order of
+	// representative.
+	Copies []Copy
+}
+
+// Copy is one conflict head of a file node (F-205): the representative of
+// a conflict group, which the mirror shows as a copy of the node under a
+// name of its own (M3), and the folder it shows in, placed from its own
+// parent id (3.3 step 8, condition M2R-2).
+type Copy struct {
+	Representative format.VersionID
+	// Shown says the copy shows: it does not wait for data. Folder is then
+	// the folder it shows in, the root's zero id included, and InRecovered
+	// says it shows directly under Recovered, which has no node id, with
+	// Why.
+	Shown       bool
+	Folder      format.NodeID
+	InRecovered bool
+	Why         Why
+	// OrphanRoot says the copy is an orphan root of its own (F-207).
+	// Waiting says it waits for data, as an orphan root the release set
+	// does not name or in a folder that waits, and Missing is the parent id
+	// that holds that orphan root back.
+	OrphanRoot bool
+	Waiting    bool
+	Missing    format.NodeID
 }
 
 // Orphan is one orphan root (F-207): a node, or a conflict copy of one,
-// whose parent id names a node with no version or one whose kind is not
-// known yet.
+// placed by a parent id that names a node with no version or one whose
+// kind is not known yet; or a folder kept for its children with no version
+// to place it from (F-206). Orphans lists released roots too, so the
+// engine's clock keeps them released.
 type Orphan struct {
 	Node format.NodeID
-	// Version is the representative the orphan root is placed from.
+	// Version is the version the orphan root is placed from: the winner's
+	// representative, a conflict copy's representative, or a kept folder's
+	// placement. It is zero for a kept folder with no such version.
 	Version format.VersionID
-	// Missing is the parent id that holds it back.
+	// Copy says the orphan root is a conflict copy of Node.
+	Copy bool
+	// Missing is the parent id that holds it back, or for a kept folder
+	// with no version to place it from, its own id.
 	Missing format.NodeID
+	// Released says the release set names Node, so the root shows under
+	// Recovered.
+	Released bool
 }
 
 // Location is where a chunk a head names lives, for dedup (M2 design 3.4).
@@ -285,3 +353,9 @@ type Location struct {
 // row too large for one block. It is a caller's error, not a refusal of
 // vault bytes: the engine passes only decoded records.
 var ErrEntry = errors.New("tree: an entry that no decoded record can be")
+
+// ErrCache refuses merged-tree cache bytes that Decode cannot use: more than
+// its max bytes, malformed or inconsistent bytes, a cache another code
+// version wrote, or one naming a block past its key's StoreLen (layout
+// section 7). The engine then rebuilds the tree (M2 design 6.2).
+var ErrCache = errors.New("tree: the merged-tree cache cannot be used")

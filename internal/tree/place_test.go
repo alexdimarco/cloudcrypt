@@ -1,0 +1,639 @@
+// Copyright 2026 DiMarco Technology Solutions Inc
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+package tree
+
+import (
+	"cmp"
+	"fmt"
+	"math/rand/v2"
+	"slices"
+	"testing"
+
+	"github.com/alexdimarco/cloudcrypt/internal/format"
+)
+
+// The tests of M2 design 3.3 steps 7 to 9 (node states, placement, names)
+// on small hand-built record sets, each built fresh by the Builder. Rule
+// F-207 says doctor lists some records and the engine's clock releases
+// orphan roots; neither is the tree's work, so its tests do not cite it.
+
+// TestMergeKeptForChildren checks step 7 (F-206): a deleted folder that a
+// walk up from a live node meets is kept for its children, at the latest
+// present version, other than a delete, that its delete heads' counted
+// bases name. A folder deleted on one device while another added a file in
+// it comes back holding the file, under its old name, and a folder made
+// since with that name takes a suffix (owner question 2 as recommended,
+// condition M2R-49); a chain of deleted folders is kept; a deleted folder
+// whose children are all deleted is not; two devices that moved a folder
+// and then deleted it see it at the placement its chain gives, whatever
+// order the deletes came in (layout condition LR-3); a walk also starts at
+// each conflict head's representative, so a copy left in a folder that a
+// winning move left behind keeps that folder (condition M2R-2); a walk
+// stops at a file, and at a folder it already met, so two deleted folders
+// whose kept placements hold each other are both kept (the cycle rule then
+// places them); a kept folder with no version to place it from waits as an
+// orphan root under its own id; and a node with no version is unknown and
+// not shown.
+// Rules: F-206.
+// Break it by: in placer.step7, start walks only at each live node's
+// winner, not at its conflict heads' representatives.
+func TestMergeKeptForChildren(t *testing.T) {
+	T, g, T2 := nid(1), nid(2), nid(3)
+	A, B, c := nid(4), nid(5), nid(6)
+	D, e := nid(7), nid(8)
+	f, g2 := nid(9), nid(10)
+	W, n := nid(11), nid(12)
+	X, Fi, c2 := nid(13), nid(14), nid(15)
+	K, c3 := nid(17), nid(18)
+	Y1, Y2, c4 := nid(19), nid(20), nid(21)
+	entries := []Entry{
+		folderPut("tp", T, root, "Taxes", 1),
+		filePut("gp", g, T, "g.txt", 5, inline("g", 1)),
+		del("td", T, 10, "tp"),
+		folderPut("t2p", T2, root, "Taxes", 8),
+
+		folderPut("ap", A, root, "A", 1),
+		folderPut("bp", B, A, "B", 2),
+		filePut("cp", c, B, "c.txt", 3, inline("c", 1)),
+		del("ad", A, 10, "ap"),
+		del("bd", B, 10, "bp"),
+
+		folderPut("dp", D, root, "D", 1),
+		filePut("ep", e, D, "e.txt", 2, inline("e", 1)),
+		del("dd", D, 5, "dp"),
+		del("ed", e, 5, "ep"),
+
+		folderPut("fp", f, root, "P", 1),
+		move("m1", f, root, "Q", 10, "fp"),
+		move("m2", f, root, "R", 20, "fp"),
+		del("d1", f, 30, "m1"),
+		del("d2", f, 40, "m2"),
+		filePut("g2p", g2, f, "g2.txt", 35, inline("g2", 1)),
+
+		folderPut("wp", W, root, "W", 1),
+		filePut("n0", n, W, "n.txt", 2, inline("n0", 1)),
+		filePut("n1", n, W, "n.txt", 5, inline("n1", 1), "n0"),
+		move("nm", n, root, "n.txt", 10, "n0"),
+		del("wd", W, 20, "wp"),
+
+		folderPut("xp", X, root, "X", 1),
+		filePut("fip", Fi, X, "fi.txt", 2, inline("fi", 1)),
+		del("fid", Fi, 3, "fip"),
+		del("xd", X, 4, "xp"),
+		filePut("c2p", c2, Fi, "c2.txt", 5, inline("c2", 1)),
+
+		folderPut("kp", K, root, "K", 1),
+		del("kd1", K, 2, "kp"),
+		del("kd2", K, 3, "kd1"),
+		filePut("c3p", c3, K, "c3.txt", 4, inline("c3", 1)),
+
+		folderPut("y1p", Y1, root, "Y1", 1),
+		folderPut("y2p", Y2, root, "Y2", 2),
+		move("y1m", Y1, Y2, "Y1", 10, "y1p"),
+		move("y2m", Y2, Y1, "Y2", 11, "y2p"),
+		del("y1d", Y1, 20, "y1m"),
+		del("y2d", Y2, 21, "y2m"),
+		filePut("c4p", c4, Y1, "c4.txt", 25, inline("c4", 1)),
+	}
+	buildEach(t, nil, entries, func(t *testing.T, s *Snapshot) {
+		wantState(t, s, Y1, StateKept)
+		wantState(t, s, Y2, StateKept)
+		wantPath(t, s, c4, "/Recovered/Y2/Y1/c4.txt")
+
+		wantState(t, s, T, StateKept)
+		wantPath(t, s, T, "/Taxes")
+		wantPath(t, s, g, "/Taxes/g.txt")
+		wantPath(t, s, T2, "/Taxes ("+hexN(T2, 8)+")")
+		if v := node(t, s, T); v.Parent != root || v.Name != "Taxes" || v.Kind != format.NodeFolder {
+			t.Errorf("kept folder T: parent %x, name %q, kind %d; want the root, Taxes, a folder", v.Parent[:2], v.Name, v.Kind)
+		}
+
+		wantState(t, s, A, StateKept)
+		wantState(t, s, B, StateKept)
+		wantPath(t, s, c, "/A/B/c.txt")
+
+		wantState(t, s, D, StateDeleted)
+		wantPath(t, s, D, "-")
+		wantState(t, s, e, StateDeleted)
+
+		wantState(t, s, f, StateKept)
+		wantPath(t, s, f, "/R")
+		wantPath(t, s, g2, "/R/g2.txt")
+
+		wantState(t, s, W, StateKept)
+		wantPath(t, s, W, "/W")
+		wantPath(t, s, n, "/n.txt")
+		cf := conflictOf(t, s, n)
+		if len(cf.Copies) != 1 || cf.Copies[0].Representative != vid("n1") || !cf.Copies[0].Shown || cf.Copies[0].Folder != W || cf.Copies[0].InRecovered {
+			t.Errorf("node n's copies: %+v; want n1, shown in W", cf.Copies)
+		}
+
+		wantState(t, s, X, StateDeleted)
+		wantPath(t, s, X, "-")
+		wantPath(t, s, c2, "/Recovered/c2.txt")
+
+		wantState(t, s, K, StateKept)
+		if v := node(t, s, K); !v.OrphanRoot {
+			t.Errorf("kept folder K with no version to place it from: not an orphan root: %+v", v)
+		}
+		wantWaits(t, s, K, K)
+		wantWaits(t, s, c3, K)
+
+		if _, ok := s.Node(nid(99)); ok {
+			t.Error("Node answers for a node with no version")
+		}
+	})
+
+	// Released, K shows under Recovered, named by its node id, holding c3.
+	s := buildReleased(t, []format.NodeID{K}, entries...)
+	wantPath(t, s, K, "/Recovered/"+hexN(K, 32))
+	wantPath(t, s, c3, "/Recovered/"+hexN(K, 32)+"/c3.txt")
+	if v := node(t, s, K); v.Why != WhyReleased || !v.OrphanRoot || v.Waiting {
+		t.Errorf("released K: why %d, orphan root %v, waiting %v; want released, an orphan root, not waiting", v.Why, v.OrphanRoot, v.Waiting)
+	}
+}
+
+// TestMergeParentCases checks step 8's parent cases (F-207 without its
+// doctor clause and the engine's clock): a node placed by the zero id is
+// in the root, by a folder in that folder; one placed by its own id, or by
+// a file node, live or deleted, is under Recovered at once; one placed by
+// a node with no version, or whose kind is not known yet (its winner is a
+// move whose content waits), is an orphan root that waits, until the kind
+// is known: a folder then takes it home and a file sends it to Recovered
+// (M2-D69). Each conflict head is placed by the same cases from its own
+// representative's parent id (condition M2R-2).
+// Break it by: in parentCase, take a parent that names a file node as a
+// folder.
+func TestMergeParentCases(t *testing.T) {
+	s1, Fi, c4, Df, c5 := nid(1), nid(2), nid(3), nid(4), nid(5)
+	U, c6, c7, r1, L, c8 := nid(6), nid(7), nid(8), nid(9), nid(10), nid(11)
+	L2, c9, q := nid(13), nid(14), nid(12)
+	absent, absent2 := nid(99), nid(98)
+	entries := []Entry{
+		filePut("s1p", s1, s1, "self.txt", 1, inline("s1", 1)),
+		filePut("fip", Fi, root, "f.txt", 1, inline("fi", 1)),
+		filePut("c4p", c4, Fi, "c4.txt", 2, inline("c4", 1)),
+		filePut("dfp", Df, root, "df.txt", 1, inline("df", 1)),
+		del("dfd", Df, 2, "dfp"),
+		filePut("c5p", c5, Df, "c5.txt", 3, inline("c5", 1)),
+		move("um", U, root, "U", 5, "uabsent"),
+		filePut("c6p", c6, U, "c6.txt", 6, inline("c6", 1)),
+		filePut("c7p", c7, absent, "c7.txt", 1, inline("c7", 1)),
+		filePut("r1p", r1, root, "root.txt", 1, inline("r1", 1)),
+		folderPut("lp", L, root, "L", 1),
+		filePut("c8p", c8, L, "c8.txt", 2, inline("c8", 1)),
+		folderPut("l2p", L2, L2, "L2", 1),
+		filePut("c9p", c9, L2, "c9.txt", 2, inline("c9", 1)),
+
+		filePut("qw", q, root, "q.txt", 100, inline("qw", 1)),
+		filePut("qself", q, q, "q.txt", 1, inline("q1", 1)),
+		filePut("qfile", q, Fi, "q.txt", 2, inline("q2", 1)),
+		filePut("qabsent", q, absent2, "q.txt", 3, inline("q3", 1)),
+		filePut("qunknown", q, U, "q.txt", 4, inline("q4", 1)),
+		filePut("qfolder", q, L, "q.txt", 5, inline("q5", 1)),
+		filePut("qroot", q, root, "q.txt", 6, inline("q6", 1)),
+	}
+	recovered := func(t *testing.T, s *Snapshot, n format.NodeID, path string) {
+		t.Helper()
+		wantPath(t, s, n, path)
+		if v := node(t, s, n); !v.InRecovered || v.Why != WhyParent {
+			t.Errorf("node %x: in Recovered %v, why %d; want WhyParent", n[:2], v.InRecovered, v.Why)
+		}
+	}
+	buildEach(t, nil, entries, func(t *testing.T, s *Snapshot) {
+		recovered(t, s, s1, "/Recovered/self.txt")
+		recovered(t, s, c4, "/Recovered/c4.txt")
+		recovered(t, s, c5, "/Recovered/c5.txt")
+		recovered(t, s, L2, "/Recovered/L2")
+		wantPath(t, s, c9, "/Recovered/L2/c9.txt")
+		if v := node(t, s, U); v.Kind != 0 || !v.ContentWaiting || !v.Shown {
+			t.Errorf("node U: kind %d, content waiting %v, shown %v; want a shown node of unknown kind", v.Kind, v.ContentWaiting, v.Shown)
+		}
+		wantWaits(t, s, c6, U)
+		wantWaits(t, s, c7, absent)
+		wantPath(t, s, r1, "/root.txt")
+		wantPath(t, s, c8, "/L/c8.txt")
+		for _, n := range []format.NodeID{c6, c7} {
+			if v := node(t, s, n); !v.OrphanRoot {
+				t.Errorf("node %x: not an orphan root", n[:2])
+			}
+		}
+
+		cf := conflictOf(t, s, q)
+		if cf.Winner != vid("qw") || len(cf.Copies) != 6 {
+			t.Fatalf("node q: winner %s, %d copies; want qw and 6", lbl(cf.Winner), len(cf.Copies))
+		}
+		want := map[string]Copy{
+			"qself":    {Shown: true, InRecovered: true, Why: WhyParent},
+			"qfile":    {Shown: true, InRecovered: true, Why: WhyParent},
+			"qabsent":  {OrphanRoot: true, Waiting: true, Missing: absent2},
+			"qunknown": {OrphanRoot: true, Waiting: true, Missing: U},
+			"qfolder":  {Shown: true, Folder: L},
+			"qroot":    {Shown: true, Folder: root},
+		}
+		for _, cp := range cf.Copies {
+			w, ok := want[lbl(cp.Representative)]
+			w.Representative = cp.Representative
+			if !ok || cp != w {
+				t.Errorf("copy %s: %+v, want %+v", lbl(cp.Representative), cp, w)
+			}
+		}
+	})
+
+	// Once U's kind is known, a folder takes c6 home and a file sends it to
+	// Recovered, with no new record (M2-D69).
+	s := build(t, nil, append(slices.Clone(entries), folderPut("uabsent", U, root, "U", 1))...)
+	wantPath(t, s, c6, "/U/c6.txt")
+	s = build(t, nil, append(slices.Clone(entries), filePut("uabsent", U, root, "U", 1, inline("u", 1)))...)
+	recovered(t, s, c6, "/Recovered/c6.txt")
+}
+
+// TestMergeOrphans checks orphan roots (F-207 without the engine's clock,
+// which decides when the release set names one): an orphan root and
+// everything under it wait for data and are not shown; Orphans lists each
+// orphan root, a conflict copy's included, with its missing parent id;
+// once the release set names the root's node it shows under Recovered
+// with its subtree, and Orphans still lists it as released, so the
+// engine's clock keeps it released; a copy in a folder that waits waits
+// with it; and a late parent brings the root home with no record.
+// Break it by: in placer.resolve, ignore the release set.
+func TestMergeOrphans(t *testing.T) {
+	O, c, q := nid(1), nid(2), nid(3)
+	absent, absent2 := nid(99), nid(98)
+	entries := []Entry{
+		folderPut("op", O, absent, "O", 1),
+		filePut("cp", c, O, "c.txt", 2, inline("c", 1)),
+		filePut("qw", q, root, "q.txt", 10, inline("qw", 1)),
+		filePut("qorphan", q, absent2, "q.txt", 1, inline("q1", 1)),
+		filePut("qin", q, O, "q.txt", 2, inline("q2", 1)),
+	}
+	buildEach(t, nil, entries, func(t *testing.T, s *Snapshot) {
+		wantWaits(t, s, O, absent)
+		wantWaits(t, s, c, absent)
+		if v := node(t, s, O); !v.OrphanRoot {
+			t.Error("O is not an orphan root")
+		}
+		if v := node(t, s, c); v.OrphanRoot {
+			t.Error("c, under an orphan root, is an orphan root itself")
+		}
+		want := []Orphan{
+			{Node: O, Version: vid("op"), Missing: absent},
+			{Node: q, Version: vid("qorphan"), Copy: true, Missing: absent2},
+		}
+		if got := s.Orphans(); !slices.Equal(got, want) {
+			t.Errorf("Orphans:\n got %+v\nwant %+v", got, want)
+		}
+		for _, cp := range conflictOf(t, s, q).Copies {
+			if lbl(cp.Representative) == "qin" && (cp.Shown || !cp.Waiting || cp.OrphanRoot || cp.Missing != absent) {
+				t.Errorf("copy qin in O: %+v; want waiting with O for %x", cp, absent[:2])
+			}
+		}
+		if _, ok := s.Node(absent); ok {
+			t.Error("Node answers for the missing parent")
+		}
+	})
+
+	s := buildReleased(t, []format.NodeID{O, q, nid(50)}, entries...)
+	wantPath(t, s, O, "/Recovered/O")
+	wantPath(t, s, c, "/Recovered/O/c.txt")
+	if v := node(t, s, O); v.Why != WhyReleased || !v.OrphanRoot {
+		t.Errorf("released O: why %d, orphan root %v", v.Why, v.OrphanRoot)
+	}
+	want := []Orphan{
+		{Node: O, Version: vid("op"), Missing: absent, Released: true},
+		{Node: q, Version: vid("qorphan"), Copy: true, Missing: absent2, Released: true},
+	}
+	if got := s.Orphans(); !slices.Equal(got, want) {
+		t.Errorf("Orphans, released:\n got %+v\nwant %+v", got, want)
+	}
+	for _, cp := range conflictOf(t, s, q).Copies {
+		switch lbl(cp.Representative) {
+		case "qorphan":
+			if !cp.Shown || !cp.InRecovered || cp.Why != WhyReleased {
+				t.Errorf("released copy: %+v", cp)
+			}
+		case "qin":
+			if !cp.Shown || cp.Folder != O {
+				t.Errorf("copy in released O: %+v", cp)
+			}
+		}
+	}
+
+	// The parent arrives as a folder: O comes home, with no record.
+	s = buildReleased(t, []format.NodeID{O}, append(slices.Clone(entries), folderPut("pp", absent, root, "P", 5))...)
+	wantPath(t, s, O, "/P/O")
+	wantPath(t, s, c, "/P/O/c.txt")
+	if got := s.Orphans(); len(got) != 1 || got[0].Node != q {
+		t.Errorf("Orphans once O's parent arrived: %+v; want q's copy only", got)
+	}
+}
+
+// TestMergeCycles checks the cycle rule (F-208): in each cycle of folder
+// edges, the edge given by the latest version is not used, and that folder
+// shows under Recovered with everything under it, at once: two folders
+// moved into each other, three on equal written times (the larger version
+// id is the later), and two deleted folders kept for a child whose kept
+// placements form a cycle. A conflict copy in a folder of the cycle goes
+// with it, and a later move that ends the cycle brings the folder home
+// with no record. On random folder graphs the folders that go to
+// Recovered are exactly those a greedy pass skips, adding edges in
+// ascending order and skipping any that would close a cycle.
+// Scenario: SC-23 (partial).
+// Rules: F-208.
+// Break it by: in placer.cycles, cut the earliest edge of each cycle
+// instead of the latest.
+func TestMergeCycles(t *testing.T) {
+	A, B, c := nid(1), nid(2), nid(3)
+	X, Y, Z := nid(4), nid(5), nid(6)
+	Y1, Y2, c2, q := nid(7), nid(8), nid(9), nid(10)
+	withID := func(e Entry, first byte) Entry {
+		e.Version = rawVid(lbl(e.Version), first)
+		return e
+	}
+	entries := []Entry{
+		folderPut("ap", A, root, "A", 1),
+		folderPut("bp", B, root, "B", 2),
+		move("am", A, B, "A", 10, "ap"),
+		move("bm", B, A, "B", 20, "bp"),
+		filePut("cp", c, A, "c.txt", 3, inline("c", 1)),
+
+		folderPut("xp", X, root, "X", 1),
+		folderPut("yp", Y, root, "Y", 1),
+		folderPut("zp", Z, root, "Z", 1),
+		withID(move("xm", X, Y, "X", 50, "xp"), 0x10),
+		withID(move("ym", Y, Z, "Y", 50, "yp"), 0xf0),
+		withID(move("zm", Z, X, "Z", 50, "zp"), 0x20),
+
+		folderPut("y1p", Y1, root, "Y1", 1),
+		folderPut("y2p", Y2, root, "Y2", 2),
+		move("y1m", Y1, Y2, "Y1", 10, "y1p"),
+		move("y2m", Y2, Y1, "Y2", 11, "y2p"),
+		del("y1d", Y1, 20, "y1m"),
+		del("y2d", Y2, 21, "y2m"),
+		filePut("c2p", c2, Y1, "c2.txt", 25, inline("c2", 1)),
+
+		filePut("qw", q, root, "q.txt", 100, inline("qw", 1)),
+		filePut("qa", q, A, "q.txt", 1, inline("qa", 1)),
+	}
+	cycle := func(t *testing.T, s *Snapshot, n format.NodeID, path string) {
+		t.Helper()
+		wantPath(t, s, n, path)
+		if v := node(t, s, n); v.Why != WhyCycle {
+			t.Errorf("node %x: why %d, want WhyCycle", n[:2], v.Why)
+		}
+	}
+	buildEach(t, nil, entries, func(t *testing.T, s *Snapshot) {
+		cycle(t, s, B, "/Recovered/B")
+		wantPath(t, s, A, "/Recovered/B/A")
+		wantPath(t, s, c, "/Recovered/B/A/c.txt")
+
+		cycle(t, s, Y, "/Recovered/Y")
+		wantPath(t, s, X, "/Recovered/Y/X")
+		wantPath(t, s, Z, "/Recovered/Y/X/Z")
+
+		wantState(t, s, Y1, StateKept)
+		wantState(t, s, Y2, StateKept)
+		cycle(t, s, Y2, "/Recovered/Y2")
+		wantPath(t, s, c2, "/Recovered/Y2/Y1/c2.txt")
+
+		cp := conflictOf(t, s, q).Copies
+		if len(cp) != 1 || !cp[0].Shown || cp[0].Folder != A {
+			t.Errorf("q's copy in A: %+v; want shown in A", cp)
+		}
+	})
+
+	// A later move of B to the root ends the cycle.
+	s := build(t, nil, append(slices.Clone(entries), move("bm2", B, root, "B", 30, "bm"))...)
+	wantPath(t, s, B, "/B")
+	wantPath(t, s, c, "/B/A/c.txt")
+	if v := node(t, s, B); v.Why != WhyNone || v.InRecovered {
+		t.Errorf("B after the cycle ended: why %d, in Recovered %v", v.Why, v.InRecovered)
+	}
+
+	// Random folder graphs, each folder put in the root and moved into
+	// another folder, against the greedy pass.
+	for seed := range uint64(300) {
+		r := rand.New(rand.NewPCG(seed, 11))
+		count := 2 + r.IntN(6)
+		type edge struct {
+			node, parent int
+			written      int64
+			id           format.VersionID
+		}
+		var es []edge
+		var set []Entry
+		for i := range count {
+			p := r.IntN(count - 1)
+			if p >= i {
+				p++
+			}
+			name := fmt.Sprint("F", i)
+			mv := move(fmt.Sprint("mv", seed, "-", i), nid(byte(100+i)), nid(byte(100+p)), name, int64(r.IntN(4)), fmt.Sprint("put", seed, "-", i))
+			set = append(set, folderPut(fmt.Sprint("put", seed, "-", i), nid(byte(100+i)), root, name, -1), mv)
+			es = append(es, edge{node: i, parent: p, written: mv.Written, id: mv.Version})
+		}
+		slices.SortFunc(es, func(a, b edge) int {
+			return cmp.Or(cmp.Compare(a.written, b.written), slices.Compare(a.id[:], b.id[:]))
+		})
+		up := make(map[int]int)
+		want := make(map[int]bool)
+		for _, e := range es {
+			top := e.parent
+			for {
+				next, ok := up[top]
+				if !ok {
+					break
+				}
+				top = next
+			}
+			if top == e.node {
+				want[e.node] = true
+				continue
+			}
+			up[e.node] = e.parent
+		}
+		s := build(t, nil, set...)
+		for i := range count {
+			v := node(t, s, nid(byte(100+i)))
+			if got := v.Why == WhyCycle; got != want[i] {
+				t.Fatalf("seed %d: folder %d under Recovered for a cycle: %v, want %v", seed, i, got, want[i])
+			}
+		}
+	}
+}
+
+// TestMergeNames checks step 9's names in one folder (F-209): children
+// whose stored names have equal collision keys (letter case, NFC and NFD,
+// the Kelvin sign; the sharp s matches U+1E9E and not "ss") form a group,
+// ordered by placement-since, then node id. A version's placement-since
+// is its written time unless a counted base has the same parent and name,
+// so the node that held a name first keeps it after later edits, and
+// another node's rename does not take it. The first member keeps its
+// stored name, as stored; each other member, in ascending order of
+// (placement-since, node id) across the folder, gets " (" + 8 hex + ")"
+// before its extension (the last "." unless it is the first or last byte)
+// or at the end; 16 and then 32 hex characters when the name collides
+// with a stored name shown or a name given before, and 32 stays even if it
+// collides. The same holds in a folder and in Recovered. It leaves out the
+// collision key's own definition, which names.CollisionKey computes and
+// the independent decoder will check from the rule's words.
+// Break it by: in Snapshot.since, order by node id alone, ignoring
+// placement-since.
+func TestMergeNames(t *testing.T) {
+	type want struct {
+		n    format.NodeID
+		path string
+	}
+	var entries []Entry
+	var wants []want
+	put := func(v string, n, p format.NodeID, name string, w int64, path string, bases ...string) {
+		entries = append(entries, filePut(v, n, p, name, w, inline(v, 1), bases...))
+		if path != "" {
+			wants = append(wants, want{n, path})
+		}
+	}
+	suffixed := func(stem string, n format.NodeID, digits int, ext string) string {
+		return stem + " (" + hexN(n, digits) + ")" + ext
+	}
+
+	put("n1", nid(1), root, "Readme.TXT", 1, "/Readme.TXT")
+	put("n2", nid(2), root, "README.txt", 2, "/"+suffixed("README", nid(2), 8, ".txt"))
+	put("n3", nid(3), root, "é.txt", 1, "/é.txt")
+	put("n4", nid(4), root, "é.txt", 2, "/"+suffixed("é", nid(4), 8, ".txt"))
+	put("n5", nid(5), root, "K", 3, "/"+suffixed("K", nid(5), 8, ""))
+	put("n6", nid(6), root, "k", 3, "/"+suffixed("k", nid(6), 8, ""))
+	put("n7", nid(7), root, "K", 2, "/K")
+	put("n8", nid(8), root, "ß.txt", 1, "/ß.txt")
+	put("n9", nid(9), root, "ss.txt", 1, "/ss.txt")
+	put("n10", nid(10), root, "ẞ.txt", 2, "/"+suffixed("ẞ", nid(10), 8, ".txt"))
+
+	put("a1", nid(11), root, "plan.txt", 1, "")
+	put("a2", nid(11), root, "plan.txt", 50, "/plan.txt", "a1")
+	put("b1", nid(12), root, "x.txt", 2, "")
+	entries = append(entries, move("b2", nid(12), root, "Plan.TXT", 3, "b1"))
+	wants = append(wants, want{nid(12), "/" + suffixed("Plan", nid(12), 8, ".TXT")})
+
+	put("d1", nid(14), root, ".bashrc", 1, "/.bashrc")
+	put("d2", nid(15), root, ".BASHRC", 2, "/"+suffixed(".BASHRC", nid(15), 8, ""))
+	put("e1", nid(16), root, "file.", 1, "/file.")
+	put("e2", nid(17), root, "FILE.", 2, "/"+suffixed("FILE.", nid(17), 8, ""))
+	put("f1", nid(18), root, "a.b.c", 1, "/a.b.c")
+	put("f2", nid(19), root, "A.B.C", 2, "/"+suffixed("A.B", nid(19), 8, ".C"))
+	put("g1", nid(20), root, "notes", 1, "/notes")
+	put("g2", nid(21), root, "NOTES", 2, "/"+suffixed("NOTES", nid(21), 8, ""))
+
+	P, Q, R := nid(0x41), nid(0x42), nid(0x43)
+	put("P", P, root, "q.txt", 1, "/q.txt")
+	put("Q", Q, root, "q.txt", 2, "/"+suffixed("q", Q, 16, ".txt"))
+	put("R", R, root, "Q ("+hexN(Q, 8)+").TXT", 3, "/Q ("+hexN(Q, 8)+").TXT")
+	T1 := nid(0x45)
+	put("T1", T1, root, "q.txt", 4, "/"+suffixed("q", T1, 32, ".txt"))
+	put("U1", nid(0x46), root, suffixed("q", T1, 8, ".txt"), 5, "/"+suffixed("q", T1, 8, ".txt"))
+	put("U2", nid(0x47), root, suffixed("q", T1, 16, ".txt"), 5, "/"+suffixed("q", T1, 16, ".txt"))
+	V1 := nid(0x48)
+	put("V1", V1, root, "q.txt", 6, "/"+suffixed("q", V1, 32, ".txt"))
+	put("W1", nid(0x49), root, suffixed("q", V1, 8, ".txt"), 7, "/"+suffixed("q", V1, 8, ".txt"))
+	put("W2", nid(0x4a), root, suffixed("q", V1, 16, ".txt"), 7, "/"+suffixed("q", V1, 16, ".txt"))
+	put("W3", nid(0x4b), root, suffixed("q", V1, 32, ".txt"), 7, "/"+suffixed("q", V1, 32, ".txt"))
+
+	Z1, Z2 := format.NodeID{0x4e, 0x51, 0, 0, 1}, format.NodeID{0x4e, 0x51, 0, 0, 2}
+	put("Z0", nid(0x50), root, "z.txt", 1, "/z.txt")
+	put("Z1", Z1, root, "z.txt", 2, "/"+suffixed("z", Z1, 8, ".txt"))
+	put("Z2", Z2, root, "z.txt", 3, "/"+suffixed("z", Z2, 16, ".txt"))
+
+	Fo := nid(0x60)
+	entries = append(entries, folderPut("Fo", Fo, root, "Fo", 1))
+	put("h1", nid(0x61), Fo, "h", 1, "/Fo/h")
+	put("h2", nid(0x62), Fo, "H", 2, "/Fo/"+suffixed("H", nid(0x62), 8, ""))
+	put("r1", nid(0x70), nid(0x70), "r.txt", 1, "/Recovered/r.txt")
+	put("r2", nid(0x71), nid(0x71), "R.TXT", 2, "/Recovered/"+suffixed("R", nid(0x71), 8, ".TXT"))
+
+	buildEach(t, nil, entries, func(t *testing.T, s *Snapshot) {
+		for _, w := range wants {
+			wantPath(t, s, w.n, w.path)
+		}
+	})
+}
+
+// TestMergeRecovered checks Recovered (F-210): a folder in the root with no
+// node id, which holds what placement sends there and shows only then. Its
+// name is chosen after the names of the root's other children:
+// "Recovered", unless a name shown in the root has its collision key, then
+// "Recovered (CloudCrypt)", "Recovered (CloudCrypt 2)" and so on, the
+// first that collides with no name shown in the root; a real node keeps
+// "Recovered". What it holds is derived on every merge, so a late parent,
+// or a move that ends a cycle, brings a node home with no record.
+// Rules: F-210.
+// Break it by: in recoveredName, try "Recovered (CloudCrypt)" and stop,
+// without the numbered names.
+func TestMergeRecovered(t *testing.T) {
+	s1, r0, r1, r2, r3 := nid(1), nid(2), nid(3), nid(4), nid(5)
+	o, A, B := nid(6), nid(7), nid(8)
+	absent := nid(99)
+	base := []Entry{
+		filePut("s1p", s1, s1, "s.txt", 1, inline("s1", 1)),
+		filePut("op", o, absent, "o.txt", 1, inline("o", 1)),
+		folderPut("ap", A, root, "A", 1),
+		folderPut("bp", B, root, "B", 2),
+		move("am", A, B, "A", 10, "ap"),
+		move("bm", B, A, "B", 20, "bp"),
+	}
+	s := buildReleased(t, []format.NodeID{o}, base...)
+	if name, shown := s.RecoveredName(); name != "Recovered" || !shown {
+		t.Errorf("RecoveredName: %q, %v; want Recovered, shown", name, shown)
+	}
+	var got []string
+	for _, v := range s.ListRecovered() {
+		got = append(got, v.RenderedName)
+		if !v.InRecovered || v.RenderedParent != root {
+			t.Errorf("ListRecovered gave %q with in Recovered %v and parent %x", v.RenderedName, v.InRecovered, v.RenderedParent[:2])
+		}
+	}
+	if want := []string{"B", "o.txt", "s.txt"}; !slices.Equal(got, want) {
+		t.Errorf("ListRecovered: %q, want %q", got, want)
+	}
+	wantPath(t, s, A, "/Recovered/B/A")
+
+	// A late parent and a move that ends the cycle bring o and B home.
+	s = buildReleased(t, []format.NodeID{o}, append(slices.Clone(base),
+		folderPut("absentp", absent, root, "P", 2), move("bm2", B, root, "B", 30, "bm"))...)
+	wantPath(t, s, o, "/P/o.txt")
+	wantPath(t, s, A, "/B/A")
+	if v := s.ListRecovered(); len(v) != 1 || v[0].ID != s1 {
+		t.Errorf("ListRecovered once o and B came home: %+v; want s1 only", v)
+	}
+
+	// Nothing in Recovered: it is not shown.
+	s = build(t, nil, folderPut("ap", A, root, "A", 1))
+	if name, shown := s.RecoveredName(); name != "Recovered" || shown {
+		t.Errorf("RecoveredName with nothing in it: %q, %v; want Recovered, not shown", name, shown)
+	}
+
+	// Names shown in the root take the name first.
+	cases := []struct {
+		names []string
+		want  string
+	}{
+		{[]string{"recovered"}, "Recovered (CloudCrypt)"},
+		{[]string{"Recovered", "RECOVERED"}, "Recovered (CloudCrypt)"},
+		{[]string{"recovered", "RECOVERED (CLOUDCRYPT)"}, "Recovered (CloudCrypt 2)"},
+		{[]string{"recovered", "Recovered (CloudCrypt)", "recovered (cloudcrypt 2)"}, "Recovered (CloudCrypt 3)"},
+		{[]string{"Recovered (CloudCrypt 2)"}, "Recovered"},
+	}
+	for _, tc := range cases {
+		es := []Entry{filePut("s1p", s1, s1, "s.txt", 1, inline("s1", 1))}
+		for i, name := range tc.names {
+			es = append(es, folderPut(fmt.Sprint("real", i), []format.NodeID{r0, r1, r2, r3}[i], root, name, int64(i+1)))
+		}
+		s := build(t, nil, es...)
+		if name, shown := s.RecoveredName(); name != tc.want || !shown {
+			t.Errorf("root holding %q: Recovered named %q (shown %v), want %q", tc.names, name, shown, tc.want)
+		}
+		wantPath(t, s, s1, "/"+tc.want+"/s.txt")
+		wantPath(t, s, r0, "/"+tc.names[0])
+	}
+}

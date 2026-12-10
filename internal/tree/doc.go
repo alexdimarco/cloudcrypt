@@ -18,5 +18,11 @@
 // change and a snapshot is immutable and safe for concurrent use (layout
 // 2.2, 4). The fresh merge of a record set is a Builder: Add writes rows,
 // grouped by node, and Finish derives each node once from all its rows,
-// whatever order they came in (layout 5). Milestone M2.
+// whatever order they came in (layout 5), then places every node (M2 design
+// 3.3 steps 7 to 9: folders kept for their children, Recovered, orphan
+// roots, cycles and collision suffixes). The queries that show the rendered
+// tree (Node, Stat, List, Conflicts, Orphans, Collides, Canonical) read
+// only memory; the version queries take the node and may read the Store.
+// Encode and Decode write and read the merged-tree cache (layout 7), whose
+// key records CodeVersion. Milestone M2.
 package tree

@@ -890,6 +890,7 @@ These are this draft's own choices where the design was silent or worded otherwi
   - F-202, amended in place: a move whose chain reaches an id that is not a version of its own node, whether no record has it or it is another node's version, is a version whose content is waiting, and only a chain that reaches a `delete` makes a move no version; a note beside it keeps the draft 5 sentences [L-4].
   - Opening paragraph and "Sources and limits": the draft number, and what was read for draft 6.
   - `ci/rules-later.txt`: the lines of F-199, F-201, F-204 and F-205 leave it, since tests of `internal/tree` now cite them. Those of F-200, F-202 and F-203 stay, with their reasons brought up to date: the tree's tests check their merge, and none yet checks the records each says `doctor` lists.
+  - `ci/rules-later.txt`, in the slice's second part: the lines of F-206, F-208 and F-210 leave it, since tests of `internal/tree` now cite them (`TestMergeKeptForChildren`, `TestMergeCycles`, `TestMergeRecovered`). Those of F-207, F-209 and F-211 stay, with their reasons brought up to date: the tree's tests check placement, names and the listing's form, and none yet checks the engine's orphan clock or the records F-207 says `doctor` lists, the collision key from F-209's own words, or the vault vectors' `expected-tree.txt` and the independent decoder's tree. No rule's text changed.
 
 ## Sources and limits
 

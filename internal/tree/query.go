@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"cmp"
 	"crypto/sha256"
+	"encoding/hex"
 	"slices"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
@@ -124,10 +125,56 @@ func (s *Snapshot) Node(id format.NodeID) (NodeView, bool) {
 		kp := s.small.kept[r]
 		v.Parent, v.Name = s.nodes.at(kp.parent).id, s.names.get(kp.name)
 	}
-	v.RenderedParent = s.nodes.at(n.rparent).id
-	v.InRecovered = n.rparent == rowRecovered
-	v.RenderedName = v.Name
+	if v.Shown = s.shown(r); v.Shown {
+		v.InRecovered = n.rparent == rowRecovered
+		if !v.InRecovered {
+			v.RenderedParent = s.nodes.at(n.rparent).id
+		}
+		v.RenderedName = s.renderedName(r)
+		v.Why = Why(n.flags & nfWhy >> nfWhyShift)
+	}
+	v.OrphanRoot = n.flags&nfOrphan != 0
+	if n.flags&nfWaits != 0 {
+		v.Waiting, v.Missing = true, s.missingOf(r)
+	}
 	return v, true
+}
+
+// shown reports whether node row r shows: it is live or kept for its
+// children and does not wait for data (3.3 steps 7 and 8).
+func (s *Snapshot) shown(r uint32) bool {
+	n := s.nodes.at(r)
+	st := n.state()
+	return r > rowRecovered && (st == StateLive || st == StateKept) && n.flags&nfWaits == 0
+}
+
+// renderedName returns the name node row r shows under: its stored name
+// with its collision suffix, if any (F-209).
+func (s *Snapshot) renderedName(r uint32) string {
+	name := s.storedName(r)
+	if k := s.nodes.at(r).suffix; k != 0 {
+		id := s.nodes.at(r).id
+		name = withSuffix(name, hex.EncodeToString(id[:])[:k])
+	}
+	return name
+}
+
+// missingOf returns, for node row r that waits for data, the parent id that
+// holds back the orphan root it waits under, or that root's own id when it
+// is a folder kept for its children with no version to place it from
+// (F-211).
+func (s *Snapshot) missingOf(r uint32) format.NodeID {
+	for range s.nodes.len() {
+		n := s.nodes.at(r)
+		if n.flags&nfOrphan != 0 {
+			if pv, ok := s.placementOf(r); ok {
+				return s.nodes.at(pv.parent).id
+			}
+			return n.id
+		}
+		r = n.rparent
+	}
+	return format.NodeID{}
 }
 
 // Heads returns every head of node n with its slot, in ascending byte order
