@@ -117,6 +117,18 @@ func (s *Snapshot) fork() *Snapshot {
 	}
 }
 
+// derivePlaced sets what a placed snapshot keeps beside its tables and the
+// cache does not hold: whether Recovered shows, its name (F-210), and waits
+// and multi. place calls it, Decode calls it once its checks pass, and so
+// does the Decode with FuzzCacheDecode's bug planted in it
+// (fuzz_plant_test.go), so that the plant differs from Decode only in the
+// check it leaves out.
+func (s *Snapshot) derivePlaced() {
+	s.recShown = s.recoveredShown()
+	s.recName = s.recoveredName()
+	s.deriveRowLists()
+}
+
 // deriveRowLists sets waits and multi from the node rows, as the Builder
 // and Decode do once; a merge keeps them up to date.
 func (s *Snapshot) deriveRowLists() {

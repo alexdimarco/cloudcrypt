@@ -66,9 +66,7 @@ func checkSnapshot(s *Snapshot, key *CacheKey) error {
 			return k.err
 		}
 	}
-	s.recShown = s.recoveredShown()
-	s.recName = s.recoveredName()
-	s.deriveRowLists()
+	s.derivePlaced()
 	return nil
 }
 

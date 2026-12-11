@@ -169,11 +169,11 @@ type placer struct {
 // (rendered parents, Recovered, orphan roots and their release by the
 // release set, cycles) and the names in each folder (collision suffixes),
 // filling each node row's state, rparent, suffix and placement flags, and
-// the folder index, and deriving recShown, waits and multi. It reads node
-// rows, head rows, the kept placements of deleted folders and the release
-// set, and never the Store (layout 3.1, 3.2). A merge runs the same steps
-// only where its records can change them (placeIncremental), with the same
-// result.
+// the folder index, and deriving recShown, recName, waits and multi
+// (derivePlaced). It reads node rows, head rows, the kept placements of
+// deleted folders and the release set, and never the Store (layout 3.1,
+// 3.2). A merge runs the same steps only where its records can change them
+// (placeIncremental), with the same result.
 //
 // It derives everything from those tables, so its result depends only on
 // the record set, never on row numbers: every order it uses is by node id,
@@ -181,9 +181,7 @@ type placer struct {
 func (s *Snapshot) place() {
 	p := s.placeSteps()
 	p.write(p.names())
-	s.recShown = s.recoveredShown()
-	s.recName = s.recoveredName()
-	s.deriveRowLists()
+	s.derivePlaced()
 }
 
 // placeSteps runs 3.3 steps 7 and 8 over the whole snapshot, with each

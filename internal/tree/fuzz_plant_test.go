@@ -21,9 +21,12 @@ import (
 // (checker.folders), so it accepts a folder entry that names a node row out
 // of range, which no stage before needs, and only a later query reads, or
 // whose hash or suffix is not its node's. Otherwise it takes Decode's
-// steps (cache.go) in order. Only a build with -tags
-// cloudcrypt_plant_cache_bug compiles it; it changes no code outside the
-// tests.
+// steps (cache.go) in order, and ends as Decode does, through
+// derivePlaced: a copy of that step here missed Recovered's name once it
+// was kept (finding hostile/recovered-name-per-stat), so that every seed
+// of FuzzMergeAfterDecode failed on that, not on the plant. Only a build
+// with -tags cloudcrypt_plant_cache_bug compiles it; it changes no code
+// outside the tests.
 func fuzzDecode(r io.Reader, max int64, st Store) (*Snapshot, CacheKey, error) {
 	c := &cacheReader{r: bufio.NewReaderSize(r, 64<<10), max: max}
 	if string(c.read(len(cacheMagic), "magic")) != cacheMagic || c.u8("format") != cacheFormat {
@@ -51,7 +54,6 @@ func fuzzDecode(r io.Reader, max int64, st Store) (*Snapshot, CacheKey, error) {
 			return nil, CacheKey{}, k.err
 		}
 	}
-	s.recShown = s.recoveredShown()
-	s.deriveRowLists()
+	s.derivePlaced()
 	return s, key, nil
 }
