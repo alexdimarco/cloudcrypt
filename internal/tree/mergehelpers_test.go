@@ -13,6 +13,7 @@ import (
 	"maps"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
@@ -249,4 +250,53 @@ func segmentsOf(entries []Entry) []wire.ObjectID {
 	}
 	slices.SortFunc(out, func(a, b wire.ObjectID) int { return bytes.Compare(a[:], b[:]) })
 	return slices.Compact(out)
+}
+
+// chop cuts entries, in the order given, into steps of 1 to most entries.
+func chop(r *rand.Rand, entries []Entry, most int) []step {
+	var steps []step
+	for len(entries) > 0 {
+		k := min(1+r.IntN(most), len(entries))
+		steps = append(steps, step{add: slices.Clone(entries[:k])})
+		entries = entries[k:]
+	}
+	return steps
+}
+
+// lateOrder moves about permille per thousand of entries to random later
+// places, as a sync client that delivers some segments late does.
+func lateOrder(r *rand.Rand, entries []Entry, permille int) []Entry {
+	var keep, late []Entry
+	for _, e := range entries {
+		if r.IntN(1000) < permille {
+			late = append(late, e)
+		} else {
+			keep = append(keep, e)
+		}
+	}
+	for _, e := range late {
+		keep = slices.Insert(keep, r.IntN(len(keep)+1), e)
+	}
+	return keep
+}
+
+// treeOf renders what s shows of nodes: each node's view, its heads with
+// their slots, and their digest; and the tree listing, the conflicts and
+// the orphans. It compares the snapshots of a long chain or a large set,
+// where everything's Descends of every pair of a node's versions, whose
+// count grows with their square, would take seconds or minutes.
+func treeOf(t *testing.T, s *Snapshot, nodes []format.NodeID) string {
+	t.Helper()
+	var sb strings.Builder
+	for _, n := range nodes {
+		v, ok := s.Node(n)
+		dg, err := s.HeadSetDigest(n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(&sb, "node %x: %v %+v %x heads %s\n", n[:2], ok, v, dg[:4], headSlots(t, s, n))
+	}
+	sb.WriteString(canonical(t, s))
+	fmt.Fprintf(&sb, "conflicts %+v\norphans %+v\n", s.Conflicts(), s.Orphans())
+	return sb.String()
 }

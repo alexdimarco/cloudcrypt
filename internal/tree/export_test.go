@@ -18,3 +18,14 @@ func visitsDuring(fn func()) map[uint32]int {
 	fn()
 	return seen
 }
+
+// namesReadDuring runs fn with the fast path's counting hook set and
+// returns how many entries of nodes' pending names and waiting discards
+// the fast path's check read while fn ran, and how many times it read a
+// node's lists.
+func namesReadDuring(fn func()) (entries, reads int) {
+	namesRead = func(n int) { entries, reads = entries+n, reads+1 }
+	defer func() { namesRead = nil }()
+	fn()
+	return entries, reads
+}

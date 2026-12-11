@@ -581,7 +581,7 @@ func smallTablesBytes(t *smallTables) uint64 {
 		c.freeChunks[k] = slices.Clone(v)
 	}
 	c.refused = cloneRefused(t.refused)
-	c.refusedBy = refusedByNode(c.refused)
+	c.refusedBy, c.refusedNames = refusedByNode(c.refused)
 	after := liveAfterGC()
 	runtime.KeepAlive(c)
 	if after < before {

@@ -49,7 +49,22 @@ type derived struct {
 
 	pending         []namedID // ids bases name that no version of the node has
 	waitingDiscards []namedID // targets of discards that no version of the node has
-	holders         []extraHolder
+	// namesOver says the node has more pending names and waiting discards
+	// than the two lists above hold (noteName).
+	namesOver bool
+	holders   []extraHolder
+}
+
+// noteName adds e, a pending name or a waiting discard, to *list, unless
+// the two lists already hold more than maxNodeNames between them, when it
+// only notes that the node has more: memory keeps none of a node with more
+// (storeNames), so deriving one holds no more of them than that.
+func (d *derived) noteName(list *[]namedID, e namedID) {
+	if len(d.pending)+len(d.waitingDiscards) > maxNodeNames {
+		d.namesOver = true
+		return
+	}
+	*list = append(*list, e)
 }
 
 // namedID is an id that a version or discard names.
@@ -578,7 +593,7 @@ func (dv *deriving) step2() {
 			if ref >= 0 && ws.row(ref).flags&wVersion != 0 {
 				cb = append(cb, ref)
 			} else {
-				d.pending = append(d.pending, namedID{id: *ws.refID(x, ref), by: self})
+				d.noteName(&d.pending, namedID{id: *ws.refID(x, ref), by: self})
 			}
 		}
 		slices.SortFunc(cb, func(a, b int32) int { return bytes.Compare(ws.id(a)[:], ws.id(b)[:]) })
@@ -632,7 +647,7 @@ func (dv *deriving) step5() {
 		switch {
 		case target == format.VersionID{}:
 		case ref < 0 || ws.row(ref).flags&wVersion == 0:
-			d.waitingDiscards = append(d.waitingDiscards, namedID{id: target, by: w.id})
+			d.noteName(&d.waitingDiscards, namedID{id: target, by: w.id})
 		case ws.row(ref).kind() == format.KindDelete:
 		default:
 			ws.row(ref).flags |= wTargeted

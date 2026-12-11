@@ -36,7 +36,7 @@ const (
 	// nfPlaced is every flag place sets.
 	nfPlaced = nfOrphan | nfWaits | nfWhy
 	// nfDefined is every node flag.
-	nfDefined = nfState | nfKind | nfVoid | nfWaiting | nfKeptPlacement | nfPlaced
+	nfDefined = nfState | nfKind | nfVoid | nfWaiting | nfKeptPlacement | nfUnlisted | nfPlaced
 )
 
 // The suffix lengths of F-209, in hex characters.

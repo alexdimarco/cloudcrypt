@@ -173,7 +173,7 @@ func (b *Builder) Finish(refused map[format.VersionID]Refused, release map[forma
 	}
 	s := b.s
 	s.small.refused = cloneRefused(refused)
-	s.small.refusedBy = refusedByNode(s.small.refused)
+	s.small.refusedBy, s.small.refusedNames = refusedByNode(s.small.refused)
 
 	var order []uint32
 	for r, n := range b.counts {
@@ -224,9 +224,13 @@ func (b *Builder) Finish(refused map[format.VersionID]Refused, release map[forma
 }
 
 // refusedByNode groups the refused-version map by node: only a node's own
-// refused versions replace its bases (F-200; condition LR-6).
-func refusedByNode(refused map[format.VersionID]Refused) map[format.NodeID]map[format.VersionID][]format.VersionID {
+// refused versions replace its bases (F-200; condition LR-6). It also
+// returns, by node, the ids that the base lists of the node's refused
+// versions name, which the fast path looks each new id up in
+// (merger.fastOK; finding equivalence/nonversion-move-late-base).
+func refusedByNode(refused map[format.VersionID]Refused) (map[format.NodeID]map[format.VersionID][]format.VersionID, map[format.NodeID]map[format.VersionID]bool) {
 	out := make(map[format.NodeID]map[format.VersionID][]format.VersionID)
+	named := make(map[format.NodeID]map[format.VersionID]bool)
 	for id, r := range refused {
 		m := out[r.Node]
 		if m == nil {
@@ -234,8 +238,19 @@ func refusedByNode(refused map[format.VersionID]Refused) map[format.NodeID]map[f
 			out[r.Node] = m
 		}
 		m[id] = r.Base
+		if len(r.Base) == 0 {
+			continue
+		}
+		set := named[r.Node]
+		if set == nil {
+			set = make(map[format.VersionID]bool)
+			named[r.Node] = set
+		}
+		for _, b := range r.Base {
+			set[b] = true
+		}
 	}
-	return out
+	return out, named
 }
 
 // refusedOf returns the refused versions of node id, the only ones that

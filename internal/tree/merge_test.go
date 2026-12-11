@@ -67,6 +67,52 @@ func TestMergeIncrementalEqualsFresh(t *testing.T) {
 	}
 }
 
+// TestMergeLargeSetsEachStep merges wide sets of about 1,500 random records
+// (largeWideSet), large enough that a move's chain meets a refused version
+// with two or more bases, one of which arrives late, which no set of the
+// other property tests' size gave (finding
+// equivalence/nonversion-move-late-base). They are merged in steps of 1 to
+// 12 records with about 8% of them moved later, each step under the whole
+// refused-version map and release set, in the three ways of layout 3.5; and
+// after every step the tree (treeOf: each node's view, heads and their
+// digest, the listing, conflicts and orphans) must be the fresh merge's,
+// and each merge's Changes must list the nodes whose rendering changed. A
+// later step can derive a node again and hide what an earlier one got
+// wrong, so the tree is compared after every step; the other queries are
+// compared on the smaller sets (propertySets), on which they take
+// milliseconds, where on these they would take minutes.
+// Break it by: in merger.fastOK, leave out the check that a new id is one
+// that a refused version's base list names (seed 1, never spilled, then
+// differs after its step 235).
+func TestMergeLargeSetsEachStep(t *testing.T) {
+	for seed := range uint64(2) {
+		entries, refused, release, nodes := largeWideSet(seed)
+		several := 0
+		for _, rf := range refused {
+			if len(rf.Base) >= 2 {
+				several++
+			}
+		}
+		if several == 0 {
+			t.Fatalf("seed %d: no refused version has two or more bases", seed)
+		}
+		for mode, name := range modeNames {
+			r := rand.New(rand.NewPCG(seed, uint64(mode)))
+			steps := chop(r, lateOrder(r, entries, 80), 12)
+			u := newRunner(t, mode, seed)
+			u.checkChanges = true
+			for i, st := range steps {
+				st.refused, st.release = refused, release
+				u.merge(st)
+				want := treeOf(t, fresh(t, u.m.entries, refused, release), nodes)
+				if got := treeOf(t, u.s, nodes); got != want {
+					t.Fatalf("seed %d, %s: after step %d of %d, the merge shows otherwise than the fresh merge: %s", seed, name, i, len(steps), firstDiff(got, want))
+				}
+			}
+		}
+	}
+}
+
 // TestMergeRemovalEqualsFresh merges random record sets (propertySets),
 // removes some of their segments, and requires every query to answer as
 // the fresh merge of what is left does (answers); then merges part of a

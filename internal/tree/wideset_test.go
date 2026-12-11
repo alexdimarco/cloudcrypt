@@ -128,13 +128,43 @@ type wideGen struct {
 // ignores. It returns the entries, the refused-version map, the release set
 // and every node id the queries should ask about.
 func wideSet(seed uint64) ([]Entry, map[format.VersionID]Refused, map[format.NodeID]bool, []format.NodeID) {
-	g := &wideGen{
-		r: rand.New(rand.NewPCG(seed, 0x57)), pre: fmt.Sprint("w", seed, "-"),
+	g := newWideGen(seed, fmt.Sprint("w", seed, "-"))
+	g.fixed()
+	g.random(70)
+	for i := range 3 {
+		g.add(Entry{Version: vid(fmt.Sprint(g.pre, "raise", i)), Kind: format.KindRaiseMinWriter, Level: uint16(1 + g.r.IntN(9))})
+	}
+	g.add(Entry{Version: vid(g.pre + "checkpoint"), Kind: 0x07, Node: wideFiles[0]})
+	return g.entries, g.refused, g.release(), wideNodes()
+}
+
+// largeWideSet is wideSet's universe and generator with 1,500 random
+// records instead of 70, and neither the raise-min-writer records nor the
+// record of a kind the merge ignores: in such sets a move's chain meets a
+// refused version with two or more bases, as wideGen.finish writes them,
+// which the sets of 70 records never gave (finding
+// equivalence/nonversion-move-late-base). Its labels start with "bw".
+func largeWideSet(seed uint64) ([]Entry, map[format.VersionID]Refused, map[format.NodeID]bool, []format.NodeID) {
+	g := newWideGen(seed, fmt.Sprint("bw", seed, "-"))
+	g.fixed()
+	g.random(1500)
+	return g.entries, g.refused, g.release(), wideNodes()
+}
+
+// newWideGen returns a wide set's generator for seed, whose labels start
+// with pre.
+func newWideGen(seed uint64, pre string) *wideGen {
+	return &wideGen{
+		r: rand.New(rand.NewPCG(seed, 0x57)), pre: pre,
 		refused: make(map[format.VersionID]Refused), view: make(map[format.NodeID][]string),
 		all: make(map[format.NodeID][]string), last: make(map[format.NodeID][]string), index: make(map[byte]int),
 	}
-	g.fixed()
-	for range 70 {
+}
+
+// random writes count records of random nodes: about a third of folders,
+// a twentieth of the folder of unknown kind, and the rest of files.
+func (g *wideGen) random(count int) {
+	for range count {
 		var n format.NodeID
 		switch k := g.r.IntN(100); {
 		case k < 32:
@@ -146,17 +176,18 @@ func wideSet(seed uint64) ([]Entry, map[format.VersionID]Refused, map[format.Nod
 		}
 		g.record(n)
 	}
-	for i := range 3 {
-		g.add(Entry{Version: vid(fmt.Sprint(g.pre, "raise", i)), Kind: format.KindRaiseMinWriter, Level: uint16(1 + g.r.IntN(9))})
-	}
-	g.add(Entry{Version: vid(g.pre + "checkpoint"), Kind: 0x07, Node: wideFiles[0]})
+}
+
+// release returns the release set: the node with no row, and each other
+// node with probability 30 percent.
+func (g *wideGen) release() map[format.NodeID]bool {
 	release := map[format.NodeID]bool{wideNoRow: true}
 	for _, n := range wideNodes()[1:] {
 		if g.chance(30) {
 			release[n] = true
 		}
 	}
-	return g.entries, g.refused, release, wideNodes()
+	return release
 }
 
 // fixed adds the part every wide set holds, so that shapes the random part

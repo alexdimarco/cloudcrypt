@@ -14,6 +14,7 @@ import (
 	"math/rand/v2"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
@@ -307,8 +308,9 @@ func mergeAllocated(fn func()) uint64 {
 // edited, moved, deleted and discarded, in folders); random bytes of a few
 // lengths, each a record set of some shape, made from a fixed generator; a
 // plan whose last step, a removal, would erase what its second step could
-// get wrong; and the seeds of fuzzMergeNearPlant.
-// TestFuzzMergeSeedsAsDescribed checks the first two.
+// get wrong; fuzzMergeNonVersionSeed; and the seeds of fuzzMergeNearPlant.
+// TestFuzzMergeSeedsAsDescribed checks the first two and
+// fuzzMergeNonVersionSeed.
 func fuzzMergeSeeds() [][]byte {
 	edits := []byte{0, 0, 0, 0, 0}
 	for i := range 5 {
@@ -348,10 +350,29 @@ func fuzzMergeSeeds() [][]byte {
 		0, 0, 0, 0, 5, 3, 20, 0,
 		0x18, 0, 0, 0, 2, 3, 10, 0x21,
 		4, 0, 0, 0, 3, 2, 30, 0x44})
+	out = append(out, fuzzMergeNonVersionSeed())
 	for v := range fuzzMergeNearPlants {
 		out = append(out, fuzzMergeNearPlant(v))
 	}
 	return out
+}
+
+// fuzzMergeNonVersionSeed returns the input of finding
+// equivalence/nonversion-move-late-base, as its review wrote it, of one
+// node, 0x40: in step 0, put fz0, written at 1; fz1, a delete of fz0,
+// written at 3; and fz2, a put of fz0, written at 4; in step 1, move fz5,
+// written at 6, whose base is fz4, a refused version that is not merged and
+// whose bases are fz1 and fz3; and in step 2, fz3, a put of fz1, written
+// at 5, which makes fz5 a version and the winner. Before the fix, the plan
+// showed fz3 as the winner after step 2.
+func fuzzMergeNonVersionSeed() []byte {
+	return []byte{0, 0, 0, 0, 0,
+		0, 0, 0, 0, 3, 3, 1, 0, // fz0: a put, in step 0
+		3, 0, 0, 0, 1, 3, 3, 4, // fz1: a delete of fz0, in step 0
+		0, 0x10, 0, 0, 1, 3, 4, 8, // fz2: a put of fz0, in step 0
+		0, 0x20, 0, 0, 5, 3, 5, 2, // fz3: a put of fz1, in step 2
+		0x88, 0, 0, 0, 5, 0x0d, 2, 0, // fz4: refused, bases fz1 and fz3, not merged
+		2, 0, 0, 2, 0x11, 3, 6, 1} // fz5: a move of fz4 to a.txt, in step 1
 }
 
 // fuzzMergeNearPlants is how many seeds fuzzMergeNearPlant gives, the last
@@ -399,7 +420,9 @@ func fuzzMergeNearPlant(v int) []byte {
 // file edited five times, five versions in one chain and one head; the
 // second, two files edited, moved, deleted and discarded, in folders, a
 // file shown in a folder, a move that is a version, an applied discard and
-// a deleted file.
+// a deleted file; and fuzzMergeNonVersionSeed, which is among them, the
+// sequence its comment gives, whose move is the winner (finding
+// equivalence/nonversion-move-late-base).
 // Break it by: in fuzzMergeSeeds, give the second seed's delete no base
 // (byte 4 of the seed's seventh record 3), so that it ends no version.
 func TestFuzzMergeSeedsAsDescribed(t *testing.T) {
@@ -445,6 +468,32 @@ func TestFuzzMergeSeedsAsDescribed(t *testing.T) {
 	if !inFolder || !moved || !discarded || !deleted {
 		t.Errorf("the second seed: a file shown in a folder %v, a move %v, an applied discard %v, a deleted file %v; want all four", inFolder, moved, discarded, deleted)
 	}
+
+	nv := fuzzMergeNonVersionSeed()
+	if !slices.ContainsFunc(seeds, func(b []byte) bool { return bytes.Equal(b, nv) }) {
+		t.Error("fuzzMergeSeeds leaves out fuzzMergeNonVersionSeed")
+	}
+	fs = decodeFuzzMergeSet(nv)
+	var plan []string
+	for i, in := range fs.steps {
+		for _, e := range in.Add {
+			plan = append(plan, fmt.Sprintf("%d:%s", i, lbl(e.Version)))
+		}
+	}
+	if got, want := strings.Join(plan, " "), "0:fz0 0:fz1 0:fz2 1:fz5 2:fz3"; got != want {
+		t.Errorf("fuzzMergeNonVersionSeed's plan: %s, want %s", got, want)
+	}
+	r, ok := fs.refused[fuzzMergeID(4)]
+	var bases []string
+	for _, b := range r.Base {
+		bases = append(bases, lbl(b))
+	}
+	slices.Sort(bases)
+	if !ok || len(fs.refused) != 1 || strings.Join(bases, " ") != "fz1 fz3" {
+		t.Errorf("fuzzMergeNonVersionSeed's refused versions: %d, fz4 %v with bases %v; want fz4 alone, with bases fz1 and fz3", len(fs.refused), ok, bases)
+	}
+	s = fresh(t, fs.kept, fs.refused, fs.release)
+	wantHeads(t, s, nid(0x40), "fz2:conflict fz5:winner")
 }
 
 // fuzzMergeRoundTrip encodes s and decodes it over st, failing the test on

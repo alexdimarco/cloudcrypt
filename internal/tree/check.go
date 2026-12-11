@@ -491,19 +491,36 @@ func (k *checker) sameGroupKey(a, b uint32) bool {
 	return true
 }
 
-// small checks that the small tables name only rows they may.
+// small checks that the small tables name only rows they may, and that
+// only a live node that is not marked nfUnlisted keeps pending names and
+// waiting discards, within the bounds of storeNames.
 func (k *checker) small() {
 	s, t := k.s, k.s.small
 	n, m, segs := s.nodes.len(), s.heads.len(), s.segs.len()
+	// listed reports whether node row r may keep the lists it has.
+	listed := func(r uint32) bool {
+		nd := s.nodes.at(r)
+		return nd.state() == StateLive && nd.flags&nfUnlisted == 0 && len(t.pending[r])+len(t.waiting[r]) <= maxNodeNames
+	}
 	for r := range t.pending {
-		if r <= rowRecovered || r >= n {
+		if r <= rowRecovered || r >= n || !listed(r) {
 			k.fail("a pending name of node row %d", r)
 			return
 		}
 	}
 	for r := range t.waiting {
-		if r <= rowRecovered || r >= n {
+		if r <= rowRecovered || r >= n || !listed(r) {
 			k.fail("a waiting discard of node row %d", r)
+			return
+		}
+	}
+	if t.names > maxNames {
+		k.fail("%d pending names and waiting discards, more than %d", t.names, maxNames)
+		return
+	}
+	for r := uint32(rowRecovered + 1); r < n; r++ {
+		if nd := s.nodes.at(r); nd.flags&nfUnlisted != 0 && nd.state() != StateLive {
+			k.fail("node row %d, not live, is marked as keeping no pending names", r)
 			return
 		}
 	}

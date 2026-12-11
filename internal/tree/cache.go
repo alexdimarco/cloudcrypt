@@ -990,6 +990,11 @@ func (c *cacheReader) smallTables(s *Snapshot, nameOffs []uint32) {
 	}
 	readNamed(t.pending, "pending name")
 	readNamed(t.waiting, "waiting discard")
+	for _, m := range []map[uint32][]namedID{t.pending, t.waiting} {
+		for _, list := range m {
+			t.names += len(list)
+		}
+	}
 	n := c.count(capSmall, "holder count")
 	for i := range n {
 		if c.err != nil {
@@ -1056,7 +1061,7 @@ func (c *cacheReader) smallTables(s *Snapshot, nameOffs []uint32) {
 		lastID = id
 		t.refused[id] = rf
 	}
-	t.refusedBy = refusedByNode(t.refused)
+	t.refusedBy, t.refusedNames = refusedByNode(t.refused)
 	n = c.count(capSmall, "release count")
 	t.release = make(map[format.NodeID]bool)
 	var lastRelease format.NodeID

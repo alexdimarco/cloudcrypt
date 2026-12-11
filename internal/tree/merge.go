@@ -177,9 +177,9 @@ func (m *merger) run(in *Input) error {
 	// prev's tables, which no snapshot changes, instead of copying them.
 	if !sameRefused(in.Refused, s.small.refused) {
 		refused := cloneRefused(in.Refused)
-		refusedBy := refusedByNode(refused)
+		refusedBy, refusedNames := refusedByNode(refused)
 		m.refusedChanged = refusedDiff(s.small.refusedBy, refusedBy)
-		s.small.refused, s.small.refusedBy = refused, refusedBy
+		s.small.refused, s.small.refusedBy, s.small.refusedNames = refused, refusedBy, refusedNames
 	}
 
 	byNode := make(map[uint32][]added)
@@ -432,31 +432,38 @@ func (m *merger) finish(r uint32, rs *rowSet, k int) {
 
 // fastOK reports whether node row r's k new rows, the first of rs, may
 // take the fast path (layout 3.1, with conditions LR-3, LR-7 and LR-11):
-// the node is live and its discards are not void, so its heads in memory
-// say which of them applied discards target; it lost no row to a removal
-// and its refused versions did not change; and the new rows meet no row
-// that is not in memory. That is: no new id is a head, an id the Bloom
-// filter may hold, a pending name or waiting discard target of the node
-// (so no version the node holds names a new one, and no move waits for
-// one, LR-7), or a refused version of the node; and every base, after step
-// 2's replacement, and every discard target names a head, a new record or
-// an id the filter certainly does not hold. Ids of other nodes count as
-// any other: an index hit counts only for a head of this node (LR-11). A
-// node the fast path would make deleted takes the slow path (LR-3).
+// the node is live, its discards are not void, so its heads in memory say
+// which of them applied discards target, and memory keeps its pending
+// names and waiting discards (nfUnlisted); it lost no row to a removal and
+// its refused versions did not change; and the new rows meet no row that
+// is not in memory. That is: no new id is a head, an id the Bloom filter
+// may hold, a pending name or waiting discard target of the node (so no
+// version the node holds names a new one, and no move that is a version
+// waits for one, LR-7), a refused version of the node, or an id that the
+// base list of a refused version of the node names (so no move that is no
+// version gains a candidate for a step of its chain: a move holds one base,
+// F-230, so only step 2's replacement through a refused version that is
+// not present gives a step several, among them ids that may arrive later,
+// and a move that is no version keeps no pending name; finding
+// equivalence/nonversion-move-late-base); and every base, after step 2's
+// replacement, and every discard target names a head, a new record or an
+// id the filter certainly does not hold. Ids of other nodes count as any
+// other: an index hit counts only for a head of this node (LR-11). A node
+// the fast path would make deleted takes the slow path (LR-3).
 func (m *merger) fastOK(r uint32, rs *rowSet, k int) bool {
 	s := m.s
 	nd := s.nodes.at(r)
-	if forceSlow || k == 0 || nd.state() != StateLive || nd.flags&nfVoid != 0 || m.affected[r] || m.refusedChanged[nd.id] {
+	if forceSlow || k == 0 || nd.state() != StateLive || nd.flags&(nfVoid|nfUnlisted) != 0 || m.affected[r] || m.refusedChanged[nd.id] {
 		return false
 	}
 	t := s.small
-	refused := t.refusedOf(nd.id)
+	refused, refusedNames, names := t.refusedOf(nd.id), t.refusedNames[nd.id], t.namesOf(r)
 	fresh := make(map[format.VersionID]bool, k)
 	for i := range k {
 		fresh[rs.row(i).id] = true
 	}
 	for id := range fresh {
-		if _, ok := refused[id]; ok || s.isHead(r, id) || s.bloom.mayContain(&id) || namesID(t.pending[r], id) || namesID(t.waiting[r], id) {
+		if _, ok := refused[id]; ok || refusedNames[id] || names[id] || s.isHead(r, id) || s.bloom.mayContain(&id) {
 			return false
 		}
 	}
@@ -494,16 +501,6 @@ func (m *merger) fastOK(r uint32, rs *rowSet, k int) bool {
 		}
 	}
 	return true
-}
-
-// namesID reports whether list names id.
-func namesID(list []namedID, id format.VersionID) bool {
-	for _, n := range list {
-		if n.id == id {
-			return true
-		}
-	}
-	return false
 }
 
 // seedHeads adds to rs a row for each head of node row r, as its head row

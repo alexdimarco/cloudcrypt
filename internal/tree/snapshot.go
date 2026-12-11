@@ -135,7 +135,7 @@ type nodeRow struct {
 	nheads  uint8 // heads in memory, saturating at 255
 }
 
-// Node flags. Bits 0x0080 and above are the placement steps'.
+// Node flags. Bits 0x0080 to 0x0400 are the placement steps'.
 const (
 	nfState         uint16 = 0x0003 // a State
 	nfKindShift            = 2
@@ -143,6 +143,11 @@ const (
 	nfVoid          uint16 = 0x0010 // its discards are void (F-203)
 	nfWaiting       uint16 = 0x0020 // the winner's content waits (F-202)
 	nfKeptPlacement uint16 = 0x0040 // a deleted folder with a kept placement
+	// nfUnlisted marks a live node whose pending names and waiting
+	// discards are not in memory, since they passed a bound of storeNames
+	// (maxNodeNames, maxNames): every merge that touches it takes the slow
+	// path, which derives them again from its chain.
+	nfUnlisted uint16 = 0x0800
 )
 
 func (n *nodeRow) state() State { return State(n.flags & nfState) }
@@ -260,12 +265,14 @@ type smallTables struct {
 	// node's versions name, after step 2's replacement, and that no version
 	// of the node has, each with the version that names it. waiting holds,
 	// per node row, the targets of the node's discards that are no version
-	// of the node, each with the discard. holders holds, per node row, the
-	// copies of the node's records other than their Home. A node's lists
-	// are replaced whole, never appended to in place, since a fork shares
-	// them.
+	// of the node, each with the discard. Only a live node that is not
+	// marked nfUnlisted has them, within the bounds storeNames keeps, and
+	// names counts them in all. holders holds, per node row, the copies of
+	// the node's records other than their Home. A node's lists are replaced
+	// whole, never appended to in place, since a fork shares them.
 	pending map[uint32][]namedID
 	waiting map[uint32][]namedID
+	names   int
 	holders map[uint32][]extraHolder
 
 	// kept is the kept placement of each deleted folder (step 7; condition
@@ -275,11 +282,13 @@ type smallTables struct {
 	moveSrc map[uint32]contentSource
 
 	// refused and release are the inputs of the last merge; refusedBy
-	// is refused grouped by node, as deriving a node reads it. A merge
-	// replaces them whole.
-	refused   map[format.VersionID]Refused
-	release   map[format.NodeID]bool
-	refusedBy map[format.NodeID]map[format.VersionID][]format.VersionID
+	// is refused grouped by node, as deriving a node reads it, and
+	// refusedNames, by node, the ids its refused versions' base lists name
+	// (refusedByNode). A merge replaces them whole.
+	refused      map[format.VersionID]Refused
+	release      map[format.NodeID]bool
+	refusedBy    map[format.NodeID]map[format.VersionID][]format.VersionID
+	refusedNames map[format.NodeID]map[format.VersionID]bool
 
 	// freeHeads are head rows that no head uses, and freeChunks the chunk
 	// ranges that no head uses, by length: the incremental merge frees a
@@ -532,12 +541,13 @@ func (s *Snapshot) segID(seg uint32) wire.ObjectID { return s.segs.at(seg).id }
 // already had, which its rows reuse (nil in the Builder). With
 // appendSmall, d's pending names, waiting discards and holders join the
 // node's lists, which the fast path keeps, since it derives only from the
-// new rows and the heads; otherwise they replace them.
+// new rows and the heads; otherwise they replace them. The pending names
+// and waiting discards are kept within the bounds of storeNames.
 func (s *Snapshot) storeNode(r uint32, d *derived, names map[string]uint32, appendSmall bool) {
 	ws := d.ws
 	rs := ws.rs
 	n := s.nodes.mut(r)
-	n.flags = n.flags&^(nfState|nfKind|nfVoid|nfWaiting|nfKeptPlacement) |
+	n.flags = n.flags&^(nfState|nfKind|nfVoid|nfWaiting|nfKeptPlacement|nfUnlisted) |
 		uint16(d.state) | uint16(d.kind)<<nfKindShift
 	if d.void {
 		n.flags |= nfVoid
@@ -633,9 +643,92 @@ func (s *Snapshot) storeNode(r uint32, d *derived, names map[string]uint32, appe
 		n = s.nodes.mut(r)
 		n.flags |= nfKeptPlacement
 	}
-	setList(t, ownPending, &t.pending, r, d.pending, appendSmall)
-	setList(t, ownWaiting, &t.waiting, r, d.waitingDiscards, appendSmall)
+	if s.storeNames(r, d, appendSmall) {
+		n = s.nodes.mut(r)
+		n.flags |= nfUnlisted
+	}
 	setList(t, ownHolders, &t.holders, r, d.holders, appendSmall)
+}
+
+// The bounds on the pending names and waiting discards that memory keeps
+// (layout 2.2, the note of 2026-12-11 beside its small tables; finding
+// equivalence/pending-names-in-memory). A writer chooses how many ids its
+// records name, up to 256 a record (F-172, decision 13), and a removal
+// leaves a pending name for each version that named a removed one, so
+// without them the lists grew with the records, and a fast path that added
+// to a node's list copied all of it.
+const (
+	// maxNodeNames is the most a node keeps, pending names and waiting
+	// discards together: a node with more keeps none and takes the slow
+	// path [judgement: a writer's record names the heads it saw, and a
+	// late arrival leaves a few].
+	maxNodeNames = 64
+	// maxNames is the most the snapshot keeps in all [judgement]: 512 KiB
+	// of 64-byte entries, and about 1.1 MiB with their maps and slices when
+	// each is a node's only one, the most they take [measured: 1.13 MiB of
+	// live heap for 8,192 nodes with one pending name each].
+	maxNames = 8192
+)
+
+// storeNames keeps node row r's pending names and waiting discards, those
+// d gives: with join, they join the lists the node has, as the fast path
+// keeps them, copying at most maxNodeNames entries; otherwise they take
+// their place. Only a live node keeps them, since a merge sends any other
+// down the slow path, and only while the node then holds at most
+// maxNodeNames and the snapshot at most maxNames in all. It reports whether
+// the node is live and keeps none for that reason, so that it is to be
+// marked nfUnlisted: every merge that touches it then takes the slow path,
+// which derives them again from its chain.
+func (s *Snapshot) storeNames(r uint32, d *derived, join bool) (unlisted bool) {
+	t := s.small
+	old := len(t.pending[r]) + len(t.waiting[r])
+	n := len(d.pending) + len(d.waitingDiscards)
+	if join {
+		n += old
+	}
+	live := d.state == StateLive
+	if live && !d.namesOver && n <= maxNodeNames && t.names-old+n <= maxNames {
+		t.setNames(r, d.pending, d.waitingDiscards, join)
+		return false
+	}
+	t.setNames(r, nil, nil, false)
+	return live
+}
+
+// setNames sets node row r's pending names and waiting discards (setList),
+// keeping t.names, their count in all.
+func (t *smallTables) setNames(r uint32, pending, waiting []namedID, join bool) {
+	t.names -= len(t.pending[r]) + len(t.waiting[r])
+	setList(t, ownPending, &t.pending, r, pending, join)
+	setList(t, ownWaiting, &t.waiting, r, waiting, join)
+	t.names += len(t.pending[r]) + len(t.waiting[r])
+}
+
+// namesRead, when not nil, is called with how many entries of a node's
+// pending names and waiting discards the fast path's check reads. Only
+// tests set it (export_test.go), to count them.
+var namesRead func(n int)
+
+// namesOf returns the ids that node row r's pending names and waiting
+// discards name, in one set, or nil when it has none: the fast path reads
+// a node's lists once per merge, not once per new id (finding
+// hostile/fastpath-list-scans).
+func (t *smallTables) namesOf(r uint32) map[format.VersionID]bool {
+	p, w := t.pending[r], t.waiting[r]
+	if namesRead != nil {
+		namesRead(len(p) + len(w))
+	}
+	if len(p)+len(w) == 0 {
+		return nil
+	}
+	set := make(map[format.VersionID]bool, len(p)+len(w))
+	for _, e := range p {
+		set[e.id] = true
+	}
+	for _, e := range w {
+		set[e.id] = true
+	}
+	return set
 }
 
 // setList sets node row r's list in the small table *m, of the group bit:
@@ -777,8 +870,7 @@ func (s *Snapshot) release(r uint32, keepSmall bool) map[string]uint32 {
 	n := s.nodes.mut(r)
 	n.head, n.winner, n.nheads = 0, 0, 0
 	if !keepSmall {
-		setList(t, ownPending, &t.pending, r, nil, false)
-		setList(t, ownWaiting, &t.waiting, r, nil, false)
+		t.setNames(r, nil, nil, false)
 		setList(t, ownHolders, &t.holders, r, nil, false)
 	}
 	return names
