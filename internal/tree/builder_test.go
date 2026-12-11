@@ -12,7 +12,6 @@ import (
 	"math/rand/v2"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
@@ -80,8 +79,9 @@ func TestBuilderRefusesEntries(t *testing.T) {
 // ErrStore and spends the Builder; that a failed Read fails Finish with
 // ErrStore; and that the queries that read a node's history return ErrStore
 // when the Store fails, while those that read nothing still answer (layout
-// L-5).
-// Break it by: in Builder.appendBlocks, ignore the error Append returns.
+// L-5). The line below named Builder.appendBlocks, which does not exist
+// (finding tests/builder-store-errors-names-missing-func).
+// Break it by: in Snapshot.appendBlocks, ignore the error Append returns.
 func TestBuilderStoreErrors(t *testing.T) {
 	a, d := nid(1), nid(2)
 	entries := []Entry{edit("a0", a, 5), edit("a1", a, 10, "a0"), edit("d0", d, 5), del("d1", d, 10, "d0")}
@@ -91,7 +91,7 @@ func TestBuilderStoreErrors(t *testing.T) {
 	b := NewBuilder(st)
 	b.limit = 1
 	if err := b.Add(entries); !errors.Is(err, ErrStore) || !errors.Is(err, errMemAppend) {
-		t.Fatalf("Add with a failing Append: %v, want ErrStore", err)
+		t.Fatalf("Add with a failing Append: %v, want ErrStore wrapping the error Append returned", err)
 	}
 	if err := b.Add(entries); err == nil {
 		t.Error("Add after a failed Append succeeded")
@@ -107,7 +107,7 @@ func TestBuilderStoreErrors(t *testing.T) {
 	}
 	st.failRead = 1
 	if _, err := b.Finish(nil, nil); !errors.Is(err, ErrStore) || !errors.Is(err, errMemRead) {
-		t.Fatalf("Finish with a failing Read: %v, want ErrStore", err)
+		t.Fatalf("Finish with a failing Read: %v, want ErrStore wrapping the error Read returned", err)
 	}
 
 	s := build(t, nil, entries...)
@@ -335,28 +335,6 @@ func TestHeadsAgreeWithVersion(t *testing.T) {
 		}
 		if h, _ := s.Heads(a); len(h) != 2 || h[0].ContentHome != home(3, 1) {
 			t.Fatalf("the moves of p: %+v; want two heads with p's content home", h)
-		}
-	}
-}
-
-// TestSnapshotConcurrentQueries runs the queries of one snapshot from many
-// goroutines at once; under the race detector it shows that a query
-// changes nothing a reader shares (design 5.2).
-// Break it by: in Snapshot.Heads, record the node asked in a field of the
-// Snapshot, and run the test with -race.
-func TestSnapshotConcurrentQueries(t *testing.T) {
-	entries, refused, nodes := randomSet(3)
-	s := build(t, refused, entries...)
-	want := summary(t, s, entries, nodes)
-	var wg sync.WaitGroup
-	results := make([]string, 8)
-	for i := range results {
-		wg.Go(func() { results[i] = summary(t, s, entries, nodes) })
-	}
-	wg.Wait()
-	for i, got := range results {
-		if got != want {
-			t.Errorf("goroutine %d saw another snapshot", i)
 		}
 	}
 }

@@ -39,12 +39,20 @@ import (
 // CRC-32C of both. It counts reads and the bytes they return, and the
 // blocks appended, and calls its sampler, when it has one, inside Read,
 // Append and Scan, so a sample sees what the tree holds in the middle of a
-// call (condition LR-15). Read is safe for concurrent use.
+// call (condition LR-15). Read is safe for concurrent use; it reads
+// through f, the one handle, unless pool holds handles (useHandles).
 type fileStore struct {
 	mu   sync.RWMutex
 	path string
 	f    *os.File
 	size int64
+	// pool, when not nil, holds the handles reads take, one read at a time
+	// each, f among them. meet, when not nil, holds each read until
+	// another is in flight (meeting); inFlight counts the reads in
+	// progress.
+	pool     chan *os.File
+	meet     *meeting
+	inFlight atomic.Int64
 
 	reads, readBytes, blocks atomic.Int64
 	samp                     *storeSampler // nil for none
@@ -67,10 +75,19 @@ func createFileStore(tb testing.TB, path string) *fileStore {
 
 func (fs *fileStore) Read(r Ref) ([]byte, error) {
 	fs.mu.RLock()
-	f, size := fs.f, fs.size
+	f, size, pool, meet := fs.f, fs.size, fs.pool, fs.meet
 	fs.mu.RUnlock()
 	if r.Off < memHeader || r.Off+8+int64(r.Len) > size {
 		return nil, fmt.Errorf("fileStore: no frame of %d bytes at %d", r.Len, r.Off)
+	}
+	n := fs.inFlight.Add(1)
+	defer fs.inFlight.Add(-1)
+	if meet != nil {
+		meet.arrive(n)
+	}
+	if pool != nil {
+		f = <-pool
+		defer func() { pool <- f }()
 	}
 	buf := make([]byte, 8+int(r.Len))
 	if _, err := f.ReadAt(buf, r.Off); err != nil {
@@ -175,6 +192,89 @@ func (fs *fileStore) length() int64 {
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
 	return fs.size
+}
+
+// useHandles makes reads take turns over n handles of the file, f and n-1
+// more opened to read, each read taking one that no other read holds (the
+// engine's "few read handles", layout section 4); for n of 1, reads go
+// through f at once, as before. It returns the function that closes the
+// handles it opened and goes back to f alone. No read may be in progress
+// across either call, and reopen may not run between them.
+func (fs *fileStore) useHandles(tb testing.TB, n int) (undo func()) {
+	tb.Helper()
+	if n <= 1 {
+		return func() {}
+	}
+	pool := make(chan *os.File, n)
+	extra := make([]*os.File, n-1)
+	for i := range extra {
+		f, err := os.Open(fs.path)
+		if err != nil {
+			tb.Fatal(err)
+		}
+		extra[i] = f
+		pool <- f
+	}
+	fs.mu.Lock()
+	pool <- fs.f
+	fs.pool = pool
+	fs.mu.Unlock()
+	return func() {
+		fs.mu.Lock()
+		fs.pool = nil
+		fs.mu.Unlock()
+		for _, f := range extra {
+			if err := f.Close(); err != nil {
+				tb.Error(err)
+			}
+		}
+	}
+}
+
+// meetReads makes each read, until two have been in flight at once, wait
+// for another to be in flight too, for up to meetWait (meeting); stop ends
+// the meeting's hold on reads.
+func (fs *fileStore) meetReads() (m *meeting, stop func()) {
+	m = &meeting{done: make(chan struct{})}
+	fs.mu.Lock()
+	fs.meet = m
+	fs.mu.Unlock()
+	return m, func() {
+		fs.mu.Lock()
+		fs.meet = nil
+		fs.mu.Unlock()
+	}
+}
+
+// meetWait is how long a read waits, alone in flight, for another.
+const meetWait = 10 * time.Second
+
+// meeting holds Store reads until two are in flight at once, so that a
+// benchmark of concurrent readers can check that their reads of the
+// Store overlap (BenchmarkTreeHistory's Concurrent cases): met says two
+// were. A read that waits meetWait alone ends the meeting unmet, so reads
+// that never overlap fail the check without waiting each in turn.
+type meeting struct {
+	met  atomic.Bool
+	once sync.Once
+	done chan struct{}
+}
+
+// arrive is called by a read when inFlight reads, itself included, are in
+// progress.
+func (m *meeting) arrive(inFlight int64) {
+	if inFlight >= 2 {
+		m.met.Store(true)
+		m.once.Do(func() { close(m.done) })
+		return
+	}
+	t := time.NewTimer(meetWait)
+	defer t.Stop()
+	select {
+	case <-m.done:
+	case <-t.C:
+		m.once.Do(func() { close(m.done) })
+	}
 }
 
 // The runtime/metrics names the benchmarks read [checked: go doc

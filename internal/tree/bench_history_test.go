@@ -11,6 +11,9 @@ import (
 	"fmt"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -131,6 +134,68 @@ func workingSet(fn func()) (high, floor uint64) {
 	return pk.live - min(pk.live, base), pk.floor - min(pk.floor, base)
 }
 
+// runReaders measures fn called on readers goroutines at once, b.N calls in
+// all, shared out among them, with the fixture's Store reading through
+// handles handles of its file (fileStore.useHandles). It reports per call
+// the time by the wall clock (ns/op), the mean time a reader spent on its
+// call (ns/call), so a reader that waits for another's reads shows there,
+// and the Store's reads and the bytes they returned; and the working set
+// of one call by each reader at once (condition LR-17). Before the timed
+// calls each reader makes one call, and with two readers or more the Store
+// holds each read until another reader's is in flight (fileStore.meetReads):
+// the benchmark fails unless two were, since its figures would then not be
+// of concurrent reads. Reads come from the page cache.
+func runReaders(b *testing.B, fx *historyFixture, readers, handles int, fn func(b *testing.B)) {
+	b.ReportAllocs()
+	defer fx.st.useHandles(b, handles)()
+	// each makes calls(i) calls on reader i's goroutine, every reader at
+	// once, and returns the time the readers spent, summed.
+	each := func(calls func(i int) int) time.Duration {
+		var spent atomic.Int64
+		var wg sync.WaitGroup
+		for i := range readers {
+			wg.Go(func() {
+				t0 := time.Now()
+				for range calls(i) {
+					fn(b)
+				}
+				spent.Add(int64(time.Since(t0)))
+			})
+		}
+		wg.Wait()
+		return time.Duration(spent.Load())
+	}
+	met := true
+	work, floor := workingSet(func() {
+		if readers < 2 {
+			each(func(int) int { return 1 })
+			return
+		}
+		m, stop := fx.st.meetReads()
+		each(func(int) int { return 1 })
+		stop()
+		met = m.met.Load()
+	})
+	if !met {
+		b.Fatalf("no two of the %d readers' reads of the Store were in flight at once, so the figures would not be of concurrent reads", readers)
+	}
+	share := func(i int) int {
+		if i < b.N%readers {
+			return b.N/readers + 1
+		}
+		return b.N / readers
+	}
+	r0, rb0 := fx.st.reads.Load(), fx.st.readBytes.Load()
+	b.ResetTimer()
+	spent := each(share)
+	b.StopTimer()
+	b.ReportMetric(float64(spent.Nanoseconds())/float64(b.N), "ns/call")
+	b.ReportMetric(float64(work)/(1<<20), "work-MiB")
+	b.ReportMetric(float64(floor)/(1<<20), "workfloor-MiB")
+	b.ReportMetric(float64(fx.st.reads.Load()-r0)/float64(b.N), "reads/op")
+	b.ReportMetric(float64(fx.st.readBytes.Load()-rb0)/float64(b.N), "read-B/op")
+}
+
 // BenchmarkTreeHistory is layout section 8's history benchmarks, over the
 // year of 1.2 million versions with its file autosaved every minute (about
 // 125,000 versions): Descends from the autosaved file's head to a version
@@ -154,10 +219,19 @@ func workingSet(fn func()) (high, floor uint64) {
 // from a newly opened file, and reports, beside its time, the Store's
 // reads and the bytes they returned per call and the working set of one
 // call (condition LR-17). Reads come from the page cache: a cold cache was
-// not measured. It fails on any error, and when an answer is wrong. Run it
-// with -run '^$' -bench BenchmarkTreeHistory -timeout 0.
+// not measured. The Concurrent cases run Descends 1,000 versions back and
+// History of the store's snapshot from 1, 4 and 8 readers at once, over
+// the file's one handle and over a handle each, and report per call the
+// wall-clock time, the time a reader spent, the reads and the bytes read
+// (runReaders; layout section 4, and section 8's run on Windows of
+// "concurrent readers on one handle"). It fails on any error, when an
+// answer is wrong, and when no two concurrent readers' reads of the Store
+// are in flight at once. Run it with -run '^$' -bench BenchmarkTreeHistory
+// -timeout 0.
 // Break it by: set benchGapVersion to 124500, inside the versions a
-// Descends of 1,000 versions back walks; it then answers false.
+// Descends of 1,000 versions back walks; it then answers false. Or make
+// Snapshot.Descends hold a mutex of the package until it returns: the
+// readers' reads in Concurrent/Descends then never overlap.
 func BenchmarkTreeHistory(b *testing.B) {
 	fx := newHistoryFixture(b, b.TempDir())
 	n := fx.auto
@@ -377,6 +451,47 @@ func BenchmarkTreeHistory(b *testing.B) {
 			}
 		})
 	})
+	// Concurrent readers of the store's snapshot, over the one handle of
+	// its file and over a handle each (layout section 4: "Concurrent
+	// history reads may wait on each other; slice 2 measures it, and the
+	// engine can open a few read handles if it matters"). Finding
+	// concurrency/no-concurrent-history-read-benchmark: every case ran one
+	// call at a time. A reader runs on a goroutine of its own, so a failed
+	// answer is an error there, not b.Fatal.
+	autoTop := benchVersionID(fx.y.folders, fx.storeTop)
+	autoBack := benchVersionID(fx.y.folders, fx.storeTop-1000)
+	concurrent := []struct {
+		name string
+		fn   func(b *testing.B)
+	}{
+		{"Descends/back=1000", func(b *testing.B) {
+			if ok, err := fx.store.Descends(n, autoTop, autoBack); err != nil || !ok {
+				b.Errorf("Descends: %v, %v; want true", ok, err)
+			}
+		}},
+		{"History", func(b *testing.B) {
+			count := 0
+			for _, err := range fx.store.History(n, false) {
+				if err != nil {
+					b.Error(err)
+					return
+				}
+				count++
+			}
+			if count < 100000 {
+				b.Errorf("History gave %d versions", count)
+			}
+		}},
+	}
+	for _, q := range concurrent {
+		for _, readers := range []int{1, 4, 8} {
+			for _, handles := range slices.Compact([]int{1, readers}) {
+				b.Run(fmt.Sprintf("Concurrent/%s/readers=%d/handles=%d", q.name, readers, handles), func(b *testing.B) {
+					runReaders(b, fx, readers, handles, q.fn)
+				})
+			}
+		}
+	}
 	// Removal reads the whole store, so it runs before Spill appends to it.
 	b.Run("Remove/1000-segments", func(b *testing.B) {
 		run(b, false, func(b *testing.B) {
