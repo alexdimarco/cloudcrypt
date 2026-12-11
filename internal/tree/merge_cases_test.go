@@ -254,13 +254,9 @@ func tableSizes(s *Snapshot) string {
 		}
 		return n
 	}
-	holders := 0
-	for _, l := range t.holders {
-		holders += len(l)
-	}
-	return fmt.Sprintf("nodes %d heads %d chunks %d segments %d names %d pending %d waiting %d holders %d kept %d sources %d",
+	return fmt.Sprintf("nodes %d heads %d chunks %d segments %d names %d pending %d waiting %d kept %d sources %d",
 		s.nodes.len(), s.heads.len(), s.chunks.len(), s.segs.len(), len(s.names.pages),
-		count(t.pending), count(t.waiting), holders, len(t.kept), len(t.moveSrc))
+		count(t.pending), count(t.waiting), len(t.kept), len(t.moveSrc))
 }
 
 // TestMergeRemovalKeepsNoTombstones checks condition LR-19: removing a

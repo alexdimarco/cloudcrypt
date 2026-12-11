@@ -60,12 +60,12 @@ import (
 //	and the bytes, in the order the merges added them;
 //	the small tables, each a count and its entries in ascending order of
 //	key: pending names and waiting discards (node 4, id 32, a count and
-//	the ids naming it, 32 each), extra holders (node 4, id 32, a count and
-//	segment row 4 and index 4 each), kept placements (node 4, id 32,
-//	written 8, placement-since 8, parent 4, name number 4), move content
-//	sources (head 4, put 32, segment row 4, index 4), the refused-version
-//	map (id 32, node 16, a count and the base ids, 32 each) and the
-//	release set (node 16 each).
+//	the ids naming it, 32 each), kept placements (node 4, id 32, written
+//	8, placement-since 8, parent 4, name number 4), move content sources
+//	(head 4, put 32, segment row 4, index 4), the refused-version map (id
+//	32, node 16, a count and the base ids, 32 each) and the release set
+//	(node 16 each). Since CodeVersion 6 there is no section of extra
+//	holders, which nothing read (finding equivalence/holders-never-read).
 //
 // A node's hist value, and a head's content block, is a Store reference or
 // an overlay tag (overlay.go).
@@ -393,8 +393,8 @@ func (s *Snapshot) Encode(w io.Writer, key CacheKey) error {
 	}
 
 	// The lists of the small tables are written grouped by (node, id), in
-	// ascending order, with the ids or holders naming each; those of the
-	// nodes that leave memory now are not written.
+	// ascending order, with the ids naming each; those of the nodes that
+	// leave memory now are not written.
 	writeNamed := func(m map[uint32][]namedID, what, naming string) {
 		groups := slices.DeleteFunc(groupNamed(m), func(g []keyedID) bool { return !nodeNo.live(g[0].node) })
 		c.count(len(groups), capSmall, what)
@@ -409,17 +409,6 @@ func (s *Snapshot) Encode(w io.Writer, key CacheKey) error {
 	}
 	writeNamed(t.pending, "pending name count", "pending name naming count")
 	writeNamed(t.waiting, "waiting discard count", "waiting discard naming count")
-	hs := slices.DeleteFunc(groupHolders(t.holders), func(g []keyedHolder) bool { return !nodeNo.live(g[0].node) })
-	c.count(len(hs), capSmall, "holder count")
-	for _, g := range hs {
-		c.u32(nodeNo.of(g[0].node))
-		c.bytes(g[0].id[:])
-		c.count(len(g), capSmall, "holders of one record")
-		for _, h := range g {
-			c.u32(h.seg)
-			c.u32(h.index)
-		}
-	}
 	rows := slices.Sorted(func(yield func(uint32) bool) {
 		for r := range t.kept {
 			if !yield(r) {
@@ -550,7 +539,7 @@ func (s *Snapshot) leavingNumbers() (numbering, []uint32) {
 // liveNumbers numbers the head and chunk rows a node's list uses, when the
 // incremental merge freed some, so Encode leaves the free rows out.
 func (s *Snapshot) liveNumbers() (heads, chunks numbering) {
-	if len(s.small.freeHeads) == 0 && len(s.small.freeChunks) == 0 {
+	if len(s.small.freeHeads) == 0 && !s.small.anyFreeChunks() {
 		return heads, chunks
 	}
 	hu, cu := make([]bool, s.heads.len()), make([]bool, s.chunks.len())
@@ -587,28 +576,6 @@ func groupNamed(m map[uint32][]namedID) [][]keyedID {
 		return cmp.Or(cmp.Compare(a.node, b.node), bytes.Compare(a.id[:], b.id[:]), bytes.Compare(a.by[:], b.by[:]))
 	})
 	return groupBy(all, func(a, b keyedID) bool { return a.node == b.node && a.id == b.id })
-}
-
-// keyedHolder is one extra holder of a node's record.
-type keyedHolder struct {
-	node       uint32
-	id         format.VersionID
-	seg, index uint32
-}
-
-// groupHolders returns the holders of m grouped by (node, id), in
-// ascending order of node row, id, segment row and index.
-func groupHolders(m map[uint32][]extraHolder) [][]keyedHolder {
-	var all []keyedHolder
-	for r, list := range m {
-		for _, h := range list {
-			all = append(all, keyedHolder{node: r, id: h.id, seg: h.seg, index: h.index})
-		}
-	}
-	slices.SortFunc(all, func(a, b keyedHolder) int {
-		return cmp.Or(cmp.Compare(a.node, b.node), bytes.Compare(a.id[:], b.id[:]), cmp.Compare(a.seg, b.seg), cmp.Compare(a.index, b.index))
-	})
-	return groupBy(all, func(a, b keyedHolder) bool { return a.node == b.node && a.id == b.id })
 }
 
 // groupBy cuts sorted into runs of entries that same says are in one group.
@@ -995,24 +962,7 @@ func (c *cacheReader) smallTables(s *Snapshot, nameOffs []uint32) {
 			t.names += len(list)
 		}
 	}
-	n := c.count(capSmall, "holder count")
-	for i := range n {
-		if c.err != nil {
-			return
-		}
-		node, id := key(i, "holder")
-		k2 := c.count(capSmall, "holders of one record")
-		for range k2 {
-			if c.err != nil {
-				return
-			}
-			t.holders[node] = append(t.holders[node], extraHolder{id: id, seg: c.u32("holder segment"), index: c.u32("holder index")})
-		}
-		if k2 == 0 {
-			c.fail("a record with no extra holder")
-		}
-	}
-	n = c.count(capSmall, "kept placement count")
+	n := c.count(capSmall, "kept placement count")
 	prev := -1
 	for range n {
 		if c.err != nil {

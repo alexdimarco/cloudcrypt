@@ -188,7 +188,11 @@ func (b *Builder) Finish(refused map[format.VersionID]Refused, release map[forma
 		return bytes.Compare(s.nodes.at(x).id[:], s.nodes.at(y).id[:])
 	})
 
-	s.bloom = newBloom(bloomFor(b.total))
+	// A filter for at least emptyBloomIDs, as Empty's, so that a Builder
+	// of no rows never gives one built for none, which every merged id
+	// would saturate (finding
+	// concurrency/bloom-rebuild-after-empty-builder-sized-for-two).
+	s.bloom = newBloom(max(bloomFor(b.total), emptyBloomIDs))
 	ws := workSet{rs: new(rowSet)}
 	for _, r := range order {
 		ws.reset()

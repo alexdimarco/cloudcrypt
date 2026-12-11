@@ -84,6 +84,61 @@ func (t *table[R]) add(r R) uint32 {
 	return i
 }
 
+// sparseTable is a column of uint32 values by row in pages of pageRows,
+// copied on write as table's are, where a page that holds only zeros may
+// be missing: a row of a missing page, or past the last page, reads 0, and
+// a page is made the first time a row of it is set to another value. So a
+// column that is 0 for most rows takes memory only for the pages of the
+// others (the chunk rows' places, Snapshot.cplace).
+type sparseTable struct {
+	pages []*[pageRows]uint32
+	owned []bool
+}
+
+// fork returns a column that shares every page of t and owns none.
+func (t *sparseTable) fork() sparseTable {
+	return sparseTable{pages: slices.Clone(t.pages), owned: make([]bool, len(t.pages))}
+}
+
+// get returns row i's value.
+func (t *sparseTable) get(i uint32) uint32 {
+	if p := int(i / pageRows); p < len(t.pages) && t.pages[p] != nil {
+		return t.pages[p][i%pageRows]
+	}
+	return 0
+}
+
+// set sets row i's value to v, first making its page, or copying it if t
+// does not own it.
+func (t *sparseTable) set(i, v uint32) {
+	p := int(i / pageRows)
+	if v == 0 && (p >= len(t.pages) || t.pages[p] == nil) {
+		return
+	}
+	for p >= len(t.pages) {
+		t.pages, t.owned = append(t.pages, nil), append(t.owned, false)
+	}
+	switch {
+	case t.pages[p] == nil:
+		t.pages[p], t.owned[p] = new([pageRows]uint32), true
+	case !t.owned[p]:
+		c := *t.pages[p]
+		t.pages[p], t.owned[p] = &c, true
+	}
+	t.pages[p][i%pageRows] = v
+}
+
+// made returns how many pages t holds.
+func (t *sparseTable) made() int {
+	n := 0
+	for _, pg := range t.pages {
+		if pg != nil {
+			n++
+		}
+	}
+	return n
+}
+
 // idxPages is the number of pages of a hash index (layout 2.2).
 const idxPages = 256
 
@@ -99,9 +154,14 @@ var idxSeed = maphash.MakeSeed()
 // number plus one (0 is an empty slot), with open addressing by linear
 // probing, each page at most three quarters full and grown and copied on
 // its own (layout 2.2). The index holds no ids: a caller compares the id in
-// the row a slot names. Several rows may share an id, as when one chunk id
-// is in many heads' chunk lists, or one version id is a head of two nodes
-// (condition LR-11): each has its own slot, and each finds them all.
+// the row a slot names. Several rows may share an id, as one version id
+// may be a head of two nodes in a merge of entries no record can be
+// (condition LR-11): each has its own slot, and each finds them all. Rows
+// that share a key share its probe chain, so each costs a read of the
+// others to insert or remove: the chunk index keeps at most chunkChain
+// rows of one chunk id on one chain (indexChunk), and Decode refuses a
+// version id that is a head of two nodes (finding
+// hostile/chunk-index-equal-ids).
 type hashIndex struct {
 	pages [idxPages]*idxPage
 	owned [idxPages]bool
@@ -125,6 +185,11 @@ func split(h uint64, slots int) (page int, slot int) {
 	return int(h >> 56), int(h) & (slots - 1)
 }
 
+// indexProbes, when not nil, is called with how many slots an operation
+// on a hash index read. Only tests set it (export_test.go), to count them
+// (finding hostile/chunk-index-equal-ids).
+var indexProbes func(n int)
+
 // each calls fn with the row of every slot in h's probe chain, in probe
 // order, until fn returns false. The chain holds every row inserted with
 // hash h, and possibly rows of other hashes.
@@ -134,10 +199,15 @@ func (x *hashIndex) each(h uint64, fn func(row uint32) bool) {
 		return
 	}
 	mask := len(pg.slots) - 1
+	n := 1
 	for i := int(h) & mask; pg.slots[i] != 0; i = (i + 1) & mask {
 		if !fn(pg.slots[i] - 1) {
-			return
+			break
 		}
+		n++
+	}
+	if indexProbes != nil {
+		indexProbes(n)
 	}
 }
 
@@ -190,10 +260,15 @@ func (x *hashIndex) insert(h uint64, row uint32, hashOf func(row uint32) uint64)
 func (pg *idxPage) place(h uint64, v uint32) {
 	mask := len(pg.slots) - 1
 	i := int(h) & mask
+	n := 1
 	for pg.slots[i] != 0 {
 		i = (i + 1) & mask
+		n++
 	}
 	pg.slots[i] = v
+	if indexProbes != nil {
+		indexProbes(n)
+	}
 }
 
 // remove takes row, inserted under hash h, out of the index and reports
@@ -207,13 +282,19 @@ func (x *hashIndex) remove(h uint64, row uint32, hashOf func(row uint32) uint64)
 	pg := x.pages[p]
 	mask := len(pg.slots) - 1
 	i := int(h) & mask
+	n := 1
 	for ; pg.slots[i] != row+1; i = (i + 1) & mask {
 		if pg.slots[i] == 0 {
+			if indexProbes != nil {
+				indexProbes(n)
+			}
 			return false
 		}
+		n++
 	}
 	pg = x.own(p)
 	for j := (i + 1) & mask; pg.slots[j] != 0; j = (j + 1) & mask {
+		n++
 		k := int(hashOf(pg.slots[j]-1)) & mask
 		// The slot at j may move back to i only if its home k does not
 		// lie cyclically in (i, j].
@@ -224,5 +305,8 @@ func (x *hashIndex) remove(h uint64, row uint32, hashOf func(row uint32) uint64)
 	}
 	pg.slots[i] = 0
 	pg.count--
+	if indexProbes != nil {
+		indexProbes(n)
+	}
 	return true
 }

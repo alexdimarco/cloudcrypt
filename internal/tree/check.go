@@ -408,14 +408,23 @@ func (k *checker) lists() {
 			k.fail("head row %d is in no node's list", h)
 			return
 		}
-		s.headIdx.insert(hashBytes(s.heads.at(h).id[:]), h, s.headHash)
+		// One id is a head of one node only (condition LR-9: no repeated
+		// id in an indexed table), since a version id hashes its record's
+		// node id (F-129); heads of many nodes that share one id would
+		// share one probe chain (finding hostile/chunk-index-equal-ids).
+		hr := s.heads.at(h)
+		if _, dup := s.headIdx.find(hashBytes(hr.id[:]), func(x uint32) bool { return s.heads.at(x).id == hr.id }); dup {
+			k.fail("version id %x is a head of two nodes", hr.id[:4])
+			return
+		}
+		s.headIdx.insert(hashBytes(hr.id[:]), h, s.headHash)
 	}
 	for x := uint32(1); x < s.chunks.len(); x++ {
 		if !covered[x] {
 			k.fail("chunk row %d is in no head's range", x)
 			return
 		}
-		s.chunkIdx.insert(hashBytes(s.chunks.at(x).prefix[:]), x, s.chunkHash)
+		s.indexChunk(x)
 	}
 }
 
@@ -523,18 +532,6 @@ func (k *checker) small() {
 		if nd := s.nodes.at(r); nd.flags&nfUnlisted != 0 && nd.state() != StateLive {
 			k.fail("node row %d, not live, is marked as keeping no pending names", r)
 			return
-		}
-	}
-	for r, hs := range t.holders {
-		if r <= rowRecovered || r >= n {
-			k.fail("a holder of node row %d", r)
-			return
-		}
-		for _, h := range hs {
-			if h.seg >= segs {
-				k.fail("a holder names segment row %d", h.seg)
-				return
-			}
 		}
 	}
 	for r, kp := range t.kept {

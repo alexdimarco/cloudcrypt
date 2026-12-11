@@ -406,7 +406,7 @@ func TestMergeCacheRoundTrip(t *testing.T) {
 					u.merge(step{add: steps[half].add, refused: steps[half].refused})
 					half++
 				}
-				if len(u.s.small.freeHeads) > 0 || len(u.s.small.freeChunks) > 0 {
+				if len(u.s.small.freeHeads) > 0 || u.s.small.anyFreeChunks() {
 					freed++
 				}
 				before := answers(t, u.s, u.all, refused, nodes)
@@ -414,7 +414,7 @@ func TestMergeCacheRoundTrip(t *testing.T) {
 				if got := answers(t, u.s, u.all, refused, nodes); got != before {
 					t.Fatalf("%s, %s %d: the decoded snapshot answers otherwise: %s", name, gen.name, seed, firstDiff(got, before))
 				}
-				if len(u.s.small.freeHeads) != 0 || len(u.s.small.freeChunks) != 0 {
+				if len(u.s.small.freeHeads) != 0 || u.s.small.anyFreeChunks() {
 					t.Fatalf("%s, %s %d: the decoded snapshot has free rows", name, gen.name, seed)
 				}
 				for _, st := range steps[half:] {

@@ -9,7 +9,7 @@
 package tree
 
 // FuzzMerge's planted bug (M2 design 11.5): built with this tag, the fast
-// path drops the pending names, waiting discards and holders a node had,
+// path drops the pending names and waiting discards a node had,
 // so a version that arrives after a record naming it can become a head.
 // A 30-second run of the fuzzer is to find an input that shows it:
 //

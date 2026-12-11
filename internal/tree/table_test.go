@@ -55,6 +55,44 @@ func TestTableCopyOnWrite(t *testing.T) {
 	}
 }
 
+// TestSparseTableCopyOnWrite checks the sparse column that keeps the chunk
+// rows' places (Snapshot.cplace; finding hostile/chunk-index-equal-ids):
+// a row of a missing page, or past the last, reads 0, and setting one to 0
+// makes no page; a page is made only for a row set to another value; a
+// forked column shares every page until it changes one, a change never
+// reaches the column it was forked from, and a call copies a page once.
+// Break it by: in sparseTable.set, change a page in place even when the
+// column does not own it.
+func TestSparseTableCopyOnWrite(t *testing.T) {
+	var a sparseTable
+	a.set(5000, 0)
+	if a.made() != 0 || a.get(5000) != 0 || a.get(1<<30) != 0 {
+		t.Fatalf("an empty column made %d pages or read a value", a.made())
+	}
+	a.set(5, 7)
+	a.set(3000, 9)
+	if a.made() != 2 || a.get(5) != 7 || a.get(3000) != 9 || a.get(6) != 0 || a.get(1500) != 0 {
+		t.Fatalf("after two values: %d pages, values %d %d %d %d", a.made(), a.get(5), a.get(3000), a.get(6), a.get(1500))
+	}
+	b := a.fork()
+	b.set(5, 8)
+	first := b.pages[0]
+	b.set(6, 1)
+	if b.pages[0] != first {
+		t.Error("a second change to one page in one call copied the page again")
+	}
+	b.set(1500, 4)
+	if a.get(5) != 7 || a.get(6) != 0 || a.get(1500) != 0 || a.made() != 2 {
+		t.Errorf("the original changed: %d %d %d, %d pages", a.get(5), a.get(6), a.get(1500), a.made())
+	}
+	if b.get(5) != 8 || b.get(6) != 1 || b.get(1500) != 4 || b.get(3000) != 9 {
+		t.Errorf("the fork reads %d %d %d %d", b.get(5), b.get(6), b.get(1500), b.get(3000))
+	}
+	if a.pages[2] != b.pages[2] {
+		t.Error("a page the fork did not change was copied")
+	}
+}
+
 // TestHashIndex checks the hash indexes of layout 2.2: every row inserted
 // is found, rows that share an id are all found (condition LR-11), removing
 // a row keeps every other row's probe chain whole (condition LR-11), pages

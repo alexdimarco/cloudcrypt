@@ -29,3 +29,22 @@ func namesReadDuring(fn func()) (entries, reads int) {
 	fn()
 	return entries, reads
 }
+
+// freeRangesReadDuring runs fn with the chunk allocation's counting hook
+// set and returns how many entries of the free chunk ranges, lengths or
+// starts, the allocations examined while fn ran.
+func freeRangesReadDuring(fn func()) (entries int) {
+	freeRangesRead = func(n int) { entries += n }
+	defer func() { freeRangesRead = nil }()
+	fn()
+	return entries
+}
+
+// indexProbesDuring runs fn with the hash indexes' counting hook set and
+// returns how many slots their operations read while fn ran.
+func indexProbesDuring(fn func()) (slots int) {
+	indexProbes = func(n int) { slots += n }
+	defer func() { indexProbes = nil }()
+	fn()
+	return slots
+}

@@ -538,6 +538,7 @@ func snapshotTables(s *Snapshot) []tableBytes {
 		{"head rows", pages(len(s.heads.pages), reflect.TypeFor[headRow]())},
 		{"content blocks", pages(len(s.crefs.pages), reflect.TypeFor[uint64]())},
 		{"chunk rows", pages(len(s.chunks.pages), reflect.TypeFor[chunkRow]())},
+		{"chunk places", pages(s.cplace.made(), reflect.TypeFor[uint32]())},
 		{"object rows", pages(len(s.objects.pages), reflect.TypeFor[[16]byte]())},
 		{"segment rows", pages(len(s.segs.pages), reflect.TypeFor[segRow]())},
 		{"name arena", uint64(len(s.names.pages)) * uint64(reflect.TypeFor[arenaPage]().Size())},
@@ -559,7 +560,7 @@ func smallTablesBytes(t *smallTables) uint64 {
 		tags: slices.Clone(t.tags), tagAt: maps.Clone(t.tagAt), labels: slices.Clone(t.labels),
 		labelAt: maps.Clone(t.labelAt), keys: slices.Clone(t.keys), keyAt: maps.Clone(t.keyAt),
 		kept: maps.Clone(t.kept), moveSrc: maps.Clone(t.moveSrc), release: maps.Clone(t.release),
-		freeHeads: slices.Clone(t.freeHeads),
+		freeHeads: slices.Clone(t.freeHeads), freeLens: slices.Clone(t.freeLens), freeTail: t.freeTail,
 	}
 	for i, l := range c.labels {
 		c.labels[i] = string([]byte(l))
@@ -572,10 +573,6 @@ func smallTablesBytes(t *smallTables) uint64 {
 		return out
 	}
 	c.pending, c.waiting = deep(t.pending), deep(t.waiting)
-	c.holders = make(map[uint32][]extraHolder, len(t.holders))
-	for k, v := range t.holders {
-		c.holders[k] = slices.Clone(v)
-	}
 	c.freeChunks = make(map[uint32][]uint32, len(t.freeChunks))
 	for k, v := range t.freeChunks {
 		c.freeChunks[k] = slices.Clone(v)

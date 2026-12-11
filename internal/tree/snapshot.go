@@ -48,8 +48,17 @@ type Snapshot struct {
 	// table of its own, as hist is (condition LR-4), so that Spill, which
 	// gives each head whose content row was in the overlay its Store
 	// block, copies its small pages and not the head rows'.
-	crefs   table[uint64]
-	chunks  table[chunkRow]
+	crefs  table[uint64]
+	chunks table[chunkRow]
+	// cplace holds, for each chunk row in the chunk index, its place among
+	// the rows of its prefix that its prefix's chain does not hold
+	// (chunkChain), which with the prefix keys its slot: 0 for a row on the
+	// chain; k for the row of place k, from 2; and for the row of place 1,
+	// how many rows have places, with placeFirst set. A column of its own,
+	// apart from the chunk rows, which stay 24 bytes (layout section 8, cut
+	// 1), and sparse, so that it takes memory only where rows past a
+	// chain's chunkChain are.
+	cplace  sparseTable
 	objects table[wire.ObjectID]
 	segs    table[segRow]
 	names   arena
@@ -60,7 +69,7 @@ type Snapshot struct {
 
 	nodeIdx  hashIndex // node id -> node row
 	headIdx  hashIndex // head version id -> head row
-	chunkIdx hashIndex // chunk id -> chunk row
+	chunkIdx hashIndex // (chunk id prefix, place) -> chunk row (indexChunk)
 	segIdx   hashIndex // segment id -> segment row
 	objIdx   hashIndex // pack or segment id -> object row
 
@@ -97,6 +106,7 @@ func (s *Snapshot) fork() *Snapshot {
 	return &Snapshot{
 		st:    s.st,
 		nodes: s.nodes.fork(), hist: s.hist.fork(), heads: s.heads.fork(), crefs: s.crefs.fork(), chunks: s.chunks.fork(),
+		cplace:  s.cplace.fork(),
 		objects: s.objects.fork(), segs: s.segs.fork(), names: s.names.fork(), folders: s.folders.fork(),
 		deleted: s.deleted.fork(),
 		nodeIdx: s.nodeIdx.fork(), headIdx: s.headIdx.fork(), chunkIdx: s.chunkIdx.fork(),
@@ -273,13 +283,13 @@ type smallTables struct {
 	// per node row, the targets of the node's discards that are no version
 	// of the node, each with the discard. Only a live node that is not
 	// marked nfUnlisted has them, within the bounds storeNames keeps, and
-	// names counts them in all. holders holds, per node row, the copies of
-	// the node's records other than their Home. A node's lists are replaced
-	// whole, never appended to in place, since a fork shares them.
+	// names counts them in all. A node's lists are replaced whole, never
+	// appended to in place, since a fork shares them. No table keeps the
+	// copies of a record other than its Home: the node's chain holds them,
+	// and nothing else read them (finding equivalence/holders-never-read).
 	pending map[uint32][]namedID
 	waiting map[uint32][]namedID
 	names   int
-	holders map[uint32][]extraHolder
 
 	// kept is the kept placement of each deleted folder (step 7; condition
 	// LR-3), by node row; moveSrc is the put each move head inherits its
@@ -297,11 +307,18 @@ type smallTables struct {
 	refusedNames map[format.NodeID]map[format.VersionID]bool
 
 	// freeHeads are head rows that no head uses, and freeChunks the chunk
-	// ranges that no head uses, by length: the incremental merge frees a
-	// node's rows when it derives the node again and reuses them (layout
-	// 2.2), and Encode leaves them out.
+	// ranges that no head uses, by length, each list in the order freed:
+	// the incremental merge frees a node's rows when it derives the node
+	// again and reuses them (layout 2.2), and Encode leaves them out.
+	// freeLens holds the lengths freeChunks lists, in ascending order, so
+	// that an allocation finds the shortest longer range by a binary
+	// search; and freeTail is the free range that ends where the chunk
+	// table ends, which no list holds, so that an allocation finds it at
+	// once (finding hostile/free-chunk-range-scan).
 	freeHeads  []uint32
 	freeChunks map[uint32][]uint32
+	freeLens   []uint32
+	freeTail   chunkRange
 	// freeMine holds the lengths whose free list in freeChunks this
 	// snapshot made since it was forked, so it may change them in place:
 	// a shared list is copied once per call, not at every change.
@@ -317,11 +334,10 @@ const (
 	ownValues uint8 = 1 << iota // tags, labels, keys and their maps
 	ownPending
 	ownWaiting
-	ownHolders
 	ownKept
 	ownMoveSrc
 	ownFree
-	ownAll = ownValues | ownPending | ownWaiting | ownHolders | ownKept | ownMoveSrc | ownFree
+	ownAll = ownValues | ownPending | ownWaiting | ownKept | ownMoveSrc | ownFree
 )
 
 // fork returns small tables that share every map and slice of t and own
@@ -361,8 +377,6 @@ func (t *smallTables) own(bit uint8) {
 		t.pending = maps.Clone(t.pending)
 	case ownWaiting:
 		t.waiting = maps.Clone(t.waiting)
-	case ownHolders:
-		t.holders = maps.Clone(t.holders)
 	case ownKept:
 		t.kept = maps.Clone(t.kept)
 	case ownMoveSrc:
@@ -373,6 +387,7 @@ func (t *smallTables) own(bit uint8) {
 		if t.freeChunks == nil {
 			t.freeChunks = make(map[uint32][]uint32)
 		}
+		t.freeLens = slices.Clone(t.freeLens)
 	}
 }
 
@@ -400,7 +415,6 @@ func newSmallTables() *smallTables {
 		keyAt:      make(map[[16]byte]uint32),
 		pending:    make(map[uint32][]namedID),
 		waiting:    make(map[uint32][]namedID),
-		holders:    make(map[uint32][]extraHolder),
 		kept:       make(map[uint32]keptPlacement),
 		moveSrc:    make(map[uint32]contentSource),
 		freeChunks: make(map[uint32][]uint32),
@@ -410,7 +424,8 @@ func newSmallTables() *smallTables {
 
 // emptyBloomIDs is the capacity of the Bloom filter of the snapshot of no
 // records, which the first Spill past it builds again for twice the count
-// [judgement].
+// [judgement], and the least capacity of the filter the Builder builds
+// (finding concurrency/bloom-rebuild-after-empty-builder-sized-for-two).
 const emptyBloomIDs = 1024
 
 // Empty returns the snapshot of no records, whose history goes to st.
@@ -429,11 +444,184 @@ func Empty(st Store) *Snapshot {
 }
 
 // Index hash functions, by row.
-func (s *Snapshot) nodeHash(r uint32) uint64  { return hashBytes(s.nodes.at(r).id[:]) }
-func (s *Snapshot) headHash(r uint32) uint64  { return hashBytes(s.heads.at(r).id[:]) }
-func (s *Snapshot) chunkHash(r uint32) uint64 { return hashBytes(s.chunks.at(r).prefix[:]) }
-func (s *Snapshot) segHash(r uint32) uint64   { return hashBytes(s.segs.at(r).id[:]) }
-func (s *Snapshot) objHash(r uint32) uint64   { return hashBytes(s.objects.at(r)[:]) }
+func (s *Snapshot) nodeHash(r uint32) uint64 { return hashBytes(s.nodes.at(r).id[:]) }
+func (s *Snapshot) headHash(r uint32) uint64 { return hashBytes(s.heads.at(r).id[:]) }
+func (s *Snapshot) segHash(r uint32) uint64  { return hashBytes(s.segs.at(r).id[:]) }
+func (s *Snapshot) objHash(r uint32) uint64  { return hashBytes(s.objects.at(r)[:]) }
+
+// chunkHash returns the key of chunk row r in the chunk index: its
+// prefix's hash for a row on the chain, else that of its prefix and place
+// (chunkIdxKey).
+func (s *Snapshot) chunkHash(r uint32) uint64 {
+	ph := hashBytes(s.chunks.at(r).prefix[:])
+	if k := s.placeOf(r); k != 0 {
+		return chunkIdxKey(ph, k)
+	}
+	return ph
+}
+
+// chunkChain is how many rows of one prefix the chunk index keeps under
+// the prefix's own key, on one probe chain, as it keeps a row alone with
+// its prefix; each row past them takes a key of its own, its prefix and a
+// place from 1 (chunkIdxKey). So rows that share one chunk id, which a
+// zero-filled file's list or a record that repeats one inline chunk holds,
+// put at most chunkChain rows on one chain, and each costs a bounded
+// number of probes to insert, find and remove, however many share it,
+// where they cost one probe per row of the id before (finding
+// hostile/chunk-index-equal-ids). The memory benchmark's prefixes have at
+// most 4 rows each [measured], and few prefixes have more than 8
+// [judgement], so the column of places (cplace) has a page only where
+// such rows are.
+const chunkChain = 8
+
+// placeFirst marks the place (Snapshot.cplace) of the row of place 1 of a
+// prefix, which holds instead how many rows of the prefix have places.
+const placeFirst = 1 << 31
+
+// placeOf returns chunk row r's place, 0 for a row on its prefix's chain.
+func (s *Snapshot) placeOf(r uint32) uint32 {
+	if v := s.cplace.get(r); v&placeFirst == 0 {
+		return v
+	}
+	return 1
+}
+
+// chunkIdxKey returns the key under which the chunk index keeps the row of
+// place nth, from 1, among those whose prefix hashes to ph. mix64 is a
+// fixed bijection, so the keys of one prefix spread as SplitMix64's
+// outputs do, and ph carries the per-process seed (layout 2.2).
+func chunkIdxKey(ph uint64, nth uint32) uint64 { return mix64(ph + uint64(nth)*0x9e3779b97f4a7c15) }
+
+// chainRows calls fn with each row on the chain of prefix p, which hashes
+// to ph.
+func (s *Snapshot) chainRows(p *[chunkPrefix]byte, ph uint64, fn func(r uint32)) {
+	s.chunkIdx.each(ph, func(r uint32) bool {
+		if s.chunks.at(r).prefix == *p && s.cplace.get(r) == 0 {
+			fn(r)
+		}
+		return true
+	})
+}
+
+// chunkAt returns the chunk row of place nth, from 1, among those whose
+// prefix is p, which hashes to ph.
+func (s *Snapshot) chunkAt(p *[chunkPrefix]byte, ph uint64, nth uint32) (uint32, bool) {
+	return s.chunkIdx.find(chunkIdxKey(ph, nth), func(r uint32) bool {
+		return s.chunks.at(r).prefix == *p && s.placeOf(r) == nth
+	})
+}
+
+// placed returns the row of place 1 of prefix p, which hashes to ph, and
+// how many rows of p have places; 0 when none has.
+func (s *Snapshot) placed(p *[chunkPrefix]byte, ph uint64) (first, m uint32) {
+	first, ok := s.chunkAt(p, ph, 1)
+	if !ok {
+		return 0, 0
+	}
+	return first, s.cplace.get(first) &^ placeFirst
+}
+
+// hasChain reports whether the chain of prefix p, which hashes to ph,
+// holds a row of p. A prefix has rows with places only while it does
+// (indexChunk, unindexChunk), so a prefix with none on its chain has none
+// at all, and finding that reads only the slots its own key's insert or
+// look-up reads.
+func (s *Snapshot) hasChain(p *[chunkPrefix]byte, ph uint64) bool {
+	_, ok := s.chunkIdx.find(ph, func(r uint32) bool {
+		return s.chunks.at(r).prefix == *p && s.cplace.get(r) == 0
+	})
+	return ok
+}
+
+// indexChunk adds chunk row c, which holds its prefix, to the chunk index:
+// at its prefix's next place once some row of the prefix has one, the row
+// of place 1 counting the places; else on its prefix's chain while the
+// chain holds fewer than chunkChain rows of the prefix, and else at place
+// 1. So a full chain is read only while the prefix has no places, the
+// chain holds at most chunkChain rows of the prefix, and a row alone with
+// its prefix costs what it cost before. A prefix stands for its chunk id,
+// as Chunk confirms the whole id.
+func (s *Snapshot) indexChunk(c uint32) {
+	p := s.chunks.at(c).prefix
+	ph := hashBytes(p[:])
+	if s.hasChain(&p, ph) {
+		if first, m := s.placed(&p, ph); m != 0 {
+			s.cplace.set(c, m+1)
+			s.chunkIdx.insert(chunkIdxKey(ph, m+1), c, s.chunkHash)
+			s.cplace.set(first, placeFirst|(m+1))
+			return
+		}
+		n := 0
+		s.chainRows(&p, ph, func(uint32) { n++ })
+		if n >= chunkChain {
+			s.cplace.set(c, placeFirst|1)
+			s.chunkIdx.insert(chunkIdxKey(ph, 1), c, s.chunkHash)
+			return
+		}
+	}
+	s.cplace.set(c, 0)
+	s.chunkIdx.insert(ph, c, s.chunkHash)
+}
+
+// unindexChunk takes chunk row c out of the chunk index. When c was the
+// last row of its prefix on the chain, the row of the prefix's last place,
+// if any, moves to the chain, so that a prefix with places keeps a row on
+// its chain (hasChain).
+func (s *Snapshot) unindexChunk(c uint32) {
+	p := s.chunks.at(c).prefix
+	ph := hashBytes(p[:])
+	if s.placeOf(c) != 0 {
+		s.unplace(c, &p, ph)
+		return
+	}
+	s.chunkIdx.remove(ph, c, s.chunkHash)
+	if s.hasChain(&p, ph) {
+		return
+	}
+	if _, m := s.placed(&p, ph); m != 0 {
+		l, ok := s.chunkAt(&p, ph, m)
+		if !ok {
+			panic("tree: the chunk index lacks a place its count names")
+		}
+		s.unplace(l, &p, ph)
+		s.chunkIdx.insert(ph, l, s.chunkHash)
+	}
+}
+
+// unplace takes chunk row c, which has a place among the rows of prefix
+// p, which hashes to ph, out of the chunk index and gives its place to the
+// row of the prefix's last place, so the places stay 1 to their count;
+// that row leaves its own slot before it takes c's key, since a slot's key
+// is its row's prefix and place (chunkHash). c's place is then 0.
+func (s *Snapshot) unplace(c uint32, p *[chunkPrefix]byte, ph uint64) {
+	k := s.placeOf(c)
+	first, m := c, s.cplace.get(c)&^placeFirst
+	if k != 1 {
+		first, m = s.placed(p, ph)
+	}
+	if m < k {
+		panic("tree: a chunk row whose place its prefix does not count")
+	}
+	s.chunkIdx.remove(chunkIdxKey(ph, k), c, s.chunkHash)
+	if k != m {
+		l, ok := s.chunkAt(p, ph, m)
+		if !ok {
+			panic("tree: the chunk index lacks a place its count names")
+		}
+		s.chunkIdx.remove(chunkIdxKey(ph, m), l, s.chunkHash)
+		if k == 1 {
+			first = l
+			s.cplace.set(l, placeFirst|(m-1))
+		} else {
+			s.cplace.set(l, k)
+		}
+		s.chunkIdx.insert(chunkIdxKey(ph, k), l, s.chunkHash)
+	}
+	if k != 1 {
+		s.cplace.set(first, placeFirst|(m-1))
+	}
+	s.cplace.set(c, 0)
+}
 
 // nodeRowOf returns the row of node id.
 func (s *Snapshot) nodeRowOf(id format.NodeID) (uint32, bool) {
@@ -546,10 +734,10 @@ func (s *Snapshot) segID(seg uint32) wire.ObjectID { return s.segs.at(seg).id }
 // The node must hold no head rows yet: the incremental merge releases a
 // node's old rows first. names gives the arena offset of names the node
 // already had, which its rows reuse (nil in the Builder). With
-// appendSmall, d's pending names, waiting discards and holders join the
-// node's lists, which the fast path keeps, since it derives only from the
-// new rows and the heads; otherwise they replace them. The pending names
-// and waiting discards are kept within the bounds of storeNames.
+// appendSmall, d's pending names and waiting discards join the node's
+// lists, which the fast path keeps, since it derives only from the new
+// rows and the heads; otherwise they replace them. They are kept within
+// the bounds of storeNames.
 func (s *Snapshot) storeNode(r uint32, d *derived, names map[string]uint32, appendSmall bool) {
 	ws := d.ws
 	rs := ws.rs
@@ -622,7 +810,7 @@ func (s *Snapshot) storeNode(r uint32, d *derived, names map[string]uint32, appe
 					cr.object = s.ensureObject(rs.objects[c.object])
 				}
 				*s.chunks.mut(hr.chunks + uint32(j)) = cr
-				s.chunkIdx.insert(hashBytes(cr.prefix[:]), hr.chunks+uint32(j), s.chunkHash)
+				s.indexChunk(hr.chunks + uint32(j))
 			}
 			if c := d.contentOf(x); d.kindOf(x) == format.KindMove && c >= 0 {
 				src := ws.full(c)
@@ -654,7 +842,6 @@ func (s *Snapshot) storeNode(r uint32, d *derived, names map[string]uint32, appe
 		n = s.nodes.mut(r)
 		n.flags |= nfUnlisted
 	}
-	setList(t, ownHolders, &t.holders, r, d.holders, appendSmall)
 }
 
 // The bounds on the pending names and waiting discards that memory keeps
@@ -710,6 +897,12 @@ func (t *smallTables) setNames(r uint32, pending, waiting []namedID, join bool) 
 	setList(t, ownWaiting, &t.waiting, r, waiting, join)
 	t.names += len(t.pending[r]) + len(t.waiting[r])
 }
+
+// freeRangesRead, when not nil, is called with how many entries of the
+// free chunk ranges, lengths or starts, an allocation examined. Only tests
+// set it (export_test.go), to count them (finding
+// hostile/free-chunk-range-scan).
+var freeRangesRead func(n int)
 
 // namesRead, when not nil, is called with how many entries of a node's
 // pending names and waiting discards the fast path's check reads. Only
@@ -776,73 +969,137 @@ func (s *Snapshot) allocHead(hr headRow, cref uint64) uint32 {
 	return s.heads.add(hr)
 }
 
+// chunkRange is a range of chunk rows: n rows from start, n 0 for none.
+type chunkRange struct{ start, n uint32 }
+
+// anyFreeChunks reports whether some chunk rows are free.
+func (t *smallTables) anyFreeChunks() bool { return len(t.freeChunks) > 0 || t.freeTail.n > 0 }
+
 // allocChunks returns the first of n chunk rows for a head's list: a free
 // range of exactly n rows; else the start of the shortest longer one, whose
-// rest stays free; else a free range that ends where the table ends,
+// rest stays free; else the free range that ends where the table ends,
 // lengthened by new rows, so a file whose list grows at each edit reuses
 // the range it freed; else n new rows. A list of none starts at the table's
-// end, as the Builder has always given it.
+// end, as the Builder has always given it. It reads a free list's last
+// entry, and a binary search's worth of the free lengths, however many
+// ranges are free (finding hostile/free-chunk-range-scan).
 func (s *Snapshot) allocChunks(n uint32) uint32 {
 	t := s.small
-	start, end := uint32(0), s.chunks.len()
-	if n > 0 && len(t.freeChunks) > 0 {
-		best, tail := uint32(0), uint32(0)
-		if _, ok := t.freeChunks[n]; ok {
-			best = n
-		} else {
-			for l, starts := range t.freeChunks {
-				if l > n && (best == 0 || l < best) {
-					best = l
-				}
-				if slices.Contains(starts, end-l) {
-					tail = l
-				}
-			}
+	end := s.chunks.len()
+	if n > 0 && t.anyFreeChunks() {
+		tail := t.freeTail
+		if len(t.freeChunks[n]) > 0 {
+			return t.popFree(n)
 		}
+		best := t.longerFree(n)
 		switch {
+		case tail.n == n:
+			t.own(ownFree)
+			t.freeTail = chunkRange{}
+			return tail.start
+		case tail.n > n && (best == 0 || tail.n < best):
+			// The tail is the shortest longer range; its rest stays the
+			// tail.
+			t.own(ownFree)
+			t.freeTail = chunkRange{start: tail.start + n, n: tail.n - n}
+			return tail.start
 		case best != 0:
-			start = t.takeChunks(best, 0)
-			if best > n {
-				t.freeChunks[best-n] = append(t.freeList(best-n), start+n)
-			}
+			start := t.popFree(best)
+			t.pushFree(start+n, best-n)
 			return start
-		case tail != 0:
-			start = t.takeChunks(tail, end-tail)
-			n -= tail
+		case tail.n > 0:
+			t.own(ownFree)
+			t.freeTail = chunkRange{}
+			s.addChunkRows(n - tail.n)
+			return tail.start
 		}
 	}
-	if start == 0 {
-		start = end
-	}
+	s.addChunkRows(n)
+	return end
+}
+
+// addChunkRows adds n empty chunk rows.
+func (s *Snapshot) addChunkRows(n uint32) {
 	for range n {
 		s.chunks.add(chunkRow{})
+	}
+}
+
+// freeRange frees the n chunk rows from start, n > 0, of a table of end
+// rows: a range that ends where the table ends is the tail, which no free
+// range is then, since free ranges never overlap; any other joins the list
+// of its length.
+func (t *smallTables) freeRange(start, n, end uint32) {
+	t.own(ownFree)
+	if start+n == end {
+		t.freeTail = chunkRange{start: start, n: n}
+		return
+	}
+	t.pushFree(start, n)
+}
+
+// pushFree adds the free range of l rows from start to the list of its
+// length.
+func (t *smallTables) pushFree(start, l uint32) {
+	free := t.freeList(l)
+	if len(free) == 0 {
+		i, _ := slices.BinarySearch(t.freeLens, l)
+		t.freeLens = slices.Insert(t.freeLens, i, l)
+	}
+	t.freeChunks[l] = append(free, start)
+}
+
+// popFree takes the last listed free range of length l, which must have
+// one, out of its list and returns its start.
+func (t *smallTables) popFree(l uint32) uint32 {
+	free := t.freeList(l)
+	if freeRangesRead != nil {
+		freeRangesRead(1)
+	}
+	start := free[len(free)-1]
+	if len(free) == 1 {
+		delete(t.freeChunks, l)
+		i, _ := slices.BinarySearch(t.freeLens, l)
+		t.freeLens = slices.Delete(t.freeLens, i, i+1)
+	} else {
+		t.freeChunks[l] = free[:len(free)-1]
 	}
 	return start
 }
 
-// takeChunks takes a free chunk range of length l out of the free list and
-// returns its start: the one starting at at, or with at 0 the last listed.
-func (t *smallTables) takeChunks(l, at uint32) uint32 {
-	free := t.freeList(l)
-	i := len(free) - 1
-	if at != 0 {
-		i = slices.Index(free, at)
+// longerFree returns the shortest listed free length above n, or 0 for
+// none, by a binary search of freeLens.
+func (t *smallTables) longerFree(n uint32) uint32 {
+	lo, hi := 0, len(t.freeLens)
+	for lo < hi {
+		m := int(uint(lo+hi) >> 1)
+		if t.freeLen(m) > n {
+			hi = m
+		} else {
+			lo = m + 1
+		}
 	}
-	start := free[i]
-	if len(free) == 1 {
-		delete(t.freeChunks, l)
-	} else {
-		t.freeChunks[l] = slices.Delete(free, i, i+1)
+	if lo == len(t.freeLens) {
+		return 0
 	}
-	return start
+	return t.freeLens[lo]
+}
+
+// freeLen returns the i'th listed free length, counting the read for
+// tests (freeRangesRead).
+func (t *smallTables) freeLen(i int) uint32 {
+	if freeRangesRead != nil {
+		freeRangesRead(1)
+	}
+	return t.freeLens[i]
 }
 
 // release takes node row r's head rows, with their chunk rows, index
 // entries and move content sources, and its kept placement out of the
 // tables, freeing the rows for reuse, and returns the arena offsets of the
 // names they used, by name, so storing the node again reuses them. With
-// keepSmall false it also drops the node's pending names, waiting discards
-// and holders, which deriving it from all its rows gives again.
+// keepSmall false it also drops the node's pending names and waiting
+// discards, which deriving it from all its rows gives again.
 func (s *Snapshot) release(r uint32, keepSmall bool) map[string]uint32 {
 	t := s.small
 	names := make(map[string]uint32, s.nodes.at(r).nheads)
@@ -850,12 +1107,12 @@ func (s *Snapshot) release(r uint32, keepSmall bool) map[string]uint32 {
 		hr := *s.heads.at(h)
 		s.headIdx.remove(hashBytes(hr.id[:]), h, s.headHash)
 		for c := hr.chunks; c < hr.chunks+hr.nchunks; c++ {
-			s.chunkIdx.remove(hashBytes(s.chunks.at(c).prefix[:]), c, s.chunkHash)
+			s.unindexChunk(c)
 			*s.chunks.mut(c) = chunkRow{}
 		}
 		t.own(ownFree)
 		if hr.nchunks > 0 {
-			t.freeChunks[hr.nchunks] = append(t.freeList(hr.nchunks), hr.chunks)
+			t.freeRange(hr.chunks, hr.nchunks, s.chunks.len())
 		}
 		t.freeHeads = append(t.freeHeads, h)
 		if _, ok := t.moveSrc[h]; ok {
@@ -878,7 +1135,6 @@ func (s *Snapshot) release(r uint32, keepSmall bool) map[string]uint32 {
 	n.head, n.winner, n.nheads = 0, 0, 0
 	if !keepSmall {
 		t.setNames(r, nil, nil, false)
-		setList(t, ownHolders, &t.holders, r, nil, false)
 	}
 	return names
 }

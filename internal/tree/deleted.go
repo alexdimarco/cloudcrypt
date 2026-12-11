@@ -220,10 +220,10 @@ func (e *deletedNode) view() NodeView {
 // its parent, no kept placement, no rendered parent, no entry of the
 // folder index, and no overlay block, so that its whole chain is in the
 // Store and its newest block is a Store reference.
-// Its lists in the small tables (pending names, waiting discards, extra
-// holders) are dropped with it, since deriving it again from its chain,
-// which a merge that touches it does, gives them again; nothing reads them
-// while it is deleted.
+// Its lists in the small tables (pending names, waiting discards) are
+// dropped with it, since deriving it again from its chain, which a merge
+// that touches it does, gives them again; nothing reads them while it is
+// deleted.
 func (s *Snapshot) evictable() []bool {
 	n := s.nodes.len()
 	out := make([]bool, n) // first: whether a row in memory names the node
@@ -326,7 +326,6 @@ func (s *Snapshot) evictBuilt() {
 	t.kept = kept
 	t.pending = renumberLists(t.pending, out, number)
 	t.waiting = renumberLists(t.waiting, out, number)
-	t.holders = renumberLists(t.holders, out, number)
 	s.nodeIdx = hashIndex{}
 	s.nodeIdx.insert(hashBytes(s.nodes.at(rowRoot).id[:]), rowRoot, s.nodeHash)
 	for r := uint32(rowRecovered + 1); r < next; r++ {

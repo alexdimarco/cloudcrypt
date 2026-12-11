@@ -35,7 +35,7 @@ import (
 var forceSlow bool
 
 // plantTreeBug plants FuzzMerge's bug (M2 design 11.5): the fast path
-// then drops the pending names, waiting discards and holders a node had,
+// then drops the pending names and waiting discards a node had,
 // keeping only its new rows'. Only a test file built with the tag
 // cloudcrypt_plant_tree_bug sets it, for the run that shows the fuzzer
 // finds such a bug.

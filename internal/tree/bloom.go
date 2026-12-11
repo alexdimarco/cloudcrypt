@@ -33,7 +33,10 @@ type bloom struct {
 	owned    [bloomPages]bool
 	perPage  uint64 // blocks in each page
 	capacity uint64 // ids it was built for
-	count    uint64 // ids added
+	// count is the number of ids added, those added to a saturated filter
+	// included, so that Spill builds the filter again for twice as many
+	// (finding concurrency/bloom-rebuild-after-empty-builder-sized-for-two).
+	count uint64
 	// saturated says an id was added to a filter built for none, which
 	// then answers "maybe" for every id.
 	saturated bool
@@ -103,6 +106,7 @@ func (f *bloom) probes(id *format.VersionID) (page, block int, bitsrc uint64) {
 
 // add records id.
 func (f *bloom) add(id *format.VersionID) {
+	f.count++
 	if f.perPage == 0 {
 		f.saturated = true
 		return
@@ -117,7 +121,6 @@ func (f *bloom) add(id *format.VersionID) {
 		bit := (src >> (9 * i)) & 511
 		words[bit/64] |= 1 << (bit % 64)
 	}
-	f.count++
 }
 
 // mayContain reports false when id is certainly not in the filter.

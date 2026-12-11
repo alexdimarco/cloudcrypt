@@ -440,22 +440,46 @@ func (s *Snapshot) MaxRaiseLevel() uint16 { return s.maxRaise }
 // confirms each against the whole id in the one block that holds its
 // head's chunk list, so a hit reads one block, and an id that only shares
 // another's prefix is never taken for it; an id no entry's prefix matches
-// reads nothing. An error wraps ErrStore.
+// reads nothing. It finds the entries of a prefix on its chain and at
+// their places in the chunk index (indexChunk), and sorts them only when
+// the least is another id's. An error wraps ErrStore.
 func (s *Snapshot) Chunk(id format.ChunkID) (Location, bool, error) {
 	type candidate struct {
 		loc Location
 		c   uint32
 	}
+	p := [chunkPrefix]byte(id[:chunkPrefix])
+	ph := hashBytes(p[:])
 	var cands []candidate
-	s.chunkIdx.each(hashBytes(id[:chunkPrefix]), func(c uint32) bool {
-		if cr := s.chunks.at(c); bytes.Equal(cr.prefix[:], id[:chunkPrefix]) {
-			cands = append(cands, candidate{loc: s.location(cr), c: c})
+	add := func(c uint32) {
+		cands = append(cands, candidate{loc: s.location(s.chunks.at(c)), c: c})
+		if k := len(cands) - 1; locationCompare(&cands[k].loc, &cands[0].loc) < 0 {
+			cands[0], cands[k] = cands[k], cands[0]
 		}
-		return true
-	})
-	slices.SortFunc(cands, func(a, b candidate) int { return locationCompare(&a.loc, &b.loc) })
+	}
+	s.chainRows(&p, ph, add)
+	var first, m uint32
+	if len(cands) > 0 {
+		// A prefix has places only beside a row on its chain (hasChain).
+		first, m = s.placed(&p, ph)
+	}
+	for k := uint32(1); k <= m; k++ {
+		c := first
+		if k > 1 {
+			var ok bool
+			if c, ok = s.chunkAt(&p, ph, k); !ok {
+				panic("tree: the chunk index lacks a place its count names")
+			}
+		}
+		add(c)
+	}
 	reads := blockReads{s: s}
-	for _, cd := range cands {
+	for i, cd := range cands {
+		if i == 1 {
+			// The least was another id's: the rest in order.
+			slices.SortFunc(cands[1:], func(a, b candidate) int { return locationCompare(&a.loc, &b.loc) })
+			cd = cands[1]
+		}
 		h := s.chunks.at(cd.c).head
 		hr := s.heads.at(h)
 		v, seg, index := s.contentOf(h)

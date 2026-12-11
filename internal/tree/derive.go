@@ -52,7 +52,6 @@ type derived struct {
 	// namesOver says the node has more pending names and waiting discards
 	// than the two lists above hold (noteName).
 	namesOver bool
-	holders   []extraHolder
 }
 
 // noteName adds e, a pending name or a waiting discard, to *list, unless
@@ -71,12 +70,6 @@ func (d *derived) noteName(list *[]namedID, e namedID) {
 type namedID struct {
 	id format.VersionID // the id named
 	by format.VersionID // the version or discard that names it
-}
-
-// extraHolder is a segment's copy of a record other than its Home.
-type extraHolder struct {
-	id         format.VersionID
-	seg, index uint32
 }
 
 // later compares records a and b in step 6's order (F-205): written time
@@ -260,12 +253,15 @@ func (dv *deriving) basesOf(x int32, one *[1]int32) []int32 {
 
 // step1 keeps one record per id (F-199): equal ids are equal bytes, so the
 // copies are one version, read from the holding segment with the smallest
-// object id, then the smallest record index; the other holders are kept
-// for removal. The copies of a record are read in full to be ordered so.
-// Then every reference names the row that holds its record, or an id that
-// no record of the node has.
+// object id, then the smallest record index. The other holders are not
+// kept: each holder's copy is a row of the node's chain, so a removal,
+// which derives the node again from the rows its remaining segments hold,
+// finds them there (layout section 6; finding
+// equivalence/holders-never-read). The copies of a record are read in full
+// to be ordered so. Then every reference names the row that holds its
+// record, or an id that no record of the node has.
 func (dv *deriving) step1(segID func(uint32) wire.ObjectID) error {
-	ws, d := dv.ws, dv.d
+	ws := dv.ws
 	n := int32(ws.len())
 	order := slices.Grow(ws.byID[:0], int(n))
 	for p := range n {
@@ -298,13 +294,7 @@ func (dv *deriving) step1(segID func(uint32) wire.ObjectID) error {
 			slices.SortFunc(run, func(a, b int32) int {
 				return cmp.Or(holderCompare(ws.rs, ws.full(a), ws.full(b), segID), cmp.Compare(a, b))
 			})
-			first := ws.full(run[0])
-			seg, index := first.seg, first.index
 			for _, p := range run[1:] {
-				if r := ws.full(p); r.seg != seg || r.index != index {
-					d.holders = append(d.holders, extraHolder{id: r.id, seg: r.seg, index: r.index})
-					seg, index = r.seg, r.index
-				}
 				w := ws.row(p)
 				w.flags |= wCopy
 				w.aux = run[0]

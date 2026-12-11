@@ -37,7 +37,13 @@ import (
 // it lacked, so that a change to one of those rules fails that test until
 // this is raised. The listing of version 5 holds every line of version
 // 4's and adds the new nodes' lines.
-const CodeVersion = 5
+//
+// Version 6: the cache has no section of extra holders, which nothing read
+// (finding equivalence/holders-never-read), and the Builder's Bloom filter
+// is built for at least emptyBloomIDs ids, as Empty's is (finding
+// concurrency/bloom-rebuild-after-empty-builder-sized-for-two); the trees
+// are those of version 5.
+const CodeVersion = 6
 
 // Entry is one record of a merged segment, copied out of format.Record,
 // whose Raw and Fields alias the segment body (M2 design 3.1, 3.2). The

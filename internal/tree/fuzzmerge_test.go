@@ -531,7 +531,7 @@ func fuzzMergeRoundTrip(t *testing.T, s *Snapshot, st *memStore) *Snapshot {
 // placement holds exactly what the full placement gives
 // (wantPlacedAsFull). Its signal (M2 design 11.5): built with the tag
 // cloudcrypt_plant_tree_bug (plant_tree_bug_test.go), the fast path drops
-// a node's pending names, waiting discards and holders, which no seed
+// a node's pending names and waiting discards, which no seed
 // shows and the seeds of fuzzMergeNearPlant show after one change, and a
 // 30-second run of the fuzzer is to find an input that shows it; the
 // rates measured are in plant_tree_bug_test.go.
