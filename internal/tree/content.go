@@ -84,7 +84,7 @@ func (b *blockReads) content(at uint64, r uint32, id format.VersionID, seg, inde
 			}
 		}
 		rs = new(rowSet)
-		if _, err := decodeBlock(data, s.nodes.at(r).id, ref, s.segs.len(), rs, -1); err != nil {
+		if _, err := decodeBlock(data, s.nodes.at(r).id, ref, s.segs.len(), rs); err != nil {
 			return nil, nil, &StoreError{Ref: refOf(at), Err: err}
 		}
 		if b.sets == nil {

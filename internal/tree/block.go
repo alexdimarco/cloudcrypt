@@ -485,18 +485,35 @@ func (r *blockReader) u32(what string) uint32 {
 	return uint32(v)
 }
 
+// blockHead is what a block holds before its rows: its previous block,
+// its row count, and its tables of parents, names and objects, as the
+// indexes of the rowSet that decodeRows interned them in.
+type blockHead struct {
+	prev                    Ref
+	nrows                   int
+	parents, names, objects []uint32
+}
+
 // decodeBlock decodes b, the block read at ref while walking node's chain,
-// appending its rows to rs, and returns its previous block (the zero Ref
-// for none). segs is the number of segment rows: every row's Home must
-// name one below it. It never panics, allocates no more than b's size
-// justifies, and refuses (layout condition LR-9) a block of another node,
+// appending every row to rs in full, and returns its previous block (the
+// zero Ref for none). segs is the number of segment rows: every row's Home
+// must name one below it. It never panics, allocates no more than b's size
+// justifies, and refuses what decodeRows refuses.
+func decodeBlock(b []byte, node format.NodeID, ref Ref, segs uint32, rs *rowSet) (Ref, error) {
+	return decodeRows(b, node, ref, segs, rs, nil)
+}
+
+// decodeRows decodes b, the block read at ref while walking node's chain,
+// interning its tables in rs, and returns its previous block: each row
+// into rs in full, or, with c, into c's working set as chainRows.add
+// decodes it. It refuses (layout condition LR-9) a block of another node,
 // a previous block that does not lie wholly before ref, so that a walk
-// always ends, and a row number out of range. With lazy not -1, the
-// block's number in rs.blocks, it checks every chunk-list entry but keeps
-// none: each row of a file put is lazy and names where its list starts, for
-// rs.load.
-func decodeBlock(b []byte, node format.NodeID, ref Ref, segs uint32, rs *rowSet, lazy int32) (Ref, error) {
-	r := &blockReader{b: b}
+// always ends, and a count or a row number out of range, whether a Home's
+// segment row (segs is the number of segment rows) or a number in the
+// block's own tables; it never panics, and allocates no more than b's size
+// justifies.
+func decodeRows(b []byte, node format.NodeID, ref Ref, segs uint32, rs *rowSet, c *chainRows) (Ref, error) {
+	r := blockReader{b: b}
 	if uint64(len(b)) != uint64(ref.Len) || len(b) > MaxBlock {
 		return Ref{}, fmt.Errorf("%w: %d bytes read for a block of %d", errBlockMalformed, len(b), ref.Len)
 	}
@@ -507,60 +524,72 @@ func decodeBlock(b []byte, node format.NodeID, ref Ref, segs uint32, rs *rowSet,
 	if s := r.take(16, "node id"); s != nil && format.NodeID(s) != node {
 		r.fail(errBlockOtherNode, "node id")
 	}
+	var h blockHead
 	word := r.u64("previous block")
-	prev := unpackRef(word)
+	h.prev = unpackRef(word)
 	if r.err == nil && word != 0 &&
-		(prev.Len == 0 || prev.Len > MaxBlock || prev.Off+int64(prev.Len) > ref.Off) {
+		(h.prev.Len == 0 || h.prev.Len > MaxBlock || h.prev.Off+int64(h.prev.Len) > ref.Off) {
 		r.fail(errBlockPrev, "previous block")
 	}
-	nrows := r.count(blockMaxRows, 45, "row count")
-	if r.err == nil && nrows == 0 {
+	h.nrows = r.count(blockMaxRows, 45, "row count")
+	if r.err == nil && h.nrows == 0 {
 		r.fail(errBlockMalformed, "no rows")
 	}
 
 	np := r.count(blockMaxRows, 16, "parent count")
-	parents := make([]uint32, np)
-	for i := range parents {
+	h.parents = make([]uint32, np)
+	for i := range h.parents {
 		if s := r.take(16, "parent id"); s != nil {
-			parents[i] = rs.parentIndex(format.NodeID(s))
+			h.parents[i] = rs.parentIndex(format.NodeID(s))
 		}
 	}
 	nn := r.count(blockMaxRows, 2, "name count")
-	nameIdx := make([]uint32, nn)
-	for i := range nameIdx {
+	h.names = make([]uint32, nn)
+	for i := range h.names {
 		n := r.uvarint("name length")
 		if r.err == nil && (n == 0 || n > maxName) {
 			r.fail(errBlockMalformed, "name length")
 		}
 		if s := r.take(int(n), "name"); s != nil {
 			if k, ok := rs.nameAt[string(s)]; ok {
-				nameIdx[i] = k
+				h.names[i] = k
 			} else {
-				nameIdx[i] = rs.nameIndex(string(s))
+				h.names[i] = rs.nameIndex(string(s))
 			}
 		}
 	}
 	no := r.count(uint64(len(b)), 16, "object count")
-	objects := make([]uint32, no)
-	for i := range objects {
+	h.objects = make([]uint32, no)
+	for i := range h.objects {
 		if s := r.take(16, "object id"); s != nil {
-			objects[i] = rs.objectIndex(wire.ObjectID(s))
+			h.objects[i] = rs.objectIndex(wire.ObjectID(s))
 		}
 	}
-	if lazy >= 0 {
-		rs.blocks[lazy].objects = objects
+	if r.err != nil {
+		return Ref{}, r.err
 	}
 
-	rs.rows.reserve(nrows)
-	rs.ids.reserve(nrows)
-	if lazy < 0 {
-		rs.chunks = slices.Grow(rs.chunks, nrows)
+	// Room for the rows, so the sets do not grow while they come: in full
+	// for every row, or, with c, for those c keeps in full.
+	full := h.nrows
+	if c != nil {
+		full = c.reserve(h.nrows)
 	}
-	for range nrows {
-		if r.err != nil {
+	rs.rows.reserve(full)
+	rs.ids.reserve(full)
+	rs.chunks = slices.Grow(rs.chunks, full)
+	for range h.nrows {
+		if c != nil {
+			if !c.add(&r, rs, &h, segs) {
+				break
+			}
+			continue
+		}
+		var w row
+		if !decodeRow(&r, rs, &h, segs, &w, nil, true) {
 			break
 		}
-		decodeRow(r, rs, parents, nameIdx, objects, segs, lazy)
+		rs.push(w)
 	}
 	if r.err == nil && r.off != len(b) {
 		r.fail(errBlockMalformed, "bytes after the last row")
@@ -568,46 +597,49 @@ func decodeBlock(b []byte, node format.NodeID, ref Ref, segs uint32, rs *rowSet,
 	if r.err != nil {
 		return Ref{}, r.err
 	}
-	return prev, nil
+	return h.prev, nil
 }
 
-// decodeRow decodes one row of a block into rs, leaving the chunk list of
-// a file put in the block when lazy, the block's number, is not -1.
-func decodeRow(r *blockReader, rs *rowSet, parents, nameIdx, objects []uint32, segs uint32, lazy int32) {
+// decodeRow decodes the next row of a block whose head is h into w; with
+// keep, its base ids, or a discard's target, into rs.ids and a file put's
+// chunk list into rs.chunks, both of which w then names; without, the ids
+// into *ids, which must be empty, and none of the chunk list, which it
+// only checks. It reports whether the row decoded.
+func decodeRow(r *blockReader, rs *rowSet, h *blockHead, segs uint32, w *row, ids *[]format.VersionID, keep bool) bool {
 	kind := format.RecordKind(r.u8("row kind"))
 	flags := r.u8("row flags")
-	w := row{kind: kind}
+	*w = row{kind: kind}
 	switch {
 	case r.err != nil:
-		return
+		return false
 	case kind == format.KindPut:
 		w.nodeKind = format.NodeKind(flags & 0x03)
 		w.exec = flags&0x04 != 0
 		if flags&^0x07 != 0 || (w.nodeKind != format.NodeFile && w.nodeKind != format.NodeFolder) ||
 			(w.exec && w.nodeKind != format.NodeFile) {
 			r.fail(errBlockMalformed, "row flags")
-			return
+			return false
 		}
 	case kind == format.KindMove || kind == format.KindDelete || kind == format.KindDiscard:
 		if flags != 0 {
 			r.fail(errBlockMalformed, "row flags")
-			return
+			return false
 		}
 	default:
 		r.fail(errBlockMalformed, "row kind")
-		return
+		return false
 	}
 	if s := r.take(32, "version id"); s != nil {
 		w.id = format.VersionID(s)
 	}
 	w.written = int64(r.u64("written time"))
 	if hasPlacement(kind) {
-		p := r.index(len(parents), "parent number")
-		n := r.index(len(nameIdx), "name number")
+		p := r.index(len(h.parents), "parent number")
+		n := r.index(len(h.names), "name number")
 		if r.err != nil {
-			return
+			return false
 		}
-		w.parent, w.name = parents[p], nameIdx[n]
+		w.parent, w.name = h.parents[p], h.names[n]
 	}
 	if kind == format.KindPut {
 		if w.nodeKind == format.NodeFile {
@@ -616,42 +648,49 @@ func decodeRow(r *blockReader, rs *rowSet, parents, nameIdx, objects []uint32, s
 				r.fail(errBlockMalformed, "size")
 			}
 			w.modified = int64(r.u64("modified time"))
-			at := r.off
 			n := r.count(uint64(len(r.b)), 34, "chunk count")
-			w.chunk, w.nchunk = uint32(len(rs.chunks)), uint32(n)
-			if lazy >= 0 && n > 0 {
-				w.chunk, w.nchunk, w.list = uint32(lazy), uint32(at), listInBlock
+			if keep {
+				w.chunk, w.nchunk = uint32(len(rs.chunks)), uint32(n)
 			}
 			for range n {
-				decodeChunk(r, rs, objects, w.list == listInBlock)
+				decodeChunk(r, rs, h.objects, !keep)
 			}
 			if r.err != nil {
-				return
+				return false
 			}
 		} else {
 			w.modified = int64(r.u64("modified time"))
 		}
 	}
 	if isVersionKind(kind) {
-		n := r.count(maxBases, 32, "base count")
-		if r.err == nil && n > 0 {
-			pos, ids := rs.ids.alloc(n)
-			for i := range ids {
-				if s := r.take(32, "base id"); s != nil {
-					ids[i] = format.VersionID(s)
-				}
-			}
-			w.ref, w.nref = pos, uint32(n)
-		}
-	} else if s := r.take(32, "target"); s != nil {
-		w.ref, w.nref = rs.addIDs(format.VersionID(s)), 1
+		takeIDs(r, rs, w, ids, r.count(maxBases, 32, "base count"), keep, "base id")
+	} else {
+		takeIDs(r, rs, w, ids, 1, keep, "target")
 	}
 	w.seg = r.index(int(segs), "segment row")
 	w.index = r.u32("record index")
-	if r.err != nil {
+	return r.err == nil
+}
+
+// takeIDs reads the n ids a row names: into rs.ids, which w then names,
+// when keep is true; else into *ids, which must be empty.
+func takeIDs(r *blockReader, rs *rowSet, w *row, ids *[]format.VersionID, n int, keep bool, what string) {
+	if r.err != nil || n == 0 {
 		return
 	}
-	rs.push(w)
+	var dst []format.VersionID
+	if keep {
+		w.ref, dst = rs.ids.alloc(n)
+		w.nref = uint32(n)
+	} else {
+		*ids = slices.Grow(*ids, n)[:n]
+		dst = *ids
+	}
+	for i := range dst {
+		if s := r.take(32, what); s != nil {
+			dst[i] = format.VersionID(s)
+		}
+	}
 }
 
 // decodeChunk decodes one chunk-list entry into rs, or, with skip, checks

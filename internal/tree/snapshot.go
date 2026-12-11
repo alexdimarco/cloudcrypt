@@ -523,16 +523,19 @@ func (s *Snapshot) ensureObject(id wire.ObjectID) uint32 {
 // record's holders by.
 func (s *Snapshot) segID(seg uint32) wire.ObjectID { return s.segs.at(seg).id }
 
-// storeNode writes node row r's derived result d, derived from rs, into the
-// tables: its flags, its head rows with their chunk lists and names, its
-// kept placement, and its entries in the small tables. The node must hold
-// no head rows yet: the incremental merge releases a node's old rows
-// first. names gives the arena offset of names the node already had, which
-// its rows reuse (nil in the Builder). With appendSmall, d's pending names,
-// waiting discards and holders join the node's lists, which the fast path
-// keeps, since it derives only from the new rows and the heads; otherwise
-// they replace them.
-func (s *Snapshot) storeNode(r uint32, d *derived, rs *rowSet, names map[string]uint32, appendSmall bool) {
+// storeNode writes node row r's derived result d into the tables: its
+// flags, its head rows with their chunk lists and names, its kept
+// placement, and its entries in the small tables. The heads' rows and the
+// rows their content comes from are in full in d's rowSet (deriveSeeded).
+// The node must hold no head rows yet: the incremental merge releases a
+// node's old rows first. names gives the arena offset of names the node
+// already had, which its rows reuse (nil in the Builder). With
+// appendSmall, d's pending names, waiting discards and holders join the
+// node's lists, which the fast path keeps, since it derives only from the
+// new rows and the heads; otherwise they replace them.
+func (s *Snapshot) storeNode(r uint32, d *derived, names map[string]uint32, appendSmall bool) {
+	ws := d.ws
+	rs := ws.rs
 	n := s.nodes.mut(r)
 	n.flags = n.flags&^(nfState|nfKind|nfVoid|nfWaiting|nfKeptPlacement) |
 		uint16(d.state) | uint16(d.kind)<<nfKindShift
@@ -561,22 +564,26 @@ func (s *Snapshot) storeNode(r uint32, d *derived, rs *rowSet, names map[string]
 		// group marked hfGroupStart: the kept heads by their group's
 		// representative, latest first, each group latest first, then the
 		// delete and discarded heads, latest first. The queries read the
-		// groups from this order; no other output depends on it.
-		order := slices.Clone(d.heads)
-		slices.SortFunc(order, func(a, b int32) int {
-			ra, rb := d.recs[a].rep, d.recs[b].rep
+		// groups from this order; no other output depends on it. order
+		// holds indexes into d.heads.
+		order := make([]int, len(d.heads))
+		for i := range order {
+			order[i] = i
+		}
+		slices.SortFunc(order, func(a, b int) int {
+			ra, rb := d.reps[a], d.reps[b]
 			if c := cmpBool(ra < 0, rb < 0); c != 0 {
 				return c
 			}
 			if ra != rb {
-				return -d.later(rs, ra, rb)
+				return -d.later(ra, rb)
 			}
-			return -d.later(rs, a, b)
+			return -d.later(d.heads[a], d.heads[b])
 		})
 		for i := len(order) - 1; i >= 0; i-- {
-			x := order[i]
-			hr, list, src := s.headRowFor(r, d, rs, x, nameOf)
-			if rep := d.recs[x].rep; rep >= 0 && (i == 0 || d.recs[order[i-1]].rep != rep) {
+			x := d.heads[order[i]]
+			hr, list, src := s.headRowFor(r, d, order[i], nameOf)
+			if rep := d.reps[order[i]]; rep >= 0 && (i == 0 || d.reps[order[i-1]] != rep) {
 				hr.sizeFlags |= hfGroupStart
 			}
 			hr.next = next
@@ -585,7 +592,7 @@ func (s *Snapshot) storeNode(r uint32, d *derived, rs *rowSet, names map[string]
 			// Heads reads (layout section 8, cuts 1 and 5).
 			var cref uint64
 			if src >= 0 {
-				if cref = rs.blockOf(src); cref == 0 {
+				if cref = rs.blockOf(int(src)); cref == 0 {
 					panic("tree: a head's content is in a row whose block is not known")
 				}
 			}
@@ -600,8 +607,8 @@ func (s *Snapshot) storeNode(r uint32, d *derived, rs *rowSet, names map[string]
 				*s.chunks.mut(hr.chunks + uint32(j)) = cr
 				s.chunkIdx.insert(hashBytes(cr.prefix[:]), hr.chunks+uint32(j), s.chunkHash)
 			}
-			if rec := &d.recs[x]; rs.row(int(rec.row)).kind == format.KindMove && rec.content >= 0 {
-				src := rs.row(int(d.recs[rec.content].row))
+			if c := d.contentOf(x); d.kindOf(x) == format.KindMove && c >= 0 {
+				src := ws.full(c)
 				t.own(ownMoveSrc)
 				t.moveSrc[h] = contentSource{put: src.id, seg: src.seg, index: src.index}
 			}
@@ -616,11 +623,12 @@ func (s *Snapshot) storeNode(r uint32, d *derived, rs *rowSet, names map[string]
 		n.nheads = uint8(min(len(order), 255))
 	}
 	if d.state == StateDeleted && d.kind == format.NodeFolder && d.kept >= 0 {
-		k := rs.row(int(d.recs[d.kept].row))
+		k := ws.row(d.kept)
+		pk := ws.places[k.place]
 		t.own(ownKept)
 		t.kept[r] = keptPlacement{
-			id: k.id, written: k.written, psince: d.recs[d.kept].psince,
-			parent: s.ensureNode(rs.parents[k.parent]), name: nameOf(k.name),
+			id: k.id, written: k.written, psince: d.psince(d.kept),
+			parent: s.ensureNode(rs.parents[pk.parent]), name: nameOf(pk.name),
 		}
 		n = s.nodes.mut(r)
 		n.flags |= nfKeptPlacement
@@ -776,34 +784,36 @@ func (s *Snapshot) release(r uint32, keepSmall bool) map[string]uint32 {
 	return names
 }
 
-// headRowFor builds the head row of rec x of node row r with the range of
-// its chunk rows, which the caller fills from list: the chunk list of
-// src, the row its content comes from, or nil and -1 for a head with no
-// content. The head row takes src's node kind, size and executable bit,
-// not its modified time, which stays in src's row in the history (layout
-// section 8, cut 5). nameOf gives the arena offset of a name of rs.
-func (s *Snapshot) headRowFor(r uint32, d *derived, rs *rowSet, x int32, nameOf func(uint32) uint32) (headRow, []chunkEntry, int) {
-	rec := &d.recs[x]
-	w := rs.row(int(rec.row))
+// headRowFor builds the head row of d.heads[i] of node row r with the
+// range of its chunk rows, which the caller fills from list: the chunk
+// list of src, the record its content comes from, or nil and -1 for a
+// head with no content. The head row takes src's node kind, size and
+// executable bit, not its modified time, which stays in src's row in the
+// history (layout section 8, cut 5). nameOf gives the arena offset of a
+// name of d's rowSet.
+func (s *Snapshot) headRowFor(r uint32, d *derived, i int, nameOf func(uint32) uint32) (headRow, []chunkEntry, int32) {
+	ws := d.ws
+	rs := ws.rs
+	x := d.heads[i]
+	w := ws.full(x)
 	hr := headRow{
-		id: w.id, written: w.written, psince: rec.psince, node: r,
+		id: w.id, written: w.written, psince: d.psince(x), node: r,
 		home:      uint64(w.seg)<<32 | uint64(w.index),
 		sizeFlags: uint64(w.kind&3) << hfKindShift,
 	}
-	if rec.discarded {
+	if ws.row(x).flags&wDiscarded != 0 {
 		hr.sizeFlags |= hfDiscarded
 	}
 	if hasPlacement(w.kind) {
 		hr.parent = s.ensureNode(rs.parents[w.parent])
 		hr.name = nameOf(w.name)
 	}
-	switch {
+	switch c := d.contentOf(x); {
 	case w.kind == format.KindDelete:
-	case rec.content < 0:
+	case c < 0:
 		hr.sizeFlags |= hfWaiting
 	default:
-		at := int(d.recs[rec.content].row)
-		src := rs.row(at)
+		src := ws.full(c)
 		hr.sizeFlags |= uint64(src.nodeKind) << hfNodeKindShift
 		hr.sizeFlags |= src.size & hfSizeMask
 		if src.exec {
@@ -811,7 +821,7 @@ func (s *Snapshot) headRowFor(r uint32, d *derived, rs *rowSet, x int32, nameOf 
 		}
 		list := rs.chunkList(src)
 		hr.chunks, hr.nchunks = s.allocChunks(uint32(len(list))), uint32(len(list))
-		return hr, list, at
+		return hr, list, c
 	}
 	return hr, nil, -1
 }

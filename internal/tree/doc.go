@@ -39,7 +39,12 @@
 // memory names is not a node row but an entry of a directory, its id, its
 // newest block and its kind (layout section 8, cut 3; deleted.go): Finish
 // and Encode take such nodes out of memory, and a merge that touches one
-// brings it back first.
+// brings it back first. Steps 1 to 6 derive a node from its rows in a
+// working form of about 60 bytes a row, its id, written time, kind and
+// placement, and the ids it names as references to other rows (layout
+// condition LR-17; workform.go): a chain read keeps in full only the
+// newest rows of a chain, and reads a row's Home, size, modified time and
+// chunk list again from its block when the result needs them.
 // The tree keeps nothing of a block Store.Scan hands it once the callback
 // returns, since the Store may reuse its bytes. Encode and Decode
 // write and read the merged-tree cache (layout 7), overlay included, whose

@@ -14,24 +14,19 @@ import (
 	"github.com/alexdimarco/cloudcrypt/internal/wire"
 )
 
-// The working form of rows (layout condition LR-17): the rows the
-// Builder buffers, the new rows of a merge, and the rows a chain read
-// gives the slow path and the version queries. A row is fixed-size and
-// free of Go pointers; its base ids and chunk list are held by range in
-// its rowSet. Rows and base ids live in pages, so a set that grows, as a
-// chain of 125,000 rows does while it is read, never copies what it holds;
-// and a chain read keeps the chunk list only of its newest eagerRows rows,
-// and of any other row whose content the result needs (rowSet.load), so a
-// row of a long chain costs its 96 bytes and its base ids, not its chunk
-// list as well.
+// Rows in full: the rows the Builder buffers, the new rows of a merge, the
+// rows the fast path seeds from the heads in memory, and, of a chain read,
+// its newest eagerRows rows and any other row whose content the result
+// needs (workSet.need, workSet.peek). A row is fixed-size and free of Go
+// pointers; its base ids and chunk list are held by range in its rowSet.
+// Rows and base ids live in pages, so a set that grows never copies what
+// it holds. Steps 1 to 6 read rows in their working form, the workSet
+// (layout condition LR-17), not in this one.
 
-// Where a row's chunk list is (row.list).
+// What a row's chunk list holds (row.list).
 const (
 	// listLoaded: whole, in rowSet.chunks.
 	listLoaded uint8 = iota
-	// listInBlock: left in its block by a chain read; chunk and nchunk say
-	// where (rowSet.load).
-	listInBlock
 	// listPrefixes: in rowSet.chunks, but each entry's chunk id holds only
 	// its first chunkPrefix bytes, as a head's chunk rows in memory keep it
 	// (layout section 8, cut 1); the fast path seeds such rows, and the
@@ -51,17 +46,14 @@ type row struct {
 	name     uint32 // put, move: index in rowSet.names
 	ref      uint32 // where the base ids, or a discard's target, start in rowSet.ids
 	nref     uint32
-	// chunk and nchunk are the row's range in rowSet.chunks; for a row
-	// whose chunk list a chain read left in its block (listInBlock), its
-	// block's number in rowSet.blocks and where the list starts in that
-	// block.
+	// chunk and nchunk are the row's range in rowSet.chunks.
 	chunk    uint32
 	nchunk   uint32
 	node     uint32 // the node's row number, for the Builder's buffer
 	kind     format.RecordKind
 	nodeKind format.NodeKind
 	exec     bool
-	list     uint8 // where the chunk list is: listLoaded, listInBlock or listPrefixes
+	list     uint8 // what the chunk list holds: listLoaded or listPrefixes
 }
 
 // chunkEntry is one chunk-list entry of a row.
@@ -92,9 +84,11 @@ func firstPage(want, had, full int) int {
 }
 
 // eagerRows is how many rows of a chain, newest first, a chain read keeps
-// with their chunk lists [judgement: the heads of a node, whose content
-// the slow path needs, are almost always among its newest rows]. It is a
-// variable only so that tests can read every chain lazily.
+// in full, in the workSet's rowSet, beside their working form
+// [judgement: the heads of a node, whose rows the result needs in full,
+// are almost always among its newest rows, so that a chain of at most this
+// many rows, as nearly every chain is, is read once]. It is a variable
+// only so that tests can read every chain with no row kept in full.
 var eagerRows = 1024
 
 // rowPages holds rows in pages, which no growth copies.
@@ -211,18 +205,10 @@ func (p *idPages) get(pos, n uint32) []format.VersionID {
 	return p.pages[pos>>idPageShift][off : off+n : off+n]
 }
 
-// chainBlock is a block of a chain read lazily: a Store reference, or the
-// overlay block ov when it is not -1; and its table of objects, as the
-// rowSet's indexes, which the rows' chunk lists name by number.
-type chainBlock struct {
-	ref     Ref
-	ov      int32
-	objects []uint32
-}
-
 // rowSpan says that the rows from first on, up to the next span's first,
 // were read from, or written to, the block at, a hist value: a packed Store
-// reference or an overlay tag.
+// reference or an overlay tag. For a chain read, first counts the rows of
+// the workSet, those it keeps in full and those it does not alike.
 type rowSpan struct {
 	first int32
 	at    uint64
@@ -242,18 +228,17 @@ type rowSet struct {
 	nameAt   map[string]uint32
 	objectAt map[wire.ObjectID]uint32
 
-	// src is the snapshot whose Store and overlay hold the blocks of
-	// blocks, those a chain read left chunk lists in, and of spans and
-	// placed.
-	src    *Snapshot
-	blocks []chainBlock
+	// src is the snapshot whose Store and overlay hold the blocks of spans
+	// and placed.
+	src *Snapshot
 
 	// spans and placed say which block holds each row, so that a head
 	// stored from a row records the block its content row is in (layout
-	// section 8, cuts 1 and 5): spans, in ascending order of first, for
-	// the rows a chain read or a merge's new rows; placed for a row the
-	// fast path seeded from a head in memory, with that head's content
-	// block.
+	// section 8, cuts 1 and 5), and so that a chain read can read a row
+	// again in full: spans, in ascending order of first, for the rows of a
+	// chain read and a merge's new rows, by their numbers in the workSet;
+	// placed for a row the fast path seeded from a head in memory, with
+	// that head's content block.
 	spans  []rowSpan
 	placed map[int32]uint64
 
@@ -345,13 +330,9 @@ func (rs *rowSet) addIDs(ids ...format.VersionID) uint32 {
 	return pos
 }
 
-// chunkList returns a row's chunk-list entries, which must be in the set:
-// whole, or for a row of listPrefixes with each chunk id's first
-// chunkPrefix bytes only.
+// chunkList returns a row's chunk-list entries: whole, or for a row of
+// listPrefixes with each chunk id's first chunkPrefix bytes only.
 func (rs *rowSet) chunkList(r *row) []chunkEntry {
-	if r.list == listInBlock {
-		panic("tree: the chunk list of a row a chain read left in its block, not loaded")
-	}
 	return rs.chunks[r.chunk : r.chunk+r.nchunk]
 }
 
@@ -391,50 +372,6 @@ func (rs *rowSet) blockOf(i int) uint64 {
 	return rs.spans[k-1].at
 }
 
-// load reads into the set the chunk lists of rows (indexes) that a chain
-// read left in their blocks, reading each block once; other rows are as
-// they were. An error wraps ErrStore.
-func (rs *rowSet) load(rows ...int) error {
-	var todo []int
-	for _, i := range rows {
-		if rs.row(i).list == listInBlock {
-			todo = append(todo, i)
-		}
-	}
-	if len(todo) == 0 {
-		return nil
-	}
-	slices.SortFunc(todo, func(a, b int) int { return cmp.Or(cmp.Compare(rs.row(a).chunk, rs.row(b).chunk), cmp.Compare(a, b)) })
-	todo = slices.Compact(todo)
-	for lo := 0; lo < len(todo); {
-		no := rs.row(todo[lo]).chunk
-		hi := lo + 1
-		for hi < len(todo) && rs.row(todo[hi]).chunk == no {
-			hi++
-		}
-		cb := &rs.blocks[no]
-		data, err := rs.src.chainBlockBytes(cb)
-		if err != nil {
-			return err
-		}
-		for _, i := range todo[lo:hi] {
-			w := rs.row(i)
-			r := &blockReader{b: data, off: int(w.nchunk)}
-			n := r.count(uint64(len(data)), 34, "chunk count")
-			start := len(rs.chunks)
-			for range n {
-				decodeChunk(r, rs, cb.objects, false)
-			}
-			if r.err != nil {
-				return &StoreError{Ref: cb.ref, Err: r.err}
-			}
-			w.chunk, w.nchunk, w.list = uint32(start), uint32(n), listLoaded
-		}
-		lo = hi
-	}
-	return nil
-}
-
 // loadPrefixed replaces the chunk lists of seeded rows (indexes), which
 // hold only each chunk id's prefix, with their whole lists, read from the
 // block each was placed in, each block once (layout section 8, cut 1); rows
@@ -467,30 +404,6 @@ func (rs *rowSet) loadPrefixed(rows ...int) error {
 		w.chunk, w.nchunk, w.list = uint32(start), uint32(len(list)), listLoaded
 	}
 	return nil
-}
-
-// chainBlockBytes reads the block cb names again.
-func (s *Snapshot) chainBlockBytes(cb *chainBlock) ([]byte, error) {
-	if cb.ov >= 0 {
-		return s.ov.bytesOf(uint32(cb.ov)), nil
-	}
-	b, err := s.st.Read(cb.ref)
-	if err != nil {
-		return nil, &StoreError{Ref: cb.ref, Err: err}
-	}
-	return b, nil
-}
-
-// lazyBlock returns the number a chain read gives block cb when it leaves
-// the chunk lists of its rows in it: once the read holds eagerRows rows of
-// the chain, which began at row first; else -1, and the block's rows keep
-// their lists.
-func (rs *rowSet) lazyBlock(first int, cb chainBlock) int32 {
-	if rs.len()-first < eagerRows {
-		return -1
-	}
-	rs.blocks = append(rs.blocks, cb)
-	return int32(len(rs.blocks) - 1)
 }
 
 // addEntry appends the row of e, a put, move, delete or discard that
@@ -537,6 +450,26 @@ func (rs *rowSet) addEntry(e *Entry, seg, node uint32) {
 	rs.bytes += rowBytes
 }
 
+// copyRow appends a copy of row w of the set from, with its base ids and
+// chunk list, numbering its parent, name and objects in rs, and returns
+// its index.
+func (rs *rowSet) copyRow(from *rowSet, w *row) int {
+	c := *w
+	if hasPlacement(w.kind) {
+		c.parent = rs.parentIndex(from.parents[w.parent])
+		c.name = rs.nameIndex(from.names[w.name])
+	}
+	c.ref = rs.addIDs(from.refs(w)...)
+	c.chunk = uint32(len(rs.chunks))
+	for _, e := range from.chunkList(w) {
+		if e.loc == format.InPack || e.loc == format.InlineElsewhere {
+			e.object = rs.objectIndex(from.objects[e.object])
+		}
+		rs.chunks = append(rs.chunks, e)
+	}
+	return rs.push(c)
+}
+
 // rowSetKeep is the most memory, by held's estimate, that reset keeps for
 // the next node [judgement]: a node of a few thousand rows. Finish derives
 // the largest nodes first, so the set that grew for one of them is let go
@@ -575,7 +508,7 @@ func (rs *rowSet) reset() {
 	clear(rs.parentAt)
 	clear(rs.nameAt)
 	clear(rs.objectAt)
-	rs.src, rs.blocks = nil, rs.blocks[:0]
+	rs.src = nil
 	rs.spans, rs.placed = rs.spans[:0], nil
 	rs.bytes = 0
 }

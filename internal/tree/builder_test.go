@@ -133,7 +133,7 @@ func TestBuilderStoreErrors(t *testing.T) {
 // TestBuilderLongChain checks a node whose history spans many blocks: more
 // than 1,024 rows in one flush, or one row per flush, still form one chain
 // that a walk reads whole.
-// Break it by: in readChain, stop after the newest block.
+// Break it by: in readChainFrom, stop after the newest block.
 func TestBuilderLongChain(t *testing.T) {
 	a := nid(1)
 	var entries []Entry
@@ -435,6 +435,56 @@ func TestChunkLocation(t *testing.T) {
 	}
 	if _, ok, err := s.Chunk(cid("deleted")); ok || err != nil {
 		t.Errorf("Chunk found a chunk only a deleted node names, or failed: %v", err)
+	}
+}
+
+// TestWorkSetResetLetsLargeSetsGo checks that the working set Finish and a
+// merge reuse from node to node (layout condition LR-17) keeps a small
+// node's memory for the next node but lets a large node's go, as its row
+// set does (TestRowSetResetLetsLargeSetsGo), so that the working form of
+// the largest node, which Finish derives first, does not stay alive while
+// the rest of Finish fills the tables (layout section 5).
+// Break it by: in workSet.clearForm, keep the memory of every set, whatever
+// it holds.
+func TestWorkSetResetLetsLargeSetsGo(t *testing.T) {
+	fill := func(ws *workSet, n int) {
+		for i := range n {
+			e := edit(fmt.Sprint("r", i), nid(1), int64(i), fmt.Sprint("r", i-1), fmt.Sprint("q", i))
+			ws.rs.addEntry(&e, 0, 2)
+			ws.addFull(ws.rs.len() - 1)
+		}
+	}
+	// caps returns the room the set's rows and references hold, over their
+	// pages.
+	caps := func(ws *workSet) (rows, refs int) {
+		for _, pg := range ws.rows.pages {
+			rows += cap(pg)
+		}
+		for _, pg := range ws.refs.pages {
+			refs += cap(pg)
+		}
+		return rows, refs
+	}
+	ws := &workSet{rs: new(rowSet)}
+	fill(ws, 10)
+	rows, refs := caps(ws)
+	ws.reset()
+	if r, f := caps(ws); ws.len() != 0 || ws.rs.len() != 0 || r != rows || f != refs {
+		t.Errorf("a set of 10 rows: after reset, %d rows (%d in full) held in %d, references in %d; want none held in %d and %d",
+			ws.len(), ws.rs.len(), r, f, rows, refs)
+	}
+	fill(ws, 20000)
+	if held := ws.held(); held <= workSetKeep {
+		t.Fatalf("a set of 20,000 rows holds %d bytes by its estimate, not more than %d", held, workSetKeep)
+	}
+	ws.reset()
+	if r, f := caps(ws); r != 0 || f != 0 || cap(ws.far) != 0 || cap(ws.byID) != 0 {
+		t.Errorf("a set of 20,000 rows: after reset, rows %d, references %d, far ids %d and an index of %d still held; want none",
+			r, f, cap(ws.far), cap(ws.byID))
+	}
+	fill(ws, 3)
+	if ws.len() != 3 || ws.nfull != 3 || ws.row(2).id != vid("r2") {
+		t.Error("a set let go by reset does not take new rows")
 	}
 }
 

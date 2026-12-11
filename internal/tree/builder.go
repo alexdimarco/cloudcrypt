@@ -189,16 +189,16 @@ func (b *Builder) Finish(refused map[format.VersionID]Refused, release map[forma
 	})
 
 	s.bloom = newBloom(2 * b.total)
-	var rs rowSet
+	ws := workSet{rs: new(rowSet)}
 	for _, r := range order {
-		rs.reset()
-		if err := s.readChain(r, &rs); err != nil {
+		ws.reset()
+		if err := s.readChain(r, &ws); err != nil {
 			return nil, err
 		}
-		for i := range rs.len() {
-			s.bloom.add(&rs.row(i).id)
+		for p := range int32(ws.len()) {
+			s.bloom.add(ws.id(p))
 		}
-		d, err := deriveNode(&rs, s.small.refusedOf(s.nodes.at(r).id), s.segID)
+		d, err := deriveNode(&ws, s.small.refusedOf(s.nodes.at(r).id), s.segID)
 		if err != nil {
 			return nil, err
 		}
@@ -207,7 +207,7 @@ func (b *Builder) Finish(refused map[format.VersionID]Refused, release map[forma
 			// alive (condition LR-15).
 			peakHook(peakFinish)
 		}
-		s.storeNode(r, d, &rs, nil, false)
+		s.storeNode(r, d, nil, false)
 	}
 	s.maxRaise = 0
 	for i := range s.segs.len() {
@@ -244,60 +244,9 @@ func (t *smallTables) refusedOf(id format.NodeID) map[format.VersionID][]format.
 	return t.refusedBy[id]
 }
 
-// readChain reads node row r's chain, newest block first, into rs after
-// the rows it holds: its overlay blocks, then its blocks in the Store. It
-// keeps only the rows whose segment has not left the set: a row holds
-// where one holder read its record, so these are exactly the copies of the
-// node's records that the set holds, and a removal needs no tombstone
-// (layout section 6, conditions LR-1 and LR-19). Past the chain's newest
-// eagerRows rows it leaves each row's chunk list in its block, for
-// rs.load (condition LR-17). It records which block each row came from
-// (rs.spans), so that a head stored from a row names the block its chunk
-// list is in (layout section 8, cut 1). An error wraps ErrStore.
-func (s *Snapshot) readChain(r uint32, rs *rowSet) error {
-	return s.readChainFrom(s.nodes.at(r).id, *s.hist.at(r), r, rs)
-}
-
-// readChainFrom reads the chain of node id whose newest block is h, a hist
-// value, as readChain reads a node row's, giving its rows node row r: the
-// node's row, or for a deleted node out of memory, which has none, 0, which
-// nothing reads (layout section 8, cut 3).
-func (s *Snapshot) readChainFrom(id format.NodeID, h uint64, r uint32, rs *rowSet) error {
-	segs := s.segs.len()
-	first, firstSpan := rs.len(), len(rs.spans)
-	rs.src = s
-	h, err := s.readOverlayFrom(id, h, rs, first)
-	if err != nil {
-		return err
-	}
-	for ref := unpackRef(h); ref != (Ref{}); {
-		b, err := s.st.Read(ref)
-		if err != nil {
-			return &StoreError{Ref: ref, Err: err}
-		}
-		at := rs.len()
-		prev, err := decodeBlock(b, id, ref, segs, rs, rs.lazyBlock(first, chainBlock{ref: ref, ov: -1}))
-		if err != nil {
-			return &StoreError{Ref: ref, Err: err}
-		}
-		packed, _ := packRef(ref)
-		rs.addSpan(at, packed)
-		ref = prev
-	}
-	w, sp := first, firstSpan
-	for i := first; i < rs.len(); i++ {
-		for ; sp < len(rs.spans) && int(rs.spans[sp].first) <= i; sp++ {
-			rs.spans[sp].first = int32(w)
-		}
-		if s.segs.at(rs.row(i).seg).flags&sfRemoved == 0 {
-			*rs.row(w) = *rs.row(i)
-			rs.row(w).node = r
-			w++
-		}
-	}
-	for ; sp < len(rs.spans); sp++ {
-		rs.spans[sp].first = int32(w)
-	}
-	rs.truncate(w)
-	return nil
+// readChain reads node row r's chain, newest block first, into ws after
+// the rows it holds, as readChainFrom reads it (workform.go). An error
+// wraps ErrStore.
+func (s *Snapshot) readChain(r uint32, ws *workSet) error {
+	return s.readChainFrom(s.nodes.at(r).id, *s.hist.at(r), r, ws)
 }

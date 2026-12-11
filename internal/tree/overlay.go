@@ -11,8 +11,6 @@ import (
 	"math"
 	"slices"
 	"sync/atomic"
-
-	"github.com/alexdimarco/cloudcrypt/internal/format"
 )
 
 // The overlay (layout 2.1, 2.2) holds the rows merged since the last
@@ -168,7 +166,7 @@ func (s *Snapshot) Spill() (*Snapshot, error) {
 	enc := newBlockEncoder(&rs)
 	for _, r := range nodes {
 		rs.reset()
-		base, err := t.readOverlay(r, &rs, -1)
+		base, err := t.readOverlay(r, &rs)
 		if err != nil {
 			return nil, err
 		}
@@ -255,26 +253,16 @@ func (s *Snapshot) placeHeads(r uint32, moved []movedHead, block int) {
 	}
 }
 
-// readOverlay decodes node row r's overlay blocks, newest first, into rs
-// and returns the hist value its chain goes on with in the Store. With
-// first not -1, the row a chain read began at, it may leave chunk lists in
-// their blocks, as readChain does; with -1 it keeps every row whole.
-func (s *Snapshot) readOverlay(r uint32, rs *rowSet, first int) (uint64, error) {
-	return s.readOverlayFrom(s.nodes.at(r).id, *s.hist.at(r), rs, first)
-}
-
-// readOverlayFrom is readOverlay for node id whose newest block is h, a
-// hist value.
-func (s *Snapshot) readOverlayFrom(id format.NodeID, h uint64, rs *rowSet, first int) (uint64, error) {
+// readOverlay decodes node row r's overlay blocks, newest first, into rs,
+// every row in full, and returns the hist value its chain goes on with in
+// the Store.
+func (s *Snapshot) readOverlay(r uint32, rs *rowSet) (uint64, error) {
+	h := *s.hist.at(r)
 	for isOvTag(h) {
 		i := ovIndex(h)
 		data := s.ov.bytesOf(i)
-		lazy := int32(-1)
-		if first >= 0 {
-			lazy = rs.lazyBlock(first, chainBlock{ov: int32(i)})
-		}
 		at := rs.len()
-		if _, err := decodeBlock(data, id, Ref{Len: uint32(len(data))}, s.segs.len(), rs, lazy); err != nil {
+		if _, err := decodeBlock(data, s.nodes.at(r).id, Ref{Len: uint32(len(data))}, s.segs.len(), rs); err != nil {
 			return 0, &StoreError{Err: err}
 		}
 		rs.addSpan(at, h)
@@ -328,7 +316,7 @@ func decodeAnyBlock(b []byte, ref Ref, rs *rowSet) error {
 	}
 	var node [16]byte
 	copy(node[:], b[blockPrevAt-16:blockPrevAt])
-	_, err := decodeBlock(b, node, ref, math.MaxInt32, rs, -1)
+	_, err := decodeBlock(b, node, ref, math.MaxInt32, rs)
 	return err
 }
 

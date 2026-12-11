@@ -718,7 +718,7 @@ func TestCacheDecodeRefusesOverlay(t *testing.T) {
 		{"a block of another node's rows", func(c *Snapshot) { reblock(c, 1, c.ov.bytesOf(0)) }},
 		{"a segment row out of range", func(c *Snapshot) {
 			var rs rowSet
-			if _, err := decodeBlock(c.ov.bytesOf(1), b, Ref{Len: c.ov.blocks.at(1).n}, c.segs.len(), &rs, -1); err != nil {
+			if _, err := decodeBlock(c.ov.bytesOf(1), b, Ref{Len: c.ov.blocks.at(1).n}, c.segs.len(), &rs); err != nil {
 				t.Fatal(err)
 			}
 			rs.row(0).seg = 99

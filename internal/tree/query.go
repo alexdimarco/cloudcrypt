@@ -257,13 +257,13 @@ func (s *Snapshot) Heads(n format.NodeID) ([]Head, error) {
 		}
 		return out, nil
 	case StateDeleted, StateKept:
-		d, rs, err := s.deriveChain(&c)
+		d, err := s.deriveChain(&c, false)
 		if err != nil {
 			return nil, err
 		}
 		out := make([]Head, len(d.heads))
 		for i, x := range d.heads {
-			if out[i].VersionView, err = s.versionView(n, d, rs, x, true); err != nil {
+			if out[i].VersionView, err = s.versionView(n, d, x, true); err != nil {
 				return nil, err
 			}
 			out[i].Bases = nil
@@ -361,12 +361,12 @@ func (s *Snapshot) Present(n format.NodeID, v format.VersionID) (bool, error) {
 	if !s.bloom.mayContain(&v) {
 		return false, nil
 	}
-	d, rs, err := s.deriveChain(&c)
+	d, err := s.deriveChain(&c, false)
 	if err != nil {
 		return false, err
 	}
-	x, ok := d.find(rs, v)
-	return ok && d.recs[x].version, nil
+	x, ok := d.find(&v)
+	return ok && d.version(x), nil
 }
 
 // Version returns what the snapshot shows of version v of node n, and false
@@ -377,15 +377,15 @@ func (s *Snapshot) Version(n format.NodeID, v format.VersionID) (VersionView, bo
 	if !ok || !s.bloom.mayContain(&v) && !(c.mem && s.isHead(c.r, v)) {
 		return VersionView{}, false, nil
 	}
-	d, rs, err := s.deriveChain(&c)
+	d, err := s.deriveChain(&c, false)
 	if err != nil {
 		return VersionView{}, false, err
 	}
-	x, ok := d.find(rs, v)
-	if !ok || !d.recs[x].version {
+	x, ok := d.find(&v)
+	if !ok || !d.version(x) {
 		return VersionView{}, false, nil
 	}
-	view, err := s.versionView(n, d, rs, x, true)
+	view, err := s.versionView(n, d, x, true)
 	if err != nil {
 		return VersionView{}, false, err
 	}
@@ -508,43 +508,54 @@ func (s *Snapshot) headView(h uint32, slot Slot, reads *blockReads) (VersionView
 	return v, nil
 }
 
-// find returns the rec of d whose id is v.
-func (d *derived) find(rs *rowSet, v format.VersionID) (int32, bool) {
-	i, ok := slices.BinarySearchFunc(d.recs, v, func(r drec, v format.VersionID) int {
-		return bytes.Compare(rs.row(int(r.row)).id[:], v[:])
-	})
-	return int32(i), ok
-}
-
-// versionView returns the VersionView of rec x of d, a version of node,
-// with its chunk list when chunks is true, which may read the list from
-// its block (rowSet.load); an error wraps ErrStore.
-func (s *Snapshot) versionView(node format.NodeID, d *derived, rs *rowSet, x int32, chunks bool) (VersionView, error) {
-	rec := &d.recs[x]
-	w := rs.row(int(rec.row))
+// versionView returns the VersionView of record x of d, a version of node,
+// with its chunk list when chunks is true. It takes x's Home and the size
+// and modified time of the row its content comes from from their rowViews
+// when d's set keeps them, and otherwise reads those rows in full, from
+// their blocks when the working form does not hold them so, as it reads
+// the content row for its chunk list (workSet.peek); an error wraps
+// ErrStore.
+func (s *Snapshot) versionView(node format.NodeID, d *derived, x int32, chunks bool) (VersionView, error) {
+	ws := d.ws
+	w := ws.row(x)
+	var seg, index uint32
+	if ws.views != nil {
+		seg, index = ws.view(x).seg, ws.view(x).index
+	} else {
+		_, own, err := ws.peek(x)
+		if err != nil {
+			return VersionView{}, err
+		}
+		seg, index = own.seg, own.index
+	}
 	v := VersionView{
-		ID: w.id, Node: node, Kind: w.kind, Written: w.written,
-		Home: s.homeOf(w.seg, w.index), Slot: rec.slot, PlacementSince: rec.psince,
+		ID: w.id, Node: node, Kind: w.kind(), Written: w.written,
+		Home: s.homeOf(seg, index), Slot: d.slotOf(x), PlacementSince: d.psince(x),
 	}
-	for _, c := range d.cbase[rec.cbase : rec.cbase+rec.ncbase] {
-		v.Bases = append(v.Bases, rs.row(int(d.recs[c].row)).id)
+	var one [1]int32
+	for _, c := range d.counted(x, &one) {
+		v.Bases = append(v.Bases, *ws.id(c))
 	}
-	if hasPlacement(w.kind) {
-		v.Parent, v.Name = rs.parents[w.parent], rs.names[w.name]
+	if w.place != noPlace {
+		v.Parent, v.Name = ws.placeIDs(x)
 	}
-	switch {
-	case w.kind == format.KindDelete:
-	case rec.content < 0:
+	switch c := d.contentOf(x); {
+	case v.Kind == format.KindDelete:
+	case c < 0:
 		v.ContentWaiting = true
+	case ws.views != nil && !chunks:
+		cw, cv := ws.row(c), ws.view(c)
+		v.NodeKind, v.Size, v.Modified, v.Executable = cw.nodeKind(), cv.size, cv.modified, cw.flags&wExec != 0
+		v.ContentHome = s.homeOf(cv.seg, cv.index)
 	default:
-		src := rs.row(int(d.recs[rec.content].row))
+		set, src, err := ws.peek(c)
+		if err != nil {
+			return VersionView{}, err
+		}
 		v.NodeKind, v.Size, v.Modified, v.Executable = src.nodeKind, src.size, src.modified, src.exec
 		v.ContentHome = s.homeOf(src.seg, src.index)
 		if chunks {
-			if err := rs.load(int(d.recs[rec.content].row)); err != nil {
-				return VersionView{}, err
-			}
-			v.Chunks = rs.chunkRefs(src)
+			v.Chunks = set.chunkRefs(src)
 		}
 	}
 	return v, nil

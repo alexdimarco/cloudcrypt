@@ -124,6 +124,10 @@ type merger struct {
 	fast, slow int
 	// enc encodes the new rows of each node in turn, keeping its memory.
 	enc blockEncoder
+	// ws holds each node's rows in turn, keeping its memory for the next
+	// but for a large node's, which it lets go once the node is stored
+	// (workSet.reset).
+	ws workSet
 }
 
 // added is one entry of a merge's Add, with its node and segment rows.
@@ -309,21 +313,26 @@ func refusedDiff(a, b map[format.NodeID]map[format.VersionID][]format.VersionID)
 func (m *merger) node(r uint32, adds []added) error {
 	s := m.s
 	refused := s.small.refusedOf(s.nodes.at(r).id)
+	ws := &m.ws
+	if ws.rs == nil {
+		ws.rs = new(rowSet)
+	}
+	ws.reset()
+	rs := ws.rs
 	// Room for the new rows, so the set does not grow while they come.
 	ids, chunks := 0, 0
 	for _, a := range adds {
 		ids += max(len(a.e.Base), 1)
 		chunks += len(a.e.Chunks)
 	}
-	var rs rowSet
 	rs.rows.reserve(len(adds))
 	rs.ids.reserve(ids)
-	rs.chunks = make([]chunkEntry, 0, chunks)
+	rs.chunks = slices.Grow(rs.chunks, chunks)
 	for _, a := range adds {
 		rs.addEntry(a.e, a.seg, r)
 	}
 	k := rs.len()
-	if m.fastOK(r, &rs, k) {
+	if m.fastOK(r, rs, k) {
 		// Room for the heads the fast path seeds: a move head with the put
 		// it takes its content from.
 		rows, ids, chunks := 0, 0, 0
@@ -333,28 +342,34 @@ func (m *merger) node(r uint32, adds []added) error {
 		rs.rows.reserve(rows)
 		rs.ids.reserve(ids)
 		rs.chunks = slices.Grow(rs.chunks, chunks)
-		seeds := s.seedHeads(r, &rs)
-		d, err := deriveSeeded(&rs, refused, s.segID, seeds)
+		seeds := s.seedHeads(r, rs)
+		ws.fill()
+		d, err := deriveSeeded(ws, refused, s.segID, seeds)
 		if err != nil {
 			return err
 		}
 		if d.state == StateLive {
-			if err := m.addNew(r, &rs, k); err != nil {
+			if err := m.addNew(r, rs, k); err != nil {
 				return err
 			}
-			s.storeNode(r, d, &rs, s.release(r, true), !plantTreeBug)
+			s.storeNode(r, d, s.release(r, true), !plantTreeBug)
 			m.fast++
-			m.finish(r, &rs, k)
+			m.finish(r, rs, k)
+			ws.reset()
 			return nil
 		}
 		// The node would stop being live: the slow path derives its kind
 		// and kept placement from its chain (condition LR-3).
 		rs.truncate(k)
+		ws.clearForm()
 	}
-	if err := s.readChain(r, &rs); err != nil {
+	// The slow path: the new rows, then the chain in its working form
+	// (condition LR-17).
+	ws.fill()
+	if err := s.readChain(r, ws); err != nil {
 		return err
 	}
-	d, err := deriveNode(&rs, refused, s.segID)
+	d, err := deriveNode(ws, refused, s.segID)
 	if err != nil {
 		return err
 	}
@@ -363,12 +378,14 @@ func (m *merger) node(r uint32, adds []added) error {
 		// (condition LR-15).
 		peakHook(peakSlowPath)
 	}
-	if err := m.addNew(r, &rs, k); err != nil {
+	if err := m.addNew(r, rs, k); err != nil {
 		return err
 	}
-	s.storeNode(r, d, &rs, s.release(r, false), false)
+	s.storeNode(r, d, s.release(r, false), false)
 	m.slow++
-	m.finish(r, &rs, k)
+	m.finish(r, rs, k)
+	// A large node's rows go now, not when Merge returns.
+	ws.reset()
 	return nil
 }
 

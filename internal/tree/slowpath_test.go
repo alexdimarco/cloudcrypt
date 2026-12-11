@@ -8,6 +8,7 @@ package tree
 
 import (
 	"fmt"
+	"runtime"
 	"testing"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
@@ -19,7 +20,13 @@ import (
 // the root, each naming the one before, each read from a segment of its
 // own; version gap is left out, to arrive late.
 func autosaved(a format.NodeID, n, gap int) (year []Entry, late Entry) {
-	for k := range n {
+	return autosavedRange(a, 0, n, gap)
+}
+
+// autosavedRange returns versions from to to-1 of autosaved's file, version
+// gap left out; late is that version when the range holds it.
+func autosavedRange(a format.NodeID, from, to, gap int) (year []Entry, late Entry) {
+	for k := from; k < to; k++ {
 		var bases []string
 		if k > 0 {
 			bases = []string{fmt.Sprint("as", k-1)}
@@ -36,10 +43,18 @@ func autosaved(a format.NodeID, n, gap int) (year []Entry, late Entry) {
 
 // slowPathRowBytes bounds what the slow path allocates per row of the
 // chain it derives, the block bytes the Store returns included
-// [judgement: about two and a half times a row as a block stores it, which
-// leaves room for the block read, one decoded row with its base ids and
-// the derivation's own record, and nothing that grows by copying].
-const slowPathRowBytes = 384
+// [judgement: about two times a row as a block stores it, the test's rows
+// taking about 125 bytes there, which leaves room for the block read and
+// the working form of about 64 bytes (layout condition LR-17), with the
+// about 12 bytes more that a build with the race detector allocates, and
+// nothing that grows by copying]. It was 384 before the working form, when
+// a row was decoded whole.
+const slowPathRowBytes = 272
+
+// historyViewBytes is what History keeps per row of the chain beside the
+// working form: the Home, size and modified time of the row, for the views
+// of the versions it holds (rowView).
+const historyViewBytes = 24
 
 // TestSlowPathAllocation checks the slow path's working form (layout
 // condition LR-17): with a file's 20,000 versions in the Store, each
@@ -47,9 +62,10 @@ const slowPathRowBytes = 384
 // the slow path, which derives it from its whole chain; that merge, and
 // Descends, Version and History, which read the chain the same way,
 // allocate at most slowPathRowBytes per row of the chain, History with the
-// 32 bytes more of each version's base id it hands the caller; and they
-// answer as the fresh merge does.
-// Break it by: in decodeRow, keep every row's chunk list, whatever lazy
+// 32 bytes more of each version's base id it hands the caller and the
+// historyViewBytes it keeps of each row; and they answer as the fresh merge
+// does.
+// Break it by: in readChainFrom, keep every row in full, whatever eagerRows
 // says.
 func TestSlowPathAllocation(t *testing.T) {
 	const n, gap = 20000, 10
@@ -90,7 +106,7 @@ func TestSlowPathAllocation(t *testing.T) {
 			t.Fatalf("Version: %v, %v", ok, err)
 		}
 	})
-	perRow("History", uint64(len(format.VersionID{})), func() {
+	perRow("History", uint64(len(format.VersionID{}))+historyViewBytes, func() {
 		count := 0
 		for _, err := range next.History(a, false) {
 			if err != nil {
@@ -126,22 +142,120 @@ func TestSlowPathAllocation(t *testing.T) {
 	}
 }
 
-// TestLazyChunkListsChangeNothing checks that reading a chain with its
-// rows' chunk lists left in their blocks (layout condition LR-17; rowSet.load)
-// changes no answer: with every chain read so (eagerRows 0), the property
-// tests' record sets (propertySets), merged in random steps the three ways
-// of layout 3.5 and with some segments then removed, steps written from
-// each node's heads (liveSteps), FuzzMerge's seeds, and each set given to
-// the Builder, answer every query, chunk lists included, as the fresh merge
-// read with every list does; and so does a set of 3,000 records over a
-// few nodes, whose chains pass the default eagerRows.
-// Break it by: in versionView, give the chunk list only of a row whose
-// list is loaded already.
+// slowPathFormBytes bounds the slow path's working form per row of the
+// chain it derives (layout condition LR-17: "sorted arrays of ids, about
+// 64 bytes per row of the chain"): what stays alive per row while a node
+// is derived from its whole chain.
+const slowPathFormBytes = 64
+
+// slowPathHeld merges the late version of a file of n versions in the
+// Store, each naming the one before, which sends the file down the slow
+// path, and returns how far the live heap stood above the live heap before
+// the merge when the merge called peakHook at the slow path's place, the
+// chain's rows and what is derived from them alive, and at Merge's place,
+// before it returns (condition LR-15).
+func slowPathHeld(t *testing.T, n int) (slow, merge uint64) {
+	t.Helper()
+	a := nid(0x61)
+	year, late := autosaved(a, n, 10)
+	b := NewBuilder(newMemStore())
+	if err := b.Add(year); err != nil {
+		t.Fatal(err)
+	}
+	s, err := b.Finish(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	year = nil
+	var at [peakPoints]uint64
+	var calls [peakPoints]int
+	peakHook = func(p peakPoint) {
+		calls[p]++
+		at[p] = liveAfterGC()
+	}
+	defer func() { peakHook = nil }()
+	base := liveAfterGC()
+	next, _, err := Merge(s, Input{Add: []Entry{late}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	peakHook = nil
+	if heads, err := next.Heads(a); err != nil || len(heads) != 1 || heads[0].ID != vid(fmt.Sprint("as", n-1)) {
+		t.Fatalf("%d versions: heads after the late version %+v, %v", n, heads, err)
+	}
+	if calls[peakSlowPath] != 1 || calls[peakMerge] != 1 {
+		t.Fatalf("%d versions: the hook was called %v times at its places, want once at the slow path's and at Merge's", n, calls)
+	}
+	runtime.KeepAlive(s)
+	return at[peakSlowPath] - min(at[peakSlowPath], base), at[peakMerge] - min(at[peakMerge], base)
+}
+
+// The two files slowPathHeld merges a late version of, so that the growth
+// from the one to the other, per row of the chain, leaves out what does not
+// grow with the chain, such as the pages a merge copies and the chain's
+// newest rows that the read keeps in full (eagerRows).
+const slowPathSmall, slowPathLarge = 8000, 24000
+
+// TestSlowPathWorkingForm checks the slow path's working form (layout
+// condition LR-17): what a merge holds while the slow path derives a node
+// from its chain, sampled through peakHook at the slow path's place
+// (condition LR-15) with the chain's rows and what is derived from them
+// alive, grows by at most slowPathFormBytes per row of the chain: the live
+// heap there less the live heap before the merge, for a file of 8,000 and
+// of 24,000 versions in the Store (slowPathHeld).
+// Break it by: in readChainFrom, keep every row in full, whatever eagerRows
+// says.
+func TestSlowPathWorkingForm(t *testing.T) {
+	a, _ := slowPathHeld(t, slowPathSmall)
+	b, _ := slowPathHeld(t, slowPathLarge)
+	per := (float64(b) - float64(a)) / (slowPathLarge - slowPathSmall)
+	t.Logf("live heap at the slow path's hook above the heap before the merge: %d bytes at %d versions, %d at %d; %.1f bytes per row of the chain",
+		a, slowPathSmall, b, slowPathLarge, per)
+	if per > slowPathFormBytes {
+		t.Errorf("the slow path's working form holds %.1f bytes per row of the chain; want at most %d", per, slowPathFormBytes)
+	}
+}
+
+// TestMergeLetsTheWorkingFormGo checks that a merge lets the slow path's
+// working form of a large node go once the node is stored, not when Merge
+// returns (layout condition LR-17), so that a large node's rows do not
+// stand beside the rest of the merge: for a file of 40,000 versions in the
+// Store, whose working form takes more than workSetKeep, the live heap
+// above the live heap before the merge, sampled through peakHook at
+// Merge's place, before it returns, is at most half what it was at the
+// slow path's place (slowPathHeld). What stays is the pages the merge
+// copied and the rows a working set keeps for the next node.
+// Break it by: in merger.node, leave out the reset of the working set once
+// the slow path's node is stored.
+func TestMergeLetsTheWorkingFormGo(t *testing.T) {
+	const n = 40000
+	slow, merge := slowPathHeld(t, n)
+	t.Logf("live heap above the heap before the merge, for a file of %d versions: %d bytes at the slow path's hook, %d at Merge's, before it returns", n, slow, merge)
+	if merge > slow/2 {
+		t.Errorf("for a file of %d versions, the live heap stands %d bytes above the heap before the merge when Merge returns, %d at the slow path; want at most half", n, merge, slow)
+	}
+}
+
+// TestLazyChunkListsChangeNothing checks that reading a chain with no row
+// kept in full, only in its working form (layout condition LR-17), so that
+// every row the result needs whole, with its Home, size, modified time and
+// chunk list, is read again from its block (workSet.need, workSet.peek), or
+// for History taken from what it keeps of each row (rowView) unless it
+// gives chunk lists, changes no answer: with every chain read so
+// (eagerRows 0), the property tests' record sets (propertySets), merged in
+// random steps the three ways of layout 3.5 and with some segments then
+// removed, steps written from each node's heads (liveSteps), FuzzMerge's
+// seeds, and each set given to the Builder, answer every query, chunk lists
+// included, as the fresh merge read with every row in full does; and so
+// does a set of 3,000 records over a few nodes, whose chains pass the
+// default eagerRows.
+// Break it by: in versionView, give the chunk list only of a row that the
+// chain read kept in full.
 func TestLazyChunkListsChangeNothing(t *testing.T) {
 	saved := eagerRows
 	t.Cleanup(func() { eagerRows = saved })
-	// eagerly runs fn, which makes and asks the reference, with every
-	// chunk list read.
+	// eagerly runs fn, which makes and asks the reference, with every row
+	// of every chain read kept in full.
 	eagerly := func(fn func() string) string {
 		was := eagerRows
 		eagerRows = 1 << 30

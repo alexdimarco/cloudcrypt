@@ -79,7 +79,8 @@ func TestMergeIncrementalEqualsFresh(t *testing.T) {
 // version whose smallest holder leaves, which stays with the next as its
 // Home; and a base naming another node's refused version, whose segment is
 // then refused and removed (LR-6).
-// Break it by: in readChain, keep the rows whose segment left the set.
+// Break it by: in chainRows.add, keep the rows whose segment left the
+// set.
 func TestMergeRemovalEqualsFresh(t *testing.T) {
 	n, p := nid(1), nid(2)
 	m, c := nid(3), nid(4)

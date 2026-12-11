@@ -421,15 +421,16 @@ func (s *Snapshot) stateOf(c *nodeChain) State {
 }
 
 // deriveChain reads the history of the node c names and derives it (steps
-// 1 to 6). An error wraps ErrStore.
-func (s *Snapshot) deriveChain(c *nodeChain) (*derived, *rowSet, error) {
-	rs := new(rowSet)
-	if err := s.readChainFrom(c.id, c.at, c.r, rs); err != nil {
-		return nil, nil, err
+// 1 to 6), in the working form of the slow path (condition LR-17); with
+// views, the set keeps every row's rowView too, for the views of all its
+// versions (History). An error wraps ErrStore.
+func (s *Snapshot) deriveChain(c *nodeChain, views bool) (*derived, error) {
+	ws := newWorkSet(new(rowSet))
+	if views {
+		ws.views = new(viewPages)
 	}
-	d, err := deriveNode(rs, s.small.refusedOf(c.id), s.segID)
-	if err != nil {
-		return nil, nil, err
+	if err := s.readChainFrom(c.id, c.at, c.r, ws); err != nil {
+		return nil, err
 	}
-	return d, rs, nil
+	return deriveNode(ws, s.small.refusedOf(c.id), s.segID)
 }

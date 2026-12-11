@@ -34,22 +34,23 @@ func (s *Snapshot) Descends(n format.NodeID, h, b format.VersionID) (bool, error
 	if !ok {
 		return false, nil
 	}
-	d, rs, err := s.deriveChain(&c)
+	d, err := s.deriveChain(&c, false)
 	if err != nil {
 		return false, err
 	}
-	from, ok1 := d.find(rs, h)
-	to, ok2 := d.find(rs, b)
-	if !ok1 || !ok2 || !d.recs[from].version || !d.recs[to].version {
+	from, ok1 := d.find(&h)
+	to, ok2 := d.find(&b)
+	if !ok1 || !ok2 || !d.version(from) || !d.version(to) {
 		return false, nil
 	}
-	seen := make([]bool, len(d.recs))
+	seen := make([]bool, d.ws.len())
 	seen[from] = true
 	stack := []int32{from}
+	var one [1]int32
 	for len(stack) > 0 {
 		x := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
-		for _, y := range d.counted(x) {
+		for _, y := range d.counted(x, &one) {
 			if y == to {
 				return true, nil
 			}
@@ -67,34 +68,36 @@ func (s *Snapshot) Descends(n format.NodeID, h, b format.VersionID) (bool, error
 // counted bases and slot; a version carries its chunk list only when
 // chunks is true. The caller holds one version at a time, not the whole
 // history (layout condition LR-20). The iterator reads n's history from
-// the Store each time it runs; a failed read is yielded once, as an error
-// wrapping ErrStore.
+// the Store each time it runs, keeping of each row, beside its working
+// form (condition LR-17), the Home, size and modified time its view needs
+// (rowView), and reads a block again only for a chunk list (workSet.peek);
+// a failed read is yielded once, as an error wrapping ErrStore.
 func (s *Snapshot) History(n format.NodeID, chunks bool) iter.Seq2[VersionView, error] {
 	return func(yield func(VersionView, error) bool) {
 		c, ok := s.chainOf(n)
 		if !ok {
 			return
 		}
-		d, rs, err := s.deriveChain(&c)
+		d, err := s.deriveChain(&c, true)
 		if err != nil {
 			yield(VersionView{}, err)
 			return
 		}
 		versions := 0
-		for x := range d.recs {
-			if d.recs[x].version {
+		for _, x := range d.ws.byID {
+			if d.version(x) {
 				versions++
 			}
 		}
 		order := make([]int32, 0, versions)
-		for x := range d.recs {
-			if d.recs[x].version {
-				order = append(order, int32(x))
+		for _, x := range d.ws.byID {
+			if d.version(x) {
+				order = append(order, x)
 			}
 		}
-		slices.SortFunc(order, func(a, b int32) int { return d.later(rs, a, b) })
+		slices.SortFunc(order, d.later)
 		for _, x := range order {
-			v, err := s.versionView(n, d, rs, x, chunks)
+			v, err := s.versionView(n, d, x, chunks)
 			if err != nil {
 				yield(VersionView{}, err)
 				return

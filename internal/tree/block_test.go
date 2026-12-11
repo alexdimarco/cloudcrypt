@@ -86,7 +86,7 @@ func TestBlockRoundTrip(t *testing.T) {
 		t.Fatalf("encodeBlocks: %d blocks, %v; want 1", len(blocks), err)
 	}
 	var out rowSet
-	prev, err := decodeBlock(blocks[0], n, Ref{Off: 1000, Len: uint32(len(blocks[0]))}, 4, &out, -1)
+	prev, err := decodeBlock(blocks[0], n, Ref{Off: 1000, Len: uint32(len(blocks[0]))}, 4, &out)
 	if err != nil || prev != (Ref{}) {
 		t.Fatalf("decodeBlock: previous %+v, %v; want none", prev, err)
 	}
@@ -208,7 +208,7 @@ func packRow(object uint64) []byte {
 // Home's segment row or a number in the block's own tables. It also checks
 // that no prefix of a valid block, and no single changed byte, makes the
 // decoder panic.
-// Break it by: in decodeBlock, skip the check of the block's node id.
+// Break it by: in decodeRows, skip the check of the block's node id.
 func TestBlockDecodeRefusals(t *testing.T) {
 	n, other := nid(1), nid(2)
 	at := Ref{Off: 1000}
@@ -245,7 +245,7 @@ func TestBlockDecodeRefusals(t *testing.T) {
 			var rs rowSet
 			r := at
 			r.Len = uint32(len(tc.block))
-			_, err := decodeBlock(tc.block, tc.walk, r, 3, &rs, -1)
+			_, err := decodeBlock(tc.block, tc.walk, r, 3, &rs)
 			if !errors.Is(err, tc.want) || (tc.want == nil) != (err == nil) {
 				t.Errorf("got %v, want %v", err, tc.want)
 			}
@@ -266,13 +266,13 @@ func TestBlockDecodeRefusals(t *testing.T) {
 	good := blocks[0]
 	for i := range len(good) {
 		var out rowSet
-		if _, err := decodeBlock(good[:i], n, Ref{Off: 1000, Len: uint32(i)}, 1, &out, -1); err == nil {
+		if _, err := decodeBlock(good[:i], n, Ref{Off: 1000, Len: uint32(i)}, 1, &out); err == nil {
 			t.Fatalf("a prefix of %d bytes of a %d-byte block decoded", i, len(good))
 		}
 		for _, v := range []byte{0x00, 0x01, 0x7f, 0x80, 0xff} {
 			b := append([]byte(nil), good...)
 			b[i] = v
-			_, _ = decodeBlock(b, n, Ref{Off: 1000, Len: uint32(len(b))}, 1, &out, -1)
+			_, _ = decodeBlock(b, n, Ref{Off: 1000, Len: uint32(len(b))}, 1, &out)
 		}
 	}
 }
@@ -285,8 +285,7 @@ func TestBlockDecodeRefusals(t *testing.T) {
 // block is its directory entry's; a put that names it as a parent brings
 // it back to the node table, where the newest block is its node row's, and
 // each is checked.
-// Break it by: in decodeBlock, skip the range check of a row's segment
-// row.
+// Break it by: in decodeRow, skip the range check of a row's segment row.
 func TestReadChainRefusals(t *testing.T) {
 	a, b := nid(1), nid(2)
 	st := newMemStore()

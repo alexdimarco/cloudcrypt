@@ -628,27 +628,36 @@ func TestMemoryMeasureCountsTheProcess(t *testing.T) {
 // TestMemoryPeakHookIsChecked checks that the memory benchmark samples
 // inside the tree's own calls through peakHook, on the measure it fails on,
 // and checks those samples as it checks its other peaks (condition LR-15).
-// With a file's 100,000 versions in the Store, a version that arrives late
-// sends the node down the slow path, whose rows, and what is derived from
-// them, about 16 MiB, are alive only inside Merge, where no sample taken
-// between calls can see them: the phase's peak must stand at least 8 MiB
-// above the process's memory once Merge has returned, and with the seen
-// set's arithmetic set so that a peak 4 MiB above that point is over the
-// limit, the run's check must fail on the phase.
+// With a file's 260,000 versions in the Store, a version that arrives late
+// sends the node down the slow path, whose rows, in their working form
+// (condition LR-17), and what is derived from them, about 16 MiB, are alive
+// only inside Merge, where no sample taken between calls can see them: the
+// phase's peak must stand at least 8 MiB above the process's memory once
+// Merge has returned, and with the seen set's arithmetic set so that a
+// peak 4 MiB above that point is over the limit, the run's check must fail
+// on the phase.
 // Break it by: in peakRecorder.hookTree, leave peakHook nil.
 func TestMemoryPeakHookIsChecked(t *testing.T) {
-	year, late := autosaved(nid(0x61), 100000, 10)
+	// The file's versions go to the Builder a part at a time, so that the
+	// test holds no more of them than a part.
+	const versions, part = 260000, 10000
 	st := createFileStore(t, filepath.Join(t.TempDir(), "tree.store-1"))
 	bld := NewBuilder(st)
-	if err := bld.Add(year); err != nil {
-		t.Fatal(err)
+	var late Entry
+	for lo := 0; lo < versions; lo += part {
+		year, l := autosavedRange(nid(0x61), lo, min(lo+part, versions), 10)
+		if lo == 0 {
+			late = l
+		}
+		if err := bld.Add(year); err != nil {
+			t.Fatal(err)
+		}
 	}
 	s, err := bld.Finish(nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	year = nil
-	const phase = "a late version of a file of 100,000 versions"
+	const phase = "a late version of a file of 260,000 versions"
 	r := &memRun{y: benchYear{name: "hook", checked: true}, rec: newPeakRecorder(true), failing: map[string]bool{phase: true}}
 	stop := r.rec.hookTree()
 	t.Cleanup(stop)
