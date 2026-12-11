@@ -13,6 +13,7 @@ import (
 	"flag"
 	"fmt"
 	"hash/maphash"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -317,9 +318,16 @@ func goneAt(c *Snapshot, block uint64, kind format.NodeKind) {
 // of deleted nodes out of order or holding a node twice, a deleted node
 // with a node row or with the root's id, of a folder or of an undefined
 // kind, or whose newest block is missing, in the overlay, longer than
-// MaxBlock or past the store's length.
-// Break it by: in checker.placement, skip the check that rendered parents
-// form no cycle.
+// MaxBlock or past the store's length; and what steps 7 to 9 derive, which
+// Decode derives again (findings hostile/cache-folder-hash-unchecked and
+// hostile/cache-rparent-unchecked): a folder entry whose hash is not its
+// node's name's, a winner placed in a folder below the one it shows in, a
+// node in Recovered whose parent is a folder that shows, a reason for
+// Recovered other than step 8's, a released orphan root that the release
+// set does not name, and a suffix step 9 does not give, or none where it
+// gives one.
+// Break it by: in checker.placement, leave out the comparison of a node
+// row's rendered parent.
 func TestCacheDecodeRefusals(t *testing.T) {
 	s, st, key, enc := encodeSet(t, 1)
 	if _, _, err := Decode(bytes.NewReader(enc), int64(len(enc)), st); err != nil {
@@ -404,6 +412,16 @@ func TestCacheDecodeRefusals(t *testing.T) {
 		t.Fatalf("the set lacks node w with heads w1, the winner, and w2: %v %d %d", okW, w1, w2)
 	}
 	second := s.heads.at(s.nodes.at(W).head).next
+	// Y (nid 31) is the folder of the cycle X, Y that shows in Recovered
+	// (F-208); O (nid 23) a released orphan root, in Recovered; and a.TXT
+	// (nid 27) the member of F's collision group that has a suffix (F-209).
+	Y, okY := s.nodeRowOf(nid(31))
+	O, okO := s.nodeRowOf(nid(23))
+	collider, okC := s.nodeRowOf(nid(27))
+	if !okY || !okO || !okC || s.nodes.at(Y).rparent != rowRecovered || Why(s.nodes.at(Y).flags&nfWhy>>nfWhyShift) != WhyCycle ||
+		s.nodes.at(O).rparent != rowRecovered || !s.small.release[nid(23)] || s.nodes.at(collider).suffix == 0 {
+		t.Fatalf("the set lacks the cycle's folder Y in Recovered, the released orphan root O or a suffixed member of a collision group: %v %v %v", okY, okO, okC)
+	}
 	// refold rebuilds the folder index after a change to its entries, so
 	// that the index agrees with the rendered parents.
 	refold := func(c *Snapshot, change func(e *folderEntry)) {
@@ -497,6 +515,40 @@ func TestCacheDecodeRefusals(t *testing.T) {
 		{"deleted node's block past the store's length", func(c *Snapshot) {
 			goneAt(c, 1<<30<<refLenBits|10, format.NodeFile)
 		}},
+		// What steps 7 to 9 derive from the rows above (layout section 7),
+		// each changed so that every check before the fix still passed
+		// (findings hostile/cache-folder-hash-unchecked and
+		// hostile/cache-rparent-unchecked, and the gaps of the same kind
+		// beside them).
+		{"folder entry whose hash is not its node's name's", func(c *Snapshot) { // hostile/cache-folder-hash-unchecked
+			refold(c, func(e *folderEntry) {
+				if e.node == file {
+					e.hash ^= 1
+				}
+			})
+		}},
+		{"winner placed in a folder below the one it shows in", func(c *Snapshot) { // hostile/cache-rparent-unchecked
+			c.heads.mut(c.nodes.at(F).winner).parent = G
+		}},
+		{"node in Recovered whose parent is a folder that shows", func(c *Snapshot) {
+			n := c.nodes.mut(file)
+			n.rparent, n.flags = rowRecovered, n.flags|uint16(WhyParent)<<nfWhyShift
+			refold(c, func(e *folderEntry) {
+				if e.node == file {
+					e.folder = rowRecovered
+				}
+			})
+		}},
+		{"reason for Recovered that step 8 does not give", func(c *Snapshot) {
+			n := c.nodes.mut(Y)
+			n.flags = n.flags&^nfWhy | uint16(WhyParent)<<nfWhyShift
+		}},
+		{"released orphan root the release set does not name", func(c *Snapshot) {
+			c.small.release = maps.Clone(c.small.release)
+			delete(c.small.release, nid(23))
+		}},
+		{"suffix that step 9 does not give", func(c *Snapshot) { c.nodes.mut(file).suffix = 8 }},
+		{"colliding name with no suffix", func(c *Snapshot) { c.nodes.mut(collider).suffix = 0 }},
 	}
 	// The directory those cases change decodes as it is.
 	valid := corrupt(s)

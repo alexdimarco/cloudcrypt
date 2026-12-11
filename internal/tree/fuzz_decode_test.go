@@ -10,9 +10,9 @@ package tree
 
 import "io"
 
-// fuzzDecode is the Decode that FuzzCacheDecode checks: Decode itself. A
-// build with -tags cloudcrypt_plant_cache_bug uses a Decode with a bug
-// planted instead (fuzz_plant_test.go).
+// fuzzDecode is the Decode that FuzzCacheDecode and FuzzMergeAfterDecode
+// check: Decode itself. A build with -tags cloudcrypt_plant_cache_bug uses
+// a Decode with a bug planted instead (fuzz_plant_test.go).
 func fuzzDecode(r io.Reader, max int64, st Store) (*Snapshot, CacheKey, error) {
 	return Decode(r, max, st)
 }

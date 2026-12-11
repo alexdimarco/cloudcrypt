@@ -12,6 +12,7 @@ import (
 	"slices"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
+	"github.com/alexdimarco/cloudcrypt/internal/names"
 )
 
 // checker checks a decoded snapshot, keeping the first problem.
@@ -43,11 +44,16 @@ func (k *checker) fail(msg string, args ...any) {
 // not kept, a group whose heads differ in what memory holds of their group
 // key (F-204), or a winner that is not the latest of the groups'
 // representatives; an overlay block that does not decode as a block of
-// its node, or that is not on its node's chain exactly once; a rendered
-// parent that is not a
-// folder that shows, the root or Recovered, or a cycle of them; folder
-// entries out of order or disagreeing with their nodes; small tables
-// that name rows they may not; and a directory of deleted nodes out of
+// its node, that holds a row whose id the Bloom filter does not hold, or
+// that is not on its node's chain exactly once; a node row's state,
+// placement flags or rendered parent that is not what steps 7 and 8 give
+// from the rows they read (findings hostile/cache-rparent-unchecked and
+// hostile/cache-folder-hash-unchecked), which also refuses a rendered
+// parent that is not a folder that shows, the root or Recovered, or a
+// cycle of them; folder entries out of order or disagreeing with their
+// nodes, a hash that is not their node's stored name's included, and a
+// suffix that step 9 does not give; small tables that name rows they may
+// not; and a directory of deleted nodes out of
 // memory (layout section 8, cut 3) out of order or holding a node twice,
 // whose entry has the root's id or a node row's, is of a folder or of an
 // undefined kind, or names no block of the Store that ends within the
@@ -156,8 +162,11 @@ func (k *checker) blockRef(h uint64, n uint32) bool {
 
 // overlay checks each overlay block: its node row, the block before it,
 // and its bytes, which must decode as a block of its node whose rows name
-// segment rows in range; and that each node's chain holds its own blocks
-// alone, so every block is on one chain exactly once and a walk ends.
+// segment rows in range and whose ids the Bloom filter holds, as every
+// merge adds them, since a filter that answers "absent" for one makes
+// Present answer false for a version in memory; and that each node's chain
+// holds its own blocks alone, so every block is on one chain exactly once
+// and a walk ends.
 func (k *checker) overlay() {
 	s := k.s
 	n := s.nodes.len()
@@ -177,6 +186,12 @@ func (k *checker) overlay() {
 		if _, err := decodeBlock(data, s.nodes.at(b.node).id, Ref{Len: uint32(len(data))}, s.segs.len(), &rs); err != nil {
 			k.fail("overlay block %d: %v", i, err)
 			return
+		}
+		for j := range rs.len() {
+			if !s.bloom.mayContain(&rs.row(j).id) {
+				k.fail("overlay block %d holds a row whose id the Bloom filter does not hold", i)
+				return
+			}
 		}
 	}
 	on := make([]bool, s.ov.blocks.len())
@@ -535,69 +550,40 @@ func (k *checker) small() {
 	}
 }
 
-// placement checks the node states and rendered parents of steps 7 and 8.
+// placement checks each node row's state, placement flags and rendered
+// parent against what steps 7 and 8 give from the rows they read, as the
+// Builder's place does (placeSteps): the node states and kinds, the
+// winners' and the conflict copies' parents, the kept placements and the
+// release set. A merge places again only the nodes it reaches and reads
+// what the snapshot stored for every other node, so a cache whose stored
+// placement is not that one would make it panic, as a cycle of placements
+// that the rendered parents hide does (finding
+// hostile/cache-rparent-unchecked), or answer otherwise than the fresh
+// merge, as a deleted folder marked kept with nothing to keep does. A node
+// that does not show has no suffix; folders checks the others' suffixes.
+// The earlier stages have checked every row and table that steps 7 and 8
+// read, so they run on what decoded, and each ends: a walk up stops at a
+// row it visited, and the cycles are cut before the statuses are found.
 func (k *checker) placement() {
 	s := k.s
-	n := s.nodes.len()
-	rendered := func(r uint32) bool {
-		st := s.nodes.at(r).state()
-		return r > rowRecovered && (st == StateLive || st == StateKept)
-	}
-	waits := func(r uint32) bool { return s.nodes.at(r).flags&nfWaits != 0 }
-	folder := func(r uint32) bool { return rendered(r) && s.nodes.at(r).kind() == format.NodeFolder }
-	for r := uint32(rowRecovered + 1); r < n; r++ {
+	p := s.placeSteps()
+	for r := uint32(rowRecovered + 1); r < s.nodes.len(); r++ {
 		nd := s.nodes.at(r)
-		why, orphan, p := Why(nd.flags&nfWhy>>nfWhyShift), nd.flags&nfOrphan != 0, nd.rparent
-		switch {
-		case nd.state() == StateKept && nd.kind() != format.NodeFolder:
-			k.fail("node row %d is kept but no folder", r)
-		case !rendered(r):
-			if nd.flags&nfPlaced != 0 || p != 0 || nd.suffix != 0 {
-				k.fail("node row %d is not rendered but placed", r)
-			}
-		case why > WhyCycle:
-			k.fail("node row %d has an undefined reason", r)
-		case waits(r):
-			if why != WhyNone || nd.suffix != 0 || orphan && p != 0 || !orphan && (!folder(p) || !waits(p)) {
-				k.fail("node row %d waits, but its placement disagrees", r)
-			}
-		case p == rowRecovered:
-			if why == WhyNone || orphan != (why == WhyReleased) {
-				k.fail("node row %d is in Recovered with no reason", r)
-			}
-		case why != WhyNone || orphan:
-			k.fail("node row %d has a reason for Recovered but is not in it", r)
-		case p != rowRoot && (!folder(p) || waits(p)):
-			k.fail("node row %d's rendered parent is not a folder that shows", r)
-		}
-		if k.err != nil {
+		flags, rparent := p.placed(r)
+		if nd.flags != flags || nd.rparent != rparent || nd.suffix != 0 && p.status[r] != statusShown {
+			k.fail("node row %d's state, placement or rendered parent is not what steps 7 and 8 give", r)
 			return
-		}
-	}
-	color := make([]uint8, n)
-	var path []uint32
-	for r := uint32(rowRecovered + 1); r < n; r++ {
-		if color[r] != 0 || !rendered(r) {
-			continue
-		}
-		path = path[:0]
-		x := r
-		for x > rowRecovered && color[x] == 0 {
-			color[x] = 1
-			path = append(path, x)
-			x = s.nodes.at(x).rparent
-		}
-		if x > rowRecovered && color[x] == 1 {
-			k.fail("rendered parents form a cycle through node row %d", x)
-			return
-		}
-		for _, y := range path {
-			color[y] = 2
 		}
 	}
 }
 
-// folders checks the folder index against the nodes that show.
+// folders checks the folder index against the nodes that show, whose
+// placement checker.placement found to be what steps 7 and 8 give: one
+// entry per shown node, in its rendered parent, with the hash of its
+// stored name's collision key (finding hostile/cache-folder-hash-unchecked:
+// an entry with another hash is one no lookup finds and no merge can
+// remove), in order; and each shown node's suffix, which step 9 gives from
+// the names shown in its folder (nameFolder).
 func (k *checker) folders() {
 	s := k.s
 	n := s.nodes.len()
@@ -618,10 +604,33 @@ func (k *checker) folders() {
 			k.fail("folder entry %d disagrees with its node", i)
 			return
 		}
+		if e.hash != keyHash(names.CollisionKey(s.storedName(e.node))) {
+			k.fail("folder entry %d's hash is not its node's name's", i)
+			return
+		}
 		seen[e.node] = true
 		if i > 0 && s.folderEntryCompare(*s.folders.at(i - 1), *e) >= 0 {
 			k.fail("folder entries %d and %d out of order", i-1, i)
 			return
 		}
+	}
+	var es []folderEntry
+	named := make(map[uint32]uint8)
+	for lo := uint32(0); lo < s.folders.len(); {
+		f := s.folders.at(lo).folder
+		hi := lo + 1
+		for hi < s.folders.len() && s.folders.at(hi).folder == f {
+			hi++
+		}
+		es = s.folders.appendRange(es[:0], lo, hi)
+		clear(named)
+		nameFolder(s, es, func(r uint32, x uint8) { named[r] = x })
+		for _, e := range es {
+			if s.nodes.at(e.node).suffix != named[e.node] {
+				k.fail("node row %d's suffix is not the one step 9 gives in its folder", e.node)
+				return
+			}
+		}
+		lo = hi
 	}
 }

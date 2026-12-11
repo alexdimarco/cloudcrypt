@@ -60,6 +60,20 @@ func bloomPerPage(capacity uint64) uint64 {
 	return (blocks + bloomPages - 1) / bloomPages
 }
 
+// maxBloomIDs is the capacity of the largest filter Decode reads back,
+// which takes capBloom bytes: the Builder and Spill never build a larger
+// one, so that Encode never writes a filter Decode refuses, and a count
+// read from a cache never sizes one past it (finding
+// hostile/encode-past-decode-caps). Once the Store holds more than half as
+// many ids, about 19.2 million, far past the design's year, the filter
+// holds more ids than it was built for and answers "maybe present" more
+// often, which costs reads of the Store, never a wrong answer.
+const maxBloomIDs = capBloomPerPage * bloomPages * 512 / bloomBitsPerID
+
+// bloomFor returns the capacity of the filter the Builder and Spill build
+// for ids ids: twice as many (layout 2.2), and at most maxBloomIDs.
+func bloomFor(ids uint64) uint64 { return min(ids, maxBloomIDs/2) * 2 }
+
 // fork returns a filter that shares every page of f and owns none.
 func (f *bloom) fork() bloom {
 	g := *f

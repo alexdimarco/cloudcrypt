@@ -40,10 +40,21 @@ func (a *arena) fork() arena {
 	return arena{pages: slices.Clone(a.pages), used: a.used}
 }
 
-// add stores name, at most maxName bytes, and returns its offset.
+// arenaPages is how many pages a name's offset reaches: its page number
+// has 16 bits.
+const arenaPages = 1 << 16
+
+// add stores name, at most maxName bytes, and returns its offset. Past the
+// last page an offset reaches, about 4 GiB of names, which only a session
+// that merges that much gets to, since Decode keeps only the names in use,
+// it panics rather than give an offset that wraps onto another name
+// (finding hostile/arena-offset-wrap; layout section 9, "Long sessions").
 func (a *arena) add(name string) uint32 {
 	n := int32(binary.PutUvarint(make([]byte, binary.MaxVarintLen64), uint64(len(name))) + len(name))
 	if len(a.pages) == 0 || a.used+n > arenaPageSize {
+		if len(a.pages) == arenaPages {
+			panic("tree: the name arena is full: its offsets reach 65,536 pages of 64 KiB")
+		}
 		a.pages = append(a.pages, new(arenaPage))
 		a.used = 0
 	}

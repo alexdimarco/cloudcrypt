@@ -95,6 +95,12 @@ const (
 	capSmall    = 1 << 25  // entries of one small table, or ids in one entry
 	capLabel    = 1 << 16
 	capUnicode  = 1 << 10
+
+	// capBloomPerPage is the most blocks per page of a Bloom filter of at
+	// most capBloom bytes.
+	capBloomPerPage = capBloom / (bloomPages * bloomBlockWords * 8)
+	// capBloomIDs bounds a Bloom filter's stated capacity and count.
+	capBloomIDs = 1 << 40
 )
 
 // Row sizes in the cache.
@@ -122,9 +128,27 @@ func (c *cacheWriter) u8(v uint8)   { c.bytes([]byte{v}) }
 func (c *cacheWriter) u16(v uint16) { c.bytes(binary.BigEndian.AppendUint16(c.b[:0], v)) }
 func (c *cacheWriter) u32(v uint32) { c.bytes(binary.BigEndian.AppendUint32(c.b[:0], v)) }
 func (c *cacheWriter) u64(v uint64) { c.bytes(binary.BigEndian.AppendUint64(c.b[:0], v)) }
-func (c *cacheWriter) count(n int)  { c.bytes(binary.AppendUvarint(c.b[:0], uint64(n))) }
-func (c *cacheWriter) str(s string) {
-	c.count(len(s))
+
+// count writes n as a uvarint, and refuses it when it is above limit, the
+// cap Decode reads it with, so that Encode never writes a cache Decode
+// refuses (finding hostile/encode-past-decode-caps).
+func (c *cacheWriter) count(n int, limit uint64, what string) {
+	c.within(uint64(n), limit, what)
+	c.bytes(binary.AppendUvarint(c.b[:0], uint64(n)))
+}
+
+// within refuses n, a count or a total of what, when it is above limit,
+// Decode's cap.
+func (c *cacheWriter) within(n, limit uint64, what string) {
+	if c.err == nil && n > limit {
+		c.err = fmt.Errorf("tree: the snapshot's %s %d is above the merged-tree cache's cap %d, which Decode refuses", what, n, limit)
+	}
+}
+
+// str writes s's length, at most limit, and its bytes; what names the
+// length.
+func (c *cacheWriter) str(s string, limit uint64, what string) {
+	c.count(len(s), limit, what)
 	c.bytes([]byte(s))
 }
 
@@ -140,7 +164,7 @@ func writeKey(w io.Writer, k *CacheKey) error {
 
 func (c *cacheWriter) key(k *CacheKey) {
 	c.u32(k.Code)
-	c.count(len(k.Segments))
+	c.count(len(k.Segments), capSegments, "key segment count")
 	for _, id := range k.Segments {
 		c.bytes(id[:])
 	}
@@ -148,7 +172,7 @@ func (c *cacheWriter) key(k *CacheKey) {
 		c.bytes(h[:])
 	}
 	c.u16(k.Profile)
-	c.str(k.Unicode)
+	c.str(k.Unicode, capUnicode, "Unicode tables length")
 	c.bytes(k.StoreGen[:])
 	c.u64(uint64(k.StoreLen))
 }
@@ -228,7 +252,7 @@ func (s *Snapshot) Encode(w io.Writer, key CacheKey) error {
 		return uint32(i)
 	}
 
-	c.count(int(nodeNo.count(s.nodes.len())))
+	c.count(int(nodeNo.count(s.nodes.len())), capNodes, "node count")
 	for r := range s.nodes.len() {
 		if !nodeNo.live(r) {
 			continue
@@ -245,7 +269,7 @@ func (s *Snapshot) Encode(w io.Writer, key CacheKey) error {
 	}
 	// The directory of deleted nodes out of memory, with the nodes that
 	// leave memory now, in ascending byte order of id.
-	c.count(int(s.deleted.len()) + len(leaving))
+	c.count(int(s.deleted.len())+len(leaving), capNodes, "deleted node count")
 	writeDeleted := func(id *format.NodeID, block uint64, kind format.NodeKind) {
 		c.bytes(id[:])
 		c.u64(block)
@@ -265,7 +289,7 @@ func (s *Snapshot) Encode(w io.Writer, key CacheKey) error {
 	for _, r := range leaving {
 		writeLeaving(r)
 	}
-	c.count(int(headNo.count(s.heads.len())))
+	c.count(int(headNo.count(s.heads.len())), capHeads, "head count")
 	for h := range s.heads.len() {
 		if !headNo.live(h) {
 			continue
@@ -285,7 +309,7 @@ func (s *Snapshot) Encode(w io.Writer, key CacheKey) error {
 		}
 		c.u64(*s.crefs.at(h))
 	}
-	c.count(int(chunkNo.count(s.chunks.len())))
+	c.count(int(chunkNo.count(s.chunks.len())), capChunks, "chunk count")
 	for i := range s.chunks.len() {
 		if !chunkNo.live(i) {
 			continue
@@ -296,11 +320,11 @@ func (s *Snapshot) Encode(w io.Writer, key CacheKey) error {
 		c.u32(cr.offset)
 		c.u32(cr.plainLoc)
 	}
-	c.count(int(s.objects.len()))
+	c.count(int(s.objects.len()), capObjects, "object count")
 	for i := range s.objects.len() {
 		c.bytes(s.objects.at(i)[:])
 	}
-	c.count(int(s.segs.len()))
+	c.count(int(s.segs.len()), capSegments, "segment count")
 	for i := range s.segs.len() {
 		sr := s.segs.at(i)
 		c.bytes(sr.id[:])
@@ -312,23 +336,27 @@ func (s *Snapshot) Encode(w io.Writer, key CacheKey) error {
 		c.u8(sr.flags)
 	}
 	t := s.small
-	c.count(len(t.tags))
+	c.count(len(t.tags), capSegments, "tag count")
 	for _, v := range t.tags {
 		c.bytes(v[:])
 	}
-	c.count(len(t.labels))
+	c.count(len(t.labels), capSegments, "label count")
 	for _, v := range t.labels {
-		c.str(v)
+		c.str(v, capLabel, "label length")
 	}
-	c.count(len(t.keys))
+	c.count(len(t.keys), capSegments, "key id count")
 	for _, v := range t.keys {
 		c.bytes(v[:])
 	}
-	c.count(len(offs))
+	c.count(len(offs), capNames, "name count")
+	total := uint64(0)
 	for _, off := range offs {
-		c.str(s.names.get(off))
+		name := s.names.get(off)
+		total += uint64(len(name))
+		c.within(total, capNames, "names' total bytes")
+		c.str(name, maxName, "name length")
 	}
-	c.count(int(s.folders.len()))
+	c.count(int(s.folders.len()), capFolders, "folder entry count")
 	for i := range s.folders.len() {
 		e := s.folders.at(i)
 		c.u32(nodeNo.of(e.folder))
@@ -336,9 +364,9 @@ func (s *Snapshot) Encode(w io.Writer, key CacheKey) error {
 		c.u64(e.hash)
 	}
 	f := &s.bloom
-	c.count(int(f.perPage))
-	c.count(int(f.capacity))
-	c.count(int(f.count))
+	c.count(int(f.perPage), capBloomPerPage, "Bloom blocks per page")
+	c.count(int(f.capacity), capBloomIDs, "Bloom capacity")
+	c.count(int(f.count), capBloomIDs, "Bloom count")
 	if f.saturated {
 		c.u8(1)
 	} else {
@@ -352,38 +380,41 @@ func (s *Snapshot) Encode(w io.Writer, key CacheKey) error {
 		}
 	}
 	c.u16(s.maxRaise)
-	c.count(int(s.ov.blocks.len()))
+	c.count(int(s.ov.blocks.len()), capSmall, "overlay block count")
+	total = 0
 	for i := range s.ov.blocks.len() {
 		b := s.ov.blocks.at(i)
 		c.u32(nodeNo.of(b.node))
 		c.u64(b.prev)
-		c.count(int(b.n))
+		total += uint64(b.n)
+		c.within(total, capOverlay, "overlay's total bytes")
+		c.count(int(b.n), MaxBlock, "overlay block length")
 		c.bytes(s.ov.bytesOf(i))
 	}
 
 	// The lists of the small tables are written grouped by (node, id), in
 	// ascending order, with the ids or holders naming each; those of the
 	// nodes that leave memory now are not written.
-	writeNamed := func(m map[uint32][]namedID) {
+	writeNamed := func(m map[uint32][]namedID, what, naming string) {
 		groups := slices.DeleteFunc(groupNamed(m), func(g []keyedID) bool { return !nodeNo.live(g[0].node) })
-		c.count(len(groups))
+		c.count(len(groups), capSmall, what)
 		for _, g := range groups {
 			c.u32(nodeNo.of(g[0].node))
 			c.bytes(g[0].id[:])
-			c.count(len(g))
+			c.count(len(g), capSmall, naming)
 			for _, e := range g {
 				c.bytes(e.by[:])
 			}
 		}
 	}
-	writeNamed(t.pending)
-	writeNamed(t.waiting)
+	writeNamed(t.pending, "pending name count", "pending name naming count")
+	writeNamed(t.waiting, "waiting discard count", "waiting discard naming count")
 	hs := slices.DeleteFunc(groupHolders(t.holders), func(g []keyedHolder) bool { return !nodeNo.live(g[0].node) })
-	c.count(len(hs))
+	c.count(len(hs), capSmall, "holder count")
 	for _, g := range hs {
 		c.u32(nodeNo.of(g[0].node))
 		c.bytes(g[0].id[:])
-		c.count(len(g))
+		c.count(len(g), capSmall, "holders of one record")
 		for _, h := range g {
 			c.u32(h.seg)
 			c.u32(h.index)
@@ -396,7 +427,7 @@ func (s *Snapshot) Encode(w io.Writer, key CacheKey) error {
 			}
 		}
 	})
-	c.count(len(rows))
+	c.count(len(rows), capSmall, "kept placement count")
 	for _, r := range rows {
 		kp := t.kept[r]
 		c.u32(nodeNo.of(r))
@@ -413,7 +444,7 @@ func (s *Snapshot) Encode(w io.Writer, key CacheKey) error {
 			}
 		}
 	})
-	c.count(len(rows))
+	c.count(len(rows), capSmall, "move source count")
 	for _, h := range rows {
 		src := t.moveSrc[h]
 		c.u32(headNo.of(h))
@@ -428,12 +459,12 @@ func (s *Snapshot) Encode(w io.Writer, key CacheKey) error {
 			}
 		}
 	}, func(a, b format.VersionID) int { return bytes.Compare(a[:], b[:]) })
-	c.count(len(ids))
+	c.count(len(ids), capSmall, "refused version count")
 	for _, id := range ids {
 		rf := t.refused[id]
 		c.bytes(id[:])
 		c.bytes(rf.Node[:])
-		c.count(len(rf.Base))
+		c.count(len(rf.Base), maxBases, "refused base count")
 		for _, b := range rf.Base {
 			c.bytes(b[:])
 		}
@@ -445,7 +476,7 @@ func (s *Snapshot) Encode(w io.Writer, key CacheKey) error {
 			}
 		}
 	}, func(a, b format.NodeID) int { return bytes.Compare(a[:], b[:]) })
-	c.count(len(nodes))
+	c.count(len(nodes), capSmall, "release count")
 	for _, n := range nodes {
 		c.bytes(n[:])
 	}
@@ -894,9 +925,9 @@ func (c *cacheReader) tables(s *Snapshot) []uint32 {
 
 // bloom reads the Bloom filter (layout 2.2).
 func (c *cacheReader) bloom(f *bloom) {
-	perPage := c.count(capBloom/(bloomPages*bloomBlockWords*8), "Bloom blocks per page")
-	capacity := c.count(1<<40, "Bloom capacity")
-	count := c.count(1<<40, "Bloom count")
+	perPage := c.count(capBloomPerPage, "Bloom blocks per page")
+	capacity := c.count(capBloomIDs, "Bloom capacity")
+	count := c.count(capBloomIDs, "Bloom count")
 	saturated := c.u8("Bloom saturated")
 	if c.err != nil {
 		return

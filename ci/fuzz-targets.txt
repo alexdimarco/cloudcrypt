@@ -33,3 +33,4 @@
 ./internal/tree FuzzMerge
 ./internal/tree FuzzCacheDecode
 ./internal/state FuzzDecode
+./internal/tree FuzzMergeAfterDecode

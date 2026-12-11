@@ -175,6 +175,19 @@ type placer struct {
 // the record set, never on row numbers: every order it uses is by node id,
 // version order or bytes.
 func (s *Snapshot) place() {
+	p := s.placeSteps()
+	p.write(p.names())
+	s.recShown = s.recoveredShown()
+	s.deriveRowLists()
+}
+
+// placeSteps runs 3.3 steps 7 and 8 over the whole snapshot, with each
+// cycle cut and each rendered node's status found, and returns the placer
+// that holds the result. It changes nothing: place then names the folders
+// (step 9) and writes the result, and Decode's check compares it with the
+// node rows a cache holds (layout section 7; findings
+// hostile/cache-rparent-unchecked and hostile/cache-folder-hash-unchecked).
+func (s *Snapshot) placeSteps() *placer {
 	n := s.nodes.len()
 	p := &placer{
 		s: s, visited: make([]bool, n), kept: make([]bool, n), how: make([]uint8, n),
@@ -184,9 +197,16 @@ func (s *Snapshot) place() {
 	p.step8()
 	p.cycles()
 	p.resolve()
-	p.write(p.names())
-	s.recShown = s.recoveredShown()
-	s.deriveRowLists()
+	return p
+}
+
+// placed returns the flags, its state among them, and the rendered parent
+// that steps 7 and 8 give node row r, as write stores them: the placement
+// flags and the state step 7 gives, and the row's other flags as they are.
+func (p *placer) placed(r uint32) (flags uint16, rparent uint32) {
+	n := p.s.nodes.at(r)
+	flags, rparent = placedFields(p.how[r], p.why[r], p.edge[r], p.status[r])
+	return flags | n.flags&^(nfState|nfPlaced) | uint16(stateAfter(n, p.kept[r])), rparent
 }
 
 // step7 finds the deleted folders kept for their children (F-206): a walk
@@ -581,8 +601,7 @@ func (p *placer) write(entries []folderEntry) {
 	s := p.s
 	for r := uint32(rowRecovered + 1); r < s.nodes.len(); r++ {
 		n := s.nodes.at(r)
-		flags, rparent := placedFields(p.how[r], p.why[r], p.edge[r], p.status[r])
-		flags |= n.flags&^(nfState|nfPlaced) | uint16(stateAfter(n, p.kept[r]))
+		flags, rparent := p.placed(r)
 		if n.flags != flags || n.rparent != rparent || n.suffix != p.suffix[r] {
 			m := s.nodes.mut(r)
 			m.flags, m.rparent, m.suffix = flags, rparent, p.suffix[r]

@@ -188,7 +188,7 @@ func (b *Builder) Finish(refused map[format.VersionID]Refused, release map[forma
 		return bytes.Compare(s.nodes.at(x).id[:], s.nodes.at(y).id[:])
 	})
 
-	s.bloom = newBloom(2 * b.total)
+	s.bloom = newBloom(bloomFor(b.total))
 	ws := workSet{rs: new(rowSet)}
 	for _, r := range order {
 		ws.reset()

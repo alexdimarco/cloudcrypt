@@ -15,13 +15,15 @@ import (
 )
 
 // fuzzDecode is Decode with a planted bug, the signal of M2 design 11.5
-// (Condition 14) that FuzzCacheDecode must find within one 30-second run of
-// the fuzzer: it never checks the folder index against the nodes
+// (Condition 14) that FuzzCacheDecode, and FuzzMergeAfterDecode, which
+// decodes through it too, must find within one 30-second run of the
+// fuzzer: it never checks the folder index against the nodes
 // (checker.folders), so it accepts a folder entry that names a node row out
-// of range, which no stage before needs, and only a later query reads.
-// Otherwise it takes Decode's steps (cache.go) in order. Only a build with
-// -tags cloudcrypt_plant_cache_bug compiles it; it changes no code outside
-// the tests.
+// of range, which no stage before needs, and only a later query reads, or
+// whose hash or suffix is not its node's. Otherwise it takes Decode's
+// steps (cache.go) in order. Only a build with -tags
+// cloudcrypt_plant_cache_bug compiles it; it changes no code outside the
+// tests.
 func fuzzDecode(r io.Reader, max int64, st Store) (*Snapshot, CacheKey, error) {
 	c := &cacheReader{r: bufio.NewReaderSize(r, 64<<10), max: max}
 	if string(c.read(len(cacheMagic), "magic")) != cacheMagic || c.u8("format") != cacheFormat {

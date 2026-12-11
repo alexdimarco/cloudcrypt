@@ -140,12 +140,15 @@ func (s *Snapshot) OverlayBytes() int { return int(s.ov.log.n) }
 // when a node's rows pass a block's caps, handed to Append in batches of at
 // most 4 MiB (layout 3.3, condition LR-4); rows whose segment left the set
 // are dropped, since no query reads them. When the Bloom filter holds more
-// ids than it was built for, Spill builds it again for twice as many,
-// reading the Store once with Scan (layout 2.2). s is not changed; with
+// ids than it was built for, Spill builds it again for twice as many, up
+// to the largest filter Decode reads back (maxBloomIDs), reading the Store
+// once with Scan (layout 2.2). s is not changed; with
 // nothing to do Spill returns s. An error wraps ErrStore; blocks appended
 // before it stay in the Store, which nothing names.
 func (s *Snapshot) Spill() (*Snapshot, error) {
-	full := s.bloom.saturated || s.bloom.count > s.bloom.capacity
+	// A filter at its largest is not built again: the new one would be no
+	// larger (bloomFor).
+	full := s.bloom.saturated || s.bloom.count > s.bloom.capacity && s.bloom.capacity < maxBloomIDs
 	if s.ov.blocks.len() == 0 && !full {
 		return s, nil
 	}
@@ -288,7 +291,7 @@ func (s *Snapshot) liveRows(rs *rowSet, first int) []int {
 // Blocks that other snapshots of the Store appended add ids too, which
 // only costs a read when one is asked for.
 func (s *Snapshot) rebuildBloom() error {
-	f := newBloom(2 * max(s.bloom.count, 1))
+	f := newBloom(bloomFor(max(s.bloom.count, 1)))
 	var rs rowSet
 	err := s.st.Scan(func(ref Ref, b []byte) error {
 		rs.reset()
