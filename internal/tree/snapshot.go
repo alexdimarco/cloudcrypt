@@ -27,7 +27,8 @@ import (
 // the kind (layout section 8, cut 3); the head rows of nodes that are not
 // Deleted, with an entry of
 // each chunk of their chunk lists that keeps the chunk id's first 8 bytes,
-// and the block whose row holds the whole list (layout section 8, cut 1);
+// and the block whose row holds the whole list (layout section 8, cut 1)
+// and the modified time, which a head row does not keep (cut 5);
 // segment and object rows; the names heads use; the folder index; hash
 // indexes; a Bloom filter over the record ids in the Store; and small
 // tables. The row of every version and discard, heads included, is in the
@@ -39,12 +40,14 @@ type Snapshot struct {
 	hist  table[uint64] // each node's newest block, packed; 0 for none
 	heads table[headRow]
 	// crefs holds, for each head row, the block whose rows hold the row of
-	// the put whose chunk list the head takes (the head itself for a put),
-	// as hist holds a block: a packed Store reference or an overlay tag;
-	// 0 for a head with no chunk list. A table of its own, as hist is
-	// (condition LR-4), so that Spill, which gives each head whose list
-	// was in the overlay its Store block, copies its small pages and not
-	// the head rows' (layout section 8, cut 1).
+	// the put whose content the head takes (the head itself for a put), as
+	// hist holds a block: a packed Store reference or an overlay tag; 0
+	// for a head with no content, a delete head or a move whose content
+	// waits. Heads reads a head's chunk list (layout section 8, cut 1) and
+	// its modified time (cut 5) from there, and Chunk the whole chunk id. A
+	// table of its own, as hist is (condition LR-4), so that Spill, which
+	// gives each head whose content row was in the overlay its Store
+	// block, copies its small pages and not the head rows'.
 	crefs   table[uint64]
 	chunks  table[chunkRow]
 	objects table[wire.ObjectID]
@@ -149,12 +152,14 @@ func (n *nodeRow) kind() format.NodeKind {
 }
 
 // headRow is one head of a node that is not Deleted, delete and discarded
-// heads included (layout 2.2). 96 bytes; row 0 is never a head.
+// heads included (layout 2.2). 88 bytes, so a page of them is eleven pages
+// of 8 KiB; row 0 is never a head. It keeps no modified time: the row of
+// the put whose content the head takes holds it, in the block crefs names
+// (layout section 8, cut 5).
 type headRow struct {
 	id        format.VersionID
 	written   int64
-	psince    int64 // placement-since (step 9)
-	modified  int64
+	psince    int64  // placement-since (step 9)
 	sizeFlags uint64 // the size in the low 48 bits, the hf flags above
 	home      uint64 // segment row << 32 | record index
 	node      uint32
@@ -188,6 +193,13 @@ func (h *headRow) kind() format.RecordKind {
 
 func (h *headRow) nodeKind() format.NodeKind {
 	return format.NodeKind(h.sizeFlags >> hfNodeKindShift & 3)
+}
+
+// hasContent reports whether the head has content, a put or a move whose
+// content is known, and so a content block (crefs): every head but a
+// delete head and a move whose content waits (layout section 8, cut 5).
+func (h *headRow) hasContent() bool {
+	return h.kind() != format.KindDelete && h.sizeFlags&hfWaiting == 0
 }
 
 // chunkPrefix is how many bytes of a chunk id a chunk row keeps (layout
@@ -568,10 +580,13 @@ func (s *Snapshot) storeNode(r uint32, d *derived, rs *rowSet, names map[string]
 				hr.sizeFlags |= hfGroupStart
 			}
 			hr.next = next
+			// Every head with content names the block of the row its
+			// content comes from, whose chunk list and modified time
+			// Heads reads (layout section 8, cuts 1 and 5).
 			var cref uint64
-			if len(list) > 0 {
+			if src >= 0 {
 				if cref = rs.blockOf(src); cref == 0 {
-					panic("tree: a head's chunk list is in a row whose block is not known")
+					panic("tree: a head's content is in a row whose block is not known")
 				}
 			}
 			h := s.allocHead(hr, cref)
@@ -637,7 +652,7 @@ func setList[E any](t *smallTables, bit uint8, m *map[uint32][]E, r uint32, add 
 	(*m)[r] = list
 }
 
-// allocHead stores head row hr, whose chunk list is in the block cref,
+// allocHead stores head row hr, whose content row is in the block cref,
 // in a free head row, or a new one, and returns its number.
 func (s *Snapshot) allocHead(hr headRow, cref uint64) uint32 {
 	t := s.small
@@ -763,8 +778,10 @@ func (s *Snapshot) release(r uint32, keepSmall bool) map[string]uint32 {
 
 // headRowFor builds the head row of rec x of node row r with the range of
 // its chunk rows, which the caller fills from list: the chunk list of
-// src, the row its content comes from, or nil and -1 for a head with none.
-// nameOf gives the arena offset of a name of rs.
+// src, the row its content comes from, or nil and -1 for a head with no
+// content. The head row takes src's node kind, size and executable bit,
+// not its modified time, which stays in src's row in the history (layout
+// section 8, cut 5). nameOf gives the arena offset of a name of rs.
 func (s *Snapshot) headRowFor(r uint32, d *derived, rs *rowSet, x int32, nameOf func(uint32) uint32) (headRow, []chunkEntry, int) {
 	rec := &d.recs[x]
 	w := rs.row(int(rec.row))
@@ -792,7 +809,6 @@ func (s *Snapshot) headRowFor(r uint32, d *derived, rs *rowSet, x int32, nameOf 
 		if src.exec {
 			hr.sizeFlags |= hfExec
 		}
-		hr.modified = src.modified
 		list := rs.chunkList(src)
 		hr.chunks, hr.nchunks = s.allocChunks(uint32(len(list))), uint32(len(list))
 		return hr, list, at

@@ -227,11 +227,14 @@ func (s *Snapshot) missingOf(r uint32) format.NodeID {
 
 // Heads returns every head of node n with its slot, in ascending byte order
 // of version id, delete heads included (F-201). For a live node it reads,
-// for each head with a chunk list, the one block that holds the list
-// (layout section 8, cut 1), each block once; for a deleted node, whose
-// heads are not in memory (layout L-7), the node's whole history, from its
-// node row or, for a deleted node out of memory, from its entry in the
-// directory (layout section 8, cut 3). An error wraps ErrStore.
+// for each head with content, the one block that holds the row of the put
+// whose content the head takes, for its chunk list (layout section 8, cut
+// 1) and its modified time (cut 5), each block once: so a folder's head or
+// an empty file's reads a block too, and a delete head or a head whose
+// content waits reads none. For a deleted node, whose heads are not in
+// memory (layout L-7), it reads the node's whole history, from its node row
+// or, for a deleted node out of memory, from its entry in the directory
+// (layout section 8, cut 3). An error wraps ErrStore.
 func (s *Snapshot) Heads(n format.NodeID) ([]Head, error) {
 	c, ok := s.chainOf(n)
 	if !ok {
@@ -471,8 +474,9 @@ func locationCompare(a, b *Location) int {
 }
 
 // headView returns the VersionView of head row h with its slot, its chunk
-// list read from its block (headList). Bases is nil: counted bases live in
-// the history, not in a head row. An error wraps ErrStore.
+// list and modified time read from its content block (readContent). Bases
+// is nil: counted bases live in the history, not in a head row. An error
+// wraps ErrStore.
 func (s *Snapshot) headView(h uint32, slot Slot, reads *blockReads) (VersionView, error) {
 	hr := s.heads.at(h)
 	v := VersionView{
@@ -489,17 +493,17 @@ func (s *Snapshot) headView(h uint32, slot Slot, reads *blockReads) (VersionView
 	default:
 		v.NodeKind = hr.nodeKind()
 		v.Size = hr.sizeFlags & hfSizeMask
-		v.Modified = hr.modified
 		v.Executable = hr.sizeFlags&hfExec != 0
 		v.ContentHome = v.Home
 		if src, ok := s.small.moveSrc[h]; ok {
 			v.ContentHome = s.homeOf(src.seg, src.index)
 		}
-		chunks, err := s.headList(h, reads)
+		rs, w, err := s.readContent(h, reads)
 		if err != nil {
 			return VersionView{}, err
 		}
-		v.Chunks = chunks
+		v.Modified = w.modified
+		v.Chunks = rs.chunkRefs(w)
 	}
 	return v, nil
 }

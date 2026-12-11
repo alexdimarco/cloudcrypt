@@ -374,9 +374,10 @@ func (m *merger) node(r uint32, adds []added) error {
 
 // addNew puts node row r's k new rows, the first of rs, in the overlay,
 // and records in rs which overlay block holds each, so that a head stored
-// from one of them names the block its chunk list is in (layout section 8,
-// cut 1). It runs once the node's chain is read, since the blocks it adds
-// become the newest of the chain.
+// from one of them names the block its content row, with its chunk list
+// and modified time, is in (layout section 8, cuts 1 and 5). It runs once
+// the node's chain is read, since the blocks it adds become the newest of
+// the chain.
 func (m *merger) addNew(r uint32, rs *rowSet, k int) error {
 	if k == 0 {
 		return nil
@@ -541,13 +542,16 @@ func (s *Snapshot) seedHeads(r uint32, rs *rowSet) map[format.VersionID]seed {
 // headContent gives w, a put that becomes row i of rs, the content head
 // row h holds: its chunk list as memory keeps it, each id's first
 // chunkPrefix bytes (listPrefixes), whose whole list is in the block h's
-// content reference names (layout section 8, cut 1).
+// content reference names (layout section 8, cut 1); and places w in that
+// block, so that a head that takes its content names it, a head of a
+// folder or an empty file included, whose modified time is there too
+// (cut 5). Memory keeps no modified time, so w has none: the fast path
+// derives nothing from it, and writes no seeded row.
 func (s *Snapshot) headContent(h uint32, w *row, i int, rs *rowSet) {
 	hr := s.heads.at(h)
 	w.nodeKind = hr.nodeKind()
 	w.size = hr.sizeFlags & hfSizeMask
 	w.exec = hr.sizeFlags&hfExec != 0
-	w.modified = hr.modified
 	w.chunk, w.nchunk = uint32(len(rs.chunks)), hr.nchunks
 	for c := hr.chunks; c < hr.chunks+hr.nchunks; c++ {
 		cr := s.chunks.at(c)
@@ -560,8 +564,8 @@ func (s *Snapshot) headContent(h uint32, w *row, i int, rs *rowSet) {
 	}
 	if hr.nchunks > 0 {
 		w.list = listPrefixes
-		rs.place(i, *s.crefs.at(h))
 	}
+	rs.place(i, *s.crefs.at(h))
 }
 
 // rendering is what a snapshot shows of one node: its NodeView, whether

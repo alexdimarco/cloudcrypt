@@ -26,7 +26,12 @@ import (
 // memory needs leave the node rows for the directory of deleted nodes out
 // of memory, which the cache holds after them; the trees are those of
 // version 2.
-const CodeVersion = 3
+//
+// Version 4 (cut 5 of layout section 8): a head row keeps no modified
+// time, which the history holds, and every head with content names its
+// content block, a folder's and an empty file's too; the trees are those
+// of version 3.
+const CodeVersion = 4
 
 // Entry is one record of a merged segment, copied out of format.Record,
 // whose Raw and Fields alias the segment body (M2 design 3.1, 3.2). The

@@ -36,12 +36,12 @@ func (k *checker) fail(msg string, args ...any) {
 // which are the ones indexed) segment id, a repeated tag, label or key id,
 // or a head id twice in one node; a head outside its node's list, a head or
 // chunk row nothing uses, or a winner that is not one of its kept heads; a
-// head's content block (layout section 8, cut 1) that is not a block a
-// hist value may name, or an overlay block of another node, or that a head
-// with a chunk list lacks or a head without one has; a kept head first in
-// its list with no group mark, a group mark on a head that is not kept, a
-// group whose heads differ in what memory holds of their group key
-// (F-204), or a winner that is not the latest of the groups'
+// head's content block (layout section 8, cuts 1 and 5) that is not a
+// block a hist value may name, or an overlay block of another node, or
+// that a head with content lacks or a head with none has; a kept head
+// first in its list with no group mark, a group mark on a head that is
+// not kept, a group whose heads differ in what memory holds of their group
+// key (F-204), or a winner that is not the latest of the groups'
 // representatives; an overlay block that does not decode as a block of
 // its node, or that is not on its node's chain exactly once; a rendered
 // parent that is not a
@@ -224,13 +224,13 @@ func (k *checker) heads() {
 			k.fail("head row %d has undefined flags", h)
 		case hr.sizeFlags&hfGroupStart != 0 && (kind == format.KindDelete || hr.sizeFlags&hfDiscarded != 0):
 			k.fail("head row %d begins a group but is not kept", h)
-		case (hr.nchunks == 0) != (cref == 0) || !k.blockRef(cref, s.ov.blocks.len()):
-			k.fail("head row %d's content block is missing, has no chunk list, is not in the overlay, ends past the store's length %d or is longer than MaxBlock", h, k.key.StoreLen)
+		case hr.hasContent() != (cref != 0) || !k.blockRef(cref, s.ov.blocks.len()):
+			k.fail("head row %d's content block is missing, is on a head with no content, is not in the overlay, ends past the store's length %d or is longer than MaxBlock", h, k.key.StoreLen)
 		case hr.node <= rowRecovered || hr.node >= n || hr.next >= m || uint64(hr.chunks)+uint64(hr.nchunks) > c ||
 			uint32(hr.home>>32) >= segs:
 			k.fail("head row %d names a row out of range", h)
 		case kind == format.KindDelete:
-			if hr.parent != 0 || hr.name != 0 || hr.chunks != 0 || hr.nchunks != 0 || hr.modified != 0 ||
+			if hr.parent != 0 || hr.name != 0 || hr.chunks != 0 || hr.nchunks != 0 ||
 				hr.sizeFlags != uint64(kind)<<hfKindShift {
 				k.fail("delete head row %d holds placement or content", h)
 			}

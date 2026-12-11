@@ -34,9 +34,12 @@ import (
 //	the deleted nodes out of memory (layout section 8, cut 3), in strictly
 //	ascending byte order of id, 25 bytes each: id 16, newest block 8 (a
 //	Store reference, packed as hist holds it), kind 1;
-//	head rows, 104 bytes each, as in memory but for the name, which is its
+//	head rows, 96 bytes each, as in memory but for the name, which is its
 //	number in the name table below, followed by the head's content block
-//	(8, as crefs holds it);
+//	(8, as crefs holds it; 0 for a head with no content): id 32, written
+//	8, placement-since 8, size and flags 8, home 8, node 4, parent 4, name
+//	4, chunks 4, chunk count 4, next 4, content block 8 (a head row keeps
+//	no modified time since cut 5 of layout section 8);
 //	chunk rows, 20 bytes each: the chunk id's first 8 bytes, object 4,
 //	offset 4, plain length and location 4 (layout section 8, cut 1; the
 //	head row whose range holds a row is not written, since the ranges give
@@ -98,7 +101,7 @@ const (
 const (
 	nodeBytes    = 40
 	deletedBytes = 25
-	headBytes    = 104
+	headBytes    = 96
 	chunkCBytes  = 20
 	segBytes     = 39
 )
@@ -275,7 +278,6 @@ func (s *Snapshot) Encode(w io.Writer, key CacheKey) error {
 		c.bytes(hr.id[:])
 		c.u64(uint64(hr.written))
 		c.u64(uint64(hr.psince))
-		c.u64(uint64(hr.modified))
 		c.u64(hr.sizeFlags)
 		c.u64(hr.home)
 		for _, v := range []uint32{nodeNo.of(hr.node), nodeNo.of(hr.parent), name, chunkNo.of(hr.chunks), hr.nchunks, headNo.of(hr.next)} {
@@ -804,11 +806,11 @@ func (c *cacheReader) tables(s *Snapshot) []uint32 {
 		u32 := func(at int) uint32 { return binary.BigEndian.Uint32(b[at:]) }
 		u64 := func(at int) uint64 { return binary.BigEndian.Uint64(b[at:]) }
 		s.heads.add(headRow{
-			id: format.VersionID(b[0:32]), written: int64(u64(32)), psince: int64(u64(40)), modified: int64(u64(48)),
-			sizeFlags: u64(56), home: u64(64), node: u32(72), parent: u32(76), name: u32(80), chunks: u32(84),
-			nchunks: u32(88), next: u32(92),
+			id: format.VersionID(b[0:32]), written: int64(u64(32)), psince: int64(u64(40)),
+			sizeFlags: u64(48), home: u64(56), node: u32(64), parent: u32(68), name: u32(72), chunks: u32(76),
+			nchunks: u32(80), next: u32(84),
 		})
-		s.crefs.add(u64(96))
+		s.crefs.add(u64(88))
 	})
 	n = c.count(capChunks, "chunk count")
 	c.rows(n, chunkCBytes, "chunk rows", func(b []byte) {

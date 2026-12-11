@@ -140,10 +140,13 @@ func workingSet(fn func()) (high, floor uint64) {
 // the autosaved file's head names, of one an ordinary file's head names,
 // and of one no head names, and Heads of the autosaved file, each of which
 // reads the block that holds a head's chunk list, one for each head
-// (layout section 8, cut 1); Node, Heads and a late edit, a put whose base
-// is the put the delete names, of one of the year's temporary files, put
-// and then deleted, which since cut 3 of layout section 8 is a deleted node
-// out of memory, and Node of a node the snapshot does not hold, a lookup
+// (layout section 8, cut 1); Heads of a folder, whose head has no chunk
+// list, which since cut 5 of layout section 8 reads the block that holds
+// the folder's put, for its modified time; Node, Heads and a late edit, a
+// put whose base is the put the delete names, of one of the year's
+// temporary files, put and then deleted, which since cut 3 of layout
+// section 8 is a deleted node out of memory, and Node of a node the
+// snapshot does not hold, a lookup
 // that misses the node table and the directory of deleted nodes; Spill of
 // an overlay at its cap; Encode and Decode; and the removal
 // of 1,000 segments. Each reading one is
@@ -257,6 +260,8 @@ func BenchmarkTreeHistory(b *testing.B) {
 	if file == (format.NodeID{}) {
 		b.Fatal("no file of the year's imports has a head that names a chunk in a pack")
 	}
+	// The year's first folder, put in its first segment and never changed.
+	folder, folderTime := benchNodeID(0), newBenchGen(fx.y, 2).timeOf(0)
 	for _, v := range variants {
 		// The autosaved file's winner; the store's and the reopened
 		// variants also hold, as a head, the version that the one left
@@ -305,6 +310,14 @@ func BenchmarkTreeHistory(b *testing.B) {
 			run(b, v.reopen, func(b *testing.B) {
 				if hs, err := s.Heads(n); err != nil || len(hs) == 0 || len(hs[0].Chunks) == 0 {
 					b.Fatalf("Heads: %d heads, %v", len(hs), err)
+				}
+			})
+		})
+		b.Run("Heads/folder/"+v.name, func(b *testing.B) {
+			s := v.s
+			run(b, v.reopen, func(b *testing.B) {
+				if hs, err := s.Heads(folder); err != nil || len(hs) != 1 || hs[0].NodeKind != format.NodeFolder || hs[0].Modified != folderTime {
+					b.Fatalf("Heads of a folder: %+v, %v; want its put, modified at %d", hs, err, folderTime)
 				}
 			})
 		})

@@ -249,10 +249,11 @@ type rowSet struct {
 	blocks []chainBlock
 
 	// spans and placed say which block holds each row, so that a head
-	// stored from a row records the block its chunk list is in (layout
-	// section 8, cut 1): spans, in ascending order of first, for the rows
-	// a chain read or a merge's new rows; placed for a row the fast path
-	// seeded from a head in memory, with that head's content block.
+	// stored from a row records the block its content row is in (layout
+	// section 8, cuts 1 and 5): spans, in ascending order of first, for
+	// the rows a chain read or a merge's new rows; placed for a row the
+	// fast path seeded from a head in memory, with that head's content
+	// block.
 	spans  []rowSpan
 	placed map[int32]uint64
 

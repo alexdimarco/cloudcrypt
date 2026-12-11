@@ -14,20 +14,22 @@ import (
 	"github.com/alexdimarco/cloudcrypt/internal/wire"
 )
 
-// The heads' chunk lists in the history (layout section 8, cut 1). Memory
-// keeps, of each entry of a head's chunk list, the chunk id's first 8
-// bytes and what dedup and the presence check read (chunkRow), and of each
-// head the block whose rows hold the row of the put whose list the head
-// takes (Snapshot.crefs). Whatever needs a whole chunk id reads that one
-// block: Chunk, to confirm an entry whose prefix matches; Heads, which
-// gives the lists; and the fast path, when a new head's list ties with a
-// head's in memory on the prefixes (deriving.classes).
+// The heads' chunk lists and modified times in the history (layout section
+// 8, cuts 1 and 5). Memory keeps, of each entry of a head's chunk list,
+// the chunk id's first 8 bytes and what dedup and the presence check read
+// (chunkRow); of each head no modified time; and of each head with content
+// the block whose rows hold the row of the put whose content the head
+// takes (Snapshot.crefs). Whatever needs a whole chunk id or a head's
+// modified time reads that one block: Chunk, to confirm an entry whose
+// prefix matches; Heads, which gives the lists and the modified times;
+// and the fast path, when a new head's list ties with a head's in memory
+// on the prefixes (deriving.classes).
 
 // errBlockContent: the block a head's content reference names holds no
-// row whose chunk list is the one memory keeps of the head.
-var errBlockContent = errors.New("block does not hold the chunk list memory keeps of a head")
+// row whose content is the one memory keeps of the head.
+var errBlockContent = errors.New("block does not hold the content memory keeps of a head")
 
-// contentOf returns the row whose chunk list head row h takes: the head's
+// contentOf returns the row whose content head row h takes: the head's
 // own for a put, and for a move the put its chain reaches (F-202), each by
 // its version id and Home.
 func (s *Snapshot) contentOf(h uint32) (id format.VersionID, seg, index uint32) {
@@ -54,12 +56,12 @@ type blockReads struct {
 	sets map[uint64]*rowSet
 }
 
-// list returns the chunk list of the file put of node row r whose version
-// id and Home are id, seg and index, read from the block at, with the set
-// the block was decoded into, whose objects the list's entries name. A
+// content returns the row of the put of node row r whose version id and
+// Home are id, seg and index, read from the block at, with the set the
+// block was decoded into, whose objects the row's chunk list names. A
 // block that cannot be read or decoded, or that holds no such row, is an
 // error, which wraps ErrStore.
-func (b *blockReads) list(at uint64, r uint32, id format.VersionID, seg, index uint32) (*rowSet, []chunkEntry, error) {
+func (b *blockReads) content(at uint64, r uint32, id format.VersionID, seg, index uint32) (*rowSet, *row, error) {
 	s := b.s
 	rs, ok := b.sets[at]
 	if !ok {
@@ -92,11 +94,27 @@ func (b *blockReads) list(at uint64, r uint32, id format.VersionID, seg, index u
 	}
 	for i := range rs.len() {
 		w := rs.row(i)
-		if w.id == id && w.seg == seg && w.index == index && w.kind == format.KindPut && w.nodeKind == format.NodeFile {
-			return rs, rs.chunkList(w), nil
+		if w.id == id && w.seg == seg && w.index == index && w.kind == format.KindPut {
+			return rs, w, nil
 		}
 	}
 	return nil, nil, &StoreError{Ref: refOf(at), Err: errBlockContent}
+}
+
+// list returns the chunk list of the file put of node row r whose version
+// id and Home are id, seg and index, read from the block at as content
+// reads it, with the set the block was decoded into, whose objects the
+// list's entries name. A row that is not a file's is an error, which
+// wraps ErrStore.
+func (b *blockReads) list(at uint64, r uint32, id format.VersionID, seg, index uint32) (*rowSet, []chunkEntry, error) {
+	rs, w, err := b.content(at, r, id, seg, index)
+	if err != nil {
+		return nil, nil, err
+	}
+	if w.nodeKind != format.NodeFile {
+		return nil, nil, &StoreError{Ref: refOf(at), Err: errBlockContent}
+	}
+	return rs, rs.chunkList(w), nil
 }
 
 // sameEntries reports whether short, a chunk list as memory keeps it, each
@@ -121,36 +139,26 @@ func sameEntries(short []chunkEntry, shortObjects []wire.ObjectID, whole []chunk
 	return true
 }
 
-// headList returns head row h's chunk list as the format writes it, read
-// from the one block its content reference names (crefs), after checking
-// that it is the list memory keeps of the head; nil for a head whose list
-// is empty, which reads nothing. An error wraps ErrStore.
-func (s *Snapshot) headList(h uint32, reads *blockReads) ([]format.ChunkRef, error) {
+// readContent returns the row of the put whose content head row h, a head
+// with content, takes, read from the one block its content reference names
+// (crefs), with the set the block was decoded into: for a file, its chunk
+// list (layout section 8, cut 1), and for every put its modified time,
+// which no head row keeps (cut 5). It checks first that the row holds the
+// content memory keeps of the head: its node kind, size and executable bit,
+// and its chunk list entry by entry. An error wraps ErrStore.
+func (s *Snapshot) readContent(h uint32, reads *blockReads) (*rowSet, *row, error) {
 	hr := s.heads.at(h)
-	if hr.nchunks == 0 {
-		return nil, nil
-	}
 	at := *s.crefs.at(h)
 	id, seg, index := s.contentOf(h)
-	got, list, err := reads.list(at, hr.node, id, seg, index)
+	rs, w, err := reads.content(at, hr.node, id, seg, index)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if !s.holdsList(h, list, got.objects) {
-		return nil, &StoreError{Ref: refOf(at), Err: errBlockContent}
+	if w.nodeKind != hr.nodeKind() || w.size != hr.sizeFlags&hfSizeMask || w.exec != (hr.sizeFlags&hfExec != 0) ||
+		!s.holdsList(h, rs.chunkList(w), rs.objects) {
+		return nil, nil, &StoreError{Ref: refOf(at), Err: errBlockContent}
 	}
-	out := make([]format.ChunkRef, len(list))
-	for i, c := range list {
-		out[i] = format.ChunkRef{Location: c.loc, ChunkID: c.id, PlainLen: c.plain}
-		if c.loc == format.InPack || c.loc == format.InlineElsewhere {
-			out[i].Object = got.objects[c.object]
-		}
-		if c.loc == format.InPack {
-			out[i].Offset = uint64(c.offset)
-			out[i].SealedLen = c.plain + sealOverhead
-		}
-	}
-	return out, nil
+	return rs, w, nil
 }
 
 // holdsList reports whether list, read from a block, with its objects, is

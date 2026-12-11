@@ -306,10 +306,13 @@ func goneAt(c *Snapshot, block uint64, kind format.NodeKind) {
 // source of a head that is no move (layout section 7, condition LR-9);
 // and, since the heads' chunk lists are in the history (layout section 8,
 // cut 1), a head's content block past the store's length or in no overlay
-// block, a head with a chunk list and no content block or the reverse, a
-// kept head first in its list with no group mark, a group mark on a head
-// that is not kept, a group whose members differ in what memory holds of
-// them, and a winner that is not its groups' latest representative; and,
+// block, a head with a chunk list and no content block, a kept head first
+// in its list with no group mark, a group mark on a head that is not kept,
+// a group whose members differ in what memory holds of them, and a winner
+// that is not its groups' latest representative; since their modified
+// times are there too (cut 5), a head with content but no chunk list, a
+// folder's, with no content block, and a content block on a head with no
+// content, a delete head or a head whose content waits; and,
 // since deleted nodes leave memory (layout section 8, cut 3), a directory
 // of deleted nodes out of order or holding a node twice, a deleted node
 // with a node row or with the root's id, of a folder or of an undefined
@@ -372,6 +375,19 @@ func TestCacheDecodeRefusals(t *testing.T) {
 	}
 	if !okF || !okG || s.nodes.at(G).rparent != F || file == 0 || moveHead == 0 {
 		t.Fatalf("the set lacks rows to corrupt: F %v, G %v in F, file %d, move head %d", okF, okG, file, moveHead)
+	}
+	// Heads with no content: a delete head and a head whose content waits.
+	var deleteHead, waitingHead uint32
+	for h := uint32(1); h < s.heads.len(); h++ {
+		switch hr := s.heads.at(h); {
+		case hr.kind() == format.KindDelete:
+			deleteHead = h
+		case hr.sizeFlags&hfWaiting != 0:
+			waitingHead = h
+		}
+	}
+	if deleteHead == 0 || waitingHead == 0 {
+		t.Fatalf("the set lacks heads with no content to corrupt: delete head %d, waiting head %d", deleteHead, waitingHead)
 	}
 	// w (nid 33) has two groups: w1 in the root, the winner, and w2 in F.
 	W, okW := s.nodeRowOf(nid(33))
@@ -447,8 +463,17 @@ func TestCacheDecodeRefusals(t *testing.T) {
 		}},
 		{"content block in no overlay block", func(c *Snapshot) { *c.crefs.mut(c.nodes.at(file).head) = ovTag(5) }},
 		{"chunk list with no content block", func(c *Snapshot) { *c.crefs.mut(c.nodes.at(file).head) = 0 }},
-		{"content block of a head with no chunk list", func(c *Snapshot) {
-			*c.crefs.mut(c.nodes.at(F).head) = *c.crefs.at(c.nodes.at(file).head)
+		// Since cut 5 every head with content has a content block, a
+		// folder's included, so a block on F's head is no longer a
+		// refusal: a block that holds no row of F's content is found by
+		// the query that reads it (TestHeadsRefuseAWrongContentBlock).
+		// These cases refuse what Decode still can see.
+		{"folder head with no content block", func(c *Snapshot) { *c.crefs.mut(c.nodes.at(F).head) = 0 }},
+		{"content block of a delete head", func(c *Snapshot) {
+			*c.crefs.mut(deleteHead) = *c.crefs.at(c.nodes.at(file).head)
+		}},
+		{"content block of a head whose content waits", func(c *Snapshot) {
+			*c.crefs.mut(waitingHead) = *c.crefs.at(c.nodes.at(file).head)
 		}},
 		{"first kept head with no group mark", func(c *Snapshot) {
 			c.heads.mut(c.nodes.at(W).head).sizeFlags &^= hfGroupStart

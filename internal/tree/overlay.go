@@ -205,9 +205,10 @@ func (s *Snapshot) Spill() (*Snapshot, error) {
 	return t, nil
 }
 
-// movedHead is a head whose chunk list is in a row that Spill moves from
-// the overlay to the Store (layout section 8, cut 1): head row h of node
-// row r, whose row goes to the block'th of the blocks Spill appends for r.
+// movedHead is a head whose content row, with its chunk list and modified
+// time, is a row that Spill moves from the overlay to the Store (layout
+// section 8, cuts 1 and 5): head row h of node row r, whose row goes to the
+// block'th of the blocks Spill appends for r.
 type movedHead struct {
 	r, h  uint32
 	block int
@@ -217,8 +218,10 @@ type movedHead struct {
 // content reference names an overlay block, each with the block, of those
 // Spill appends for r, that its row goes to: rs holds r's overlay rows,
 // live those Spill keeps, and firsts where each block's rows start in
-// live. A head's chunk list is always a row of its own node, so these are
-// all the heads whose reference the spill must change.
+// live. A head's content row is always a row of its own node, so these are
+// all the heads whose reference the spill must change: every head with
+// content whose row was in the overlay, a folder's or an empty file's too
+// (cut 5).
 func (s *Snapshot) movedHeads(out []movedHead, r uint32, rs *rowSet, live []int, firsts []int) []movedHead {
 	for h := s.nodes.at(r).head; h != 0; h = s.heads.at(h).next {
 		if !isOvTag(*s.crefs.at(h)) {
@@ -332,7 +335,7 @@ func decodeAnyBlock(b []byte, ref Ref, rs *rowSet) error {
 // appender hands blocks to the Store's Append in batches of at most
 // appendBatchBytes, so the Store's one write never needs a large second
 // buffer (condition LR-4). A batch holds at most one block of a node.
-// Once a node's block is in the Store, the heads whose chunk lists it took
+// Once a node's block is in the Store, the heads whose content rows it took
 // from the overlay name it (placeHeads).
 type appender struct {
 	s     *Snapshot
@@ -354,7 +357,7 @@ func (a *appender) built() {
 }
 
 // add appends blocks of node row r, each naming the one before it, and
-// then gives the heads of moved, whose chunk lists their rows hold, their
+// then gives the heads of moved, whose content rows they hold, their
 // blocks. A node with several blocks appends them one at a time, since
 // each must name the place of the one before, which only the Store knows.
 func (a *appender) add(r uint32, blocks [][]byte, moved []movedHead) error {
@@ -383,7 +386,7 @@ func (a *appender) add(r uint32, blocks [][]byte, moved []movedHead) error {
 	return nil
 }
 
-// send appends the batch, and gives the heads whose chunk lists its blocks
+// send appends the batch, and gives the heads whose content rows its blocks
 // hold their blocks.
 func (a *appender) send() error {
 	if len(a.batch) == 0 {
