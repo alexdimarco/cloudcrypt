@@ -6,6 +6,8 @@
 
 package tree
 
+import "github.com/alexdimarco/cloudcrypt/internal/format"
+
 // Test-only access to the merge's internals.
 
 // visitsDuring runs fn with the placement's counting hook set and returns,
@@ -47,4 +49,15 @@ func indexProbesDuring(fn func()) (slots int) {
 	defer func() { indexProbes = nil }()
 	fn()
 	return slots
+}
+
+// chainsDerivedDuring runs fn with deriveChain's counting hook set and
+// returns, for each node, how many times a query derived its chain while
+// fn ran.
+func chainsDerivedDuring(fn func()) map[format.NodeID]int {
+	seen := make(map[format.NodeID]int)
+	chainDerived = func(id format.NodeID) { seen[id]++ }
+	defer func() { chainDerived = nil }()
+	fn()
+	return seen
 }

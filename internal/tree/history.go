@@ -38,10 +38,18 @@ func (s *Snapshot) Descends(n format.NodeID, h, b format.VersionID) (bool, error
 	if err != nil {
 		return false, err
 	}
+	return d.descends(h, b), nil
+}
+
+// descends is the walk of Descends over the node d holds derived, for h
+// other than b: back through counted bases from h, until it meets b. It
+// changes nothing in d, so that one derivation answers any number of
+// pairs, as FuzzMerge's oracle asks them (descender, a test helper).
+func (d *derived) descends(h, b format.VersionID) bool {
 	from, ok1 := d.find(&h)
 	to, ok2 := d.find(&b)
 	if !ok1 || !ok2 || !d.version(from) || !d.version(to) {
-		return false, nil
+		return false
 	}
 	seen := make([]bool, d.ws.len())
 	seen[from] = true
@@ -52,7 +60,7 @@ func (s *Snapshot) Descends(n format.NodeID, h, b format.VersionID) (bool, error
 		stack = stack[:len(stack)-1]
 		for _, y := range d.counted(x, &one) {
 			if y == to {
-				return true, nil
+				return true
 			}
 			if !seen[y] {
 				seen[y] = true
@@ -60,7 +68,7 @@ func (s *Snapshot) Descends(n format.NodeID, h, b format.VersionID) (bool, error
 			}
 		}
 	}
-	return false, nil
+	return false
 }
 
 // History returns an iterator over every present version of node n, oldest

@@ -419,11 +419,21 @@ func (s *Snapshot) stateOf(c *nodeChain) State {
 	return StateDeleted
 }
 
+// chainDerived, when not nil, is called with the node whose chain
+// deriveChain derives, each time it derives one. Only tests set it
+// (export_test.go), to count the chains that queries derive (finding
+// investigate/fuzzmerge-hangs-inside-its-cap: FuzzMerge's oracle derived a
+// node's chain again for each pair of versions it asked Descends of).
+var chainDerived func(id format.NodeID)
+
 // deriveChain reads the history of the node c names and derives it (steps
 // 1 to 6), in the working form of the slow path (condition LR-17); with
 // views, the set keeps every row's rowView too, for the views of all its
 // versions (History). An error wraps ErrStore.
 func (s *Snapshot) deriveChain(c *nodeChain, views bool) (*derived, error) {
+	if chainDerived != nil {
+		chainDerived(c.id)
+	}
 	ws := newWorkSet(new(rowSet))
 	if views {
 		ws.views = new(viewPages)

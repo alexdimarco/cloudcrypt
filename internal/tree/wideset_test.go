@@ -608,11 +608,19 @@ func namedIDs(entries []Entry, refused map[format.VersionID]Refused) []format.Ve
 // name in place of the rendered one, through a file, without its leading
 // "/", with a trailing "/") and of Recovered's names; Collides and
 // CollidesRecovered with every name shown and Recovered's names; and Chunk
-// of a chunk no record names.
+// of a chunk no record names. It asks Descends through descender, as
+// everything does.
 func answers(t *testing.T, s *Snapshot, entries []Entry, refused map[format.VersionID]Refused, nodes []format.NodeID) string {
 	t.Helper()
+	return answersBy(t, s, entries, refused, nodes, descender)
+}
+
+// answersBy is answers, asking whether one version of a node descends from
+// another through descends, here and in the everything it renders.
+func answersBy(t *testing.T, s *Snapshot, entries []Entry, refused map[format.VersionID]Refused, nodes []format.NodeID, descends descendsOf) string {
+	t.Helper()
 	var sb strings.Builder
-	sb.WriteString(everything(t, s, entries, nodes))
+	sb.WriteString(everythingBy(t, s, entries, nodes, descends))
 	named := namedIDs(entries, refused)
 	have := make(map[format.VersionID]bool)
 	byNode := make(map[format.NodeID][]format.VersionID)
@@ -652,14 +660,11 @@ func answers(t *testing.T, s *Snapshot, entries []Entry, refused map[format.Vers
 			}
 		}
 		probe := slices.Compact(slices.SortedFunc(slices.Values(byNode[n]), func(a, b format.VersionID) int { return bytes.Compare(a[:], b[:]) }))
+		asks := descends(t, s, n)
 		for _, h := range hist {
 			for _, x := range probe {
 				for _, pair := range [][2]format.VersionID{{h, x}, {x, h}} {
-					ok, err := s.Descends(n, pair[0], pair[1])
-					if err != nil {
-						t.Fatal(err)
-					}
-					if ok {
+					if asks(pair[0], pair[1]) {
 						fmt.Fprintf(&sb, "descends %x: %s %s\n", n[:2], lbl(pair[0]), lbl(pair[1]))
 					}
 				}

@@ -48,10 +48,13 @@ type reading struct {
 	cache   [32]byte
 }
 
-// readEvery runs every query of s (concurrentQueries) over qs.
+// readEvery runs every query of s (concurrentQueries) over qs. It asks
+// Descends itself of every pair that answers asks of (descendsEach), not
+// of one derivation, so that each pair is a call of the Snapshot's API
+// beside the merges and spills.
 func readEvery(t *testing.T, s *Snapshot, qs querySet) reading {
 	t.Helper()
-	a := answers(t, s, qs.entries, qs.refused, qs.nodes) + fmt.Sprintf("overlay %d bytes\n", s.OverlayBytes())
+	a := answersBy(t, s, qs.entries, qs.refused, qs.nodes, descendsEach) + fmt.Sprintf("overlay %d bytes\n", s.OverlayBytes())
 	return reading{a, cacheOf(t, s)}
 }
 

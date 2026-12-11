@@ -541,7 +541,15 @@ func fuzzMergeRoundTrip(t *testing.T, s *Snapshot, st *memStore) *Snapshot {
 // answers every query as the one Merge of the set does, and as the
 // Builder's fresh merge does; and that after each step the incremental
 // placement holds exactly what the full placement gives
-// (wantPlacedAsFull). Its signal (M2 design 11.5): built with the tag
+// (wantPlacedAsFull). Its corpus, testdata/fuzz/FuzzMerge, holds
+// one-chain-two-bases (oneChainInput(64)), one node of 64 versions with
+// two bases each, copied and spilled: with an oracle that derived the
+// node's chain again for each pair of versions it asked Descends of, it
+// ran for seconds, and under the fuzzer, which ends an input that runs
+// past 10 seconds, for longer than that (finding
+// investigate/fuzzmerge-hangs-inside-its-cap). answers derives each chain
+// once for its pairs (descender), and TestOracleDerivesChainsLinearly
+// counts the derivations. Its signal (M2 design 11.5): built with the tag
 // cloudcrypt_plant_tree_bug (plant_tree_bug_test.go), the fast path drops
 // a node's pending names and waiting discards, which no seed
 // shows and the seeds of fuzzMergeNearPlant show after one change, and a

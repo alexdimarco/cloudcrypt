@@ -86,8 +86,17 @@ func cacheSet(seed uint64) ([]Entry, map[format.VersionID]Refused, map[Root]bool
 }
 
 // everything renders the answer of every query of s over the nodes and
-// entries of a set, for comparing two snapshots.
+// entries of a set, for comparing two snapshots. It asks Descends of every
+// pair of a node's versions through descender, which derives the node's
+// chain once for them all.
 func everything(t *testing.T, s *Snapshot, entries []Entry, nodes []format.NodeID) string {
+	t.Helper()
+	return everythingBy(t, s, entries, nodes, descender)
+}
+
+// everythingBy is everything, asking whether one version of a node
+// descends from another through descends.
+func everythingBy(t *testing.T, s *Snapshot, entries []Entry, nodes []format.NodeID, descends descendsOf) string {
 	t.Helper()
 	var sb strings.Builder
 	sb.WriteString(summary(t, s, entries, nodes))
@@ -150,13 +159,10 @@ func everything(t *testing.T, s *Snapshot, entries []Entry, nodes []format.NodeI
 			versions = append(versions, v.ID)
 			fmt.Fprintf(&sb, "history %x: %+v\n", n[:2], v)
 		}
+		pair := descends(t, s, n)
 		for _, h := range versions {
 			for _, b := range versions {
-				ok, err := s.Descends(n, h, b)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if ok {
+				if pair(h, b) {
 					fmt.Fprintf(&sb, "descends %s %s\n", lbl(h), lbl(b))
 				}
 			}
