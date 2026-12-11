@@ -117,18 +117,19 @@ func (m *imageStore) Scan(fn func(r Ref, block []byte) error) error {
 }
 
 // fuzzCacheSeeds returns caches with the store images they name, for
-// FuzzCacheDecode's seed corpus: the fresh merge of a set that fills every
-// table the cache holds (cacheSet); the part of that set with placements of
-// every kind, without its random histories, as a fresh merge, merged step
-// by step with blocks in the overlay and a removed segment, and spilled;
-// the fresh merge of a set whose deleted nodes leave memory (deletedSet);
-// and the snapshot of no records. Each carries a saturated Bloom filter,
-// one with no pages: the filter of a snapshot whose Builder had no rows,
-// once a merge adds one. A filter with pages takes at least 16 KiB, where
-// any bits decode, and the fuzzer minimizes each input that finds new
-// coverage, for up to a minute by default, by removing bytes one at a
-// time and then in every range, so seeds of a few KiB leave it more of a
-// short run to change them. TestCacheRoundTrip and
+// FuzzCacheDecode's seed corpus: eight small sets whose caches are mostly
+// what places their nodes and the folder index; the fresh merge of a set
+// that fills every table the cache holds (cacheSet); the part of that set
+// with placements of every kind, without its random histories, as a fresh
+// merge, merged step by step with blocks in the overlay and a removed
+// segment, and spilled; the fresh merge of a set whose deleted nodes leave
+// memory (deletedSet); and the snapshot of no records. Each carries a
+// saturated Bloom filter, one with no pages: the filter of a snapshot
+// whose Builder had no rows, once a merge adds one. A filter with pages
+// takes at least 16 KiB, where any bits decode, and the fuzzer minimizes
+// each input that finds new coverage, for up to a minute by default, by
+// removing bytes one at a time and then in every range, so seeds of a few
+// KiB leave it more of a short run to change them. TestCacheRoundTrip and
 // TestCacheDecodeNeverPanics cover the pages.
 func fuzzCacheSeeds(tb testing.TB) [][2][]byte {
 	tb.Helper()
@@ -144,6 +145,12 @@ func fuzzCacheSeeds(tb testing.TB) [][2][]byte {
 		}
 		out = append(out, [2][]byte{b.Bytes(), slices.Clone(st.data)})
 	}
+	// addNoBlocks adds s with an image of st's header only.
+	addNoBlocks := func(s *Snapshot, st *memStore, entries []Entry) {
+		tb.Helper()
+		add(s, st, entries)
+		out[len(out)-1][1] = slices.Clone(st.data[:memHeader])
+	}
 	build := func(entries []Entry, refused map[format.VersionID]Refused, release map[format.NodeID]bool) (*Snapshot, *memStore) {
 		tb.Helper()
 		st := newMemStore()
@@ -158,8 +165,51 @@ func fuzzCacheSeeds(tb testing.TB) [][2][]byte {
 		return s, st
 	}
 
+	// First, small sets whose caches are mostly node rows, rows of what
+	// places them and the folder index, so that the fuzzer's changes land
+	// in a folder entry more often than in the seeds after them (finding
+	// tests/fuzz-plant-signals-not-reliable): for n of 8 to 19, n folders,
+	// each in the one before and each deleted, kept for the empty file at
+	// the bottom; and n empty files with short names, half in the root and
+	// half in a folder. They come first and there are 24 of them, since the
+	// fuzzer gives the inputs of its corpus turns in order, a turn ends at
+	// the first input that finds new coverage, and a short run has few
+	// rounds of turns; and each has a store image with no block, so that a
+	// turn runs more inputs: the queries that read the history then return
+	// ErrStore at once. In these caches one change of a bit in 18 to 25
+	// reaches the bug that fuzz_plant_test.go plants, against one in 40 to
+	// 85 in the others, but for the snapshot of no records, which has no
+	// folder entry [measured on 2026-12-11: every bit of every byte of each
+	// cache flipped once, and counted when the planted Decode accepts the
+	// bytes and Decode refuses them].
+	var entries []Entry
+	var s *Snapshot
+	var st *memStore
+	for n := 8; n < 20; n++ {
+		entries = nil
+		parent := root
+		for i := range n {
+			f := format.NodeID{0x4b, byte(i)}
+			entries = append(entries, folderPut(fmt.Sprint("chain", i), f, parent, fmt.Sprint(i), 1), del(fmt.Sprint("chain gone", i), f, 2, fmt.Sprint("chain", i)))
+			parent = f
+		}
+		entries = append(entries, filePut("chain file", format.NodeID{0x4b, 0xff}, parent, "f", 3, content{}))
+		s, st = build(entries, nil, nil)
+		addNoBlocks(s, st, entries)
+		entries = []Entry{folderPut("flat", format.NodeID{0x4c, 0xff}, root, "F", 1)}
+		for i := range n {
+			p := root
+			if i%2 == 1 {
+				p = format.NodeID{0x4c, 0xff}
+			}
+			entries = append(entries, filePut(fmt.Sprint("flat", i), format.NodeID{0x4c, byte(i)}, p, fmt.Sprint(i), 1, content{}))
+		}
+		s, st = build(entries, nil, nil)
+		addNoBlocks(s, st, entries)
+	}
+
 	entries, refused, release, _ := cacheSet(1)
-	s, st := build(entries, refused, release)
+	s, st = build(entries, refused, release)
 	add(s, st, entries)
 
 	// The part of the set with placements of every kind: randomSet's
@@ -219,10 +269,15 @@ func fuzzCacheSeeds(tb testing.TB) [][2][]byte {
 // snapshot that decodes but would make a later query panic is caught, and
 // so is a block that would make a chain walk panic.
 // Break it by: drop k.folders from the stages checkSnapshot runs, the bug
-// that building with -tags cloudcrypt_plant_cache_bug plants: run with
-// -fuzzminimizetime 1s, the fuzzer finds within 30 seconds a cache whose
-// folder index disagrees with its nodes, on which List panics or whose
-// encoding Decode refuses.
+// that building with -tags cloudcrypt_plant_cache_bug plants: the fuzzer
+// then finds a cache whose folder index disagrees with its nodes, on which
+// List panics or whose encoding Decode refuses, in 10 of 10 runs of 30
+// seconds, each from an empty fuzz cache with -parallel=4 and
+// -fuzzminimizetime=1s, at 1 to 23 seconds, where it found it in 7 of 10
+// before the first 24 seeds were added (finding
+// tests/fuzz-plant-signals-not-reliable) [measured on 2026-12-11 on an
+// Apple M4 Max]; a hosted runner, whose cores are slower [judgement], may
+// find it less often.
 func FuzzCacheDecode(f *testing.F) {
 	for _, seed := range fuzzCacheSeeds(f) {
 		f.Add(seed[0], seed[1])

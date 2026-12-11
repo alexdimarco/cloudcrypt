@@ -26,8 +26,16 @@
 # (-fuzzminimizetime=1s). With Go's default of 60 seconds, minimizing took
 # most of a 30-second run in M2's slice 2, which ran no new input in the
 # last 15 to 25 seconds of such runs, and found a bug planted in
-# FuzzCacheDecode in 1 of 3 runs, against 3 of 3 with 1 second. A failing
-# input is still written, only less minimized.
+# FuzzCacheDecode in 1 of 3 runs, against 3 of 3 with 1 second; those runs
+# had this machine's 14 workers, and whether their fuzz caches were empty
+# is not known. A failing input is still written, only less minimized.
+# Minimizing still takes most of a short run, since every input with new
+# coverage costs up to a second. With 4 workers, about a hosted runner's
+# cores [recall], and an empty fuzz cache each run, 30-second runs found
+# the bugs planted in FuzzCacheDecode and FuzzMerge in 7 of 10 runs each,
+# and in 10 of 10 and 9 of 10 once seeds one change from each bug went
+# first in their corpora (measured on 2026-12-11 on an Apple M4 Max, whose
+# cores are faster than a hosted runner's [judgement]).
 #
 # A malformed line, a target that does not exist and an empty list all fail,
 # because "go test -fuzz" with a name that matches no fuzz target passes.

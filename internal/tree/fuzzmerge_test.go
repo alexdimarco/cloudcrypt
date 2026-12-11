@@ -304,19 +304,27 @@ func mergeAllocated(fn func()) uint64 {
 
 // fuzzMergeSeeds returns FuzzMerge's seed inputs: histories as devices
 // write them, delivered in one step (one file edited five times; two files
-// edited, moved, deleted and discarded, in folders), and random bytes of a
-// few lengths, each a record set of some shape, made from a fixed
-// generator.
+// edited, moved, deleted and discarded, in folders); random bytes of a few
+// lengths, each a record set of some shape, made from a fixed generator; a
+// plan whose last step, a removal, would erase what its second step could
+// get wrong; and the seeds of fuzzMergeNearPlant.
+// TestFuzzMergeSeedsAsDescribed checks the first two.
 func fuzzMergeSeeds() [][]byte {
 	edits := []byte{0, 0, 0, 0, 0}
 	for i := range 5 {
 		edits = append(edits, 0, 0, 0, 2, 0, 3, byte(10+i), 0)
 	}
+	// Folder A (node 0x41) in the root; file a.txt (node 0x40) put in A,
+	// edited there on two devices, one edit moved to the root and that
+	// move discarded, so the other edit shows in A; file b (node 0x42) put
+	// in A, its put the last record, and deleted by the record before it,
+	// which names the put by its index (finding
+	// tests/fuzzmerge-seed-not-as-described).
 	two := []byte{2, 0, 0x55, 0, 0}
 	for i, r := range [][8]byte{
 		{1, 1, 0, 1, 3, 3, 1, 0}, {0, 0, 2, 2, 3, 3, 2, 0x20}, {0, 0, 2, 2, 0, 3, 5, 0x20},
-		{0x80, 0, 2, 2, 0, 4, 6, 0x40}, {2, 0, 0, 3, 0, 3, 7, 0x40}, {4, 0, 0, 0, 3, 0, 8, 0x60},
-		{3, 0, 0, 0, 0, 3, 9, 0x60}, {0, 0x10, 0, 2, 0, 3, 4, 0x80},
+		{0, 0x30, 2, 2, 4, 3, 6, 0x40}, {2, 0, 0, 3, 0, 3, 7, 0x40}, {4, 0, 0, 0, 3, 0, 8, 0x60},
+		{3, 2, 0, 0, 7<<2 | 1, 3, 9, 0x60}, {0, 2, 2, 11, 3, 3, 4, 0x80},
 	} {
 		r[6] += byte(i)
 		two = append(two, r[:]...)
@@ -330,7 +338,113 @@ func fuzzMergeSeeds() [][]byte {
 		}
 		out = append(out, b)
 	}
+	// A refused version of node 0x40 that is also merged, in step 1, after
+	// a version naming it in step 0, and a waiting discard in segment 3,
+	// which the last step removes, so that the removal derives the node
+	// again from its chain. A fast path that took the refused version
+	// would leave a wrong state after step 1 that the removal then erases
+	// (finding tests/fuzzmerge-final-removal-masks-steps).
+	out = append(out, []byte{0, 0, 0, 4, 0,
+		0, 0, 0, 0, 5, 3, 20, 0,
+		0x18, 0, 0, 0, 2, 3, 10, 0x21,
+		4, 0, 0, 0, 3, 2, 30, 0x44})
+	for v := range fuzzMergeNearPlants {
+		out = append(out, fuzzMergeNearPlant(v))
+	}
 	return out
+}
+
+// fuzzMergeNearPlants is how many seeds fuzzMergeNearPlant gives, the last
+// seeds of fuzzMergeSeeds.
+const fuzzMergeNearPlants = 4
+
+// fuzzMergeNearPlant returns seed v of those one change from the bug that
+// plant_tree_bug_test.go plants, none of which shows an effect of it
+// itself (finding tests/fuzz-plant-signals-not-reliable). On each of six
+// nodes a record of step 0 names, by its index, a version that arrives in
+// step 1 with an edit of the node: as a base on three nodes, and as a
+// discard's target on the other three, which nodes v chooses. Step 1 then
+// derives each node by the slow path, since a new id is a pending name or
+// a waiting discard's target. A change to bits 0 and 1 of the named
+// version's byte 7 that moves it to step 2 or 3 leaves the edit alone in
+// step 1, which the fast path takes, and the bug then forgets the name
+// before the version arrives, so that the version becomes a head, or is
+// not discarded. The seeds differ in which nodes have which case and in
+// their names.
+func fuzzMergeNearPlant(v int) []byte {
+	b := []byte{5, 0, 0, 0, 0}
+	for j := range byte(6) {
+		at := byte((len(b) - fuzzMergeHeader) / fuzzMergeRecord)
+		name := byte((2*int(j) + v) % len(fuzzMergeNames))
+		// Byte 1 of the named version is 18+j: node j of six, content 1.
+		if (int(j)+v)%2 == 0 {
+			b = append(b,
+				0, j, 0, name, (at+2)<<2|1, 3, 1, 0, // a put naming the third record
+				0, j, 0, name, 0, 3, 2, 1, // an edit of the put, in step 1
+				0, 18+j, 0, name, 3, 3, 3, 1) // the named version, in step 1
+			continue
+		}
+		b = append(b,
+			0, j, 0, name, 3, 3, 1, 0, // a put
+			4, j, 0, 0, 3, (at+3)<<2|1, 1, 0, // a discard of the fourth record
+			0, j, 0, name, 1<<2, 3, 2, 1, // an edit of the put, in step 1
+			0, 18+j, 0, name, 3, 3, 3, 1) // the discard's target, in step 1
+	}
+	return b
+}
+
+// TestFuzzMergeSeedsAsDescribed checks that the seeds of FuzzMerge that
+// stand for histories devices write hold what fuzzMergeSeeds says they
+// hold (finding tests/fuzzmerge-seed-not-as-described): the first, one
+// file edited five times, five versions in one chain and one head; the
+// second, two files edited, moved, deleted and discarded, in folders, a
+// file shown in a folder, a move that is a version, an applied discard and
+// a deleted file.
+// Break it by: in fuzzMergeSeeds, give the second seed's delete no base
+// (byte 4 of the seed's seventh record 3), so that it ends no version.
+func TestFuzzMergeSeedsAsDescribed(t *testing.T) {
+	seeds := fuzzMergeSeeds()
+	fs := decodeFuzzMergeSet(seeds[0])
+	s := fresh(t, fs.kept, fs.refused, fs.release)
+	wantHeads(t, s, nid(0x40), "fz4:winner")
+	versions := 0
+	for _, err := range s.History(nid(0x40), false) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		versions++
+	}
+	if versions != 5 {
+		t.Errorf("the first seed: %d versions of its file, want 5", versions)
+	}
+
+	fs = decodeFuzzMergeSet(seeds[1])
+	s = fresh(t, fs.kept, fs.refused, fs.release)
+	var inFolder, moved, discarded, deleted bool
+	for _, n := range fs.nodes {
+		v, ok := s.Node(n)
+		if !ok {
+			continue
+		}
+		inFolder = inFolder || v.Shown && v.Kind == format.NodeFile && v.RenderedParent != root && !v.InRecovered
+		deleted = deleted || v.State == StateDeleted && v.Kind == format.NodeFile
+		heads, err := s.Heads(n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, h := range heads {
+			discarded = discarded || h.Slot == SlotDiscarded
+		}
+		for v, err := range s.History(n, false) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			moved = moved || v.Kind == format.KindMove
+		}
+	}
+	if !inFolder || !moved || !discarded || !deleted {
+		t.Errorf("the second seed: a file shown in a folder %v, a move %v, an applied discard %v, a deleted file %v; want all four", inFolder, moved, discarded, deleted)
+	}
 }
 
 // fuzzMergeRoundTrip encodes s and decodes it over st, failing the test on
@@ -358,19 +472,30 @@ func fuzzMergeRoundTrip(t *testing.T, s *Snapshot, st *memStore) *Snapshot {
 // removed in a last step. It requires that Merge never panics; that one
 // Merge of the set allocates at most 16 times the records' size plus a
 // fixed amount (mergeAllocBound), and each step of the plan likewise for
-// the set it gives; and that the plan's result answers every query as the
-// one Merge of the set does, and as the Builder's fresh merge does; and
-// that after each step the incremental placement holds exactly what the
-// full placement gives (wantPlacedAsFull). Its signal (M2 design 11.5):
-// built with the tag cloudcrypt_plant_tree_bug
-// (plant_tree_bug_test.go), the fast path drops a node's pending names,
-// waiting discards and holders, which no seed shows, and one 30-second run
-// of the fuzzer must find an input that shows it.
+// the set it gives; that after each step but the last the plan's snapshot
+// answers every query as one Merge of the records merged so far does,
+// under that step's refused-version map, so that a later step, such as
+// the removal, cannot hide what an earlier step got wrong (finding
+// tests/fuzzmerge-final-removal-masks-steps); that the plan's result
+// answers every query as the one Merge of the set does, and as the
+// Builder's fresh merge does; and that after each step the incremental
+// placement holds exactly what the full placement gives
+// (wantPlacedAsFull). Its signal (M2 design 11.5): built with the tag
+// cloudcrypt_plant_tree_bug (plant_tree_bug_test.go), the fast path drops
+// a node's pending names, waiting discards and holders, which no seed
+// shows and the seeds of fuzzMergeNearPlant show after one change, and a
+// 30-second run of the fuzzer is to find an input that shows it; the
+// rates measured are in plant_tree_bug_test.go.
 // Break it by: in merger.run, skip findAffected, so a node that held a
 // record of a removed segment is not derived again (a random seed removes
 // segments).
 func FuzzMerge(f *testing.F) {
-	for _, seed := range fuzzMergeSeeds() {
+	// The seeds one change from the planted bug go first: the fuzzer gives
+	// the inputs of its corpus turns in order, and a short run has few
+	// rounds of turns (finding tests/fuzz-plant-signals-not-reliable).
+	seeds := fuzzMergeSeeds()
+	near := len(seeds) - fuzzMergeNearPlants
+	for _, seed := range append(seeds[near:len(seeds):len(seeds)], seeds[:near]...) {
 		f.Add(seed)
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
@@ -405,6 +530,22 @@ func FuzzMerge(f *testing.F) {
 			}
 			if fs.sched[i]&2 != 0 {
 				s = fuzzMergeRoundTrip(t, s, st)
+			}
+			// After each step but the last, which the comparisons below
+			// check, the plan's snapshot answers as one Merge of the
+			// records merged so far does, under the step's refused-version
+			// map: a later step that derives a node again from its chain,
+			// as the removal does, would otherwise hide what an earlier
+			// step got wrong (finding
+			// tests/fuzzmerge-final-removal-masks-steps).
+			if i < len(fs.steps)-1 {
+				one, _, err := Merge(Empty(newMemStore()), Input{Add: merged, Refused: in.Refused, Release: in.Release})
+				if err != nil {
+					t.Fatalf("one Merge of the records of steps 0 to %d: %v", i, err)
+				}
+				if got, want := answers(t, s, fs.all, fs.refused, fs.nodes), answers(t, one, fs.all, fs.refused, fs.nodes); got != want {
+					t.Fatalf("after step %d, the plan's merges answer otherwise than one Merge of the records merged so far: %s", i, firstDiff(got, want))
+				}
 			}
 		}
 
