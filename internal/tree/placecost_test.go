@@ -1,0 +1,525 @@
+// Copyright 2026 DiMarco Technology Solutions Inc
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+package tree
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"testing"
+
+	"github.com/alexdimarco/cloudcrypt/internal/format"
+)
+
+// The tests of what the incremental placement and the queries over the
+// rendered tree cost (M2 design 3.5's incremental paragraph and 3.6: a
+// merge of k records costs about O(k), plus the folders it touches, plus
+// one cycle walk over the folders). Each counts, through the placement's
+// counting hook (visitsDuring), the node rows that a merge or a query
+// reads, at a size n and at 2n: work that grows with n about doubles,
+// while a walk or a scan repeated for each of n rows grows about four
+// times. Each also checks that the result is the fresh merge's.
+
+// costNode returns node i of a cost test's set tag.
+func costNode(tag byte, i int) format.NodeID {
+	return format.NodeID{0x43, tag, byte(i >> 16), byte(i >> 8), byte(i)}
+}
+
+// costChain returns n folder puts of set tag in segment seg, folder i
+// inside folder i-1 and the first inside top.
+func costChain(tag byte, n int, top format.NodeID, seg byte) []Entry {
+	out := make([]Entry, 0, n)
+	parent := top
+	for i := range n {
+		id := costNode(tag, i)
+		out = append(out, in(folderPut(fmt.Sprint("cost chain ", tag, " ", i), id, parent, fmt.Sprint("d", i), 1), seg, i))
+		parent = id
+	}
+	return out
+}
+
+// costFiles returns n file puts of set tag in segment seg, file i named
+// name i in folder parent(i), written at w, with content of its own.
+func costFiles(tag byte, n int, parent func(i int) format.NodeID, name string, w int64, seg byte) []Entry {
+	out := make([]Entry, 0, n)
+	for i := range n {
+		label := fmt.Sprint("cost file ", tag, " ", i, " ", w)
+		out = append(out, in(filePut(label, costNode(tag, i), parent(i), fmt.Sprint(name, i), w, inline(label, 3)), seg, i))
+	}
+	return out
+}
+
+// costFolders returns n empty folders of set tag in the root, in segment
+// seg, and the deletes of each, in segment seg+1.
+func costFolders(tag byte, n int, seg byte) (puts, dels []Entry) {
+	for i := range n {
+		label := fmt.Sprint("cost folder ", tag, " ", i)
+		puts = append(puts, in(folderPut(label, costNode(tag, i), root, fmt.Sprint("folder ", tag, " ", i), 1), seg, i))
+		dels = append(dels, in(del(label+" deleted", costNode(tag, i), 2, label), seg+1, i))
+	}
+	return puts, dels
+}
+
+// visitsOf returns how many times fn read a node row, through the
+// placement's counting hook.
+func visitsOf(fn func()) int {
+	n := 0
+	for _, c := range visitsDuring(fn) {
+		n += c
+	}
+	return n
+}
+
+// mergeCounted merges in into prev, failing the test on an error, and
+// returns the new snapshot and how many times the merge read a node row.
+func mergeCounted(t *testing.T, prev *Snapshot, in Input) (*Snapshot, int) {
+	t.Helper()
+	var s *Snapshot
+	var err error
+	visits := visitsOf(func() { s, _, err = Merge(prev, in) })
+	if err != nil {
+		t.Fatalf("Merge: %v", err)
+	}
+	return s, visits
+}
+
+// wantFresh fails the test unless s, which merges of entries made, holds
+// what the full placement gives over its rows and lists the tree as the
+// fresh merge of entries does.
+func wantFresh(t *testing.T, what string, s *Snapshot, entries []Entry) {
+	t.Helper()
+	wantPlacedAsFull(t, what, s)
+	if got, want := canonical(t, s), canonical(t, fresh(t, entries, nil, nil)); got != want {
+		t.Fatalf("%s: the tree listing differs from the fresh merge's: %s", what, firstDiff(got, want))
+	}
+}
+
+// wantLinear fails the test unless cost(2n), node rows read at size 2n,
+// is at most 2.5 times cost(n): work that grows as n does doubles, and
+// work that grows as n times n grows four times.
+func wantLinear(t *testing.T, what string, n int, cost func(n int) int) {
+	t.Helper()
+	a, b := cost(n), cost(2*n)
+	t.Logf("%s: %d node rows read at n = %d, %d at n = %d", what, a, n, b, 2*n)
+	if 2*b > 5*a {
+		t.Errorf("%s: %d node rows read at n = %d, %d at n = %d, %.2f times; work that grows as n does about doubles", what, a, n, b, 2*n, float64(b)/float64(max(a, 1)))
+	}
+}
+
+// wantFlat fails the test unless cost(2n) is at most cost(n) and a
+// quarter, plus 4: a query about one name reads about as much whatever the
+// number of other names.
+func wantFlat(t *testing.T, what string, n int, cost func(n int) int) {
+	t.Helper()
+	a, b := cost(n), cost(2*n)
+	t.Logf("%s: %d node rows read at n = %d, %d at n = %d", what, a, n, b, 2*n)
+	if 4*b > 5*a+16 {
+		t.Errorf("%s: %d node rows read at n = %d, %d at n = %d; a query about one name should read about as much whatever n is", what, a, n, b, 2*n)
+	}
+}
+
+// TestPlacementWalksChainsOnce checks that the incremental placement walks
+// each folder above the rows it places again once in a merge, as the full
+// placement does, and not once for each row below it (findings
+// equivalence/deep-chain-quadratic and hostile/deep-chain-walks): a chain
+// of n nested folders merged into the empty snapshot in one call; the
+// same chain under a parent no record has, so that it waits; and the chain
+// closed into a ring by its first folder's parent, a cycle of n folders
+// whose latest edge goes unused. The node rows each merge reads grow about
+// as n does, from n = 512 to 1,024, where walking up to the top of the
+// chain from each row read about n times n / 2; one Merge of each
+// allocates within FuzzMerge's bound (mergeAllocBound, design 11.5), which
+// the walks' own sets passed nearly eight times over at n = 1,024; and
+// each result is the fresh merge's.
+// Break it by: in incPlacer.cycles, give each walk a new cycleWalk of its
+// own, so that it walks up to the top of the edges again.
+// Rules: F-208.
+func TestPlacementWalksChainsOnce(t *testing.T) {
+	ghost := costNode(0xff, 0)
+	for _, c := range []struct {
+		name string
+		make func(n int) []Entry
+	}{
+		{"a chain of n folders", func(n int) []Entry { return costChain(1, n, root, 1) }},
+		{"a chain of n folders under a parent no record has", func(n int) []Entry { return costChain(2, n, ghost, 1) }},
+		{"a ring of n folders", func(n int) []Entry {
+			es := costChain(3, n, root, 1)
+			es[0].Parent = costNode(3, n-1)
+			return es
+		}},
+	} {
+		wantLinear(t, c.name+", merged in one call", 512, func(n int) int {
+			es := c.make(n)
+			s, visits := mergeCounted(t, Empty(newMemStore()), Input{Add: es})
+			wantFresh(t, fmt.Sprintf("%s, n = %d", c.name, n), s, es)
+			var err error
+			got := mergeAllocated(func() { _, _, err = Merge(Empty(newMemStore()), Input{Add: es}) })
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bound := mergeAllocBound(es); got > bound {
+				t.Errorf("%s, n = %d: one Merge allocated %d bytes, over FuzzMerge's bound of %d", c.name, n, got, bound)
+			}
+			return visits
+		})
+	}
+}
+
+// TestOrphanRootFoundOnce checks that a pass over many nodes that wait
+// finds each one's missing parent id with walks that remember, for every
+// row they pass, the orphan root above it, and not with a walk up to the
+// orphan root for each node (findings equivalence/deep-chain-quadratic and
+// hostile/deep-chain-walks): a chain of n nested folders waits under a
+// parent no record has, and n files each have a conflict copy in folder i
+// of the chain; Canonical lists them and Conflicts gives the copies, each
+// with its missing parent id; then the parent's put arrives, so that every
+// folder and copy of the chain shows, and Changes compares what the
+// snapshot before showed of each, its missing parent id included. Each
+// reads a number of node rows that grows about as n does, from n = 512 to
+// 1,024, and the merge's result is the fresh merge's.
+// Break it by: in Snapshot.missingOf, leave out the memo's lookup, so that
+// each row walks up to the orphan root again.
+// Rules: F-205, F-211.
+func TestOrphanRootFoundOnce(t *testing.T) {
+	ghost := costNode(0xfe, 0)
+	type run struct{ canonical, conflicts, merge int }
+	runs := make(map[int]run)
+	measure := func(n int) run {
+		if r, ok := runs[n]; ok {
+			return r
+		}
+		chain := costChain(4, n, ghost, 1)
+		copies := costFiles(5, n, func(i int) format.NodeID { return costNode(4, i) }, "copy ", 1, 2)
+		winners := costFiles(5, n, func(int) format.NodeID { return root }, "file ", 2, 3)
+		all := append(append(append([]Entry{}, chain...), copies...), winners...)
+		s, _ := mergeCounted(t, Empty(newMemStore()), Input{Add: all})
+		if got := len(s.Conflicts()); got != n {
+			t.Fatalf("n = %d: %d nodes with conflict copies, want %d", n, got, n)
+		}
+		var r run
+		r.canonical = visitsOf(func() {
+			if err := s.Canonical(io.Discard); err != nil {
+				t.Fatal(err)
+			}
+		})
+		r.conflicts = visitsOf(func() { s.Conflicts() })
+		top := in(folderPut("cost ghost", ghost, root, "ghost", 3), 4, 0)
+		s, r.merge = mergeCounted(t, s, Input{Add: []Entry{top}})
+		wantFresh(t, fmt.Sprintf("n = %d, the parent arrived", n), s, append(all, top))
+		runs[n] = r
+		return r
+	}
+	wantLinear(t, "Canonical of a waiting chain with copies", 512, func(n int) int { return measure(n).canonical })
+	wantLinear(t, "Conflicts of copies waiting in a chain", 512, func(n int) int { return measure(n).conflicts })
+	wantLinear(t, "the merge in which the chain's parent arrives", 512, func(n int) int { return measure(n).merge })
+}
+
+// TestStatusesReadWaitsOnce checks that when a row's status changes
+// (shown or waiting, F-207), the incremental placement finds the rows that
+// waited in it through an index of the previous snapshot's waiting rows
+// that it builds once in a merge, not by scanning them all for each such
+// row (findings equivalence/waits-multi-scan-quadratic and
+// hostile/placement-scans-waits): n files wait in a folder no record has,
+// then its put arrives; a folder waits under a parent no record has, with
+// n waiting folders in it, then the parent's put arrives; and a chain of n
+// nested folders waits under a parent no record has, then the parent's put
+// arrives. The node rows the last merge of each reads grow about as n
+// does, from n = 512 to 1,024, and each result is the fresh merge's.
+// Break it by: in incPlacer.statuses, find the rows that waited in each
+// row whose status changed by scanning all of prev.waits.
+func TestStatusesReadWaitsOnce(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		make func(n int) (first []Entry, then Entry)
+	}{
+		{"n files in a folder no record has, then its put", func(n int) ([]Entry, Entry) {
+			g := costNode(0xfd, 0)
+			return costFiles(6, n, func(int) format.NodeID { return g }, "w", 1, 1), in(folderPut("cost g6", g, root, "g", 2), 9, 0)
+		}},
+		{"a folder holding n folders under a parent no record has, then the parent's put", func(n int) ([]Entry, Entry) {
+			g, top := costNode(0xfd, 1), costNode(0xfd, 2)
+			es := []Entry{in(folderPut("cost top7", top, g, "top", 1), 2, 0)}
+			for i := range n {
+				es = append(es, in(folderPut(fmt.Sprint("cost sub7 ", i), costNode(7, i), top, fmt.Sprint("sub", i), 1), 1, i))
+			}
+			return es, in(folderPut("cost g7", g, root, "g", 2), 9, 0)
+		}},
+		{"a chain of n folders under a parent no record has, then the parent's put", func(n int) ([]Entry, Entry) {
+			g := costNode(0xfd, 3)
+			return costChain(8, n, g, 1), in(folderPut("cost g8", g, root, "g", 2), 9, 0)
+		}},
+	} {
+		wantLinear(t, c.name, 512, func(n int) int {
+			first, then := c.make(n)
+			s, _ := mergeCounted(t, Empty(newMemStore()), Input{Add: first})
+			if len(s.waits) < n {
+				t.Fatalf("%s, n = %d: %d rows wait, want at least %d", c.name, n, len(s.waits), n)
+			}
+			s, visits := mergeCounted(t, s, Input{Add: []Entry{then}})
+			wantFresh(t, fmt.Sprintf("%s, n = %d", c.name, n), s, append(first, then))
+			return visits
+		})
+	}
+}
+
+// TestChildrenPrevReadsListsOnce checks that the incremental placement
+// finds the rows that waited with a row as their parent, or showed in
+// Recovered with it as their parent, through indexes of the previous
+// snapshot's lists that it builds once in a merge, not by scanning both
+// lists for each row it asks about (findings
+// equivalence/waits-multi-scan-quadratic and hostile/placement-scans-waits):
+// n files wait, each under a folder of its own that no record has, then
+// the n folders' puts arrive in one merge, which places again the
+// children of each node whose kind changed; n files wait, each under a
+// parent of its own that no record has, beside n empty folders, then the
+// n folders are deleted in one merge, which asks for each whether a child
+// keeps it (F-206); and the same with n nodes shown in Recovered, each
+// placed in a file, in place of the waiting files. The node rows the last
+// merge of each reads grow about as n does, from n = 512 to 1,024, and
+// each result is the fresh merge's.
+// Break it by: in incPlacer.childrenPrev, find the rows that waited, or
+// showed in Recovered, with x as their parent by scanning all of
+// prev.waits and Recovered's rows.
+// Rules: F-206.
+func TestChildrenPrevReadsListsOnce(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		make func(n int) (first, then []Entry)
+	}{
+		{"n files each waiting in a folder no record has, then the n folders' puts", func(n int) ([]Entry, []Entry) {
+			files := costFiles(9, n, func(i int) format.NodeID { return costNode(10, i) }, "w", 1, 1)
+			var folders []Entry
+			for i := range n {
+				folders = append(folders, in(folderPut(fmt.Sprint("cost g10 ", i), costNode(10, i), root, fmt.Sprint("g", i), 2), 9, i))
+			}
+			return files, folders
+		}},
+		{"n files each waiting under a parent no record has, then n empty folders deleted", func(n int) ([]Entry, []Entry) {
+			files := costFiles(11, n, func(i int) format.NodeID { return costNode(12, i) }, "w", 1, 1)
+			puts, dels := costFolders(13, n, 2)
+			return append(files, puts...), dels
+		}},
+		{"n nodes shown in Recovered, each placed in a file, then n empty folders deleted", func(n int) ([]Entry, []Entry) {
+			parents := costFiles(14, n, func(int) format.NodeID { return root }, "p", 1, 1)
+			kids := costFiles(15, n, func(i int) format.NodeID { return costNode(14, i) }, "k", 1, 4)
+			puts, dels := costFolders(16, n, 2)
+			return append(append(parents, kids...), puts...), dels
+		}},
+	} {
+		wantLinear(t, c.name, 512, func(n int) int {
+			first, then := c.make(n)
+			s, visits := mergeCounted(t, Empty(newMemStore()), Input{Add: first})
+			s, visits = mergeCounted(t, s, Input{Add: then})
+			wantFresh(t, fmt.Sprintf("%s, n = %d", c.name, n), s, append(first, then...))
+			return visits
+		})
+	}
+}
+
+// TestSupportedReadsCopiesOnce checks that when the incremental placement
+// asks whether a deleted folder keeps a conflict copy (F-206, condition
+// M2R-2), it looks the folder up in an index of the parents the heads of
+// nodes with two or more heads name, built once in a merge, and finds a
+// node's copies once, not reading every head of every such node for each
+// folder (findings equivalence/waits-multi-scan-quadratic and
+// hostile/placement-scans-waits): one node with n heads that differ, all
+// in the root, beside n empty folders, which one merge deletes; n files
+// with two heads each, beside n empty folders, which one merge deletes;
+// and one node with n heads, head i in folder i, so each folder holds the
+// node or one of its copies and is kept when one merge deletes all n. The
+// node rows, a row counted once for each head row of it read, that the
+// last merge of each reads grow about as n does, from n = 256 to 512, and
+// each result is the fresh merge's.
+// Break it by: in incPlacer.supported, in place of nearOf and hasCopyIn,
+// walk every head of every node of prev.multi that the call did not derive
+// again, for each candidate, and read the copies of each with a head in c.
+// Rules: F-205, F-206.
+func TestSupportedReadsCopiesOnce(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		make func(n int) (first, then []Entry)
+	}{
+		{"one node with n heads in the root, then n empty folders deleted", func(n int) ([]Entry, []Entry) {
+			heads := costFiles(17, n, func(int) format.NodeID { return root }, "h", 1, 1)
+			for i := range heads {
+				heads[i].Node, heads[i].Name = costNode(18, 0), "same.txt"
+			}
+			puts, dels := costFolders(19, n, 2)
+			return append(heads, puts...), dels
+		}},
+		{"n files with two heads each, then n empty folders deleted", func(n int) ([]Entry, []Entry) {
+			a := costFiles(20, n, func(int) format.NodeID { return root }, "m", 1, 1)
+			b := costFiles(20, n, func(int) format.NodeID { return root }, "m", 2, 4)
+			puts, dels := costFolders(21, n, 2)
+			return append(append(a, b...), puts...), dels
+		}},
+		{"one node with n heads, head i in folder i, then the n folders deleted", func(n int) ([]Entry, []Entry) {
+			puts, dels := costFolders(22, n, 2)
+			heads := costFiles(23, n, func(i int) format.NodeID { return costNode(22, i) }, "h", 1, 1)
+			for i := range heads {
+				heads[i].Node, heads[i].Name, heads[i].Written = costNode(24, 0), "same.txt", int64(1+i)
+			}
+			return append(heads, puts...), dels
+		}},
+	} {
+		wantLinear(t, c.name, 256, func(n int) int {
+			first, then := c.make(n)
+			s, _ := mergeCounted(t, Empty(newMemStore()), Input{Add: first})
+			if len(s.multi) == 0 {
+				t.Fatalf("%s, n = %d: no node has two or more heads", c.name, n)
+			}
+			s, visits := mergeCounted(t, s, Input{Add: then})
+			wantFresh(t, fmt.Sprintf("%s, n = %d", c.name, n), s, append(first, then...))
+			return visits
+		})
+	}
+}
+
+// TestRecoveredNameKept checks that a snapshot keeps Recovered's name,
+// found when the names shown in the root change, so that a query reads it
+// instead of trying "Recovered", "Recovered (CloudCrypt)", "Recovered
+// (CloudCrypt 2)" and so on against the root's names each time (finding
+// hostile/recovered-name-per-stat): with n root folders that take the
+// first n of those names and a file in the root that holds a node, which
+// so shows in Recovered, Stat of the file, Stat of the node through
+// Recovered, Collides in the root and RecoveredName read about as many
+// node rows at n = 512 as at 1,024, in the Builder's snapshot, a merge's
+// and Decode's. Each gives the n+1-th name, and after a merge that deletes
+// the folder named "Recovered (CloudCrypt 5)", the name it frees.
+// Break it by: in Snapshot.RecoveredName, Stat and Collides, find the name
+// with recoveredName instead of reading recName.
+// Rules: F-210.
+func TestRecoveredNameKept(t *testing.T) {
+	taken := func(i int) string {
+		switch i {
+		case 0:
+			return "Recovered"
+		case 1:
+			return "Recovered (CloudCrypt)"
+		}
+		return fmt.Sprintf("Recovered (CloudCrypt %d)", i)
+	}
+	for _, way := range []string{"Builder", "Merge", "Decode"} {
+		wantFlat(t, "queries in the root, "+way, 512, func(n int) int {
+			var es []Entry
+			for i := range n {
+				es = append(es, in(folderPut(fmt.Sprint("cost taken ", i), costNode(25, i), root, taken(i), 1), 1, i))
+			}
+			file := in(filePut("cost plain", costNode(26, 0), root, "plain.txt", 1, inline("plain", 3)), 2, 0)
+			kid := in(filePut("cost kid", costNode(26, 1), file.Node, "kid.txt", 1, inline("kid", 3)), 2, 1)
+			es = append(es, file, kid)
+			var s *Snapshot
+			switch way {
+			case "Builder":
+				s = fresh(t, es, nil, nil)
+			case "Merge":
+				s, _ = mergeCounted(t, Empty(newMemStore()), Input{Add: es})
+			case "Decode":
+				st := newMemStore()
+				b := NewBuilder(st)
+				if err := b.Add(es); err != nil {
+					t.Fatal(err)
+				}
+				built, err := b.Finish(nil, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var buf bytes.Buffer
+				if err := built.Encode(&buf, CacheKey{StoreLen: st.size()}); err != nil {
+					t.Fatal(err)
+				}
+				if s, _, err = Decode(&buf, int64(buf.Len()), st); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want := taken(n)
+			if name, shown := s.RecoveredName(); name != want || !shown {
+				t.Fatalf("%s, n = %d: Recovered is %q, shown %v; want %q, shown", way, n, name, shown, want)
+			}
+			visits := visitsOf(func() {
+				if _, ok := s.Stat("/plain.txt"); !ok {
+					t.Fatalf("%s, n = %d: Stat of /plain.txt found nothing", way, n)
+				}
+				if v, ok := s.Stat("/" + want + "/kid.txt"); !ok || v.ID != kid.Node {
+					t.Fatalf("%s, n = %d: Stat of the node in Recovered gave %x, %v", way, n, v.ID[:3], ok)
+				}
+				if !s.Collides(root, want) || s.Collides(root, "elsewhere.txt") {
+					t.Fatalf("%s, n = %d: Collides in the root disagrees with Recovered's name", way, n)
+				}
+				s.RecoveredName()
+			})
+			if way == "Merge" {
+				gone := in(del("cost taken 5 deleted", costNode(25, 5), 2, "cost taken 5"), 3, 0)
+				s, _ = mergeCounted(t, s, Input{Add: []Entry{gone}})
+				if name, _ := s.RecoveredName(); name != taken(5) {
+					t.Fatalf("n = %d: after the folder named %q left, Recovered is %q", n, taken(5), name)
+				}
+				wantFresh(t, fmt.Sprintf("n = %d, a name freed", n), s, append(es, gone))
+			}
+			return visits
+		})
+	}
+}
+
+// TestStatFindsSuffixedNameByID checks that Stat finds a child that shows
+// with a collision suffix (F-209) among the members of its group whose node
+// id begins with the suffix's bytes, and does not render every member of
+// the group, whose size a writer chooses (finding
+// hostile/recovered-name-per-stat, the related cost its review measured):
+// in a folder of n files under one name, beside a file whose stored name is
+// one member's name with a 16-character suffix, so that member takes 32,
+// Stat of members that show with 8, 16 and 32 characters and of that file
+// reads about as many node rows at n = 512 as at 1,024, and each finds the
+// node it names, as Stat of the first member, which shows with no suffix,
+// does. Members i and j of this set share their ids' first 4 bytes when
+// i / 256 = j / 256, which is how most take 16 characters, so the member
+// with 8 is looked for among 256 entries at both sizes: a writer that
+// chooses ids with a common prefix keeps that cost for the one or two
+// members whose suffix is shorter than the shared prefix.
+// Break it by: in Snapshot.matches, in exact mode, look at every entry of
+// the cut's hash span, not only those whose node id begins with the cut's
+// bytes.
+// Rules: F-209.
+func TestStatFindsSuffixedNameByID(t *testing.T) {
+	dir := costNode(27, 0)
+	wantFlat(t, "Stat of members of a collision group", 512, func(n int) int {
+		es := []Entry{in(folderPut("cost dir27", dir, root, "dir", 1), 1, 0)}
+		es = append(es, costFiles(28, n, func(int) format.NodeID { return dir }, "", 1, 2)...)
+		for i := 1; i <= n; i++ {
+			es[i].Name = "Same Name.txt"
+		}
+		thirtyTwo := costNode(28, 5)
+		decoy := fmt.Sprintf("Same Name (%x).txt", thirtyTwo[:8])
+		es = append(es, in(filePut("cost decoy", costNode(29, 0), dir, decoy, 1, inline("decoy", 3)), 3, 0))
+		s, _ := mergeCounted(t, Empty(newMemStore()), Input{Add: es})
+		probes := map[format.NodeID]int{costNode(28, 0): 0, costNode(28, 1): 8, costNode(28, 7): 16, thirtyTwo: 32, costNode(29, 0): 0}
+		paths := make(map[format.NodeID]string)
+		for id, k := range probes {
+			v, ok := s.Node(id)
+			if r, _ := s.nodeRowOf(id); !ok || !v.Shown || int(s.nodes.at(r).suffix) != k {
+				t.Fatalf("n = %d: node %x shows as %q, suffix %d; want a suffix of %d", n, id[:5], v.RenderedName, s.nodes.at(r).suffix, k)
+			}
+			paths[id] = "/dir/" + v.RenderedName
+		}
+		stat := func(id format.NodeID) {
+			if v, ok := s.Stat(paths[id]); !ok || v.ID != id {
+				t.Fatalf("n = %d: Stat(%q) gave %x, %v; want %x", n, paths[id], v.ID[:5], ok, id[:5])
+			}
+		}
+		// The first member's entry is found among its group's, which share
+		// its hash and are in order of node id, not of suffix: Stat of it
+		// reads the group, so it is checked but not counted.
+		stat(costNode(28, 0))
+		return visitsOf(func() {
+			for id := range paths {
+				if id != costNode(28, 0) {
+					stat(id)
+				}
+			}
+		})
+	})
+}

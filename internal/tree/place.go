@@ -43,8 +43,12 @@ const (
 var suffixLengths = [...]uint8{8, 16, 32}
 
 // placeVisit, when not nil, is called with each node row that a merge's
-// placement (3.3 steps 7 to 9) or its Changes computation reads. Only
-// tests set it (export_test.go), to count what a merge visits.
+// placement (3.3 steps 7 to 9) or its Changes computation reads, once
+// for each time it reads the row or one of its head rows; and with each
+// node row that a query over the rendered tree reads as it walks up to an
+// orphan root (missingOf) or looks a name up in a folder (matches). Only
+// tests set it (export_test.go), to count what a merge or a query visits
+// (placecost_test.go).
 var placeVisit func(r uint32)
 
 // visit reports node row r to placeVisit.
@@ -178,6 +182,7 @@ func (s *Snapshot) place() {
 	p := s.placeSteps()
 	p.write(p.names())
 	s.recShown = s.recoveredShown()
+	s.recName = s.recoveredName()
 	s.deriveRowLists()
 }
 

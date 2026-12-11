@@ -138,8 +138,9 @@ func TestMergeVisitsOnlyTouchedFolders(t *testing.T) {
 
 // wantPlacedAsFull fails the test unless s, which merges made, holds what
 // the full placement gives over the same rows (place, as the Builder runs
-// it): every node row, the folder index's entries, recShown, and the
-// lists of waiting rows and of rows with two or more heads.
+// it): every node row, the folder index's entries, recShown, Recovered's
+// name (finding hostile/recovered-name-per-stat), and the lists of
+// waiting rows and of rows with two or more heads.
 func wantPlacedAsFull(t *testing.T, what string, s *Snapshot) {
 	t.Helper()
 	full := s.fork()
@@ -164,6 +165,9 @@ func wantPlacedAsFull(t *testing.T, what string, s *Snapshot) {
 	}
 	if s.recShown != full.recShown {
 		t.Fatalf("%s: recShown %v, full %v", what, s.recShown, full.recShown)
+	}
+	if s.recName != full.recName {
+		t.Fatalf("%s: Recovered's name %q, full %q", what, s.recName, full.recName)
 	}
 	if !slices.Equal(s.waits, full.waits) || !slices.Equal(s.multi, full.multi) {
 		t.Fatalf("%s: waits %v multi %v, full %v %v", what, s.waits, s.multi, full.waits, full.multi)

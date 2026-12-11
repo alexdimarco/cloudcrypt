@@ -28,13 +28,16 @@ import (
 // RecoveredName returns the name Recovered shows under in the root (F-210)
 // and whether it shows, which it does while a node or a conflict copy
 // shows directly in it.
-func (s *Snapshot) RecoveredName() (string, bool) { return s.recoveredName(), s.recShown }
+func (s *Snapshot) RecoveredName() (string, bool) { return s.recName, s.recShown }
 
 // recoveredName returns Recovered's name: "Recovered", unless a name shown
 // in the root has its collision key; then "Recovered (CloudCrypt)",
 // "Recovered (CloudCrypt 2)" and so on, the first that collides with no
 // name shown in the root (F-210). The root's children are named before it,
-// so a real node keeps the name.
+// so a real node keeps the name. It tries one name after another, so the
+// snapshot keeps its answer in recName, which place, Decode and the
+// incremental placement set when the names shown in the root change, and
+// a query reads that (finding hostile/recovered-name-per-stat).
 func (s *Snapshot) recoveredName() string {
 	for i := range s.folders.len() + 2 {
 		name := "Recovered"
@@ -57,9 +60,10 @@ func (s *Snapshot) recoveredShown() bool {
 	if lo, hi := s.folderSpan(rowRecovered); hi > lo {
 		return true
 	}
+	var roots rootMemo
 	for r := uint32(rowRecovered + 1); r < s.nodes.len(); r++ {
 		for _, h := range s.copiesOf(r) {
-			if c := s.copyView(r, h); c.Shown && c.InRecovered {
+			if c := s.copyView(r, h, &roots); c.Shown && c.InRecovered {
 				return true
 			}
 		}
@@ -111,14 +115,21 @@ func isHex(s string) bool {
 // in the folder index, then again with a suffix taken out (layout 2.2). In
 // the second mode a child whose stored name has the key counts even when it
 // shows with a suffix, since its group's first member shows that stored
-// name.
+// name. In exact mode a child that shows with a suffix matches through the
+// cut its rendered name was made by, whose hex characters are the first of
+// its node id's, in lower case (withSuffix); so for each cut it looks only
+// at the entries whose node id begins with the cut's bytes, and not at
+// every member of a group whose size a writer chooses (finding
+// hostile/recovered-name-per-stat). Another cut can meet such a child only
+// as well, so fn is called with the same children.
 func (s *Snapshot) matches(f uint32, name string, exact bool, fn func(r uint32) bool) {
 	key := names.CollisionKey(name)
 	lo, hi := s.hashSpan(f, keyHash(key))
 	for i := lo; i < hi; i++ {
 		r := s.folders.at(i).node
+		visit(r)
 		stored := s.storedName(r)
-		if names.CollisionKey(stored) != key || exact && (s.nodes.at(r).suffix != 0 || stored != name) {
+		if exact && (s.nodes.at(r).suffix != 0 || stored != name) || !exact && names.CollisionKey(stored) != key {
 			continue
 		}
 		if !fn(r) {
@@ -126,9 +137,18 @@ func (s *Snapshot) matches(f uint32, name string, exact bool, fn func(r uint32) 
 		}
 	}
 	for _, c := range suffixCuts(name) {
-		lo, hi := s.hashSpan(f, keyHash(names.CollisionKey(c.base)))
+		h := keyHash(names.CollisionKey(c.base))
+		lo, hi := s.hashSpan(f, h)
+		if exact {
+			prefix, err := hex.DecodeString(c.hex)
+			if err != nil || hex.EncodeToString(prefix) != c.hex {
+				continue // not lower-case hex: no suffix withSuffix gives
+			}
+			lo, hi = s.idSpan(f, h, prefix)
+		}
 		for i := lo; i < hi; i++ {
 			r := s.folders.at(i).node
+			visit(r)
 			if int(s.nodes.at(r).suffix) != len(c.hex) {
 				continue
 			}
@@ -179,7 +199,7 @@ func (s *Snapshot) Stat(path string) (NodeView, bool) {
 		if part == "" {
 			return NodeView{}, false
 		}
-		if f == rowRoot && s.recShown && part == s.recoveredName() {
+		if f == rowRoot && s.recShown && part == s.recName {
 			if i == len(parts)-1 {
 				return NodeView{}, false
 			}
@@ -246,7 +266,7 @@ func (s *Snapshot) Collides(folder format.NodeID, name string) bool {
 	if !ok {
 		return false
 	}
-	if f == rowRoot && s.recShown && names.CollisionKey(s.recoveredName()) == names.CollisionKey(name) {
+	if f == rowRoot && s.recShown && names.CollisionKey(s.recName) == names.CollisionKey(name) {
 		return true
 	}
 	return s.anyMatch(f, name, false)
@@ -258,7 +278,9 @@ func (s *Snapshot) CollidesRecovered(name string) bool { return s.anyMatch(rowRe
 // copyView returns where the conflict copy whose representative is head row
 // h of node row r shows: placed from its own parent id by step 8's cases
 // (condition M2R-2), and shown, or waiting, with the folder it is in.
-func (s *Snapshot) copyView(r, h uint32) Copy {
+// roots, when not nil, is the pass's memo of missing parent ids
+// (missingOf).
+func (s *Snapshot) copyView(r, h uint32, roots *rootMemo) Copy {
 	hr := s.heads.at(h)
 	c := Copy{Representative: hr.id}
 	switch s.parentCase(r, hr.parent) {
@@ -278,7 +300,7 @@ func (s *Snapshot) copyView(r, h uint32) Copy {
 		case s.shown(hr.parent):
 			c.Shown, c.Folder = true, p.id
 		case p.flags&nfWaits != 0:
-			c.Waiting, c.Missing = true, s.missingOf(hr.parent)
+			c.Waiting, c.Missing = true, s.missingOf(hr.parent, roots)
 		}
 	}
 	return c
@@ -288,6 +310,7 @@ func (s *Snapshot) copyView(r, h uint32) Copy {
 // ascending byte order of node id, each with its winner and its copies.
 func (s *Snapshot) Conflicts() []Conflict {
 	var out []Conflict
+	var roots rootMemo
 	for r := uint32(rowRecovered + 1); r < s.nodes.len(); r++ {
 		hs := s.copiesOf(r)
 		if len(hs) == 0 {
@@ -296,7 +319,7 @@ func (s *Snapshot) Conflicts() []Conflict {
 		n := s.nodes.at(r)
 		c := Conflict{Node: n.id, Winner: s.heads.at(n.winner).id}
 		for _, h := range hs {
-			c.Copies = append(c.Copies, s.copyView(r, h))
+			c.Copies = append(c.Copies, s.copyView(r, h, &roots))
 		}
 		out = append(out, c)
 	}
@@ -310,6 +333,7 @@ func (s *Snapshot) Conflicts() []Conflict {
 // (M2 design 5.3.1).
 func (s *Snapshot) Orphans() []Orphan {
 	var out []Orphan
+	var roots rootMemo
 	for r := uint32(rowRecovered + 1); r < s.nodes.len(); r++ {
 		n := s.nodes.at(r)
 		if n.flags&nfOrphan != 0 {
@@ -320,7 +344,7 @@ func (s *Snapshot) Orphans() []Orphan {
 			out = append(out, o)
 		}
 		for _, h := range s.copiesOf(r) {
-			if c := s.copyView(r, h); c.OrphanRoot {
+			if c := s.copyView(r, h, &roots); c.OrphanRoot {
 				out = append(out, Orphan{Node: n.id, Version: c.Representative, Copy: true,
 					Missing: s.nodes.at(s.heads.at(h).parent).id, Released: !c.Waiting})
 			}
@@ -345,7 +369,11 @@ func (s *Snapshot) Orphans() []Orphan {
 func (s *Snapshot) Canonical(w io.Writer) error {
 	bw := bufio.NewWriter(w)
 	// Only folders' paths are kept, about a tenth of the nodes.
-	folders := map[uint32]string{rowRoot: "/", rowRecovered: "/" + hex.EncodeToString([]byte(s.recoveredName()))}
+	folders := map[uint32]string{rowRoot: "/", rowRecovered: "/" + hex.EncodeToString([]byte(s.recName))}
+	// One memo of missing parent ids for the pass, so a chain of rows that
+	// wait is walked once (findings equivalence/deep-chain-quadratic and
+	// hostile/deep-chain-walks).
+	var roots rootMemo
 	join := func(parent string, r uint32) string {
 		if parent == "/" {
 			parent = ""
@@ -376,7 +404,7 @@ func (s *Snapshot) Canonical(w io.Writer) error {
 	for _, r := range rows {
 		id := s.nodes.at(r).id
 		for _, h := range s.copiesOf(r) {
-			c := s.copyView(r, h)
+			c := s.copyView(r, h, &roots)
 			folder, missing := "-", "-"
 			switch {
 			case c.Shown && c.InRecovered:
@@ -412,7 +440,7 @@ func (s *Snapshot) Canonical(w io.Writer) error {
 			path = join(folderPath(n.rparent), r)
 		}
 		if n.flags&nfWaits != 0 {
-			m := s.missingOf(r)
+			m := s.missingOf(r, &roots)
 			missing = hex.EncodeToString(m[:])
 		}
 		fmt.Fprintf(bw, "node %x %s %s %s %s %s\n", n.id[:], stateWord(n.state()), kindWord(n.kind()), winner, path, missing)

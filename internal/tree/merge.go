@@ -592,8 +592,9 @@ type rendering struct {
 
 // renderingOf returns what s shows of node id, reading a live node's heads
 // once for both its view and its copies, and the entry of a deleted node
-// out of memory (layout section 8, cut 3).
-func (s *Snapshot) renderingOf(id format.NodeID) rendering {
+// out of memory (layout section 8, cut 3). roots is the pass's memo of
+// missing parent ids over s.
+func (s *Snapshot) renderingOf(id format.NodeID, roots *rootMemo) rendering {
 	var g rendering
 	r, ok := s.nodeRowOf(id)
 	if !ok {
@@ -610,11 +611,11 @@ func (s *Snapshot) renderingOf(id format.NodeID) rendering {
 		h := s.headsOf(r)
 		lh = &h
 	}
-	g.view, g.ok = s.nodeView(r, lh), true
+	g.view, g.ok = s.nodeView(r, lh, roots), true
 	if lh != nil && s.nodes.at(r).nheads >= 2 {
 		for i, h := range lh.rows {
 			if lh.slots[i] == SlotConflict {
-				g.copies = append(g.copies, s.copyView(r, h))
+				g.copies = append(g.copies, s.copyView(r, h, roots))
 			}
 		}
 	}
@@ -646,7 +647,10 @@ func (a *rendering) equal(b *rendering) bool {
 // node has no rendering in m.prev, so it changed when it has a version;
 // a row the merge brought back from m.prev's directory of deleted nodes
 // out of memory is compared with what m.prev shows of that node (layout
-// section 8, cut 3).
+// section 8, cut 3). The missing parent ids of the candidates that wait
+// come from one memo for each snapshot, so that a chain of rows that wait
+// is walked once and not once for each of its rows (findings
+// equivalence/deep-chain-quadratic and hostile/deep-chain-walks).
 func (m *merger) changes() Changes {
 	s, prev := m.s, m.prev
 	released := make(map[uint32]bool)
@@ -713,6 +717,7 @@ func (m *merger) changes() Changes {
 		}
 	}
 	var out []format.NodeID
+	var prevRoots, roots rootMemo
 	for r := range cands {
 		if r <= rowRecovered {
 			continue
@@ -727,7 +732,7 @@ func (m *merger) changes() Changes {
 				continue
 			}
 		}
-		a, b := prev.renderingOf(nd.id), s.renderingOf(nd.id)
+		a, b := prev.renderingOf(nd.id, &prevRoots), s.renderingOf(nd.id, &roots)
 		if !a.equal(&b) {
 			out = append(out, nd.id)
 		}

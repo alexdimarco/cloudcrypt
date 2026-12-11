@@ -141,12 +141,13 @@ func (s *Snapshot) Node(id format.NodeID) (NodeView, bool) {
 	if s.nodes.at(r).state() == StateUnknown {
 		return NodeView{}, false
 	}
-	return s.nodeView(r, nil), true
+	return s.nodeView(r, nil, nil), true
 }
 
 // nodeView returns what Node shows of node row r, which has a version; lh,
-// when not nil, is the node's heads as headsOf gives them.
-func (s *Snapshot) nodeView(r uint32, lh *liveHeads) NodeView {
+// when not nil, is the node's heads as headsOf gives them, and roots, when
+// not nil, a pass's memo of missing parent ids (missingOf).
+func (s *Snapshot) nodeView(r uint32, lh *liveHeads, roots *rootMemo) NodeView {
 	n := s.nodes.at(r)
 	v := NodeView{
 		ID: n.id, Kind: n.kind(), State: n.state(),
@@ -183,7 +184,7 @@ func (s *Snapshot) nodeView(r uint32, lh *liveHeads) NodeView {
 	}
 	v.OrphanRoot = n.flags&nfOrphan != 0
 	if n.flags&nfWaits != 0 {
-		v.Waiting, v.Missing = true, s.missingOf(r)
+		v.Waiting, v.Missing = true, s.missingOf(r, roots)
 	}
 	return v
 }
@@ -210,19 +211,53 @@ func (s *Snapshot) renderedName(r uint32) string {
 // missingOf returns, for node row r that waits for data, the parent id that
 // holds back the orphan root it waits under, or that root's own id when it
 // is a folder kept for its children with no version to place it from
-// (F-211).
-func (s *Snapshot) missingOf(r uint32) format.NodeID {
+// (F-211). It walks up the rendered parents to that root. With a memo, it
+// stops at a row the memo holds and leaves in it every row it walked, so
+// that a pass over many rows that wait under one deep chain walks each
+// row once (findings equivalence/deep-chain-quadratic and
+// hostile/deep-chain-walks); roots may be nil.
+func (s *Snapshot) missingOf(r uint32, roots *rootMemo) format.NodeID {
+	var id format.NodeID
+	if roots != nil {
+		roots.path = roots.path[:0]
+	}
 	for range s.nodes.len() {
+		if roots != nil {
+			if known, ok := roots.ids[r]; ok {
+				id = known
+				break
+			}
+			roots.path = append(roots.path, r)
+		}
+		visit(r)
 		n := s.nodes.at(r)
 		if n.flags&nfOrphan != 0 {
+			id = n.id
 			if pv, ok := s.placementOf(r); ok {
-				return s.nodes.at(pv.parent).id
+				id = s.nodes.at(pv.parent).id
 			}
-			return n.id
+			break
 		}
 		r = n.rparent
 	}
-	return format.NodeID{}
+	if roots != nil && len(roots.path) > 0 {
+		if roots.ids == nil {
+			roots.ids = make(map[uint32]format.NodeID)
+		}
+		for _, y := range roots.path {
+			roots.ids[y] = id
+		}
+	}
+	return id
+}
+
+// rootMemo is a pass's memo of missingOf over one snapshot: the missing
+// parent id of each row a walk went through. Changes, Canonical, Conflicts,
+// Orphans and the placement's recShown each keep one for a pass; its zero
+// value is empty, and it allocates only once a walk stores a row.
+type rootMemo struct {
+	ids  map[uint32]format.NodeID
+	path []uint32
 }
 
 // Heads returns every head of node n with its slot, in ascending byte order

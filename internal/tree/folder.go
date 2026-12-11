@@ -7,6 +7,7 @@
 package tree
 
 import (
+	"bytes"
 	"fmt"
 	"slices"
 	"sort"
@@ -228,6 +229,26 @@ func (s *Snapshot) folderSpan(f uint32) (lo, hi uint32) {
 func (s *Snapshot) hashSpan(f uint32, h uint64) (lo, hi uint32) {
 	lo = s.folders.search(func(e *folderEntry) bool { return e.folder > f || e.folder == f && e.hash >= h })
 	hi = s.folders.search(func(e *folderEntry) bool { return e.folder > f || e.folder == f && e.hash > h })
+	return lo, hi
+}
+
+// idSpan returns the index range [lo, hi) of folder row f's entries whose
+// key hash is h and whose node id begins with prefix, at most 16 bytes:
+// the entries of one hash are in order of node id, so those are next to
+// each other.
+func (s *Snapshot) idSpan(f uint32, h uint64, prefix []byte) (lo, hi uint32) {
+	after := func(e *folderEntry, past bool) bool {
+		switch {
+		case e.folder != f:
+			return e.folder > f
+		case e.hash != h:
+			return e.hash > h
+		}
+		c := bytes.Compare(s.nodes.at(e.node).id[:len(prefix)], prefix)
+		return c > 0 || !past && c == 0
+	}
+	lo = s.folders.search(func(e *folderEntry) bool { return after(e, false) })
+	hi = s.folders.search(func(e *folderEntry) bool { return after(e, true) })
 	return lo, hi
 }
 

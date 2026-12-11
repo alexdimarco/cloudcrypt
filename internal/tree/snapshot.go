@@ -72,6 +72,12 @@ type Snapshot struct {
 	// which then shows in the root (F-210); place sets it, and Decode
 	// derives it again.
 	recShown bool
+	// recName is Recovered's name (F-210, recoveredName), which depends
+	// only on the names shown in the root: place sets it, the incremental
+	// placement when the root's names change, and Decode derives it again,
+	// so a query reads it instead of looking for it (finding
+	// hostile/recovered-name-per-stat). Not in the cache.
+	recName string
 	// waits holds, in ascending order, the node rows that wait for data,
 	// and multi those with two or more heads, which alone can have
 	// conflict copies. Neither is in the cache: the placement keeps them,
@@ -95,7 +101,7 @@ func (s *Snapshot) fork() *Snapshot {
 		deleted: s.deleted.fork(),
 		nodeIdx: s.nodeIdx.fork(), headIdx: s.headIdx.fork(), chunkIdx: s.chunkIdx.fork(),
 		segIdx: s.segIdx.fork(), objIdx: s.objIdx.fork(),
-		bloom: s.bloom.fork(), maxRaise: s.maxRaise, recShown: s.recShown,
+		bloom: s.bloom.fork(), maxRaise: s.maxRaise, recShown: s.recShown, recName: s.recName,
 		waits: s.waits, multi: s.multi,
 		small: s.small.fork(), ov: s.ov.fork(),
 	}
@@ -418,6 +424,7 @@ func Empty(st Store) *Snapshot {
 	s.crefs.add(0)
 	s.chunks.add(chunkRow{})
 	s.nodeIdx.insert(hashBytes(s.nodes.at(rowRoot).id[:]), rowRoot, s.nodeHash)
+	s.recName = s.recoveredName()
 	return s
 }
 

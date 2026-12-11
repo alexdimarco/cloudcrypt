@@ -8,6 +8,7 @@ package tree
 
 import (
 	"bytes"
+	"cmp"
 	"fmt"
 	"maps"
 	"slices"
@@ -83,7 +84,9 @@ type rspot struct {
 }
 
 // incPlacer is the working state of one placeIncremental call. Its maps
-// hold only the rows a merge reaches, never one entry per node.
+// hold only the rows a merge reaches, never one entry per node; the
+// indexes of prev's lists, built when the call first needs one, hold an
+// entry for each row of the list.
 type incPlacer struct {
 	prev, s *Snapshot
 	// d holds the node rows derived again, and the rows the merge added.
@@ -98,6 +101,48 @@ type incPlacer struct {
 	// copies says a conflict copy's placement may have changed outside the
 	// nodes derived again, so recShown is found again by a scan.
 	copies bool
+	// waitsPlaced indexes prev's waiting rows, and recPlaced the rows it
+	// showed in Recovered, by the parent row their placement names, for
+	// childrenPrev; waitsIn indexes the waiting rows that are not orphan
+	// roots by the row they wait in, for statuses. Each is built when
+	// first needed, reading its list once, so that a call reads each list
+	// once however many rows it asks about (findings
+	// equivalence/waits-multi-scan-quadratic and
+	// hostile/placement-scans-waits).
+	waitsPlaced, waitsIn, recPlaced keyedRows
+	waitsIndexed, recIndexed        bool
+	// near indexes the nodes of prev.multi that the call did not derive
+	// again and that are live in s, by the parent row of each of their
+	// heads with a placement; copyParents holds, for each of them that a
+	// candidate looked up, the parent rows of its conflict copies,
+	// ascending. supported builds them as it needs them (the same
+	// findings).
+	near        keyedRows
+	nearIndexed bool
+	copyParents map[uint32][]uint32
+}
+
+// keyedRows indexes node rows by a key row, such as the parent row their
+// placement names: pairs in ascending order of key, then row, which a
+// lookup finds by binary search.
+type keyedRows []keyedRow
+
+// keyedRow is one row of a keyedRows and its key.
+type keyedRow struct{ key, row uint32 }
+
+// sort puts x in order.
+func (x keyedRows) sort() {
+	slices.SortFunc(x, func(a, b keyedRow) int { return cmp.Or(cmp.Compare(a.key, b.key), cmp.Compare(a.row, b.row)) })
+}
+
+// of returns the pairs of x whose key is k, in ascending order of row.
+func (x keyedRows) of(k uint32) keyedRows {
+	lo, _ := slices.BinarySearchFunc(x, k, func(e keyedRow, k uint32) int { return cmp.Compare(e.key, k) })
+	hi := lo
+	for hi < len(x) && x[hi].key == k {
+		hi++
+	}
+	return x[lo:hi]
 }
 
 // st0 returns node row n's state before step 7: a folder kept for its
@@ -264,42 +309,68 @@ func (p *incPlacer) supported(c uint32) bool {
 	if found {
 		return true
 	}
-	for _, y := range p.prev.multi {
-		if p.d[y] || s.nodes.at(y).state() != StateLive {
-			continue
-		}
-		visit(y)
-		if hasCopyIn(s, y, c) {
+	for _, e := range p.nearOf(c) {
+		if p.hasCopyIn(e.row, c) {
 			return true
 		}
 	}
 	return false
 }
 
-// hasCopyIn reports whether live node row r of x has a conflict copy whose
-// parent is row f.
-func hasCopyIn(x *Snapshot, r, f uint32) bool {
-	near := false
-	for h := x.nodes.at(r).head; h != 0; h = x.heads.at(h).next {
-		if hr := x.heads.at(h); hasPlacement(hr.kind()) && hr.parent == f {
-			near = true
+// nearOf returns the nodes of prev.multi that the call did not derive
+// again and that are live in s with a head whose placement names row c as
+// its parent: those alone can have a conflict copy in c. It reads every
+// head of those nodes once in the call, to build near, so that a call that
+// asks about many candidates does not read them for each (findings
+// equivalence/waits-multi-scan-quadratic and hostile/placement-scans-waits).
+func (p *incPlacer) nearOf(c uint32) keyedRows {
+	if !p.nearIndexed {
+		p.nearIndexed = true
+		s := p.s
+		for _, y := range p.prev.multi {
+			if p.d[y] || s.nodes.at(y).state() != StateLive {
+				continue
+			}
+			for h := s.nodes.at(y).head; h != 0; h = s.heads.at(h).next {
+				visit(y)
+				if hr := s.heads.at(h); hasPlacement(hr.kind()) {
+					p.near = append(p.near, keyedRow{key: hr.parent, row: y})
+				}
+			}
 		}
+		p.near.sort()
+		p.near = slices.Compact(p.near)
 	}
-	if !near {
-		return false
-	}
-	for _, h := range x.copiesOf(r) {
-		if x.heads.at(h).parent == f {
-			return true
+	return p.near.of(c)
+}
+
+// hasCopyIn reports whether live node row r of s has a conflict copy whose
+// parent is row f. It finds r's copies once in the call (copiesOf reads
+// every head of r), whatever the number of candidates r has a head in.
+func (p *incPlacer) hasCopyIn(r, f uint32) bool {
+	parents, ok := p.copyParents[r]
+	if !ok {
+		s := p.s
+		for _, h := range s.copiesOf(r) {
+			visit(r)
+			parents = append(parents, s.heads.at(h).parent)
 		}
+		slices.Sort(parents)
+		if p.copyParents == nil {
+			p.copyParents = make(map[uint32][]uint32)
+		}
+		p.copyParents[r] = parents
 	}
-	return false
+	_, found := slices.BinarySearch(parents, f)
+	return found
 }
 
 // childrenPrev calls fn with each node row that prev rendered with x as its
 // placement's parent, until fn returns false: the children x showed, the
 // rows that waited with x as their parent or missing parent, and the rows
-// shown in Recovered with x as their parent.
+// shown in Recovered with x as their parent. It finds the last two in
+// indexes of prev's lists, which it builds once in the call (findings
+// equivalence/waits-multi-scan-quadratic and hostile/placement-scans-waits).
 func (p *incPlacer) childrenPrev(x uint32, fn func(y uint32) bool) {
 	prev := p.prev
 	if x <= rowRecovered || x >= prev.nodes.len() {
@@ -313,24 +384,58 @@ func (p *incPlacer) childrenPrev(x uint32, fn func(y uint32) bool) {
 			return
 		}
 	}
-	parentIs := func(y uint32) bool {
-		pv, ok := prev.placementOf(y)
-		return ok && pv.parent == x
+	p.indexWaits()
+	for _, e := range p.waitsPlaced.of(x) {
+		visit(e.row)
+		if !fn(e.row) {
+			return
+		}
 	}
+	p.indexRecovered()
+	for _, e := range p.recPlaced.of(x) {
+		visit(e.row)
+		if !fn(e.row) {
+			return
+		}
+	}
+}
+
+// indexWaits builds waitsPlaced and waitsIn, reading prev.waits once.
+func (p *incPlacer) indexWaits() {
+	if p.waitsIndexed {
+		return
+	}
+	p.waitsIndexed = true
+	prev := p.prev
 	for _, y := range prev.waits {
 		visit(y)
-		if parentIs(y) && !fn(y) {
-			return
+		if pv, ok := prev.placementOf(y); ok {
+			p.waitsPlaced = append(p.waitsPlaced, keyedRow{key: pv.parent, row: y})
+		}
+		if n := prev.nodes.at(y); n.flags&nfOrphan == 0 {
+			p.waitsIn = append(p.waitsIn, keyedRow{key: n.rparent, row: y})
 		}
 	}
-	lo, hi = prev.folderSpan(rowRecovered)
-	for i := lo; i < hi; i++ {
-		y := prev.folders.at(i).node
-		visit(y)
-		if parentIs(y) && !fn(y) {
-			return
+	p.waitsPlaced.sort()
+	p.waitsIn.sort()
+}
+
+// indexRecovered builds recPlaced, reading the rows prev showed in
+// Recovered once.
+func (p *incPlacer) indexRecovered() {
+	if p.recIndexed {
+		return
+	}
+	p.recIndexed = true
+	prev := p.prev
+	lo, hi := prev.folderSpan(rowRecovered)
+	for _, e := range prev.folders.appendRange(nil, lo, hi) {
+		visit(e.node)
+		if pv, ok := prev.placementOf(e.node); ok {
+			p.recPlaced = append(p.recPlaced, keyedRow{key: pv.parent, row: e.node})
 		}
 	}
+	p.recPlaced.sort()
 }
 
 // join adds node row y to the region, with how steps 7 and 8 place it in
@@ -415,10 +520,16 @@ func (p *incPlacer) cur(x uint32) spot {
 // cycles runs step 8's case 5 (F-208) where it can change. A cycle that
 // holds no row of the region is as it was, with the same edge unused. So
 // it walks up from each row of the region with a folder edge: in prev's
-// edges, where a cycle it closed has members whose cut may end, and in
-// s's, where each cycle it closes leaves its latest edge unused. Every
-// member of either joins the region; a row of the region on no cycle of s
-// is not cut.
+// edges, where a cycle through a row of the region has members whose cut
+// may end, and in s's, where each cycle through a row of the region
+// leaves its latest edge unused. Every member of either joins the region;
+// a row of the region on no cycle of s is not cut. The walks of each pass
+// share one cycleWalk, so that each row is walked once in a pass, as in
+// the full pass's cycles, and not once for each row below it (findings
+// equivalence/deep-chain-quadratic and hostile/deep-chain-walks). The
+// cycles are disjoint, since each folder has one edge, so a cycle found
+// from a row not on it holds a row of the region only if it held one when
+// the pass began, and is the one that row's own walk would have found.
 func (p *incPlacer) cycles() {
 	prev := p.prev
 	oldEdge := func(x uint32) (uint32, bool) {
@@ -432,20 +543,24 @@ func (p *incPlacer) cycles() {
 		sp := p.cur(x)
 		return sp.edge, sp.how == howFolder
 	}
+	old := cycleWalk{edge: oldEdge}
 	for _, y := range sortedRows(p.region) {
-		if y < prev.nodes.len() {
-			for _, x := range cycleThrough(y, oldEdge) {
+		if y >= prev.nodes.len() {
+			continue
+		}
+		if cyc := old.from(y); p.holdsRegion(cyc) {
+			for _, x := range cyc {
 				p.join(x)
 			}
 		}
 	}
-	done := make(map[uint32]bool)
+	cur := cycleWalk{edge: newEdge}
 	for _, y := range sortedRows(p.region) {
-		if done[y] || p.region[y].how != howFolder {
+		if p.region[y].how != howFolder {
 			continue
 		}
-		cyc := cycleThrough(y, newEdge)
-		if cyc == nil {
+		cyc := cur.from(y)
+		if !p.holdsRegion(cyc) {
 			continue
 		}
 		cut := cyc[0]
@@ -455,33 +570,65 @@ func (p *incPlacer) cycles() {
 			}
 		}
 		for _, x := range cyc {
-			done[x] = true
 			p.join(x).cut = x == cut
 		}
 	}
 }
 
-// cycleThrough returns the rows of the cycle of edges through y, y first,
-// or nil when y is on none.
-func cycleThrough(y uint32, edge func(uint32) (uint32, bool)) []uint32 {
-	path := []uint32{y}
-	seen := map[uint32]bool{y: true}
+// holdsRegion reports whether a row of rows is in the region.
+func (p *incPlacer) holdsRegion(rows []uint32) bool {
+	for _, x := range rows {
+		if _, ok := p.region[x]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// cycleWalk finds the cycles of a pass's folder edges, edge giving each
+// row's, with one colouring that every walk of the pass shares: a walk
+// ends at a row with no edge or at a row it met before, its own or an
+// earlier walk's, so the pass walks each row once.
+type cycleWalk struct {
+	edge func(uint32) (uint32, bool)
+	// at holds, for each row a walk met, its place on the path of the walk
+	// going on, or walkEnded once that walk ended.
+	at   map[uint32]int32
+	path []uint32
+}
+
+// walkEnded marks a row met by a walk that has ended.
+const walkEnded = -1
+
+// from walks up the edges from row y and returns the rows of the cycle it
+// closes, in the order walked, or nil when it closes none: when it meets a
+// row an earlier walk met, any cycle above that row was found then.
+func (w *cycleWalk) from(y uint32) []uint32 {
+	if w.at == nil {
+		w.at = make(map[uint32]int32)
+	}
+	w.path = w.path[:0]
+	var cyc []uint32
 	for x := y; ; {
-		next, ok := edge(x)
+		if i, met := w.at[x]; met {
+			if i != walkEnded {
+				cyc = slices.Clone(w.path[i:])
+			}
+			break
+		}
+		visit(x)
+		w.at[x] = int32(len(w.path))
+		w.path = append(w.path, x)
+		next, ok := w.edge(x)
 		if !ok {
-			return nil
+			break
 		}
-		visit(next)
-		if next == y {
-			return path
-		}
-		if seen[next] {
-			return nil
-		}
-		seen[next] = true
-		path = append(path, next)
 		x = next
 	}
+	for _, x := range w.path {
+		w.at[x] = walkEnded
+	}
+	return cyc
 }
 
 // later compares the versions that place rows a and b in step 6's order
@@ -569,10 +716,13 @@ func (p *incPlacer) statuses() {
 				kids = append(kids, prev.folders.at(i).node)
 			}
 		} else if prev.nodes.at(f).flags&nfWaits != 0 {
-			for _, y := range prev.waits {
-				if n := prev.nodes.at(y); n.flags&nfOrphan == 0 && n.rparent == f {
-					kids = append(kids, y)
-				}
+			// The rows that waited in f, from the index of prev.waits
+			// that the call builds once (findings
+			// equivalence/waits-multi-scan-quadratic and
+			// hostile/placement-scans-waits).
+			p.indexWaits()
+			for _, e := range p.waitsIn.of(f) {
+				kids = append(kids, e.row)
 			}
 		}
 		for _, y := range kids {
@@ -591,8 +741,9 @@ func (p *incPlacer) statuses() {
 
 // write stores the region's results and names again every folder whose
 // shown children changed: each row's state, rendered parent, suffix and
-// placement flags, the folder index's entries, recShown, waits and multi.
-// It returns the rows it changed.
+// placement flags, the folder index's entries, recShown, waits and multi,
+// and Recovered's name when the names shown in the root changed (finding
+// hostile/recovered-name-per-stat). It returns the rows it changed.
 func (p *incPlacer) write() map[uint32]bool {
 	prev, s := p.prev, p.s
 	var removes, adds []folderEntry
@@ -678,6 +829,11 @@ func (p *incPlacer) write() map[uint32]bool {
 		s.nodes.mut(y).suffix = suffixes[y]
 		written[y] = true
 	}
+	if touched[rowRoot] {
+		// Recovered's name depends only on the names shown in the root
+		// (F-210), which change only in a folder named again.
+		s.recName = s.recoveredName()
+	}
 	p.lists()
 	p.recovered()
 	return written
@@ -728,9 +884,10 @@ func (p *incPlacer) recovered() {
 		s.recShown = true
 		return
 	}
+	var roots rootMemo
 	inRecovered := func(r uint32) bool {
 		for _, h := range s.copiesOf(r) {
-			if c := s.copyView(r, h); c.Shown && c.InRecovered {
+			if c := s.copyView(r, h, &roots); c.Shown && c.InRecovered {
 				return true
 			}
 		}
