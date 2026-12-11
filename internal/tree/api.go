@@ -31,7 +31,13 @@ import (
 // time, which the history holds, and every head with content names its
 // content block, a folder's and an empty file's too; the trees are those
 // of version 3.
-const CodeVersion = 4
+//
+// Version 5: the code is that of version 4, and the fixed set of
+// TestCodeVersionPinned gains one case of each outcome of F-199 to F-210
+// it lacked, so that a change to one of those rules fails that test until
+// this is raised. The listing of version 5 holds every line of version
+// 4's and adds the new nodes' lines.
+const CodeVersion = 5
 
 // Entry is one record of a merged segment, copied out of format.Record,
 // whose Raw and Fields alias the segment body (M2 design 3.1, 3.2). The

@@ -686,8 +686,20 @@ func TestCacheDecodeNeverPanics(t *testing.T) {
 }
 
 // goldenSet is a fixed record set for TestCodeVersionPinned, added in this
-// order: placements of every kind, with ASCII names only, so that the
-// golden files do not depend on the build's Unicode tables.
+// order, with ASCII names only, so that the golden files do not depend on
+// the build's Unicode tables. Its first part, the nodes 0x01 to 0x0c,
+// holds placements of every kind. The rest, added for CodeVersion 5
+// (finding tests/codeversion-pin-claims-too-much), holds one case of each
+// outcome of F-199 to F-210 that the first part lacked, each on nodes of
+// its own, in the folders Cases and Names or in Recovered under names no
+// other node there has, so that the lines of the first part's nodes in
+// the tree listing are those of version 4; TestGoldenSetOutcomes checks
+// that each case gives its outcome. Two outcomes are not in it: the
+// lengthened names of Recovered (F-210), since a name in the root that
+// takes "Recovered" would change the paths of the first part's nodes in
+// Recovered, and the collision keys of names that are not ASCII (F-209),
+// which depend on the build's Unicode tables, as the cache key's Unicode
+// field records.
 func goldenSet() ([]Entry, map[format.VersionID]Refused, map[format.NodeID]bool) {
 	F, a, b, c, k, K := nid(1), nid(2), nid(3), nid(4), nid(5), nid(6)
 	o, X, Y, s1 := nid(7), nid(8), nid(9), nid(10)
@@ -714,16 +726,177 @@ func goldenSet() ([]Entry, map[format.VersionID]Refused, map[format.NodeID]bool)
 		Entry{Version: vid("g-raise"), Kind: format.KindRaiseMinWriter, Level: 2, Home: home(5, 0)},
 	}
 	refused := map[format.VersionID]Refused{vid("g-r"): {Node: a, Base: vids("g-a")}}
-	return entries, refused, map[format.NodeID]bool{o: true}
+	release := map[format.NodeID]bool{o: true}
+
+	// The second part. Q and N are the folders Cases and Names; the cases
+	// are in Q unless said otherwise, each file named as its case.
+	Q, N := nid(0x0d), nid(0x0e)
+	file := func(v string, n, p format.NodeID, name string, w int64, bases ...string) Entry {
+		return filePut(v, n, p, name, w, inline(v, 10), bases...)
+	}
+	sized := func(v string, n format.NodeID, name string, w int64, size uint32, bases ...string) Entry {
+		return filePut(v, n, Q, name, w, inline(v, size), bases...)
+	}
+	one := func(v string, n format.NodeID, name string, w int64, c format.ChunkRef, bases ...string) Entry {
+		return filePut(v, n, Q, name, w, content{size: uint64(c.PlainLen), chunks: []format.ChunkRef{c}}, bases...)
+	}
+	twoHeads := func(p string, n format.NodeID, name string) []Entry {
+		return []Entry{file(p+"0", n, Q, name, 1), file(p+"1", n, Q, name, 2, p+"0"), file(p+"2", n, Q, name, 3, p+"0")}
+	}
+	zeroTarget := discard("g-inz", nid(0x26), 5, "unused")
+	zeroTarget.Target = format.VersionID{}
+	noBase := move("g-mn", nid(0x25), Q, "nobase.txt", 2, "unused")
+	noBase.Base = nil
+	checkpoint := Entry{Version: vid("g-ckpt"), Kind: format.RecordKind(0x07), Node: nid(0x1a), Home: home(8, 0)}
+	tieLo, tieHi := file("g-tlo", nid(0x2b), Q, "tie.txt", 5, "g-t0"), file("g-thi", nid(0x2b), Q, "tie.txt", 5, "g-t0")
+	tieLo.Version, tieHi.Version = rawVid("g-tlo", 0x7f), rawVid("g-thi", 0x80)
+	prefix2 := cid("g-cp")
+	prefix2[31] ^= 1
+	entries = append(entries,
+		folderPut("g-Q", Q, root, "Cases", 1),
+		folderPut("g-N", N, root, "Names", 1),
+	)
+	// F-203: an applied discard of one of two heads; two discards that
+	// target every head that is not a delete, so they are void; a
+	// version naming every head of a void node, which ends the void
+	// state; and discards whose target is a delete, all zero bytes or
+	// another node's version, which change nothing.
+	entries = append(entries, twoHeads("g-ad", nid(0x10), "applied.txt")...)
+	entries = append(entries, discard("g-add", nid(0x10), 4, "g-ad2"))
+	entries = append(entries, twoHeads("g-vd", nid(0x11), "void.txt")...)
+	entries = append(entries, discard("g-vdd1", nid(0x11), 4, "g-vd1"), discard("g-vdd2", nid(0x11), 5, "g-vd2"))
+	entries = append(entries, twoHeads("g-ve", nid(0x27), "ended.txt")...)
+	entries = append(entries, discard("g-ved1", nid(0x27), 4, "g-ve1"), discard("g-ved2", nid(0x27), 5, "g-ve2"),
+		file("g-ve3", nid(0x27), Q, "ended.txt", 6, "g-ve1", "g-ve2"))
+	entries = append(entries, file("g-in0", nid(0x26), Q, "inert.txt", 1), file("g-in1", nid(0x26), Q, "inert.txt", 2, "g-in0"),
+		del("g-in2", nid(0x26), 3, "g-in0"), discard("g-ind", nid(0x26), 4, "g-in2"), zeroTarget, discard("g-ino", nid(0x26), 6, "g-ob0"))
+	// F-204: two file heads that differ only in their chunks' modified
+	// times and locations, one group; two that differ only in a chunk id,
+	// and two whose chunk ids differ only after their first 8 bytes, two
+	// groups each; two folder heads with the same parent and name, one
+	// group; a file head and a folder head, never one group; and two moves
+	// whose content waits, with the same parent and name, a group each.
+	entries = append(entries, sized("g-gr0", nid(0x12), "group.txt", 1, 10),
+		one("g-gr1", nid(0x12), "group.txt", 2, format.ChunkRef{Location: format.InPack, ChunkID: cid("g-gr"), Object: sid(10), Offset: 5, SealedLen: 50, PlainLen: 10}, "g-gr0"),
+		one("g-gr2", nid(0x12), "group.txt", 3, format.ChunkRef{Location: format.InlineElsewhere, ChunkID: cid("g-gr"), Object: sid(11), PlainLen: 10}, "g-gr0"))
+	entries = append(entries, file("g-ch0", nid(0x13), Q, "chunks.txt", 1),
+		one("g-ch1", nid(0x13), "chunks.txt", 2, format.ChunkRef{Location: format.InlineHere, ChunkID: cid("g-chA"), PlainLen: 10}, "g-ch0"),
+		one("g-ch2", nid(0x13), "chunks.txt", 3, format.ChunkRef{Location: format.InlineHere, ChunkID: cid("g-chB"), PlainLen: 10}, "g-ch0"))
+	entries = append(entries, file("g-cp0", nid(0x14), Q, "prefix.txt", 1),
+		one("g-cp1", nid(0x14), "prefix.txt", 2, format.ChunkRef{Location: format.InlineHere, ChunkID: cid("g-cp"), PlainLen: 10}, "g-cp0"),
+		one("g-cp2", nid(0x14), "prefix.txt", 3, format.ChunkRef{Location: format.InlineHere, ChunkID: prefix2, PlainLen: 10}, "g-cp0"))
+	entries = append(entries, folderPut("g-fg1", nid(0x28), Q, "Same", 1), folderPut("g-fg2", nid(0x28), Q, "Same", 2))
+	entries = append(entries, file("g-ff1", nid(0x29), Q, "mixed", 2), folderPut("g-ff2", nid(0x29), Q, "mixed", 1))
+	entries = append(entries, move("g-wg1", nid(0x2a), Q, "waits.txt", 2, "g-wg-absent1"), move("g-wg2", nid(0x2a), Q, "waits.txt", 3, "g-wg-absent2"))
+	// F-205: a folder's losing placement; a tie of written times, which
+	// the larger version id wins; a negative written time, compared as a
+	// signed integer; and a conflict head whose own parent has no version,
+	// so that it waits.
+	entries = append(entries, folderPut("g-lf0", nid(0x15), Q, "Lose", 1), folderPut("g-lf1", nid(0x15), Q, "Lost", 2, "g-lf0"),
+		folderPut("g-lf2", nid(0x15), Q, "Won", 3, "g-lf0"))
+	entries = append(entries, file("g-t0", nid(0x2b), Q, "tie.txt", 1), tieLo, tieHi)
+	entries = append(entries, file("g-n0", nid(0x2c), Q, "neg.txt", -5), file("g-n1", nid(0x2c), Q, "neg.txt", -1, "g-n0"),
+		file("g-n2", nid(0x2c), Q, "neg.txt", 1, "g-n0"))
+	entries = append(entries, file("g-cw0", nid(0x2d), Q, "copywaits.txt", 1), file("g-cw1", nid(0x2d), Q, "copywaits.txt", 3, "g-cw0"),
+		file("g-cw2", nid(0x2d), nid(0x90), "copywaits.txt", 2, "g-cw0"))
+	// F-202: a move whose content waits, its base an id no record has, and
+	// a file whose parent is that node, an orphan root, since the node's
+	// kind is not known; a move through a move to a put; a move whose base
+	// is a refused version whose bases are two puts, which takes the
+	// later's content; a move whose chain reaches a delete, which is no
+	// version; a move whose base is another node's version; and a move
+	// with no base.
+	entries = append(entries, move("g-wm", nid(0x16), Q, "wait.txt", 2, "g-wm-absent"), file("g-wc", nid(0x17), nid(0x16), "child.txt", 1))
+	entries = append(entries, sized("g-mc0", nid(0x21), "chain.txt", 1, 12), move("g-mc1", nid(0x21), Q, "chain1.txt", 2, "g-mc0"),
+		move("g-mc2", nid(0x21), Q, "chain2.txt", 3, "g-mc1"))
+	entries = append(entries, sized("g-ms0", nid(0x22), "several.txt", 1, 10), sized("g-ms1", nid(0x22), "several.txt", 2, 12),
+		move("g-ms2", nid(0x22), Q, "several2.txt", 3, "g-msr"))
+	entries = append(entries, file("g-mv0", nid(0x23), Q, "gone.txt", 1), del("g-mv1", nid(0x23), 2, "g-mv0"),
+		move("g-mv2", nid(0x23), Q, "back.txt", 3, "g-mv1"))
+	entries = append(entries, move("g-mo", nid(0x24), Q, "elsewhere.txt", 2, "g-ob0"), noBase)
+	// F-199 and F-200: a record of a kind the merge ignores; a base
+	// replaced through a refused version of its node; one that names a
+	// refused version of another node, never replaced, so that it ends
+	// nothing; one that names a refused version that is also present,
+	// which is not replaced; one that names a loop of refused versions;
+	// and one that names another node's version, which never counts.
+	entries = append(entries, checkpoint)
+	entries = append(entries, file("g-rr0", nid(0x18), Q, "refused.txt", 1), file("g-rr1", nid(0x18), Q, "refused.txt", 3, "g-rr"))
+	entries = append(entries, file("g-xr0", nid(0x1b), Q, "cross.txt", 1), file("g-xr1", nid(0x1b), Q, "cross.txt", 2, "g-xr"))
+	entries = append(entries, file("g-pr0", nid(0x1d), Q, "present.txt", 1), file("g-pr1", nid(0x1d), Q, "present.txt", 2, "g-pr0"),
+		file("g-pr2", nid(0x1d), Q, "present.txt", 3, "g-pr1"))
+	entries = append(entries, file("g-lp0", nid(0x1e), Q, "loop.txt", 1), file("g-lp3", nid(0x1e), Q, "loop.txt", 2, "g-lp1"))
+	entries = append(entries, file("g-ob0", nid(0x1f), Q, "other.txt", 1), file("g-ob1", nid(0x20), Q, "base.txt", 2, "g-ob0"))
+	refused[vid("g-rr")] = Refused{Node: nid(0x18), Base: vids("g-rr0")}
+	refused[vid("g-xr")] = Refused{Node: nid(0x1c), Base: vids("g-xr0")}
+	refused[vid("g-pr1")] = Refused{Node: nid(0x1d), Base: vids("g-pr0")}
+	refused[vid("g-lp1")] = Refused{Node: nid(0x1e), Base: vids("g-lp2")}
+	refused[vid("g-lp2")] = Refused{Node: nid(0x1e), Base: vids("g-lp1")}
+	refused[vid("g-msr")] = Refused{Node: nid(0x22), Base: vids("g-ms0", "g-ms1")}
+	// F-201 and F-206: a deleted file that nothing keeps; a deleted folder
+	// kept for a conflict head's copy in it; two deleted folders, one in
+	// the other, kept for a file in the inner; a deleted folder kept with
+	// no version to place it from, which waits under its own id, and one
+	// released, shown in Recovered under its id; and a node whose versions
+	// name each other, so it has no head, with a file placed in it.
+	entries = append(entries, file("g-dl0", nid(0x19), Q, "deleted.txt", 1), del("g-dl1", nid(0x19), 2, "g-dl0"))
+	entries = append(entries, folderPut("g-kf0", nid(0x2e), Q, "KeptByCopy", 1), del("g-kf1", nid(0x2e), 2, "g-kf0"),
+		file("g-kc0", nid(0x2f), Q, "kc.txt", 1), file("g-kc1", nid(0x2f), Q, "kc.txt", 4, "g-kc0"),
+		file("g-kc2", nid(0x2f), nid(0x2e), "kc.txt", 3, "g-kc0"))
+	entries = append(entries, folderPut("g-ko0", nid(0x30), Q, "Outer", 1), del("g-ko1", nid(0x30), 2, "g-ko0"),
+		folderPut("g-ki0", nid(0x31), nid(0x30), "Inner", 1), del("g-ki1", nid(0x31), 2, "g-ki0"),
+		file("g-kd", nid(0x32), nid(0x31), "deep.txt", 3))
+	for _, kc := range []struct {
+		folder, child format.NodeID
+		p, name       string
+	}{{nid(0x33), nid(0x34), "g-kn", "NoPlace"}, {nid(0x35), nid(0x36), "g-kr", "Released"}} {
+		entries = append(entries, folderPut(kc.p+"0", kc.folder, Q, kc.name, 1), del(kc.p+"1", kc.folder, 2, kc.p+"0"),
+			del(kc.p+"2", kc.folder, 3, kc.p+"1"), file(kc.p+"c", kc.child, kc.folder, "in.txt", 4))
+	}
+	release[nid(0x35)] = true
+	entries = append(entries, folderPut("g-u1", nid(0x3c), Q, "Unknown", 1, "g-u2"), folderPut("g-u2", nid(0x3c), Q, "Unknown", 2, "g-u1"),
+		file("g-uc", nid(0x3d), nid(0x3c), "uc.txt", 3))
+	// F-207: a file whose parent is a live file, and one whose parent is a
+	// deleted file, both under Recovered at once; and a folder whose parent
+	// has no version, an orphan root not released, with a file in it.
+	entries = append(entries, file("g-pf", nid(0x37), nid(0x10), "underfile.txt", 1))
+	entries = append(entries, file("g-df0", nid(0x38), Q, "deleted2.txt", 1), del("g-df1", nid(0x38), 2, "g-df0"),
+		file("g-dfc", nid(0x39), nid(0x38), "underdeleted.txt", 3))
+	entries = append(entries, folderPut("g-or", nid(0x3a), nid(0x91), "Orphan", 1), file("g-orc", nid(0x3b), nid(0x3a), "inside.txt", 2))
+	// F-209 and F-210, in Names: a conflict head's copy whose name a node
+	// in the folder has, which joins no collision group; a node that keeps
+	// its name through an edit, by the placement-since of its base; names
+	// with no extension, a leading dot and a trailing dot, suffixed at
+	// their end; 8 and 16 hex characters of a suffix taken by stored
+	// names, so 32 are used; and a copy in the root stored as "recovered",
+	// which leaves Recovered its name.
+	entries = append(entries, file("g-nt", nid(0x40), N, "Note.txt", 5),
+		file("g-cc0", nid(0x41), N, "cc.txt", 1), file("g-cc1", nid(0x41), N, "cc.txt", 6, "g-cc0"),
+		file("g-cc2", nid(0x41), N, "note.txt", 2, "g-cc0"))
+	entries = append(entries, file("g-e1a", nid(0x42), N, "Edit.txt", 1), file("g-e1b", nid(0x42), N, "Edit.txt", 10, "g-e1a"),
+		file("g-e2", nid(0x43), N, "EDIT.TXT", 5))
+	for i, name := range []string{"Readme", "README", ".profile", ".PROFILE", "end.", "END."} {
+		entries = append(entries, file(fmt.Sprint("g-sfx", i), nid(byte(0x44+i)), N, name, int64(1+i%2)))
+	}
+	entries = append(entries, file("g-dp1", nid(0x4a), N, "dup.txt", 1), file("g-dp2", nid(0x4b), N, "DUP.TXT", 2),
+		file("g-dp3", nid(0x4c), N, "dup (4e4b0000).txt", 3), file("g-dp4", nid(0x4d), N, "dup (4e4b000000000000).txt", 4))
+	entries = append(entries, file("g-rc0", nid(0x4e), N, "rc.txt", 1), file("g-rc1", nid(0x4e), N, "rc.txt", 3, "g-rc0"),
+		file("g-rc2", nid(0x4e), root, "recovered", 2, "g-rc0"))
+	return entries, refused, release
 }
 
 // TestCodeVersionPinned pins CodeVersion (M2 design 6.2, condition
 // M2R-53): the cache bytes and the tree listing of a fixed record set must
-// equal the golden files of the current CodeVersion. A change to what the
-// merge derives, or to the cache's bytes, therefore fails here until
-// CodeVersion is raised and the new golden files are written with
-// -update-tree-golden, which writes them only for a CodeVersion that has
-// none, so a cache an older build wrote is rebuilt, never trusted.
+// equal the golden files of the current CodeVersion. A change to the
+// cache's bytes, or to what the merge derives for the fixed set, therefore
+// fails here until CodeVersion is raised and the new golden files are
+// written with -update-tree-golden, which writes them only for a
+// CodeVersion that has none, so a cache an older build wrote is rebuilt,
+// never trusted. The set holds one case of each outcome of F-199 to F-210
+// but the two goldenSet names (finding
+// tests/codeversion-pin-claims-too-much), so a change to one of those
+// rules fails here; a change whose effect no case of the set shows, such
+// as one that only larger sets or other orders reach, does not.
 // Break it by: change the first entry of suffixLengths from 8 to 9,
 // without raising CodeVersion.
 func TestCodeVersionPinned(t *testing.T) {
@@ -778,5 +951,121 @@ func TestCodeVersionPinned(t *testing.T) {
 			at++
 		}
 		t.Errorf("the cache bytes of the fixed set changed at byte %d (%d bytes, golden %d); raise CodeVersion and write new golden files", at, cache.Len(), len(wantCache))
+	}
+}
+
+// TestGoldenSetOutcomes checks that each case goldenSet holds for an
+// outcome of F-199 to F-210 gives that outcome, so that what
+// TestCodeVersionPinned says the fixed set covers stays true while the
+// rules stay as they are (finding tests/codeversion-pin-claims-too-much).
+// Break it by: in deriving.step5, never set d.void, so that node 0x11's
+// discards apply to both its heads.
+func TestGoldenSetOutcomes(t *testing.T) {
+	entries, refused, release := goldenSet()
+	b := NewBuilder(newMemStore())
+	if err := b.Add(entries); err != nil {
+		t.Fatal(err)
+	}
+	s, err := b.Finish(refused, release)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		n     byte
+		heads string
+	}{
+		{0x10, "g-ad1:winner g-ad2:discarded"}, // an applied discard
+		{0x11, "g-vd1:conflict g-vd2:winner"},  // void discards
+		{0x12, "g-gr1:winner-member g-gr2:winner"},
+		{0x13, "g-ch1:conflict g-ch2:winner"},
+		{0x14, "g-cp1:conflict g-cp2:winner"},
+		{0x15, "g-lf1:losing g-lf2:winner"},
+		{0x16, "g-wm:winner"},
+		{0x18, "g-rr1:winner"}, // a base replaced through a refused version
+		{0x19, "g-dl1:delete"},
+		{0x1b, "g-xr0:conflict g-xr1:winner"},
+		{0x1d, "g-pr2:winner"},
+		{0x1e, "g-lp0:conflict g-lp3:winner"},
+		{0x1f, "g-ob0:winner"},
+		{0x21, "g-mc2:winner"},
+		{0x22, "g-ms2:winner"},
+		{0x23, "g-mv1:delete"},
+		{0x26, "g-in1:winner g-in2:delete"},
+		{0x27, "g-ve3:winner"},
+		{0x28, "g-fg1:winner-member g-fg2:winner"},
+		{0x29, "g-ff1:winner g-ff2:conflict"},
+		{0x2a, "g-wg1:conflict g-wg2:winner"},
+		{0x2b, "g-thi:winner g-tlo:conflict"},
+		{0x2c, "g-n1:conflict g-n2:winner"},
+		{0x2f, "g-kc1:winner g-kc2:conflict"},
+		{0x4e, "g-rc1:winner g-rc2:conflict"},
+	} {
+		wantHeads(t, s, nid(tc.n), tc.heads)
+	}
+	if !node(t, s, nid(0x11)).DiscardsVoid || node(t, s, nid(0x27)).DiscardsVoid {
+		t.Error("want node 0x11's discards void and node 0x27's not")
+	}
+	for _, n := range []byte{0x16, 0x24, 0x25, 0x2a} {
+		if v := node(t, s, nid(n)); !v.ContentWaiting || v.Kind != 0 {
+			t.Errorf("node %x: content waiting %v, kind %d; want waiting, kind not known", n, v.ContentWaiting, v.Kind)
+		}
+	}
+	if v := version(t, s, nid(0x21), "g-mc2"); v.Size != 12 || v.ContentWaiting {
+		t.Errorf("g-mc2: %+v; want g-mc0's content, through g-mc1", v)
+	}
+	if v := version(t, s, nid(0x22), "g-ms2"); v.Size != 12 || labels(v.Bases) != "g-ms0 g-ms1" {
+		t.Errorf("g-ms2: %+v; want g-ms1's content and both puts as its counted bases", v)
+	}
+	if v := version(t, s, nid(0x20), "g-ob1"); len(v.Bases) != 0 {
+		t.Errorf("g-ob1 counts %s, another node's version", labels(v.Bases))
+	}
+	present(t, s, nid(0x23), "g-mv2", false)
+	for _, n := range []byte{0x19, 0x23, 0x38} {
+		wantState(t, s, nid(n), StateDeleted)
+	}
+	for _, n := range []byte{0x2e, 0x30, 0x31, 0x33, 0x35} {
+		wantState(t, s, nid(n), StateKept)
+	}
+	for _, n := range []byte{0x1a, 0x3c} {
+		if v, ok := s.Node(nid(n)); ok {
+			t.Errorf("Node answers for node %x, which has no head: %+v", n, v)
+		}
+	}
+	for _, w := range [][2]byte{{0x17, 0x16}, {0x33, 0x33}, {0x34, 0x33}, {0x3a, 0x91}, {0x3b, 0x91}, {0x3d, 0x3c}} {
+		wantWaits(t, s, nid(w[0]), nid(w[1]))
+	}
+	rec := "/Recovered/" + hexN(nid(0x35), 32)
+	for n, p := range map[byte]string{
+		0x15: "/Cases/Won", 0x32: "/Cases/Outer/Inner/deep.txt", 0x35: rec, 0x36: rec + "/in.txt",
+		0x37: "/Recovered/underfile.txt", 0x39: "/Recovered/underdeleted.txt",
+		0x40: "/Names/Note.txt", 0x42: "/Names/Edit.txt", 0x43: "/Names/EDIT (" + hexN(nid(0x43), 8) + ").TXT",
+		0x45: "/Names/README (" + hexN(nid(0x45), 8) + ")", 0x47: "/Names/.PROFILE (" + hexN(nid(0x47), 8) + ")",
+		0x49: "/Names/END. (" + hexN(nid(0x49), 8) + ")", 0x4b: "/Names/DUP (" + hexN(nid(0x4b), 32) + ").TXT",
+		0x4c: "/Names/dup (4e4b0000).txt", 0x4d: "/Names/dup (4e4b000000000000).txt",
+	} {
+		wantPath(t, s, nid(n), p)
+	}
+	copies := func(n byte) []Copy {
+		t.Helper()
+		cs := conflictOf(t, s, nid(n)).Copies
+		if len(cs) != 1 {
+			t.Fatalf("node %x: %d copies, want 1", n, len(cs))
+		}
+		return cs
+	}
+	if c := copies(0x2d)[0]; c.Shown || !c.Waiting || c.Missing != nid(0x90) {
+		t.Errorf("node 0x2d's copy: %+v; want it waiting for node 0x90", c)
+	}
+	if c := copies(0x2f)[0]; !c.Shown || c.Folder != nid(0x2e) {
+		t.Errorf("node 0x2f's copy: %+v; want it shown in the folder it keeps", c)
+	}
+	if c := copies(0x41)[0]; !c.Shown || c.Folder != nid(0x0e) {
+		t.Errorf("node 0x41's copy: %+v; want it shown in Names", c)
+	}
+	if c := copies(0x4e)[0]; !c.Shown || c.Folder != root || c.InRecovered {
+		t.Errorf("node 0x4e's copy: %+v; want it shown in the root", c)
+	}
+	if name, shown := s.RecoveredName(); name != "Recovered" || !shown {
+		t.Errorf("RecoveredName: %q, %v; want Recovered, shown", name, shown)
 	}
 }
