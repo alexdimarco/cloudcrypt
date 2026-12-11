@@ -63,7 +63,7 @@ var madGhost = nid(0xcf)
 type mergeOrigin struct {
 	entries []Entry
 	refused map[format.VersionID]Refused
-	release map[format.NodeID]bool
+	release map[Root]bool
 	nodes   []format.NodeID
 	cache   []byte
 	image   []byte
@@ -150,7 +150,7 @@ func mergeOrigins(tb testing.TB) []mergeOrigin {
 	sets := []struct {
 		entries []Entry
 		refused map[format.VersionID]Refused
-		release map[format.NodeID]bool
+		release map[Root]bool
 	}{
 		{entries: []Entry{folderPut("alpha", nid(0x30), root, "alpha", 1)}},
 		{entries: []Entry{folderPut("f", f, root, "f", 1), in(folderPut("g", g, y, "g", 3), 1, 2), in(folderPut("y", y, f, "y", 2), 1, 1)}},

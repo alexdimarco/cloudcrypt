@@ -187,15 +187,15 @@ func TestSuffixLettersFoldOnlyFromASCII(t *testing.T) {
 }
 
 // TestCanonicalListing checks the tree listing's form (F-211): ASCII lines
-// in ascending byte order, one per node that has a version, "node", its id,
-// its state (live, deleted or kept), its kind (file, folder or - while not
-// known), the winner's representative or - when not live, its path as
-// shown with each name in hex (collision suffixes and Recovered's name
-// included) or - when not shown or waiting, and the missing parent id it
-// waits for or -; and one per conflict head, "conflict", the node id, the
-// representative and the folder it shows in or -, with the missing id it
-// waits for or -. It leaves out what F-211 asks of the vault vectors and
-// the independent decoder.
+// in ascending byte order, one per node that is live, deleted or kept
+// (F-206), "node", its id, its state (live, deleted or kept), its kind
+// (file, folder or - while not known), the winner's representative or -
+// when not live, its path as shown with each name in hex (collision
+// suffixes and Recovered's name included) or - when not shown or waiting,
+// and the missing parent id it waits for or -; and one per conflict head,
+// "conflict", the node id, the representative and the folder it shows in
+// or -, with the missing id it waits for or -. It leaves out what F-211
+// asks of the vault vectors and the independent decoder.
 // Break it by: in Snapshot.Canonical, write a node's stored name instead
 // of its rendered name.
 func TestCanonicalListing(t *testing.T) {
@@ -250,7 +250,7 @@ func TestCanonicalListing(t *testing.T) {
 	}
 	slices.Sort(want)
 	wantText := strings.Join(want, "\n") + "\n"
-	buildEachReleased(t, []format.NodeID{r}, entries, func(t *testing.T, s *Snapshot) {
+	buildEachReleased(t, []Root{{Node: r, Missing: nid(97)}}, entries, func(t *testing.T, s *Snapshot) {
 		got := canonical(t, s)
 		if got != wantText {
 			t.Errorf("Canonical:\n%s\nwant:\n%s", got, wantText)

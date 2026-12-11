@@ -300,9 +300,10 @@ type smallTables struct {
 	// refused and release are the inputs of the last merge; refusedBy
 	// is refused grouped by node, as deriving a node reads it, and
 	// refusedNames, by node, the ids its refused versions' base lists name
-	// (refusedByNode). A merge replaces them whole.
+	// (refusedByNode). A merge replaces them whole. release names orphan
+	// roots, not nodes (Root; finding rules/f207-release-keyed-by-node).
 	refused      map[format.VersionID]Refused
-	release      map[format.NodeID]bool
+	release      map[Root]bool
 	refusedBy    map[format.NodeID]map[format.VersionID][]format.VersionID
 	refusedNames map[format.NodeID]map[format.VersionID]bool
 

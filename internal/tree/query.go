@@ -128,8 +128,9 @@ func (lh *liveHeads) groups() (winner GroupView, others []GroupView) {
 }
 
 // Node returns what the snapshot shows of node id, and false for a node
-// that has no version. It reads only memory: a deleted node out of memory
-// is shown from its entry in the directory (layout section 8, cut 3).
+// that is unknown (F-206): one with no version, or with versions but no
+// head. It reads only memory: a deleted node out of memory is shown from
+// its entry in the directory (layout section 8, cut 3).
 func (s *Snapshot) Node(id format.NodeID) (NodeView, bool) {
 	r, ok := s.nodeRowOf(id)
 	if !ok {
@@ -144,9 +145,10 @@ func (s *Snapshot) Node(id format.NodeID) (NodeView, bool) {
 	return s.nodeView(r, nil, nil), true
 }
 
-// nodeView returns what Node shows of node row r, which has a version; lh,
-// when not nil, is the node's heads as headsOf gives them, and roots, when
-// not nil, a pass's memo of missing parent ids (missingOf).
+// nodeView returns what Node shows of node row r, which is live, deleted
+// or kept, not unknown (F-206); lh, when not nil, is the node's heads as
+// headsOf gives them, and roots, when not nil, a pass's memo of missing
+// parent ids (missingOf).
 func (s *Snapshot) nodeView(r uint32, lh *liveHeads, roots *rootMemo) NodeView {
 	n := s.nodes.at(r)
 	v := NodeView{

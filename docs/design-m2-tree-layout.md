@@ -345,6 +345,8 @@ func Decode(r io.Reader, max int64, st Store) (*Snapshot, CacheKey, error)
 
 *(Note beside the original, 2026-12-09, by the main Claude session: layout review condition LR-20. `History(n)` returns every present version in one slice: for the autosaved file, 125,000 `VersionView`s, tens of MiB held by the caller even without chunk lists [judgement], and since the store keeps every put's chunk list (L-8), a view can now carry one. `History` is paged instead, for example `History(n, before format.VersionID, limit int)` with limit at most 1,024, or returns an iterator, and chunk lists stay out of `VersionView` unless the caller asks. At the year scale, `Canonical()` (about 55 to 75 MB [judgement]) stays test-only or writes to an `io.Writer`.)*
 
+*(Note beside the original, 2026-12-11, by an agent for the main Claude session, after the review of M2's slice 2 (finding rules/f207-release-keyed-by-node): `Finish` takes `release map[Root]bool`, as `Input.Release` does: the release set names orphan roots, each by its node and the parent id that holds it back (M2 design 5.3.1, and the note of this date beside the M2 design's 3.2), not nodes, so that a node's winner and each of its conflict copies are released on their own. Read that type for `release map[format.NodeID]bool`.)*
+
 ```go
 package engine
 

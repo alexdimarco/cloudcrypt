@@ -43,7 +43,16 @@ import (
 // is built for at least emptyBloomIDs ids, as Empty's is (finding
 // concurrency/bloom-rebuild-after-empty-builder-sized-for-two); the trees
 // are those of version 5.
-const CodeVersion = 6
+//
+// Version 7: the release set names orphan roots, each by its node and the
+// parent id that holds it back, not nodes, and the cache keeps it so
+// (finding rules/f207-release-keyed-by-node); and the versions of a loop
+// of counted bases at one place share the placement-since F-209 gives
+// them, where a walk over them had cut the loop where it met it (finding
+// rules/f209-psince-loop-decoder-overflow). The fixed set of
+// TestCodeVersionPinned gains a case of each: its listing holds every line
+// of version 6's and adds the new nodes' lines.
+const CodeVersion = 7
 
 // Entry is one record of a merged segment, copied out of format.Record,
 // whose Raw and Fields alias the segment body (M2 design 3.1, 3.2). The
@@ -91,11 +100,27 @@ type Refused struct {
 
 // Input is one merge step. Refused and Release are whole sets, not changes
 // to them: a merge recomputes what differs from its previous snapshot's.
+// Release is the release set: the orphan roots whose hold has ended (M2
+// design 3.1 and 5.3.1), each named as Orphans gives it.
 type Input struct {
 	Add     []Entry
 	Remove  []wire.ObjectID
 	Refused map[format.VersionID]Refused
-	Release map[format.NodeID]bool
+	Release map[Root]bool
+}
+
+// Root names one orphan root (F-207) in the release set, as the engine's
+// orphan clock records it (M2 design 5.3.1): its node and the parent id
+// that holds it back, its Orphan's Node and Missing. A node's own
+// placement and each of its conflict copies (condition M2R-2) are roots of
+// their own, so the clock releases each at least an hour after it first
+// saw that root, not when another root of the node is due (finding
+// rules/f207-release-keyed-by-node). Two of them that one parent id holds
+// back are one root, and a root stays released while a new version of its
+// node keeps it waiting for the same parent.
+type Root struct {
+	Node    format.NodeID
+	Missing format.NodeID
 }
 
 // Changes says what a merge changed in the rendered tree: the nodes whose
@@ -140,8 +165,9 @@ type State uint8
 // The node states.
 const (
 	// StateUnknown is a node with no version, only discards or ids that
-	// name it as a parent. It is not rendered, and Node does not report
-	// it.
+	// name it as a parent, or one with versions but no head (F-206). It is
+	// not rendered, the tree listing has no line for it, and Node does not
+	// report it.
 	StateUnknown State = iota
 	// StateLive is a node with a kept head (F-203).
 	StateLive
@@ -297,7 +323,7 @@ const (
 	// WhyParent: the parent id it is placed by is its own node's id, or
 	// names a file node, live or deleted (F-207).
 	WhyParent
-	// WhyReleased: it is an orphan root whose node the release set names
+	// WhyReleased: it is an orphan root that the release set names
 	// (F-207).
 	WhyReleased
 	// WhyCycle: it is the folder whose parent edge is the latest of a
@@ -342,7 +368,7 @@ type Copy struct {
 // placed by a parent id that names a node with no version or one whose
 // kind is not known yet; or a folder kept for its children with no version
 // to place it from (F-206). Orphans lists released roots too, so the
-// engine's clock keeps them released.
+// engine's clock keeps them released. The release set names it by Root.
 type Orphan struct {
 	Node format.NodeID
 	// Version is the version the orphan root is placed from: the winner's
@@ -354,10 +380,14 @@ type Orphan struct {
 	// Missing is the parent id that holds it back, or for a kept folder
 	// with no version to place it from, its own id.
 	Missing format.NodeID
-	// Released says the release set names Node, so the root shows under
+	// Released says the release set names its Root, so it shows under
 	// Recovered.
 	Released bool
 }
+
+// Root returns the orphan root's name in the release set: its node and
+// the parent id that holds it back.
+func (o Orphan) Root() Root { return Root{Node: o.Node, Missing: o.Missing} }
 
 // Location is where a chunk a head names lives, for dedup (M2 design 3.4).
 type Location struct {

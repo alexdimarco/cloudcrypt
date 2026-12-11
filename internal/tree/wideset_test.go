@@ -48,6 +48,10 @@ var (
 	wideInside = nid(0x18)
 	wideLeft   = []format.NodeID{nid(0x19), nid(0x1a)}
 	wideVoid   = nid(0x1b)
+	// wideRing, wideRingPeer, wideLoop and wideLoopPeer are the nodes of
+	// the loops of bases every wide set holds (wideGen.loops).
+	wideRing, wideRingPeer = nid(0x1c), nid(0x1d)
+	wideLoop, wideLoopPeer = nid(0x2f), nid(0x2b)
 )
 
 // wideNames are stored names that fold alike in groups (letter case, NFC
@@ -82,9 +86,10 @@ func wideNodes() []format.NodeID {
 	out = append(out, wideCycle...)
 	out = append(out, wideInside)
 	out = append(out, wideLeft...)
-	out = append(out, wideVoid)
+	out = append(out, wideVoid, wideRing, wideRingPeer)
 	out = append(out, wideFiles...)
 	out = append(out, wideLadder...)
+	out = append(out, wideLoopPeer, wideLoop)
 	out = append(out, wideGhosts...)
 	return append(out, wideNoRow)
 }
@@ -127,10 +132,11 @@ type wideGen struct {
 // written times, raise-min-writer records and a record of a kind the merge
 // ignores. It returns the entries, the refused-version map, the release set
 // and every node id the queries should ask about.
-func wideSet(seed uint64) ([]Entry, map[format.VersionID]Refused, map[format.NodeID]bool, []format.NodeID) {
+func wideSet(seed uint64) ([]Entry, map[format.VersionID]Refused, map[Root]bool, []format.NodeID) {
 	g := newWideGen(seed, fmt.Sprint("w", seed, "-"))
 	g.fixed()
 	g.random(70)
+	g.loops()
 	for i := range 3 {
 		g.add(Entry{Version: vid(fmt.Sprint(g.pre, "raise", i)), Kind: format.KindRaiseMinWriter, Level: uint16(1 + g.r.IntN(9))})
 	}
@@ -144,10 +150,11 @@ func wideSet(seed uint64) ([]Entry, map[format.VersionID]Refused, map[format.Nod
 // refused version with two or more bases, as wideGen.finish writes them,
 // which the sets of 70 records never gave (finding
 // equivalence/nonversion-move-late-base). Its labels start with "bw".
-func largeWideSet(seed uint64) ([]Entry, map[format.VersionID]Refused, map[format.NodeID]bool, []format.NodeID) {
+func largeWideSet(seed uint64) ([]Entry, map[format.VersionID]Refused, map[Root]bool, []format.NodeID) {
 	g := newWideGen(seed, fmt.Sprint("bw", seed, "-"))
 	g.fixed()
 	g.random(1500)
+	g.loops()
 	return g.entries, g.refused, g.release(), wideNodes()
 }
 
@@ -178,13 +185,24 @@ func (g *wideGen) random(count int) {
 	}
 }
 
-// release returns the release set: the node with no row, and each other
-// node with probability 30 percent.
-func (g *wideGen) release() map[format.NodeID]bool {
-	release := map[format.NodeID]bool{wideNoRow: true}
-	for _, n := range wideNodes()[1:] {
-		if g.chance(30) {
-			release[n] = true
+// release returns the release set, of orphan roots (Root): a root of the
+// node with no row, and, for each other node with probability 30 percent,
+// its roots that each id of the universe holds back, each with probability
+// 70 percent, the node's own id among them for a kept folder with no
+// version to place it from. So a node's own placement and its conflict
+// copies, held back by different parent ids, are released together, apart
+// or not at all (finding rules/f207-release-keyed-by-node).
+func (g *wideGen) release() map[Root]bool {
+	release := map[Root]bool{{Node: wideNoRow, Missing: wideGhosts[0]}: true}
+	ids := wideNodes()[1:]
+	for _, n := range ids {
+		if !g.chance(30) {
+			continue
+		}
+		for _, m := range ids {
+			if g.chance(70) {
+				release[Root{Node: n, Missing: m}] = true
+			}
 		}
 	}
 	return release
@@ -234,6 +252,33 @@ func (g *wideGen) fixed() {
 	for _, e := range es {
 		g.add(e)
 		g.all[e.Node] = append(g.all[e.Node], lbl(e.Version))
+	}
+}
+
+// loops adds two loops of counted bases at one parent id and name, which
+// only records whose ids are not the hashes of their bytes can make
+// (F-129), each in a collision group, so that the placement-since F-209
+// gives a loop decides which name takes a suffix (finding
+// rules/f209-psince-loop-decoder-overflow): node 0x1c's two versions,
+// written at 10 and 20, that name only each other, under its head written
+// at 30, beside node 0x1d's name written at 15; and node 0x2f's two,
+// written at 5 and 7, one of which also names a version written at 50,
+// under its head written at 60, beside node 0x2b's name written at 40.
+// The random part has written its records by then, so it does not change.
+func (g *wideGen) loops() {
+	p := g.pre
+	for _, e := range []Entry{
+		filePut(p+"rg1", wideRing, root, "ring.txt", 10, inline("rg1", 2), p+"rg2"),
+		filePut(p+"rg2", wideRing, root, "ring.txt", 20, inline("rg2", 2), p+"rg1"),
+		filePut(p+"rg3", wideRing, root, "ring.txt", 30, inline("rg3", 2), p+"rg1"),
+		filePut(p+"rgp", wideRingPeer, root, "RING.TXT", 15, inline("rgp", 2)),
+		filePut(p+"lp0", wideLoop, root, "loop.txt", 50, inline("lp0", 2)),
+		filePut(p+"lp1", wideLoop, root, "loop.txt", 5, inline("lp1", 2), p+"lp0", p+"lp2"),
+		filePut(p+"lp2", wideLoop, root, "loop.txt", 7, inline("lp2", 2), p+"lp1"),
+		filePut(p+"lp3", wideLoop, root, "loop.txt", 60, inline("lp3", 2), p+"lp1"),
+		filePut(p+"lpp", wideLoopPeer, root, "LOOP.TXT", 40, inline("lpp", 2)),
+	} {
+		g.add(e)
 	}
 }
 
@@ -673,11 +718,9 @@ type ruleNode struct {
 	waits    map[format.VersionID]bool               // a move whose content waits (F-202)
 	source   map[format.VersionID]format.VersionID   // the put whose content a version has
 	heads    map[format.VersionID]bool
-	// psince is each version's placement-since (F-209); loop says the
-	// counted bases form a loop, which only records no writer can make
-	// give, and which F-209 does not define it for.
+	// psince is each version's placement-since (F-209), loops of counted
+	// bases included, which only records no writer can make give.
 	psince map[format.VersionID]int64
-	loop   bool
 	// several says a step of some move's chain met several versions of
 	// the node, which only a refused version with several bases gives:
 	// F-202 then follows the latest, so the clock decides which one, and
@@ -839,36 +882,70 @@ func (rn *ruleNode) derive(n format.NodeID, refused map[format.VersionID]Refused
 
 	// F-209: a version's placement-since is its written time, unless it
 	// has counted bases with the same parent id and stored name, when it
-	// is the smallest placement-since among those bases.
+	// is the smallest placement-since among those bases; two or more
+	// versions each of which reaches every other through such bases form
+	// a loop, whose members share one, the smallest placement-since of
+	// such a base of theirs outside the loop, or, with none, the smallest
+	// written time among them.
+	same := func(id format.VersionID) []format.VersionID {
+		e := rn.recs[id]
+		var out []format.VersionID
+		for _, c := range rn.counted[id] {
+			if b := rn.recs[c]; e.Kind != format.KindDelete && b.Kind != format.KindDelete && b.Parent == e.Parent && b.Name == e.Name {
+				out = append(out, c)
+			}
+		}
+		return out
+	}
+	reached := make(map[format.VersionID]map[format.VersionID]bool)
+	reach := func(id format.VersionID) map[format.VersionID]bool {
+		if r, ok := reached[id]; ok {
+			return r
+		}
+		r := make(map[format.VersionID]bool)
+		for todo := same(id); len(todo) > 0; {
+			x := todo[len(todo)-1]
+			todo = todo[:len(todo)-1]
+			if !r[x] {
+				r[x] = true
+				todo = append(todo, same(x)...)
+			}
+		}
+		reached[id] = r
+		return r
+	}
 	rn.psince = make(map[format.VersionID]int64)
-	const (
-		visiting = 1
-		done     = 2
-	)
-	state := make(map[format.VersionID]int)
 	var since func(id format.VersionID) int64
 	since = func(id format.VersionID) int64 {
-		switch state[id] {
-		case done:
-			return rn.psince[id]
-		case visiting:
-			rn.loop = true
-			return 0
+		if ps, ok := rn.psince[id]; ok {
+			return ps
 		}
-		state[id] = visiting
-		e := rn.recs[id]
-		ps, found := e.Written, false
-		for _, c := range rn.counted[id] {
-			b := rn.recs[c]
-			if e.Kind == format.KindDelete || b.Kind == format.KindDelete || b.Parent != e.Parent || b.Name != e.Name {
-				continue
-			}
-			if bs := since(c); !found || bs < ps {
-				ps, found = bs, true
+		loop := map[format.VersionID]bool{id: true}
+		for x := range reach(id) {
+			if reach(x)[id] {
+				loop[x] = true
 			}
 		}
-		state[id] = done
-		rn.psince[id] = ps
+		ps, found := int64(0), false
+		for m := range loop {
+			for _, c := range same(m) {
+				if loop[c] {
+					continue
+				}
+				if bs := since(c); !found || bs < ps {
+					ps, found = bs, true
+				}
+			}
+		}
+		if !found {
+			ps = rn.recs[id].Written
+			for m := range loop {
+				ps = min(ps, rn.recs[m].Written)
+			}
+		}
+		for m := range loop {
+			rn.psince[m] = ps
+		}
 		return ps
 	}
 	for id := range rn.versions {
@@ -1053,7 +1130,7 @@ func wantRules(t *testing.T, s *Snapshot, rules map[format.NodeID]*ruleNode, nod
 				t.Fatalf("node %x: %s has counted bases %q, content waiting %v; the rules give %q, %v",
 					n[:2], lbl(id), labels(v.Bases), v.ContentWaiting, labels(rn.counted[id]), rn.waits[id])
 			}
-			if !rn.loop && v.PlacementSince != rn.psince[id] {
+			if v.PlacementSince != rn.psince[id] {
 				t.Fatalf("node %x: %s (written %d) has placement-since %d; F-209 gives %d",
 					n[:2], lbl(id), e.Written, v.PlacementSince, rn.psince[id])
 			}
@@ -1200,6 +1277,9 @@ type rulePlace struct {
 	shown   bool
 	missing format.NodeID // while it waits: the parent id that holds it back
 	name    string        // a shown node's name, collision suffix included
+	// root is, for an orphan root, its name in the release set (Root): the
+	// parent id that holds it back stays in it once missing is cleared.
+	root Root
 }
 
 // ruleSuffixed returns name with " (" + hexid + ")" before its extension,
@@ -1218,7 +1298,7 @@ func ruleSuffixed(name, hexid string) string {
 // with orphan roots and their release; the cycles, each cut at its latest
 // edge; what waits, and for what; the names in each folder; and the name
 // of Recovered and whether it shows. It reads nothing of a snapshot.
-func byPlacement(rules map[format.NodeID]*ruleNode, release map[format.NodeID]bool) (map[format.NodeID]*rulePlace, map[copyKey]*rulePlace, string, bool) {
+func byPlacement(rules map[format.NodeID]*ruleNode, release map[Root]bool) (map[format.NodeID]*rulePlace, map[copyKey]*rulePlace, string, bool) {
 	var none format.NodeID
 	// placing returns the version that places node n: its winner's
 	// representative, or a deleted folder's kept placement (F-206, F-207).
@@ -1293,14 +1373,14 @@ func byPlacement(rules map[format.NodeID]*ruleNode, release map[format.NodeID]bo
 		out[n] = pl
 		e, ok := placing(n)
 		if !ok {
-			pl.how, pl.missing = ruleOrphan, n
+			pl.how, pl.missing, pl.root = ruleOrphan, n, Root{Node: n, Missing: n}
 			continue
 		}
 		switch pl.how = caseOf(n, e.Parent); pl.how {
 		case ruleRecovered:
 			pl.why = WhyParent
 		case ruleOrphan:
-			pl.missing = e.Parent
+			pl.missing, pl.root = e.Parent, Root{Node: n, Missing: e.Parent}
 		case ruleFolder:
 			pl.edge = e.Parent
 		}
@@ -1341,8 +1421,10 @@ func byPlacement(rules map[format.NodeID]*ruleNode, release map[format.NodeID]bo
 		switch {
 		case pl == nil || depth > len(ids):
 			return false, none // a folder that is not rendered: steps 7 and 8 never give it
+		case pl.how == ruleOrphan && release[pl.root]:
+			return true, none
 		case pl.how == ruleOrphan:
-			return release[n], pl.missing
+			return false, pl.root.Missing
 		case pl.how == ruleFolder:
 			return status(pl.edge, depth+1)
 		}
@@ -1388,9 +1470,6 @@ func byPlacement(rules map[format.NodeID]*ruleNode, release map[format.NodeID]bo
 	}
 	since := func(a, b child) int { return cmp.Or(cmp.Compare(a.psince, b.psince), bytes.Compare(a.n[:], b.n[:])) }
 	for _, cs := range folders {
-		if slices.ContainsFunc(cs, func(c child) bool { return rules[c.n] != nil && rules[c.n].loop }) {
-			continue
-		}
 		slices.SortFunc(cs, since)
 		shownKeys, given := make(map[string]bool), make(map[string]bool)
 		var others []child
@@ -1435,7 +1514,7 @@ func byPlacement(rules map[format.NodeID]*ruleNode, release map[format.NodeID]bo
 			case ruleRecovered:
 				c.shown, c.why = true, WhyParent
 			case ruleOrphan:
-				c.shown = release[n]
+				c.shown = release[Root{Node: n, Missing: p}]
 				if c.shown {
 					c.why = WhyReleased
 				} else {
@@ -1473,7 +1552,7 @@ func byPlacement(rules map[format.NodeID]*ruleNode, release map[format.NodeID]bo
 // a node is directly under Recovered, what is an orphan root, what waits
 // and for which parent id, where each conflict copy shows or what it
 // waits for, and Recovered's name and whether it shows.
-func wantPlacement(t *testing.T, s *Snapshot, rules map[format.NodeID]*ruleNode, release map[format.NodeID]bool, nodes []format.NodeID) {
+func wantPlacement(t *testing.T, s *Snapshot, rules map[format.NodeID]*ruleNode, release map[Root]bool, nodes []format.NodeID) {
 	t.Helper()
 	places, copies, recName, recShown := byPlacement(rules, release)
 	if name, shown := s.RecoveredName(); shown != recShown || name != recName {

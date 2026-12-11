@@ -151,7 +151,7 @@ func fuzzCacheSeeds(tb testing.TB) [][2][]byte {
 		add(s, st, entries)
 		out[len(out)-1][1] = slices.Clone(st.data[:memHeader])
 	}
-	build := func(entries []Entry, refused map[format.VersionID]Refused, release map[format.NodeID]bool) (*Snapshot, *memStore) {
+	build := func(entries []Entry, refused map[format.VersionID]Refused, release map[Root]bool) (*Snapshot, *memStore) {
 		tb.Helper()
 		st := newMemStore()
 		bld := NewBuilder(st)

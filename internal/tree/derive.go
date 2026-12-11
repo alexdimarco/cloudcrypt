@@ -671,10 +671,13 @@ func (dv *deriving) step5() {
 // F-209): its written time, unless it has counted bases with the same
 // parent id and name, when it is the smallest placement-since among them,
 // never its own written time, which a writer whose clock ran behind may
-// have set below them. A loop of bases, which only records no writer can
-// make give, is cut where the walk meets it. A version's aux names the
-// record whose written time is its placement-since, or is -1 for one its
-// seed gives (d.seeded).
+// have set below them. A version's aux names the record whose written
+// time is its placement-since, or is -1 for one its seed gives
+// (d.seeded). A walk that meets a loop of such bases, which only records
+// whose ids are not the hashes of their bytes give (F-129), would give an
+// answer that depends on where it starts, so loopSince then gives every
+// version its placement-since by F-209's rule for loops (finding
+// rules/f209-psince-loop-decoder-overflow).
 func (dv *deriving) placementSince() {
 	d, ws := dv.d, dv.ws
 	samePlace := func(x, y int32) bool {
@@ -697,6 +700,7 @@ func (dv *deriving) placementSince() {
 		}
 	}
 	var one [1]int32
+	looped := false
 	// A walk can go as deep as the node's versions, as a file saved again
 	// and again in one place goes, so the stack has room for them all.
 	var stack []int32
@@ -715,8 +719,15 @@ func (dv *deriving) placementSince() {
 			case walkUnseen:
 				tw.setWalk(walkWalking)
 				for _, y := range d.counted(top, &one) {
-					if ws.row(y).walk() == walkUnseen && samePlace(top, y) {
+					if !samePlace(top, y) {
+						continue
+					}
+					switch ws.row(y).walk() {
+					case walkUnseen:
 						stack = append(stack, y)
+					case walkWalking:
+						// y is on the walk's path: a loop.
+						looped = true
 					}
 				}
 			case walkWalking:
@@ -727,19 +738,148 @@ func (dv *deriving) placementSince() {
 						ps, src, found = d.psince(y), y, true
 					}
 				}
-				if src == top {
-					tw.aux = top
-				} else if a := ws.row(src).aux; a >= 0 {
-					tw.aux = a
-				} else {
-					if d.seeded == nil {
-						d.seeded = make(map[int32]int64)
-					}
-					tw.aux, d.seeded[top] = -1, ps
-				}
+				dv.sinceFrom(top, src, ps)
 				tw.setWalk(walkDone)
 			default:
 				stack = stack[:len(stack)-1]
+			}
+		}
+	}
+	if looped {
+		dv.loopSince(samePlace)
+	}
+}
+
+// sinceFrom gives version x the placement-since ps: its own written time
+// when src is x, else that of src, a version that has its placement-since,
+// which src's aux names or its seed gives.
+func (dv *deriving) sinceFrom(x, src int32, ps int64) {
+	d, ws := dv.d, dv.ws
+	xw := ws.row(x)
+	switch a := ws.row(src).aux; {
+	case src == x:
+		xw.aux = x
+	case a >= 0:
+		xw.aux = a
+	default:
+		if d.seeded == nil {
+			d.seeded = make(map[int32]int64)
+		}
+		xw.aux, d.seeded[x] = -1, ps
+	}
+}
+
+// loopSince gives every version that no seed gives one its placement-since
+// by F-209, loops included: two or more versions that each reach every
+// other through counted bases with their parent id and name form a loop,
+// whose members share one placement-since, the smallest that such a base
+// of theirs outside the loop has, or, with none, the smallest written time
+// among them; so the answer does not depend on where a walk starts. It
+// finds the loops as the strongly connected components of those bases
+// with Tarjan's algorithm, which closes a component only once every
+// component that its members' bases lead to is closed, so each takes its
+// placement-since from bases that have theirs. Only a node whose bases
+// loop reaches it, which no vault's bytes give (F-129), so the merge of a
+// vault never pays for its working memory: two numbers and three marks
+// per row, and a frame for each row on its walk.
+func (dv *deriving) loopSince(samePlace func(x, y int32) bool) {
+	d, ws := dv.d, dv.ws
+	n := ws.len()
+	order := make([]int32, n) // the order a row was met in, from 1; 0 while not met
+	low := make([]int32, n)
+	on := make([]bool, n)   // on Tarjan's stack
+	in := make([]bool, n)   // in the component being closed
+	seed := make([]bool, n) // its seed gives its placement-since
+	for _, x := range ws.byID {
+		if _, ok := dv.seeds[*ws.id(x)]; ok {
+			seed[x] = true
+		}
+	}
+	type frame struct {
+		x   int32
+		i   int // the next counted base to look at
+		one [1]int32
+	}
+	var call []frame
+	var stack, comp []int32
+	met := int32(0)
+	meet := func(x int32) {
+		met++
+		order[x], low[x] = met, met
+		stack, on[x] = append(stack, x), true
+		call = append(call, frame{x: x})
+	}
+	var one [1]int32
+	for _, s := range ws.byID {
+		if ws.row(s).flags&wVersion == 0 || order[s] != 0 {
+			continue
+		}
+		meet(s)
+		for len(call) > 0 {
+			k := len(call) - 1
+			x := call[k].x
+			var bases []int32
+			if !seed[x] {
+				bases = d.counted(x, &call[k].one)
+			}
+			if i := call[k].i; i < len(bases) {
+				call[k].i++
+				switch y := bases[i]; {
+				case !samePlace(x, y):
+				case order[y] == 0:
+					meet(y)
+				case on[y]:
+					low[x] = min(low[x], order[y])
+				}
+				continue
+			}
+			call = call[:k]
+			if k > 0 {
+				p := call[k-1].x
+				low[p] = min(low[p], low[x])
+			}
+			if low[x] != order[x] {
+				continue
+			}
+			comp = comp[:0]
+			for {
+				y := stack[len(stack)-1]
+				stack, on[y], in[y] = stack[:len(stack)-1], false, true
+				comp = append(comp, y)
+				if y == x {
+					break
+				}
+			}
+			if !seed[x] {
+				// The smallest placement-since of a base outside the
+				// component, which has its own; or, with none, the
+				// smallest written time in it.
+				src, ps, found := int32(-1), int64(0), false
+				for _, m := range comp {
+					for _, y := range d.counted(m, &one) {
+						if !in[y] && samePlace(m, y) && (!found || d.psince(y) < ps) {
+							src, ps, found = y, d.psince(y), true
+						}
+					}
+				}
+				if !found {
+					src = comp[0]
+					for _, m := range comp[1:] {
+						if ws.row(m).written < ws.row(src).written {
+							src = m
+						}
+					}
+					for _, m := range comp {
+						ws.row(m).aux = src
+					}
+				} else {
+					for _, m := range comp {
+						dv.sinceFrom(m, src, ps)
+					}
+				}
+			}
+			for _, m := range comp {
+				in[m] = false
 			}
 		}
 	}

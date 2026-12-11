@@ -27,9 +27,10 @@ import (
 // in its folder. So the region it places again is: the nodes derived again
 // and the new ones; the deleted folders on the way up from their old and
 // new placements whose kept state changes; the children of a node whose
-// kind, or whether it has a version, changed; the nodes whose release
-// changed; the members of every cycle a changed edge closes or opened; and
-// the nodes below a folder whose status (shown or waiting) changed. It
+// kind, or whether it is unknown (F-206), changed; the nodes one of whose
+// orphan roots the release set names or no longer names; the members of
+// every cycle a changed edge closes or opened; and the nodes below a
+// folder whose status (shown or waiting) changed. It
 // names again the folders that gain, lose or change a shown child. For any
 // record set the result is the one place gives
 // (TestPlaceIncrementalEqualsFull).
@@ -472,8 +473,8 @@ func (p *incPlacer) join(y uint32) *rspot {
 }
 
 // parentChanges adds to the region the children of each row derived again
-// whose kind, or whether it has a version, changed, since that changes how
-// step 8 places them (F-207's cases).
+// whose kind, or whether it is unknown (F-206), changed, since that changes
+// how step 8 places them (F-207's cases).
 func (p *incPlacer) parentChanges() {
 	prev, s := p.prev, p.s
 	for _, r := range sortedRows(p.d) {
@@ -492,20 +493,27 @@ func (p *incPlacer) parentChanges() {
 	}
 }
 
-// releases adds to the region the rows whose release changed.
+// releases adds to the region the rows of the nodes one of whose orphan
+// roots the release set names or no longer names.
 func (p *incPlacer) releases() {
 	prev, s := p.prev, p.s
-	for _, rel := range []map[format.NodeID]bool{prev.small.release, s.small.release} {
-		for _, id := range slices.SortedFunc(maps.Keys(rel), func(a, b format.NodeID) int { return bytes.Compare(a[:], b[:]) }) {
-			if prev.small.release[id] == s.small.release[id] {
+	for _, rel := range []map[Root]bool{prev.small.release, s.small.release} {
+		for _, rt := range slices.SortedFunc(maps.Keys(rel), compareRoots) {
+			if prev.small.release[rt] == s.small.release[rt] {
 				continue
 			}
 			p.copies = true
-			if r, ok := s.nodeRowOf(id); ok {
+			if r, ok := s.nodeRowOf(rt.Node); ok {
 				p.join(r)
 			}
 		}
 	}
+}
+
+// compareRoots orders orphan roots by node id, then by the parent id that
+// holds them back, as the cache writes the release set.
+func compareRoots(a, b Root) int {
+	return cmp.Or(bytes.Compare(a.Node[:], b.Node[:]), bytes.Compare(a.Missing[:], b.Missing[:]))
 }
 
 // cur returns row x's result in s before statuses: the region's, or what
@@ -668,7 +676,7 @@ func (p *incPlacer) statusOf(x uint32) uint8 {
 			st = statusUnknown
 		case howOrphan:
 			st = statusWaits
-			if p.s.small.release[p.s.nodes.at(x).id] {
+			if p.s.releases(p.s.rootOf(x)) {
 				st = statusShown
 			}
 		default:

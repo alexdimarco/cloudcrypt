@@ -73,6 +73,7 @@ type tversion struct {
 
 	counted []*tversion // its counted bases (F-200)
 	since   *int64      // its placement-since, once known (F-209)
+	busy    bool        // its placement-since is being found (F-209)
 }
 
 // tnode is a node that has a version (F-199).
@@ -116,6 +117,7 @@ type tree struct {
 	nodes     map[string]*tnode         // every node that has a version, by node id
 	items     []*titem
 	recovered string // the name Recovered shows under (F-210)
+	fault     error  // a rule this tree could not follow, which mergeTree returns
 }
 
 // mergeTree merges records into the tree of a device that refused the
@@ -176,6 +178,9 @@ func mergeTree(recs []record, refused map[string]refusedVersion) (*tree, error) 
 	}
 	t.cutCycles()
 	t.nameAll()
+	if t.fault != nil {
+		return nil, t.fault
+	}
 	return t, nil
 }
 
@@ -580,21 +585,90 @@ func (t *tree) nameChildren(items []*titem) map[string]bool {
 
 // since is a version's placement-since (F-209): its written time, unless
 // it has counted bases with its parent id and stored name, in which case
-// the smallest placement-since among those bases.
+// the smallest placement-since among those bases. Two or more versions
+// each of which reaches every other through such bases form a loop, and
+// share one: the smallest placement-since of such a base of theirs outside
+// the loop, or, with none, the smallest written time among them. A
+// version whose placement-since is being found is marked busy, so that a
+// walk that came back to it stops with an error, never going on without
+// end; the loop rule leaves no such walk.
 func (t *tree) since(v *tversion) int64 {
 	if v.since != nil {
 		return *v.since
 	}
-	s, found := v.written, false
-	for _, b := range v.counted {
-		if b.parent == v.parent && b.name == v.name {
-			if bs := t.since(b); !found || bs < s {
-				s, found = bs, true
+	if v.busy {
+		t.fault = fmt.Errorf("the placement-since of version %x depends on itself (F-209)", v.id)
+		return v.written
+	}
+	loop := loopOf(v)
+	for _, m := range loop {
+		m.busy = true
+	}
+	s, found := int64(0), false
+	for _, m := range loop {
+		for _, b := range samePlace(m) {
+			if !slices.Contains(loop, b) {
+				if bs := t.since(b); !found || bs < s {
+					s, found = bs, true
+				}
 			}
 		}
 	}
-	v.since = &s
+	if !found {
+		s = v.written
+		for _, m := range loop {
+			s = min(s, m.written)
+		}
+	}
+	for _, m := range loop {
+		m.busy, m.since = false, &s
+	}
 	return s
+}
+
+// samePlace returns v's counted bases with its parent id and stored name
+// (F-209); a delete has neither.
+func samePlace(v *tversion) []*tversion {
+	var out []*tversion
+	for _, b := range v.counted {
+		if v.rec != recDelete && b.rec != recDelete && b.parent == v.parent && b.name == v.name {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
+// reach returns the versions that v reaches through counted bases with
+// their parent id and stored name, each once (F-209).
+func reach(v *tversion) map[*tversion]bool {
+	seen := map[*tversion]bool{}
+	todo := samePlace(v)
+	for len(todo) > 0 {
+		u := todo[len(todo)-1]
+		todo = todo[:len(todo)-1]
+		if !seen[u] {
+			seen[u] = true
+			todo = append(todo, samePlace(u)...)
+		}
+	}
+	return seen
+}
+
+// loopOf returns v and every other version that v reaches and that reaches
+// v, through counted bases with their parent id and stored name: the loop
+// v is in, or v alone, when v does not reach itself (F-209).
+func loopOf(v *tversion) []*tversion {
+	out := []*tversion{v}
+	r := reach(v)
+	if !r[v] {
+		return out
+	}
+	for u := range r {
+		if u != v && reach(u)[v] {
+			out = append(out, u)
+		}
+	}
+	return out
 }
 
 // suffixed inserts " (", the id and ")" before a name's extension, its last

@@ -14,3 +14,7 @@ testdata/vectors/**/*.txt text eol=lf
 *.ccj binary
 testdata/vectors/**/*.bin binary
 testdata/vectors/*/vault/** binary
+
+# The tree sets that internal/tree's TestTreeSetsFile writes and the
+# independent decoder reads, compressed with gzip.
+testdata/tree-sets/*.gz binary

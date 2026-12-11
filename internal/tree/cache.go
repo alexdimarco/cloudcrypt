@@ -64,8 +64,10 @@ import (
 //	8, placement-since 8, parent 4, name number 4), move content sources
 //	(head 4, put 32, segment row 4, index 4), the refused-version map (id
 //	32, node 16, a count and the base ids, 32 each) and the release set
-//	(node 16 each). Since CodeVersion 6 there is no section of extra
-//	holders, which nothing read (finding equivalence/holders-never-read).
+//	(32 each: an orphan root's node 16 and the parent id that holds it
+//	back 16, since CodeVersion 7; finding rules/f207-release-keyed-by-node).
+//	Since CodeVersion 6 there is no section of extra holders, which nothing
+//	read (finding equivalence/holders-never-read).
 //
 // A node's hist value, and a head's content block, is a Store reference or
 // an overlay tag (overlay.go).
@@ -458,16 +460,17 @@ func (s *Snapshot) Encode(w io.Writer, key CacheKey) error {
 			c.bytes(b[:])
 		}
 	}
-	nodes := slices.SortedFunc(func(yield func(format.NodeID) bool) {
-		for n, ok := range t.release {
-			if ok && !yield(n) {
+	roots := slices.SortedFunc(func(yield func(Root) bool) {
+		for rt, ok := range t.release {
+			if ok && !yield(rt) {
 				return
 			}
 		}
-	}, func(a, b format.NodeID) int { return bytes.Compare(a[:], b[:]) })
-	c.count(len(nodes), capSmall, "release count")
-	for _, n := range nodes {
-		c.bytes(n[:])
+	}, compareRoots)
+	c.count(len(roots), capSmall, "release count")
+	for _, rt := range roots {
+		c.bytes(rt.Node[:])
+		c.bytes(rt.Missing[:])
 	}
 	if c.err != nil {
 		return c.err
@@ -1013,18 +1016,18 @@ func (c *cacheReader) smallTables(s *Snapshot, nameOffs []uint32) {
 	}
 	t.refusedBy, t.refusedNames = refusedByNode(t.refused)
 	n = c.count(capSmall, "release count")
-	t.release = make(map[format.NodeID]bool)
-	var lastRelease format.NodeID
+	t.release = make(map[Root]bool)
+	var lastRelease Root
 	for i := range n {
 		if c.err != nil {
 			return
 		}
-		id := format.NodeID(c.id16("released node"))
-		if c.err == nil && i > 0 && bytes.Compare(lastRelease[:], id[:]) >= 0 {
+		rt := Root{Node: c.id16("released root's node"), Missing: c.id16("released root's missing parent")}
+		if c.err == nil && i > 0 && compareRoots(lastRelease, rt) >= 0 {
 			c.fail("release set not in ascending order")
 		}
-		lastRelease = id
-		t.release[id] = true
+		lastRelease = rt
+		t.release[rt] = true
 	}
 	// Head names are numbers in the cache; give them their offsets.
 	for h := uint32(1); h < s.heads.len() && c.err == nil; h++ {

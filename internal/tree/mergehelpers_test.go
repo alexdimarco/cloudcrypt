@@ -28,7 +28,7 @@ type step struct {
 	add     []Entry
 	remove  []wire.ObjectID
 	refused map[format.VersionID]Refused
-	release map[format.NodeID]bool
+	release map[Root]bool
 }
 
 // model is a test's own account of a record set: Merge applies a step's
@@ -45,7 +45,7 @@ func (m *model) apply(st step) {
 }
 
 // fresh makes the fresh merge of entries over a new Store.
-func fresh(t *testing.T, entries []Entry, refused map[format.VersionID]Refused, release map[format.NodeID]bool) *Snapshot {
+func fresh(t *testing.T, entries []Entry, refused map[format.VersionID]Refused, release map[Root]bool) *Snapshot {
 	t.Helper()
 	b := NewBuilder(newMemStore())
 	if err := b.Add(entries); err != nil {
@@ -217,12 +217,20 @@ func sub[K comparable, V any](r *rand.Rand, m map[K]V) map[K]V {
 	if r.IntN(3) == 0 {
 		return nil
 	}
-	keys := slices.Collect(maps.Keys(m))
-	slices.SortFunc(keys, func(a, b K) int { return cmp.Compare(fmt.Sprint(a), fmt.Sprint(b)) })
+	// Each key is formatted once, not at each comparison of the sort.
+	type keyed struct {
+		k K
+		s string
+	}
+	keys := make([]keyed, 0, len(m))
+	for k := range m {
+		keys = append(keys, keyed{k, fmt.Sprint(k)})
+	}
+	slices.SortFunc(keys, func(a, b keyed) int { return cmp.Compare(a.s, b.s) })
 	out := make(map[K]V)
 	for _, k := range keys {
 		if r.IntN(2) == 0 {
-			out[k] = m[k]
+			out[k.k] = m[k.k]
 		}
 	}
 	return out
@@ -231,7 +239,7 @@ func sub[K comparable, V any](r *rand.Rand, m map[K]V) map[K]V {
 // withInputs gives every step but the last a random part of the
 // refused-version map and the release set, and the last both whole, so
 // that each merge recomputes what changed in them.
-func withInputs(r *rand.Rand, steps []step, refused map[format.VersionID]Refused, release map[format.NodeID]bool) {
+func withInputs(r *rand.Rand, steps []step, refused map[format.VersionID]Refused, release map[Root]bool) {
 	for i := range steps {
 		if i == len(steps)-1 {
 			steps[i].refused, steps[i].release = maps.Clone(refused), maps.Clone(release)

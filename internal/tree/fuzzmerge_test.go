@@ -25,10 +25,14 @@ import (
 // fuzzMergeRecord bytes per record, at most fuzzMergeMaxRecords records.
 //
 // The header: the number of nodes (1 to 6, nodes 0x40 up); the release set,
-// a bit per node; the schedule, two bits per step (1: spill after it, 2:
-// encode and decode after it); the removed segments, a bit per segment 1
-// to 8, removed in a step after the last; and a bit per step that merges
-// it with no refused-version map.
+// a bit per node, whose orphan roots it releases, those that each node of
+// the set, the node itself (a kept folder with no version) and the parent
+// with no version hold back, but for those the parent with no version
+// holds back when bit 6 is set, and those another node holds back when bit
+// 7 is set (finding rules/f207-release-keyed-by-node); the schedule, two
+// bits per step (1: spill after it, 2: encode and decode after it); the
+// removed segments, a bit per segment 1 to 8, removed in a step after the
+// last; and a bit per step that merges it with no refused-version map.
 //
 // A record: byte 0 is the kind in bits 0 to 2 (a file put, a folder put, a
 // move, a delete, a discard, a file put, a move, a raise-min-writer) and
@@ -71,7 +75,7 @@ type fuzzMergeSet struct {
 	all     []Entry
 	kept    []Entry
 	refused map[format.VersionID]Refused
-	release map[format.NodeID]bool
+	release map[Root]bool
 	nodes   []format.NodeID
 }
 
@@ -91,15 +95,23 @@ func decodeFuzzMergeSetUpTo(data []byte, most int) *fuzzMergeSet {
 		return nil
 	}
 	h := data[:fuzzMergeHeader]
-	fs := &fuzzMergeSet{refused: make(map[format.VersionID]Refused), release: make(map[format.NodeID]bool)}
+	fs := &fuzzMergeSet{refused: make(map[format.VersionID]Refused), release: make(map[Root]bool)}
 	n := 1 + int(h[0])%6
 	for i := range n {
 		fs.nodes = append(fs.nodes, nid(0x40+byte(i)))
-		if h[1]&(1<<i) != 0 {
-			fs.release[fs.nodes[i]] = true
-		}
 	}
 	fs.nodes = append(fs.nodes, fuzzMergeGhost, root)
+	for i, rn := range fs.nodes[:n] {
+		if h[1]&(1<<i) == 0 {
+			continue
+		}
+		for _, m := range fs.nodes[:n+1] {
+			if h[1]&0x40 != 0 && m == fuzzMergeGhost || h[1]&0x80 != 0 && m != fuzzMergeGhost && m != rn {
+				continue
+			}
+			fs.release[Root{Node: rn, Missing: m}] = true
+		}
+	}
 	count := min((len(data)-fuzzMergeHeader)/fuzzMergeRecord, most)
 	before := make(map[format.NodeID][]int) // each node's records so far
 	ref := func(b byte, node format.NodeID) (format.VersionID, bool) {

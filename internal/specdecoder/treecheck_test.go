@@ -65,7 +65,15 @@ func wt(n int64) []byte { return be64(uint64(n)) }
 // add keeps a record of the kind with the fields, in order, and returns
 // its version id.
 func (k *treeKit) add(kind byte, fields ...fld) []byte {
-	r := record{version: rec{kind, fields}.version(), kind: kind}
+	return k.addAs(rec{kind, fields}.version(), kind, fields...)
+}
+
+// addAs keeps a record of the kind with the fields under the version id
+// id, which need not be the hash of its bytes, and returns id: only such
+// ids can name each other in a loop of bases, which no vault's bytes can
+// hold (F-129).
+func (k *treeKit) addAs(id []byte, kind byte, fields ...fld) []byte {
+	r := record{version: id, kind: kind}
 	for _, f := range fields {
 		r.fields = append(r.fields, field{f.tag, f.value})
 	}
@@ -96,10 +104,20 @@ func (k *treeKit) file(node, parent []byte, name string, written int64, content 
 
 // fileWith adds a put of a file with every field given.
 func (k *treeKit) fileWith(node, parent []byte, name string, written, modified int64, exec byte, chunks []byte, size int, bases ...[]byte) []byte {
+	return k.add(0x01, fileFields(node, parent, name, written, modified, exec, chunks, size, bases...)...)
+}
+
+// fileAs adds a put of a file, as file does, under the version id id.
+func (k *treeKit) fileAs(id, node, parent []byte, name string, written int64, content string, bases ...[]byte) []byte {
+	return k.addAs(id, 0x01, fileFields(node, parent, name, written, written, 0, packed(content), len(content), bases...)...)
+}
+
+// fileFields returns the fields of a put of a file.
+func fileFields(node, parent []byte, name string, written, modified int64, exec byte, chunks []byte, size int, bases ...[]byte) []fld {
 	f := []fld{{0x01, node}, {0x02, parent}, {0x03, []byte(name)}, {0x04, []byte{1}}, {0x05, uvarint(size)},
 		{0x06, wt(modified)}, {0x07, []byte{exec}}, {0x08, chunks}}
 	f = append(f, baseField(bases)...)
-	return k.add(0x01, append(f, fld{0x0a, wt(written)})...)
+	return append(f, fld{0x0a, wt(written)})
 }
 
 // move adds a move.
@@ -774,6 +792,83 @@ func TestTreeNames(t *testing.T) {
 	showFolder(live, k.folder(live, treeRoot, "DIR", 50), "DIR (4c000000)")
 
 	k.check("names", want...)
+}
+
+// TestTreeCopyJoinsNoGroup checks that a conflict head's copy joins no
+// collision group, not even in the folder it shows in, since the name it
+// shows under is the mirror's (finding rules/f209-draft6-clauses-untested).
+// In folder F, node x's "a.txt", written at 10, keeps its name beside node
+// y's conflict copy stored as "A.TXT" and written at 5, earlier, whose
+// winner is in the root; and the copy's line names F.
+// Rules: F-205, F-209.
+// Break it by: in tree_test.go, let nameAll put a conflict copy in its
+// folder's groups (drop its case it.conflict), so x's name takes a
+// suffix.
+func TestTreeCopyJoinsNoGroup(t *testing.T) {
+	k := newTreeKit(t)
+	f, x, y := nid("copy f"), nid("copy x"), nid("copy y")
+	fp := k.folder(f, treeRoot, "F", 1)
+	xp := k.file(x, f, "a.txt", 10, "x")
+	y0 := k.file(y, treeRoot, "y.txt", 1, "y0")
+	y1 := k.file(y, f, "A.TXT", 5, "y1", y0)
+	y2 := k.file(y, treeRoot, "y.txt", 20, "y2", y0)
+	k.check("a copy beside a node of its name",
+		nodeLine(f, "live", "folder", fp, tpath("F"), "-"),
+		nodeLine(x, "live", "file", xp, tpath("F", "a.txt"), "-"),
+		nodeLine(y, "live", "file", y2, tpath("y.txt"), "-"),
+		conflictLine(y, y1, tpath("F"), "-"),
+	)
+}
+
+// TestTreeLoopPlacementSince checks the placement-since of a loop: two or
+// more versions each of which reaches every other through counted bases
+// with their parent id and stored name share one, the smallest that such
+// a base of theirs outside the loop has, or, with none, the smallest
+// written time among them, whichever of them is looked at first. Only
+// version ids that are not the hashes of the records' bytes can make a
+// loop (F-129), so the loops' records here have such ids. Node n's b
+// (written 10) and c (20) name each other, and its head v (30) names b, so
+// n keeps "f.txt" beside node m's "F.TXT", written at 15. Node p's a1 (5)
+// and a2 (7) name each other, a1 also names a0 (50), and its head top (60)
+// names a1, so node q's "G.TXT", written at 40, keeps its name. Each of
+// eight labellings of the loops' versions, which order their ids, in each
+// of two orders of the records, gives this listing (finding
+// rules/f209-psince-loop-decoder-overflow).
+// Rules: F-209.
+// Break it by: in tree_test.go, make loopOf return v alone, so that since
+// comes back to a version whose placement-since it is finding, and
+// mergeTree refuses the records.
+func TestTreeLoopPlacementSince(t *testing.T) {
+	n, m, p, q := nid("loop n"), nid("loop m"), nid("loop p"), nid("loop q")
+	v, top, a0 := vid("loop v"), vid("loop top"), vid("loop a0")
+	for i := range 8 {
+		for _, reversed := range []bool{false, true} {
+			k := newTreeKit(t)
+			b, c := vid(fmt.Sprint("loop b", i)), vid(fmt.Sprint("loop c", i))
+			a1, a2 := vid(fmt.Sprint("loop a1 ", i)), vid(fmt.Sprint("loop a2 ", i))
+			k.fileAs(b, n, treeRoot, "f.txt", 10, "b", c)
+			k.fileAs(c, n, treeRoot, "f.txt", 20, "c", b)
+			k.fileAs(v, n, treeRoot, "f.txt", 30, "v", b)
+			w := k.file(m, treeRoot, "F.TXT", 15, "w")
+			k.fileAs(a0, p, treeRoot, "g.txt", 50, "a0")
+			k.fileAs(a1, p, treeRoot, "g.txt", 5, "a1", a0, a2)
+			k.fileAs(a2, p, treeRoot, "g.txt", 7, "a2", a1)
+			k.fileAs(top, p, treeRoot, "g.txt", 60, "top", a1)
+			g := k.file(q, treeRoot, "G.TXT", 40, "g")
+			if reversed {
+				slices.Reverse(k.recs)
+			}
+			suffixed := func(node []byte, stem, ext string) string {
+				return stem + " (" + hex.EncodeToString(node)[:8] + ")" + ext
+			}
+			k.check(fmt.Sprintf("labelling %d, reversed %v", i, reversed),
+				nodeLine(n, "live", "file", v, tpath("f.txt"), "-"),
+				nodeLine(m, "live", "file", w, tpath(suffixed(m, "F", ".TXT")), "-"),
+				nodeLine(p, "live", "file", top, tpath(suffixed(p, "g", ".txt")), "-"),
+				nodeLine(q, "live", "file", g, tpath("G.TXT"), "-"),
+			)
+		}
+	}
 }
 
 // TestTreeRecovered checks Recovered: a folder in the root with no node

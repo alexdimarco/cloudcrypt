@@ -290,10 +290,11 @@ func (s *Snapshot) copyView(r, h uint32, roots *rootMemo) Copy {
 		c.Shown, c.InRecovered, c.Why = true, true, WhyParent
 	case caseOrphan:
 		c.OrphanRoot = true
-		if s.small.release[s.nodes.at(r).id] {
+		missing := s.nodes.at(hr.parent).id
+		if s.releases(Root{Node: s.nodes.at(r).id, Missing: missing}) {
 			c.Shown, c.InRecovered, c.Why = true, true, WhyReleased
 		} else {
-			c.Waiting, c.Missing = true, s.nodes.at(hr.parent).id
+			c.Waiting, c.Missing = true, missing
 		}
 	default:
 		switch p := s.nodes.at(hr.parent); {
@@ -337,9 +338,10 @@ func (s *Snapshot) Orphans() []Orphan {
 	for r := uint32(rowRecovered + 1); r < s.nodes.len(); r++ {
 		n := s.nodes.at(r)
 		if n.flags&nfOrphan != 0 {
-			o := Orphan{Node: n.id, Missing: n.id, Released: n.flags&nfWaits == 0}
+			rt := s.rootOf(r)
+			o := Orphan{Node: rt.Node, Missing: rt.Missing, Released: n.flags&nfWaits == 0}
 			if pv, ok := s.placementOf(r); ok {
-				o.Version, o.Missing = pv.id, s.nodes.at(pv.parent).id
+				o.Version = pv.id
 			}
 			out = append(out, o)
 		}
@@ -358,9 +360,11 @@ func (s *Snapshot) Orphans() []Orphan {
 
 // Canonical writes the tree listing of F-211 to w: for each conflict head a
 // line "conflict", node id, representative, the path of the folder it
-// shows in or "-", the missing id it waits for or "-"; for each node with
-// a version a line "node", node id, state, kind, winner or "-", its path
-// or "-", the missing id it waits for or "-"; in ascending byte order,
+// shows in or "-", the missing id it waits for or "-"; for each node that
+// is live, deleted or kept (F-206), so not for an unknown one, which has
+// no version or has versions but no head, a line "node", node id, state,
+// kind, winner or "-", its path or "-", the missing id it waits for or
+// "-"; in ascending byte order,
 // which puts every conflict line first. A path is "/" for the root and
 // otherwise "/" before each name shown from the root down, in hex. It is
 // written line by line, so a caller at the year scale need not hold it

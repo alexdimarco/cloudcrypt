@@ -31,7 +31,7 @@ import (
 // cache round trip runs in each of the three ways.
 var propertySets = []struct {
 	name         string
-	make         func(seed uint64) ([]Entry, map[format.VersionID]Refused, map[format.NodeID]bool, []format.NodeID)
+	make         func(seed uint64) ([]Entry, map[format.VersionID]Refused, map[Root]bool, []format.NodeID)
 	seeds, trips uint64
 }{{"cache set", cacheSet, 16, 20}, {"wide set", wideSet, 10, 10}}
 
@@ -199,7 +199,7 @@ func TestMergeRemovalEqualsFresh(t *testing.T) {
 // set, which gen made from seed: it merges the set in steps, removes some
 // of its segments, then merges part of them again in a step that may also
 // remove a segment.
-func removeAndMergeAgain(t *testing.T, name string, gen func(uint64) ([]Entry, map[format.VersionID]Refused, map[format.NodeID]bool, []format.NodeID), mode int, seed uint64) {
+func removeAndMergeAgain(t *testing.T, name string, gen func(uint64) ([]Entry, map[format.VersionID]Refused, map[Root]bool, []format.NodeID), mode int, seed uint64) {
 	t.Helper()
 	entries, refused, release, nodes := gen(seed)
 	u := newRunner(t, mode, seed)
@@ -351,7 +351,7 @@ func TestMergeFastPathAgreesWithSlowPath(t *testing.T) {
 		var steps []step
 		var nodes []format.NodeID
 		var refused map[format.VersionID]Refused
-		var release map[format.NodeID]bool
+		var release map[Root]bool
 		if seed%2 == 0 {
 			steps = liveSteps(t, seed)
 			nodes = []format.NodeID{nid(1), nid(2), nid(3), nid(4), nid(5), nid(6)}

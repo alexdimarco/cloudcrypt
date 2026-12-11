@@ -98,15 +98,15 @@ func canonical(t *testing.T, s *Snapshot) string {
 
 // buildReleased makes the fresh merge of entries with the release set
 // release, failing the test on any error.
-func buildReleased(t *testing.T, release []format.NodeID, entries ...Entry) *Snapshot {
+func buildReleased(t *testing.T, release []Root, entries ...Entry) *Snapshot {
 	t.Helper()
 	b := NewBuilder(newMemStore())
 	if err := b.Add(entries); err != nil {
 		t.Fatalf("Add: %v", err)
 	}
-	rel := make(map[format.NodeID]bool)
-	for _, n := range release {
-		rel[n] = true
+	rel := make(map[Root]bool)
+	for _, rt := range release {
+		rel[rt] = true
 	}
 	s, err := b.Finish(nil, rel)
 	if err != nil {
@@ -116,11 +116,11 @@ func buildReleased(t *testing.T, release []format.NodeID, entries ...Entry) *Sna
 }
 
 // buildEachReleased is buildEach with the release set release.
-func buildEachReleased(t *testing.T, release []format.NodeID, entries []Entry, check func(t *testing.T, s *Snapshot)) {
+func buildEachReleased(t *testing.T, release []Root, entries []Entry, check func(t *testing.T, s *Snapshot)) {
 	t.Helper()
-	rel := make(map[format.NodeID]bool)
-	for _, n := range release {
-		rel[n] = true
+	rel := make(map[Root]bool)
+	for _, rt := range release {
+		rel[rt] = true
 	}
 	for name, calls := range orders(entries) {
 		t.Run(name, func(t *testing.T) {

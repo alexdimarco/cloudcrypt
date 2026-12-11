@@ -36,7 +36,7 @@ var updateGolden = flag.Bool("update-tree-golden", false, "write the tree's gold
 // orphan roots, a cycle, collisions, conflict copies, a pending name, a
 // waiting discard and raise-min-writer levels. It returns the entries, the
 // refused-version map, the release set and every node id they name.
-func cacheSet(seed uint64) ([]Entry, map[format.VersionID]Refused, map[format.NodeID]bool, []format.NodeID) {
+func cacheSet(seed uint64) ([]Entry, map[format.VersionID]Refused, map[Root]bool, []format.NodeID) {
 	entries, refused, _ := randomSet(seed)
 	F, G, H, O, P := nid(20), nid(21), nid(22), nid(23), nid(24)
 	X, Y, m, w := nid(30), nid(31), nid(32), nid(33)
@@ -67,7 +67,7 @@ func cacheSet(seed uint64) ([]Entry, map[format.VersionID]Refused, map[format.No
 		Entry{Version: vid(pre + "raise"), Kind: format.KindRaiseMinWriter, Level: 4, Home: home(7, 0)},
 	)
 	entries = append(entries, in(entries[len(entries)-5], 8, 3))
-	release := map[format.NodeID]bool{O: true, nid(77): true}
+	release := map[Root]bool{{Node: O, Missing: nid(90)}: true, {Node: nid(77), Missing: nid(90)}: true}
 	set := make(map[format.NodeID]bool)
 	for _, e := range entries {
 		if e.Kind != format.KindRaiseMinWriter {
@@ -419,7 +419,7 @@ func TestCacheDecodeRefusals(t *testing.T) {
 	O, okO := s.nodeRowOf(nid(23))
 	collider, okC := s.nodeRowOf(nid(27))
 	if !okY || !okO || !okC || s.nodes.at(Y).rparent != rowRecovered || Why(s.nodes.at(Y).flags&nfWhy>>nfWhyShift) != WhyCycle ||
-		s.nodes.at(O).rparent != rowRecovered || !s.small.release[nid(23)] || s.nodes.at(collider).suffix == 0 {
+		s.nodes.at(O).rparent != rowRecovered || !s.small.release[Root{Node: nid(23), Missing: nid(90)}] || s.nodes.at(collider).suffix == 0 {
 		t.Fatalf("the set lacks the cycle's folder Y in Recovered, the released orphan root O or a suffixed member of a collision group: %v %v %v", okY, okO, okC)
 	}
 	// refold rebuilds the folder index after a change to its entries, so
@@ -545,7 +545,7 @@ func TestCacheDecodeRefusals(t *testing.T) {
 		}},
 		{"released orphan root the release set does not name", func(c *Snapshot) {
 			c.small.release = maps.Clone(c.small.release)
-			delete(c.small.release, nid(23))
+			delete(c.small.release, Root{Node: nid(23), Missing: nid(90)})
 		}},
 		{"suffix that step 9 does not give", func(c *Snapshot) { c.nodes.mut(file).suffix = 8 }},
 		{"colliding name with no suffix", func(c *Snapshot) { c.nodes.mut(collider).suffix = 0 }},
@@ -751,8 +751,12 @@ func TestCacheDecodeNeverPanics(t *testing.T) {
 // takes "Recovered" would change the paths of the first part's nodes in
 // Recovered, and the collision keys of names that are not ASCII (F-209),
 // which depend on the build's Unicode tables, as the cache key's Unicode
-// field records.
-func goldenSet() ([]Entry, map[format.VersionID]Refused, map[format.NodeID]bool) {
+// field records. The last part, added for CodeVersion 7 in folder Names
+// and on nodes 0x50 to 0x52, holds a node whose winner and conflict copy
+// wait for different parents, only the copy's root released (findings
+// rules/f207-release-keyed-by-node), and a loop of counted bases at one
+// place in a collision group (rules/f209-psince-loop-decoder-overflow).
+func goldenSet() ([]Entry, map[format.VersionID]Refused, map[Root]bool) {
 	F, a, b, c, k, K := nid(1), nid(2), nid(3), nid(4), nid(5), nid(6)
 	o, X, Y, s1 := nid(7), nid(8), nid(9), nid(10)
 	entries := []Entry{
@@ -778,7 +782,7 @@ func goldenSet() ([]Entry, map[format.VersionID]Refused, map[format.NodeID]bool)
 		Entry{Version: vid("g-raise"), Kind: format.KindRaiseMinWriter, Level: 2, Home: home(5, 0)},
 	}
 	refused := map[format.VersionID]Refused{vid("g-r"): {Node: a, Base: vids("g-a")}}
-	release := map[format.NodeID]bool{o: true}
+	release := map[Root]bool{{Node: o, Missing: nid(99)}: true}
 
 	// The second part. Q and N are the folders Cases and Names; the cases
 	// are in Q unless said otherwise, each file named as its case.
@@ -905,7 +909,7 @@ func goldenSet() ([]Entry, map[format.VersionID]Refused, map[format.NodeID]bool)
 		entries = append(entries, folderPut(kc.p+"0", kc.folder, Q, kc.name, 1), del(kc.p+"1", kc.folder, 2, kc.p+"0"),
 			del(kc.p+"2", kc.folder, 3, kc.p+"1"), file(kc.p+"c", kc.child, kc.folder, "in.txt", 4))
 	}
-	release[nid(0x35)] = true
+	release[Root{Node: nid(0x35), Missing: nid(0x35)}] = true
 	entries = append(entries, folderPut("g-u1", nid(0x3c), Q, "Unknown", 1, "g-u2"), folderPut("g-u2", nid(0x3c), Q, "Unknown", 2, "g-u1"),
 		file("g-uc", nid(0x3d), nid(0x3c), "uc.txt", 3))
 	// F-207: a file whose parent is a live file, and one whose parent is a
@@ -934,6 +938,19 @@ func goldenSet() ([]Entry, map[format.VersionID]Refused, map[format.NodeID]bool)
 		file("g-dp3", nid(0x4c), N, "dup (4e4b0000).txt", 3), file("g-dp4", nid(0x4d), N, "dup (4e4b000000000000).txt", 4))
 	entries = append(entries, file("g-rc0", nid(0x4e), N, "rc.txt", 1), file("g-rc1", nid(0x4e), N, "rc.txt", 3, "g-rc0"),
 		file("g-rc2", nid(0x4e), root, "recovered", 2, "g-rc0"))
+	// F-207 and F-209, for CodeVersion 7: node 0x50's winner waits for
+	// node 0x93 and its conflict copy for node 0x92, and only the copy's
+	// root is released, so the copy shows in Recovered and the winner
+	// waits; and node 0x51's versions g-lw1 and g-lw2 name each other at
+	// one place, g-lw1 also naming g-lw0, written at 50, so the loop and
+	// its head have g-lw0's placement-since, and node 0x52's LOOP.TXT,
+	// written at 40, keeps its name.
+	entries = append(entries, file("g-ro0", nid(0x50), N, "roots.txt", 1), file("g-ro1", nid(0x50), nid(0x92), "roots.txt", 2, "g-ro0"),
+		file("g-ro2", nid(0x50), nid(0x93), "roots.txt", 3, "g-ro0"))
+	release[Root{Node: nid(0x50), Missing: nid(0x92)}] = true
+	entries = append(entries, file("g-lw0", nid(0x51), N, "loop.txt", 50), file("g-lw1", nid(0x51), N, "loop.txt", 5, "g-lw0", "g-lw2"),
+		file("g-lw2", nid(0x51), N, "loop.txt", 7, "g-lw1"), file("g-lw3", nid(0x51), N, "loop.txt", 60, "g-lw1"),
+		file("g-lp", nid(0x52), N, "LOOP.TXT", 40))
 	return entries, refused, release
 }
 
@@ -1009,7 +1026,9 @@ func TestCodeVersionPinned(t *testing.T) {
 // TestGoldenSetOutcomes checks that each case goldenSet holds for an
 // outcome of F-199 to F-210 gives that outcome, so that what
 // TestCodeVersionPinned says the fixed set covers stays true while the
-// rules stay as they are (finding tests/codeversion-pin-claims-too-much).
+// rules stay as they are (finding tests/codeversion-pin-claims-too-much);
+// the cases of CodeVersion 7 too: a conflict copy whose root alone is
+// released, and a loop's placement-since.
 // Break it by: in deriving.step5, never set d.void, so that node 0x11's
 // discards apply to both its heads.
 func TestGoldenSetOutcomes(t *testing.T) {
@@ -1119,5 +1138,14 @@ func TestGoldenSetOutcomes(t *testing.T) {
 	}
 	if name, shown := s.RecoveredName(); name != "Recovered" || !shown {
 		t.Errorf("RecoveredName: %q, %v; want Recovered, shown", name, shown)
+	}
+	if c := copies(0x50)[0]; !c.Shown || !c.InRecovered || c.Why != WhyReleased {
+		t.Errorf("node 0x50's copy: %+v; want it shown in Recovered, its root released", c)
+	}
+	wantWaits(t, s, nid(0x50), nid(0x93))
+	wantPath(t, s, nid(0x51), "/Names/loop ("+hexN(nid(0x51), 8)+").txt")
+	wantPath(t, s, nid(0x52), "/Names/LOOP.TXT")
+	if v := version(t, s, nid(0x51), "g-lw3"); v.PlacementSince != 50 {
+		t.Errorf("g-lw3's placement-since: %d, want g-lw0's 50", v.PlacementSince)
 	}
 }

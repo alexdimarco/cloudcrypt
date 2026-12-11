@@ -345,8 +345,26 @@ func (p *placer) later(a, b uint32) int {
 	return versionOrder(va.written, &va.id, vb.written, &vb.id)
 }
 
-// released reports whether the release set names node row r.
-func (p *placer) released(r uint32) bool { return p.s.small.release[p.s.nodes.at(r).id] }
+// released reports whether the release set names node row r's orphan
+// root.
+func (p *placer) released(r uint32) bool { return p.s.releases(p.s.rootOf(r)) }
+
+// rootOf returns node row r's orphan root as the release set names it
+// (Root, F-207): its node and the parent id that holds it back, its own id
+// for a kept folder with no version to place it from (F-206), as Orphans
+// gives them. Only a row that is an orphan root has one.
+func (s *Snapshot) rootOf(r uint32) Root {
+	id := s.nodes.at(r).id
+	if pv, ok := s.placementOf(r); ok {
+		return Root{Node: id, Missing: s.nodes.at(pv.parent).id}
+	}
+	return Root{Node: id, Missing: id}
+}
+
+// releases reports whether the release set names orphan root rt. A node's
+// own placement and each of its conflict copies are roots of their own,
+// released apart (finding rules/f207-release-keyed-by-node).
+func (s *Snapshot) releases(rt Root) bool { return s.small.release[rt] }
 
 // resolve gives each rendered node its status by going up its edges, which
 // no longer form a cycle, to the root, Recovered or an orphan root: shown,

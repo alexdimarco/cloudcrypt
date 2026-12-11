@@ -639,13 +639,14 @@ func (a *rendering) equal(b *rendering) bool {
 // changes returns the nodes whose rendering differs between m.prev and
 // m.s: what Node shows of them, or their conflict copies. It compares only
 // candidates, which hold every node that can differ: a node derived again
-// or new, a node whose row the placement changed, a node whose release
-// changed; a node waiting for data under such a row on its way up, since
-// its missing parent id comes from there; and a node with a conflict copy
-// placed in such a row, or waiting under one. Waiting nodes and nodes with
-// two or more heads come from s's lists, so it reads no other row. A new
-// node has no rendering in m.prev, so it changed when it has a version;
-// a row the merge brought back from m.prev's directory of deleted nodes
+// or new, a node whose row the placement changed, a node one of whose
+// orphan roots the release set names or no longer names; a node waiting
+// for data under such a row on its way up, since its missing parent id
+// comes from there; and a node with a conflict copy placed in such a row,
+// or waiting under one. Waiting nodes and nodes with two or more heads
+// come from s's lists, so it reads no other row. A new node has no
+// rendering in m.prev, so it changed when Node shows it, when it is not
+// unknown (F-206); a row the merge brought back from m.prev's directory of deleted nodes
 // out of memory is compared with what m.prev shows of that node (layout
 // section 8, cut 3). The missing parent ids of the candidates that wait
 // come from one memo for each snapshot, so that a chain of rows that wait
@@ -654,10 +655,10 @@ func (a *rendering) equal(b *rendering) bool {
 func (m *merger) changes() Changes {
 	s, prev := m.s, m.prev
 	released := make(map[uint32]bool)
-	for _, rel := range []map[format.NodeID]bool{prev.small.release, s.small.release} {
-		for id := range rel {
-			if prev.small.release[id] != s.small.release[id] {
-				if r, ok := s.nodeRowOf(id); ok {
+	for _, rel := range []map[Root]bool{prev.small.release, s.small.release} {
+		for rt := range rel {
+			if prev.small.release[rt] != s.small.release[rt] {
+				if r, ok := s.nodeRowOf(rt.Node); ok {
 					released[r] = true
 				}
 			}

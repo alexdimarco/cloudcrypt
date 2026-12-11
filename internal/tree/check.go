@@ -98,7 +98,7 @@ func (k *checker) nodes() {
 		case nd.suffix != 0 && nd.suffix != 8 && nd.suffix != 16 && nd.suffix != 32:
 			k.fail("node row %d has a suffix of %d", r, nd.suffix)
 		case nd.state() == StateUnknown && (nd.flags != 0 || nd.head != 0 || nd.winner != 0 || nd.nheads != 0 || nd.rparent != 0 || nd.suffix != 0):
-			k.fail("node row %d has no version but placement or heads", r)
+			k.fail("node row %d is unknown but has placement or heads", r)
 		case nd.state() != StateUnknown && hist == 0:
 			k.fail("node row %d has versions but no history", r)
 		}
