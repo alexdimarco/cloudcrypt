@@ -23,7 +23,11 @@ import (
 // read under and opened under its key, whatever that key is now (S4-2):
 // one that cannot be read or opened now, as a segment that left the folder,
 // is recorded as not merged, stays out of the tree and is merged once it is
-// delivered again (layout LR-10). Rows that accepting the folder dropped
+// delivered again (layout LR-10): Open's listing, which follows, reads its
+// file under any name it lists, a copy under another name included, merges
+// it if it is delivered, and otherwise gives it its first-seen time and
+// back-off, so Open reads such a segment at most twice by its recorded
+// name, here and in the listing. Rows that accepting the folder dropped
 // (M2R-8) are not merged. Then Finish derives every node once, with the
 // refused-version map, empty until slice 6, and the release set, empty
 // until the orphan clock of sub-step 8. While S4-7 holds the tree is built

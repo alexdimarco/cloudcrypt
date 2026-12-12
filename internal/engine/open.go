@@ -791,6 +791,7 @@ func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha
 	// merges what it admits (step 9). Open publishes once, at its end.
 	v.anchors = res.anchors
 	v.seen = ss.seen
+	v.stopped = map[wire.ObjectID]bool{}
 	v.hist = &sessionStore{dir: ss.dir, src: op.o.Source}
 	v.life, v.end = context.WithCancel(context.Background())
 	v.list = newListSession(ss.timers, op.o.tableCaps().segBytes)

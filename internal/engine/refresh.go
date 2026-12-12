@@ -47,12 +47,15 @@ import (
 // rests on keys that changed, read and identify the files of log/ that are
 // new or changed, and classify each delivered one (listFolder; the plan's
 // 3.2 steps 2 to 4; design 5.5). The segments admitted under a current key
-// are then saved, their facts files first, then their rows in the seen set
-// and seen/tags, then timers, and only then merged in steps, each published
-// (merge; design 5.3 step 9; the plan's 3.2 steps 6, 7 and 9, its 3.3 and
-// its 3.5). The sentinel and the presence check of the plan's step 8 come
-// with sub-step 8. changed says whether the view changed, also when a later
-// step then gives an error.
+// are then saved, their facts files first, then their rows in the seen set,
+// with what the listing found of rows the set holds (a copy's name, a new
+// size or time; rowUpdate), and seen/tags, then timers, and only then
+// merged in steps, each published, with the rows of the seen set whose
+// segment the listing found delivered and the tree does not hold (merge;
+// design 5.3 step 9; the plan's 3.2 steps 6, 7 and 9, its 3.3 and its 3.5;
+// layout LR-10). The sentinel and the presence check of the plan's step 8
+// come with sub-step 8. changed says whether the view changed, also when a
+// later step then gives an error.
 //
 // A failed access to this device's state stops the refresh before it acts,
 // so nothing new is published, and Status gives its time and class as
@@ -135,11 +138,11 @@ func (v *Vault) refreshKeys(ctx context.Context, now time.Time) (bool, error) {
 // (atOpen) it publishes none, Open publishing once at its end (the plan's
 // 3.1 step 9).
 func (v *Vault) refreshFolder(ctx context.Context, now time.Time, atOpen bool) (bool, error) {
-	pend, err := v.listFolder(ctx, now, atOpen)
+	pend, ups, err := v.listFolder(ctx, now, atOpen)
 	if err != nil {
 		return false, err
 	}
-	published, err := v.saveFresh(pend, atOpen)
+	published, err := v.saveFresh(pend, ups, atOpen)
 	if err != nil {
 		return published, err
 	}
@@ -151,25 +154,31 @@ func (v *Vault) refreshFolder(ctx context.Context, now time.Time, atOpen bool) (
 }
 
 // saveFresh saves in the seen set the rows of the segments of pend admitted
-// now (fresh), in their seen/xx files and then seen/tags, their facts files
-// having been written as each was admitted (saveSeen; M2R-9; design 6.3 and
-// 5.3 step 9). A failed save stops the refresh before it publishes anything.
-// A save that finds a durable state file damaged or newer starts S4-7:
-// nothing new is merged, the segments admitted now leave pend, and the view
-// turns report-only, published again but at Open (noteStateBad), which it
-// reports.
-func (v *Vault) saveFresh(pend map[wire.ObjectID]*pendingSeg, atOpen bool) (published bool, err error) {
+// now (fresh), and the listing's updates ups of rows it holds (rowUpdate),
+// in their seen/xx files and then, for fresh rows, seen/tags, their facts
+// files having been written as each was admitted (saveSeen; M2R-9; design
+// 6.3 and 5.3 step 9). A failed save stops the refresh before it publishes
+// anything. While S4-7 holds, no durable file is saved, and the updates go
+// to the rows in memory only, which the session reads. A save that finds a
+// durable state file damaged or newer starts S4-7: nothing new is merged,
+// the segments admitted now leave pend, and the view turns report-only,
+// published again but at Open (noteStateBad), which it reports.
+func (v *Vault) saveFresh(pend map[wire.ObjectID]*pendingSeg, ups map[wire.ObjectID]rowUpdate, atOpen bool) (published bool, err error) {
 	var fresh []*pendingSeg
 	for _, p := range pend {
 		if p.fresh {
 			fresh = append(fresh, p)
 		}
 	}
-	if len(fresh) == 0 {
+	if len(fresh) == 0 && len(ups) == 0 {
+		return false, nil
+	}
+	if v.ss.durableBad && len(fresh) == 0 {
+		v.updateRows(ups)
 		return false, nil
 	}
 	slices.SortFunc(fresh, func(a, b *pendingSeg) int { return bytes.Compare(a.id[:], b.id[:]) })
-	stopped, err := v.saveSeen(fresh)
+	stopped, err := v.saveSeen(fresh, ups)
 	if err != nil || !stopped {
 		return false, err
 	}
@@ -184,40 +193,63 @@ func (v *Vault) saveFresh(pend map[wire.ObjectID]*pendingSeg, atOpen bool) (publ
 const stepRecords = 16
 
 // merge merges the segments of pend, whose rows saveFresh saved in the seen
-// set, and the rows of the seen set whose records the tree does not hold,
-// in steps (the slice 4 plan's 3.3; layout L-12 and LR-2):
+// set, in steps (the slice 4 plan's 3.3; layout L-12 and LR-2). pend holds
+// the segments the listing admitted, and the rows of the seen set whose
+// records the tree does not hold whose segment the listing found, under any
+// name, delivered and opened (lister.classify); merge adds the rows whose
+// merge a refresh stopped before their step (Vault.stopped). It reads no
+// other row: one that a rebuild or a merge could not read or open waits for
+// the listing to find it delivered, as design 5.4's back-off has it read
+// again, after 1, 2, 4 and so on minutes, once its size or time changes,
+// or once the keys held change (LR-10; the plan's 3.4; the main Claude
+// session's decision on finding unmerged-seen-rows-reread-every-refresh,
+// which the owner will confirm).
 //
-//  1. The segments are merged in ascending order of object id, the rows the
-//     listing did not read being read again by the names they were read
-//     under. A step is the next segments up to stepRecords records, and
-//     always at least one whole segment, so a published step ends only at a
-//     segment boundary and every view holds each segment's records all or
-//     none (LR-2; F-116): a segment of more records, as an import, is a
-//     step of its own (LR-2's residual). A segment that cannot be read or
-//     opened now stays in the seen set, unmerged, and the next refresh
-//     merges it once it can (LR-10).
+//  1. The segments are merged in ascending order of object id, those whose
+//     records the listing did not keep being read again by the names they
+//     were read under. A step is the next segments up to stepRecords
+//     records, and always at least one whole segment, so a published step
+//     ends only at a segment boundary and every view holds each segment's
+//     records all or none (LR-2; F-116): a segment of more records, as an
+//     import, is a step of its own (LR-2's residual). A segment that cannot
+//     be read or opened now stays in the seen set, unmerged, and its shard
+//     folder of log/ is listed at the next refresh (listSession.recheck), so
+//     that the listing classes its file again (LR-10).
 //  2. Each step is published, as a view of its own, but at Open, which
 //     publishes once at its end. When a step brings the tree's overlay to
 //     tree.OverlayCap, the tree spills it to the history file and the
 //     spilled tree is published too (layout 2.2, LR-4).
 //  3. Between steps, the merge stops once the refresh's context or the
 //     session has ended (Close): the segments not merged stay in the seen
-//     set, and the next refresh, or the next Open's rebuild, merges them
-//     (LR-2).
+//     set, marked stopped, and the next refresh, or the next Open's
+//     rebuild, merges them (LR-2).
 //
 // An error of the tree (tree.ErrStore, or tree.ErrEntry, which a decoded
 // record cannot give) stops the merge; what it published stays published,
-// and its segments not merged stay unmerged. A tree.ErrStore is a failed
-// read of the history file, by a merge, or a failed write, by a spill
-// (M2R-55). The rebuild that tree.ErrStore asks for (layout L-5) comes with
-// sub-step 9 of the plan. It reports whether it published a view.
+// and its segments not merged stay unmerged, marked stopped. A
+// tree.ErrStore is a failed read of the history file, by a merge, or a
+// failed write, by a spill (M2R-55). The rebuild that tree.ErrStore asks for
+// (layout L-5) comes with sub-step 9 of the plan. It reports whether it
+// published a view.
 func (v *Vault) merge(ctx context.Context, pend map[wire.ObjectID]*pendingSeg, atOpen bool) (published bool, err error) {
-	v.seen.each(func(r *seenRow) {
-		if r.flags&(rowUnmerged|rowGone) == rowUnmerged && pend[r.id] == nil {
-			pend[r.id] = &pendingSeg{id: r.id, rel: v.seen.name(r), key: v.seen.keyID(r)}
+	for id := range v.stopped {
+		if r := v.seen.row(id); r != nil && r.unmerged() && pend[id] == nil {
+			pend[id] = &pendingSeg{id: id, rel: v.seen.name(r), key: v.seen.keyID(r)}
 		}
-	})
+	}
+	clear(v.stopped)
 	all := slices.SortedFunc(maps.Values(pend), func(a, b *pendingSeg) int { return bytes.Compare(a.id[:], b.id[:]) })
+	unread := map[wire.ObjectID]bool{}
+	defer func() {
+		if err == nil {
+			return
+		}
+		for _, p := range all {
+			if r := v.seen.row(p.id); r != nil && r.unmerged() && !unread[p.id] {
+				v.stopped[p.id] = true
+			}
+		}
+	}()
 
 	cur := v.tree
 	var step []tree.Entry
@@ -270,6 +302,8 @@ func (v *Vault) merge(ctx context.Context, pend map[wire.ObjectID]*pendingSeg, a
 				return published, err
 			}
 			if !ok {
+				unread[p.id] = true
+				v.list.recheck[shardOf(p.rel)] = true
 				continue
 			}
 			ents = e

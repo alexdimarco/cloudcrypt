@@ -55,13 +55,20 @@ const (
 	segAdmitted
 	// segMerged: it is in the seen set.
 	segMerged
+	// segSeenWaiting: it is in the seen set, the tree does not hold its
+	// records, and no key the device holds opens it now, as a segment under
+	// a key that this session was not given: merged once the keys held
+	// change and it opens (the main Claude session's decision on finding
+	// unmerged-seen-rows-reread-every-refresh, which the owner will
+	// confirm).
+	segSeenWaiting
 )
 
 // keyBound reports whether a file of class c may change class when the keys
 // the device holds, or which of them are current, change, so it is read
 // again then (the plan's 2.3, segClass).
 func (c segClass) keyBound() bool {
-	return c == segNoKey || c == segNotAuthentic || c == segHeld || c == segRetired
+	return c == segNoKey || c == segNotAuthentic || c == segHeld || c == segRetired || c == segSeenWaiting
 }
 
 // refusal reports whether a file of class c is refused, which a misnamed

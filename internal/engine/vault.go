@@ -21,6 +21,7 @@ import (
 	"github.com/alexdimarco/cloudcrypt/internal/state"
 	"github.com/alexdimarco/cloudcrypt/internal/store"
 	"github.com/alexdimarco/cloudcrypt/internal/tree"
+	"github.com/alexdimarco/cloudcrypt/internal/wire"
 )
 
 // Options configure a vault session (design 5.1).
@@ -192,10 +193,14 @@ type Vault struct {
 	list *listSession
 	// seen is the seen set (design 5.6; the plan's 2.3), tree the newest
 	// tree merged, which the view published last holds, and hist the
-	// history file the session's trees read (the plan's 2.4).
-	seen *seenSet
-	tree *tree.Snapshot
-	hist *sessionStore
+	// history file the session's trees read (the plan's 2.4). stopped holds
+	// the rows of the seen set whose merge a refresh stopped, or a tree's
+	// error ended, before their step, which the next refresh's merge reads
+	// again (the plan's 3.3).
+	seen    *seenSet
+	stopped map[wire.ObjectID]bool
+	tree    *tree.Snapshot
+	hist    *sessionStore
 	// staleLogs counts the old generations of the history file that Open
 	// could not remove (layout 4); it is set before Open returns.
 	staleLogs int

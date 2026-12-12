@@ -159,9 +159,9 @@ const (
 
 // The caps of anchors and keyfiles that the engine keeps every anchors and
 // keyfiles it saves under, so that a save of either never fails with
-// ErrOverCap (the slice 4 plan's 5.4 and 5.5): the same constants as the
-// caps above, which the encoders and decoders use, so the two cannot
-// differ.
+// ErrOverCap (the slice 4 plan's 5.4 and 5.5), and the cap of a name: the
+// same constants as the caps above, which the encoders and decoders use, so
+// the two cannot differ.
 const (
 	// MaxKeyFileEntries is the most entries anchors holds, and the most
 	// copies keyfiles holds.
@@ -173,6 +173,10 @@ const (
 	// and of keyfiles, in bytes.
 	MaxBodyAnchors  = maxBodyAnchors
 	MaxBodyKeyFiles = maxBodyKeyFiles
+	// MaxName is the longest name, in bytes, that a seen/xx entry or a
+	// timers entry holds, so that the engine records no name a save would
+	// refuse with ErrOverCap.
+	MaxName = maxName
 )
 
 // kindInfo is the name and body cap of a file kind.

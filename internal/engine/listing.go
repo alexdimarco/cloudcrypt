@@ -43,15 +43,22 @@ import (
 // format, under a retired key, or admitted, when the refresh merges it
 // (merge). The listing keeps what a later listing needs to tell a file it
 // read before from one that changed: the seen set's row of each segment
-// merged, with its size and time; by object id, the size, time and class
-// of each other file read under its own name; by name, the identifications
+// merged, with the name it records and its size and time, which a listing
+// that reads the file again at a new size or time, or finds it only under
+// another name, records in the row's seen/xx file too (rowUpdate); by
+// object id, the size, time and class of each other file read under its
+// own name; by name, the identifications
 // of misnamed files (timers.Misnamed) with their classes, the misnamed
 // files refused since the last full listing, and the files not delivered
 // or not ready, with their first-seen times (timers.NotDelivered) and their
 // next tries. A refusal of a misnamed file is remembered only by its object
 // id past a full listing (F-162): each such file is read again at each full
 // listing, whatever its size and time. A file whose class rests on the keys
-// held is read again once they change (M2-D52). What the listing keeps of
+// held is read again once they change (M2-D52). A file of a row of the seen
+// set whose records the tree does not hold is read whenever a listing lists
+// it, under any name, and merged once delivered, but while no key held
+// opens it (segSeenWaiting) and the keys held do not change (LR-10). What
+// the listing keeps of
 // files that cannot merge, and of misnamed files, is kept within the budget
 // of the plan's S4-11 (caps.go): a file past it keeps no row, is counted in
 // Status.Overflow, and is read again at each listing of its shard folder,
@@ -96,7 +103,9 @@ type listSession struct {
 	// named holds, by object id and in a map for each first byte, so for
 	// each shard folder of a correct name, each file of log/ read under its
 	// own name (F-014) whose bytes hash to it and that is not the seen set's
-	// row read under that name: its size and time as listed, and its class.
+	// row read under that name, or is, while no key held opens it and the
+	// tree does not hold its records (segSeenWaiting): its size and time as
+	// listed, and its class.
 	named [256]map[wire.ObjectID]*namedFile
 	// arriving holds, by name relative to the vault folder, each file of
 	// log/ that was not delivered (F-018) or not ready (design 5.4, "Read
@@ -129,10 +138,15 @@ type listSession struct {
 	// of each counted past it.
 	bytes, capBytes int
 	over            map[string]*shardOver
+	// recheck holds the shard folders of log/ that hold the file of a seen
+	// row a merge could not read or open, listed at the next refresh so its
+	// file is classed again (Vault.merge).
+	recheck map[string]bool
 }
 
 // namedFile is a file of log/ read under its own name that is not in the
-// seen set, or whose seen row was read under another name: its class
+// seen set, or whose seen row was read under another name, or is not
+// merged and opens under no key held (segSeenWaiting): its class
 // (design 5.5), the key id that class rests on, and the keys epoch it was
 // classified at (listSession.keys), since a class that rests on the keys
 // held is read again once they change (segClass.keyBound).
@@ -203,6 +217,7 @@ func newListSession(t *state.Timers, capBytes int) *listSession {
 		refused:    map[wire.ObjectID]*idRefusal{},
 		capBytes:   capBytes,
 		over:       map[string]*shardOver{},
+		recheck:    map[string]bool{},
 	}
 	for _, m := range t.Misnamed {
 		if strings.HasPrefix(m.Name, "log/") {
@@ -264,13 +279,17 @@ type listFacts struct {
 // Each delivered file of log/ it reads is classified (classify; design 5.5;
 // the plan's 3.2 step 4), and the segments to merge are returned: those
 // admitted under a current key, each with its facts file written (M2R-9),
-// and the rows of the seen set whose records the tree does not hold that it
-// read. A failed write of a facts file stops it as a store error does.
-// What the listing keeps in timers is saved, and what Status reports
-// published, once the seen set is saved and before the merge publishes its
-// first step (saveListing; design 5.3 step 9; the plan's 3.2 step 9 and
-// 3.5).
-func (v *Vault) listFolder(ctx context.Context, now time.Time, atOpen bool) (map[wire.ObjectID]*pendingSeg, error) {
+// and the rows of the seen set whose records the tree does not hold whose
+// segment it found, under any name, delivered and opened. A failed write of
+// a facts file stops it as a store error does. So are returned the updates
+// of rows of the seen set (rowUpdate; copies): the new size and time of a
+// row's file read again under the row's name, and, for a row at whose name
+// no file is listed, the name, size and time of a delivered copy, which
+// the refresh saves with the seen set (saveFresh). What the listing keeps in
+// timers is saved, and what Status reports published, once the seen set is
+// saved and before the merge publishes its first step (saveListing; design
+// 5.3 step 9; the plan's 3.2 step 9 and 3.5).
+func (v *Vault) listFolder(ctx context.Context, now time.Time, atOpen bool) (map[wire.ObjectID]*pendingSeg, map[wire.ObjectID]rowUpdate, error) {
 	ls := v.list
 	full := atOpen || now.Before(ls.lastFull) || !now.Before(ls.lastFull.Add(v.o.Limits.FullListing))
 	ls.epoch++
@@ -279,21 +298,23 @@ func (v *Vault) listFolder(ctx context.Context, now time.Time, atOpen bool) (map
 	l := &lister{
 		ctx: ctx, s: v.s, ls: ls, now: now, full: full, fullEvery: v.o.Limits.FullListing, seen: v.ss.firstSeenOf("log/"),
 		ring: v.ring, current: current, set: v.seen, ss: v.ss, pending: map[wire.ObjectID]*pendingSeg{},
+		copies: map[wire.ObjectID]*rowCopy{}, ups: map[wire.ObjectID]rowUpdate{}, foundOther: map[wire.ObjectID]bool{},
 	}
 	l.due = ls.dueShards(now)
 	for _, kind := range listedKinds {
 		if err := l.list(kind); err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				return nil, ctxErr
+				return nil, nil, ctxErr
 			}
-			return nil, fmt.Errorf("engine: listing %v/: %w", kind, err)
+			return nil, nil, fmt.Errorf("engine: listing %v/: %w", kind, err)
 		}
 	}
 	if full {
 		ls.lastFull = now
 		maps.DeleteFunc(ls.refused, func(_ wire.ObjectID, r *idRefusal) bool { return r.epoch != ls.epoch })
 	}
-	return l.pending, nil
+	l.recordCopies()
+	return l.pending, l.ups, nil
 }
 
 // saveListing saves timers, when what the listing holds of log/ changed
@@ -361,12 +382,13 @@ func (ls *listSession) noteKeys(ring *keyRing, current map[[16]byte]bool) {
 }
 
 // dueShards returns, by name, the shards of log/ that hold a file not
-// delivered or not ready whose next try has come at now, and those that
-// hold a file whose class rests on the keys held, classified before they
-// last changed (the plan's 2.3, segClass: read again "when the keys held
-// change"). A first-seen time ahead of now, and a next try more than its
-// wait ahead of now, are first set back to now: the clock went back
-// (design 6.4).
+// delivered or not ready whose next try has come at now, those that hold a
+// file whose class rests on the keys held, classified before they last
+// changed (the plan's 2.3, segClass: read again "when the keys held
+// change"), and those that hold the file of a seen row that a merge could
+// not read (recheck). A first-seen time ahead of now, and a next try more
+// than its wait ahead of now, are first set back to now: the clock went
+// back (design 6.4).
 func (ls *listSession) dueShards(now time.Time) map[string]bool {
 	due := map[string]bool{}
 	for rel, a := range ls.arriving {
@@ -406,6 +428,9 @@ func (ls *listSession) dueShards(now time.Time) map[string]bool {
 		if o.keyBound && o.keys != ls.keys {
 			due[shard] = true
 		}
+	}
+	for shard := range ls.recheck {
+		due[shard] = true
 	}
 	return due
 }
@@ -514,6 +539,32 @@ type lister struct {
 	// shard is the shard folder of log/ being listed, "" for every shard at
 	// once, whose files past the budget of S4-11 count in ls.over[shard].
 	shard string
+
+	// What the listing finds of the seen set's files, for the updates of
+	// its rows (rowUpdate). ups holds the updates. copies holds, for a row,
+	// the delivered copy found under a name other than the row's that
+	// F-021's order puts first (noteCopy). found marks, by the seen set's
+	// shard and the row's place in it, each row whose correct name, the one
+	// it records, the listing listed, one bit a row of a listed shard, and
+	// foundOther each row whose recorded other name it listed (F-019).
+	// segShards holds the shard folders of log/ there are now, and
+	// segListed those the listing listed; allListed is set when it listed
+	// every one, as a full listing and a store without store.ShardTimer do.
+	ups        map[wire.ObjectID]rowUpdate
+	copies     map[wire.ObjectID]*rowCopy
+	found      [256][]uint64
+	foundOther map[wire.ObjectID]bool
+	segShards  map[string]time.Time
+	segListed  map[string]bool
+	allListed  bool
+}
+
+// rowCopy is a delivered file of a seen row's segment under a name other
+// than the row's: its name relative to the vault folder and its change
+// signal.
+type rowCopy struct {
+	rel string
+	sig fileSig
 }
 
 // list lists the shard folders of kind that this listing lists, one at a
@@ -529,6 +580,9 @@ func (l *lister) list(kind store.Kind) error {
 	if !ok {
 		if err := l.listShard(kind, ""); err != nil {
 			return err
+		}
+		if kind == store.KindSegment {
+			l.allListed = true
 		}
 		l.sweep(kind, nil)
 		return nil
@@ -558,6 +612,12 @@ func (l *lister) list(kind store.Kind) error {
 				delete(l.ls.over, shard)
 			}
 		}
+		for shard := range l.ls.recheck {
+			if _, ok := times[shard]; !ok {
+				delete(l.ls.recheck, shard)
+			}
+		}
+		l.segShards, l.segListed, l.allListed = times, listed, l.full
 	}
 	if l.full {
 		// Every shard folder there is was listed, so an entry the listing
@@ -598,14 +658,25 @@ func (l *lister) listShard(kind store.Kind, shard string) error {
 		}
 		return nil
 	}
+	var err error
 	if bl, ok := l.s.(store.BatchLister); ok {
-		return bl.ListEach(l.ctx, kind, shard, each)
+		err = bl.ListEach(l.ctx, kind, shard, each)
+	} else {
+		var items []store.Item
+		if items, err = l.s.List(l.ctx, kind, shard); err == nil {
+			err = each(items)
+		}
 	}
-	items, err := l.s.List(l.ctx, kind, shard)
-	if err != nil {
-		return err
+	// The files of seen rows that a merge could not read are classed again
+	// once their shard folder is listed whole.
+	switch {
+	case err != nil || kind != store.KindSegment:
+	case shard == "":
+		clear(l.ls.recheck)
+	default:
+		delete(l.ls.recheck, shard)
 	}
-	return each(items)
+	return err
 }
 
 // pack handles a file of packs/ as a listing finds it. Packs are listed by
@@ -617,15 +688,22 @@ func (l *lister) pack(store.Item) error { return nil }
 // segment handles a file of log/ as a listing finds it: one it read before
 // at the same size and time is not read again, but for a file not
 // delivered or not ready whose next try has come, a misnamed file refused
-// before the listing is full (F-162), and a file whose class rests on the
-// keys held when they changed since (settled). A file of the seen set's
-// row, at the name and the size and time the row recorded, is not read
-// again either. Any other is read, identified and classified.
+// before the listing is full (F-162), a file whose class rests on the
+// keys held when they changed since, and a file of a seen row whose records
+// the tree does not hold, which is read again however it was found before
+// but while its opening rests on keys that have not changed (settled). A
+// file of a merged row of the seen set, at the name and the size and time
+// the row recorded, is not read again either. Any other is read, identified
+// and classified. A file not read again that a row's identification gives
+// as a copy of the row's segment under another name is noted as one
+// (noteCopy), and each file listed at the name a row records marks the
+// row's file listed (markFound).
 func (l *lister) segment(it store.Item) error {
 	rel := "log/" + it.Name
 	sig := sigOf(it)
 	id, fits := segmentNamed(rel)
 	cur := l.ls.epoch
+	l.markFound(rel, id, fits)
 	if a := l.ls.arriving[rel]; a != nil {
 		a.epoch = cur
 		if a.sig == sig && l.now.Before(a.next) {
@@ -634,12 +712,13 @@ func (l *lister) segment(it store.Item) error {
 		return l.read(it, rel, sig, id, fits)
 	}
 	if fits {
-		if r := l.set.row(id); r != nil && r.flags&rowMisnamed == 0 && r.matches(sig) {
+		if r := l.set.row(id); r != nil && r.flags&rowMisnamed == 0 && !r.unmerged() && r.matches(sig) {
 			return nil
 		}
 		if n := l.ls.namedOf(id); n != nil {
 			n.epoch = cur
 			if n.sig == sig && l.settled(id, n.class, n.keys) {
+				l.noteCopy(id, rel, sig)
 				return nil
 			}
 		}
@@ -648,6 +727,7 @@ func (l *lister) segment(it store.Item) error {
 	if m := l.ls.misnamed[rel]; m != nil {
 		m.epoch = cur
 		if m.sig == sig && l.settled(m.id, m.class, m.keys) {
+			l.noteCopy(m.id, rel, sig)
 			return nil
 		}
 	}
@@ -662,15 +742,21 @@ func (l *lister) segment(it store.Item) error {
 
 // settled reports whether a file read before as the object id id and
 // classed c, at the keys epoch keys, need not be read again while its size
-// and time stay the same: its object id is in the seen set, whose rows the
-// merge reads again itself; or its class holds whatever the keys are; or
-// it rests on the keys held, which have not changed since (the plan's 2.3).
-// A file admitted but not yet in the seen set, as while a durable state
-// file is damaged (S4-7), and an identification timers gave back after a
-// restart with no class, are read again.
+// and time stay the same: its object id is a row of the seen set that is
+// merged, or gone (M2R-8); or its class holds whatever the keys are; or it
+// rests on the keys held, which have not changed since (the plan's 2.3). A
+// file of a row of the seen set that is not merged is read again, under any
+// name, so that classify merges it once it is delivered (F-019, F-021;
+// LR-10), unless no key held opened it and the keys have not changed since
+// (segSeenWaiting) [the main Claude session's decision on findings
+// renamed-seen-segment-dropped-after-restart and renamed-merged-segment-
+// never-merged-after-restart, which the owner will confirm]. A file
+// admitted but not yet in the seen set, as while a durable state file is
+// damaged (S4-7), and an identification timers gave back after a restart
+// with no class, are read again too.
 func (l *lister) settled(id wire.ObjectID, c segClass, keys uint64) bool {
-	switch {
-	case l.set.row(id) != nil:
+	switch r := l.set.row(id); {
+	case r != nil && !r.unmerged():
 		return true
 	case c == segUnclassified || c == segAdmitted || c == segMerged:
 		return false
@@ -678,6 +764,81 @@ func (l *lister) settled(id wire.ObjectID, c segClass, keys uint64) bool {
 		return keys == l.ls.keys
 	}
 	return true
+}
+
+// markFound notes that the listing lists rel, of log/, whose name fits
+// F-014 for the object id id when fits is set: when it is a row's recorded
+// name, the row's file is listed, whatever its bytes are now.
+func (l *lister) markFound(rel string, id wire.ObjectID, fits bool) {
+	if !fits {
+		if other, ok := l.set.byName[rel]; ok {
+			l.foundOther[other] = true
+		}
+		return
+	}
+	i := l.set.index(id)
+	if i < 0 || l.set.shards[id[0]].rows[i].flags&rowMisnamed != 0 {
+		return
+	}
+	bits := l.found[id[0]]
+	if bits == nil {
+		bits = make([]uint64, (len(l.set.shards[id[0]].rows)+63)/64)
+		l.found[id[0]] = bits
+	}
+	bits[i/64] |= 1 << (i % 64)
+}
+
+// listedAt reports whether the listing listed a file at the name r records.
+func (l *lister) listedAt(r *seenRow) bool {
+	if r.flags&rowMisnamed != 0 {
+		return l.foundOther[r.id]
+	}
+	i, bits := l.set.index(r.id), l.found[r.id[0]]
+	return i >= 0 && bits != nil && bits[i/64]&(1<<(i%64)) != 0
+}
+
+// noteCopy notes rel, of log/ with the change signal sig, as a delivered
+// copy of the segment of the seen set's row of id when the row records
+// another name, keeping per row the copy that F-021's order puts first: the
+// file named as its content says, else the first in byte order of name. A
+// name longer than state's cap is never recorded (state.MaxName).
+func (l *lister) noteCopy(id wire.ObjectID, rel string, sig fileSig) {
+	r := l.set.row(id)
+	if r == nil || r.flags&rowGone != 0 || l.set.name(r) == rel || len(rel) > state.MaxName {
+		return
+	}
+	fits := func(rel string) bool { return rel == format.SegmentPath(id) }
+	if c := l.copies[id]; c != nil && (fits(c.rel) || (!fits(rel) && c.rel < rel)) {
+		return
+	}
+	l.copies[id] = &rowCopy{rel: rel, sig: sig}
+}
+
+// recordCopies runs once the listing is done: a row of the seen set at
+// whose recorded name the listing listed no file, when it listed that name's
+// shard folder, or that folder is gone, and for which it found a delivered
+// copy under another name, takes the copy's name, size and time (rowUpdate),
+// which the refresh saves in the row's seen/xx file before it publishes
+// anything (saveFresh), so the next rebuild reads the copy (the main Claude
+// session's decision on findings renamed-seen-segment-dropped-after-restart
+// and renamed-merged-segment-never-merged-after-restart, which the owner will
+// confirm; F-019, F-021). A file still listed at the recorded name, though
+// not delivered, keeps the name it is [judgement: the decision's "no longer
+// listed"; the next Open then reads the copy in the listing, as for any row
+// its rebuild cannot read].
+func (l *lister) recordCopies() {
+	for id, c := range l.copies {
+		r := l.set.row(id)
+		if r == nil || l.listedAt(r) {
+			continue
+		}
+		if shard := shardOf(l.set.name(r)); !l.allListed && !l.segListed[shard] {
+			if _, there := l.segShards[shard]; there {
+				continue
+			}
+		}
+		l.ups[id] = rowUpdate{name: c.rel, sig: c.sig}
+	}
 }
 
 // read reads the file of log/ it, of name rel and change signal sig, and
@@ -692,7 +853,10 @@ func (l *lister) settled(id wire.ObjectID, c segClass, keys uint64) bool {
 // under its own name and by name for a misnamed one (design 5.4), but for a
 // segment admitted now, which its row in the seen set records once the
 // refresh saved it, and a file of the seen set's row read under the row's
-// name, whose new size and time the row takes.
+// name, whose new size and time the row takes, in its seen/xx file too
+// (rowUpdate), unless no key held opens it while the row is not merged
+// (segSeenWaiting), which is remembered by object id. A file of a row read
+// under another name is noted as a copy (noteCopy).
 func (l *lister) read(it store.Item, rel string, sig fileSig, claimed wire.ObjectID, fits bool) error {
 	if err := l.ctx.Err(); err != nil {
 		return err
@@ -731,13 +895,17 @@ func (l *lister) read(it store.Item, rel string, sig fileSig, claimed wire.Objec
 		return nil
 	}
 	cur := l.ls.epoch
+	r := l.set.row(id)
+	atRow := r != nil && l.set.name(r) == rel
+	switch {
+	case atRow && !r.matches(sig) && r.flags&rowGone == 0:
+		l.ups[id] = rowUpdate{name: rel, sig: sig}
+	case !atRow:
+		l.noteCopy(id, rel, sig)
+	}
 	if fits {
-		r := l.set.row(id)
 		switch {
-		case r != nil && l.set.name(r) == rel:
-			r.size, r.mtime = uint32(min(sig.size, 1<<32-1)), mtimeCheck(sig.mtime)
-			l.ls.dropNamed(id)
-		case c == segAdmitted:
+		case atRow && c != segSeenWaiting, c == segAdmitted:
 			l.ls.dropNamed(id)
 		case !l.ls.putNamed(id, &namedFile{sig: sig, class: c, key: key, keys: l.ls.keys, epoch: cur}):
 			l.overflow(c, key)
@@ -761,11 +929,14 @@ const keepBudget = 1 << 20
 // signal sig, whose bytes have the object id id (design 5.5; the plan's 3.2
 // step 4), and returns its class with the key id it rests on:
 //   - a segment of the seen set is merged already, or is merged now if the
-//     tree does not hold its records, whatever its key is now (S4-2); a
-//     copy of a segment admitted in this listing, or classified before
-//     under its own name, answers as it did, and so does one of an object
-//     id refused before, but for a class that rests on the keys held when
-//     they changed since, so a segment is decrypted once however many
+//     tree does not hold its records, whatever its key is now (S4-2), under
+//     any name, a misnamed file being used exactly as if it were correctly
+//     named (F-019, F-021); one whose records the tree does not hold that no
+//     key held opens now is segSeenWaiting, read again once the keys held
+//     change; a copy of a segment admitted in this listing, or classified
+//     before under its own name, answers as it did, and so does one of an
+//     object id refused before, but for a class that rests on the keys held
+//     when they changed since, so a segment is decrypted once however many
 //     copies hold it (F-021, F-162); a refusal under its own name is not
 //     taken, since a file there past the cap was refused before its bytes
 //     were hashed, and a header is read again at little cost;
@@ -787,13 +958,15 @@ const keepBudget = 1 << 20
 func (l *lister) classify(id wire.ObjectID, rel string, sig fileSig, b []byte) (segClass, [16]byte, error) {
 	if r := l.set.row(id); r != nil {
 		key := l.set.keyID(r)
-		if r.flags&(rowUnmerged|rowGone) == rowUnmerged && l.pending[id] == nil {
+		if r.unmerged() && l.pending[id] == nil {
 			if h, _, err := format.ParseSegment(b); err == nil && h.KeyID == key {
-				if seg, c := openSegment(l.ring, key, b); c == segAdmitted {
-					p := &pendingSeg{id: id, rel: rel, key: key}
-					l.keep(p, seg, len(b))
-					l.pending[id] = p
+				seg, c := openSegment(l.ring, key, b)
+				if c != segAdmitted {
+					return segSeenWaiting, key, nil
 				}
+				p := &pendingSeg{id: id, rel: rel, key: key}
+				l.keep(p, seg, len(b))
+				l.pending[id] = p
 			}
 		}
 		return segMerged, key, nil

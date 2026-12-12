@@ -30,8 +30,8 @@ import (
 // the rest of the SHA-256 or the previous-segment hash, which stay in the
 // seen/xx files: what reads them (the acceptance walk of slice 6, the fork
 // rule of slice 5) reads the shard file. Names read under a name other than
-// the segment's correct one are kept apart (names), as are the tags and
-// key ids, each once (LR-16).
+// the segment's correct one are kept apart (names), with the row of each
+// such name (byName), as are the tags and key ids, each once (LR-16).
 
 // seenRow is one segment of the seen set: 16 + 8 + 4 + 4 + 2 + 2 + 4 = 40
 // bytes.
@@ -64,9 +64,15 @@ const (
 	// rowUnmerged: the segment is in the seen set but its records are not
 	// in the tree: a rebuild could not read it, or a refresh saved its row
 	// and stopped before its step (layout LR-2 and LR-10; the plan's 3.3).
-	// The next refresh merges it once it can read it.
+	// A refresh merges it once its listing finds the segment, under any
+	// name, delivered and opens it, or, when a merge stopped before its
+	// step, at the next refresh (Vault.stopped).
 	rowUnmerged
 )
+
+// unmerged reports whether r's records belong in the tree and are not
+// there: unmerged, and not gone, since a gone row is never merged (M2R-8).
+func (r *seenRow) unmerged() bool { return r.flags&(rowUnmerged|rowGone) == rowUnmerged }
 
 // keyFar is the key number of a row whose key id is past the 65,535 that
 // seenSet.keys numbers; seenSet.far holds it, so a full table never fails
@@ -177,28 +183,36 @@ type seenSet struct {
 	keyAt map[[16]byte]uint16
 	far   map[wire.ObjectID][16]byte
 	// names holds the name, relative to the vault folder, of each row read
-	// under a name other than its correct one (F-019; LR-16's exceptions).
-	names map[wire.ObjectID]string
+	// under a name other than its correct one (F-019; LR-16's exceptions),
+	// and byName the row of each such name, the one recorded last when two
+	// rows record one name, so a listing can tell a row's recorded name when
+	// it lists it (listing.go, lister.segment).
+	names  map[wire.ObjectID]string
+	byName map[string]wire.ObjectID
 }
 
 func newSeenSet() *seenSet {
 	return &seenSet{
-		tagAt: map[[16]byte]uint32{},
-		keyAt: map[[16]byte]uint16{},
-		far:   map[wire.ObjectID][16]byte{},
-		names: map[wire.ObjectID]string{},
+		tagAt:  map[[16]byte]uint32{},
+		keyAt:  map[[16]byte]uint16{},
+		far:    map[wire.ObjectID][16]byte{},
+		names:  map[wire.ObjectID]string{},
+		byName: map[string]wire.ObjectID{},
 	}
 }
 
 // row returns the row of id, or nil. The pointer is valid until the next
 // add to the set.
 func (s *seenSet) row(id wire.ObjectID) *seenRow {
-	sh := &s.shards[id[0]]
-	if i := sh.find(id); i >= 0 {
-		return &sh.rows[i]
+	if i := s.shards[id[0]].find(id); i >= 0 {
+		return &s.shards[id[0]].rows[i]
 	}
 	return nil
 }
+
+// index returns the place of the row of id among the rows of its shard,
+// id[0], or -1. A place holds until the next add to the set.
+func (s *seenSet) index(id wire.ObjectID) int { return s.shards[id[0]].find(id) }
 
 // add adds the row of the seen entry e, with flags, and returns it, valid
 // until the next add; a row the set holds for e's object id is kept as it
@@ -213,6 +227,7 @@ func (s *seenSet) add(e *state.SeenEntry, flags uint16) *seenRow {
 	if e.Name != format.SegmentPath(id) {
 		r.flags |= rowMisnamed
 		s.names[id] = e.Name
+		s.byName[e.Name] = id
 	}
 	if e.Gone {
 		r.flags |= rowGone
@@ -260,6 +275,38 @@ func (s *seenSet) name(r *seenRow) string {
 	return format.SegmentPath(r.id)
 }
 
+// rowUpdate is what a listing found of a seen row's segment that the row
+// does not record: its file read again under the row's name at a new size
+// or time, or a delivered copy under another name while no file is listed
+// at the row's name (the main Claude session's decision on findings
+// renamed-seen-segment-dropped-after-restart and unmerged-seen-rows-reread-
+// every-refresh, which the owner will confirm). saveSeen saves it in the
+// row's seen/xx file before anything that shows it is published, and only
+// then gives it to the row in memory (update).
+type rowUpdate struct {
+	name string
+	sig  fileSig
+}
+
+// update gives r the name, size and time of u: it records u.name as the
+// name it was read under, apart when that is not its correct one (F-019).
+func (s *seenSet) update(r *seenRow, u rowUpdate) {
+	if r.flags&rowMisnamed != 0 {
+		old := s.names[r.id]
+		if s.byName[old] == r.id {
+			delete(s.byName, old)
+		}
+		delete(s.names, r.id)
+		r.flags &^= rowMisnamed
+	}
+	if u.name != format.SegmentPath(r.id) {
+		r.flags |= rowMisnamed
+		s.names[r.id] = u.name
+		s.byName[u.name] = r.id
+	}
+	r.size, r.mtime = uint32(min(u.sig.size, 1<<32-1)), mtimeCheck(u.sig.mtime)
+}
+
 // each calls fn with each row, shard by shard.
 func (s *seenSet) each(fn func(r *seenRow)) {
 	for b := range s.shards {
@@ -287,31 +334,47 @@ type pendingSeg struct {
 	ents  []tree.Entry
 }
 
-// saveSeen saves the rows of the fresh segments of add in their seen/xx
-// files, one shard file at a time, each loaded, added to and saved, then
-// seen/tags (the plan's 3.3 and 3.5; design 6.3), and only then adds them
-// to the seen set in memory, unmerged until the merge holds them. A shard
-// whose load gives state.ErrDamaged or state.ErrNewer starts S4-7: no more
-// is saved, and stopped reports it, so that nothing new is merged; the
-// shards saved before it hold rows the tree does not, which the next
-// Open's rebuild merges. A failed load or save stops the refresh before it
-// publishes anything (design 6.3). A crash between two saves leaves the
-// same, or shards that name segments seen/tags does not count yet, which
-// the repair at Open of the plan's 3.5 puts right (repairSeenTags); the
-// facts files of the segments whose rows were not saved are removed at Open
-// (cleanFacts).
-func (v *Vault) saveSeen(add []*pendingSeg) (stopped bool, err error) {
+// saveSeen saves the rows of the fresh segments of add, and the updates ups
+// of rows of the seen set (rowUpdate), in their seen/xx files, one shard
+// file at a time, each loaded, changed and saved, then, when add holds a
+// segment, seen/tags (the plan's 3.3 and 3.5; design 6.3), and only then
+// adds the fresh rows to the seen set in memory, unmerged until the merge
+// holds them, and gives the rows their updates. A shard whose load gives
+// state.ErrDamaged or state.ErrNewer starts S4-7: no more is saved, and
+// stopped reports it, so that nothing new is merged; the shards saved
+// before it hold rows the tree does not, which the next Open's rebuild
+// merges, and the updates go to the rows in memory only, as while S4-7
+// holds (saveFresh). A failed load or save stops the refresh before it
+// publishes anything (design 6.3), and the rows in memory keep what they
+// recorded, so a later listing finds the update again. A crash between two
+// saves leaves the same, or shards that name segments seen/tags does not
+// count yet, which the repair at Open of the plan's 3.5 puts right
+// (repairSeenTags); the facts files of the segments whose rows were not
+// saved are removed at Open (cleanFacts).
+func (v *Vault) saveSeen(add []*pendingSeg, ups map[wire.ObjectID]rowUpdate) (stopped bool, err error) {
 	byShard := map[byte][]*pendingSeg{}
 	for _, p := range add {
 		byShard[p.id[0]] = append(byShard[p.id[0]], p)
 	}
-	for _, b := range slices.Sorted(maps.Keys(byShard)) {
+	upShards := map[byte]bool{}
+	for id := range ups {
+		upShards[id[0]] = true
+	}
+	shards := slices.Collect(maps.Keys(byShard))
+	for b := range upShards {
+		if byShard[b] == nil {
+			shards = append(shards, b)
+		}
+	}
+	slices.Sort(shards)
+	for _, b := range shards {
 		name := fmt.Sprintf("seen/%02x", b)
 		sh, err := v.ss.dir.LoadSeenShard(b)
 		if err := v.ss.note(name, true, err); err != nil {
 			return false, err
 		}
 		if v.ss.durableBad {
+			v.updateRows(ups)
 			return true, nil
 		}
 		if sh == nil {
@@ -319,8 +382,12 @@ func (v *Vault) saveSeen(add []*pendingSeg) (stopped bool, err error) {
 		}
 		out := &state.SeenShard{Entries: slices.Clone(sh.Entries)}
 		have := map[[16]byte]bool{}
-		for _, e := range out.Entries {
+		for i := range out.Entries {
+			e := &out.Entries[i]
 			have[e.ObjectID()] = true
+			if u, ok := ups[wire.ObjectID(e.ObjectID())]; ok {
+				e.Name, e.Size, e.ModTime = u.name, uint64(u.sig.size), u.sig.mtime
+			}
 		}
 		for _, p := range byShard[b] {
 			if !have[p.id] {
@@ -331,15 +398,27 @@ func (v *Vault) saveSeen(add []*pendingSeg) (stopped bool, err error) {
 			return false, failed(fmt.Errorf("engine: saving %s: %w", name, err), false)
 		}
 	}
-	tags := seenTagsWith(v.ss.seenTags, add)
-	if err := v.ss.dir.SaveSeenTags(tags); err != nil {
-		return false, failed(fmt.Errorf("engine: saving seen/tags: %w", err), false)
+	if len(add) > 0 {
+		tags := seenTagsWith(v.ss.seenTags, add)
+		if err := v.ss.dir.SaveSeenTags(tags); err != nil {
+			return false, failed(fmt.Errorf("engine: saving seen/tags: %w", err), false)
+		}
+		v.ss.seenTags = tags
 	}
-	v.ss.seenTags = tags
 	for _, p := range add {
 		v.seen.add(&p.entry, rowUnmerged)
 	}
+	v.updateRows(ups)
 	return false, nil
+}
+
+// updateRows gives each row of the seen set its update of ups.
+func (v *Vault) updateRows(ups map[wire.ObjectID]rowUpdate) {
+	for id, u := range ups {
+		if r := v.seen.row(id); r != nil {
+			v.seen.update(r, u)
+		}
+	}
 }
 
 // seenEntries returns the entries of the seen/xx files for the rows of the
