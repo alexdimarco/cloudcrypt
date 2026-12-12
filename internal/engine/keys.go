@@ -329,6 +329,20 @@ func (r *keyRing) root(id [16]byte, k *seal.Key) *ringKey {
 	return rk
 }
 
+// roots returns the ids of the keys the person's unlocker gave: the keys of
+// the key files it opened itself, not those their history blocks gave.
+func (r *keyRing) roots() map[[16]byte]bool {
+	ids := map[[16]byte]bool{}
+	for id, ks := range r.keys {
+		for _, k := range ks {
+			if k.root {
+				ids[id] = true
+			}
+		}
+	}
+	return ids
+}
+
 // provenKey returns the first proven key the ring holds for id, or nil.
 func (r *keyRing) provenKey(id [16]byte) *ringKey {
 	for _, k := range r.keys[id] {
@@ -577,15 +591,31 @@ func (ks *keySession) noteRetries(read, again map[string]bool, now time.Time, fu
 	ks.retry = next
 }
 
-// untried returns the rows of keys/ that an Unlock may try (design 7.7): the
-// parsed files the session has not authenticated, set-aside ones included,
-// and the files listed but not delivered, or not ready, which it cannot try
-// yet.
+// untried returns the files of keys/ that an Unlock tries (design 7.7): the
+// parsed files the session has not authenticated, set-aside ones included.
+// Whether a file still arriving keeps the unlocker waiting is judged against
+// every delivered file of the vault, as at Open (opener.arriving), not
+// against these alone (finding unlock-waits-for-junk-below-current-filegen).
 func (ks *keySession) untried(rows []keyRow) []keyRow {
 	var out []keyRow
 	for i := range rows {
+		if r := &rows[i]; r.class == keyParsed && !ks.authenticated(r.sha) {
+			out = append(out, *r)
+		}
+	}
+	return out
+}
+
+// authenticatedOf returns the parsed files of keys/ that the session
+// authenticated and whose key, as their authenticated header names it, keep
+// reports: those of stale keys, which an Unlock tries last, so that an old
+// password whose key file the session already holds is told it is old
+// (finding unlock-old-password-gives-errunlock).
+func (ks *keySession) authenticatedOf(rows []keyRow, keep func(id [16]byte) bool) []keyRow {
+	var out []keyRow
+	for i := range rows {
 		r := &rows[i]
-		if r.arriving() || (r.class == keyParsed && !ks.authenticated(r.sha)) {
+		if st := ks.files[r.sha]; r.class == keyParsed && st != nil && st.auth != nil && keep(st.auth.entry.KeyID) {
 			out = append(out, *r)
 		}
 	}
@@ -688,10 +718,8 @@ type passResult struct {
 	// records and keyfiles holds no copy of (design 6.2; the slice 4 plan's
 	// 3.5).
 	newCopies [][]byte
-	// opened lists the key ids of the files that authenticated; superseded
-	// and current are the superseded and the current keys after the pass
-	// (F-213).
-	opened     map[[16]byte]bool
+	// superseded and current are the superseded and the current keys after
+	// the pass (F-213).
 	superseded map[[16]byte]bool
 	current    map[[16]byte]bool
 	// curKeyGen is the current key generation (F-221).
@@ -701,23 +729,28 @@ type passResult struct {
 	winner    [16]byte
 	hasWinner bool
 	facts     keyFacts
+	// undo takes back what the pass proved and authenticated; its caller
+	// runs it when the save of what the pass recorded fails (keyPass.undo).
+	undo func()
 }
 
 // run runs the pass: it authenticates every file it can, then section 5.4
 // decides which files are recorded (plan), and everything else is decided
-// from the files recorded and the superseded keys that follow from them.
-func (p *keyPass) run() (*passResult, error) {
+// from the files recorded and the superseded keys that follow from them. A
+// pass that ends with an error, as when its context is canceled while it
+// reads a key file, takes back what it proved and authenticated (undo).
+func (p *keyPass) run() (res *passResult, err error) {
+	defer func() {
+		if err != nil {
+			p.undo()
+		}
+	}()
 	p.prepare()
 	if err := p.authenticate(); err != nil {
 		return nil, err
 	}
 	pl := p.plan()
-	res := &passResult{opened: map[[16]byte]bool{}, superseded: pl.sup}
-	for _, f := range p.files {
-		if f.st.auth != nil {
-			res.opened[f.keyID] = true
-		}
-	}
+	res = &passResult{superseded: pl.sup, undo: p.undo}
 	p.trim(pl)
 	if err := p.record(res, pl); err != nil {
 		return nil, err
@@ -733,6 +766,30 @@ func (p *keyPass) run() (*passResult, error) {
 	p.settle(res)
 	p.ks.prune()
 	return res, nil
+}
+
+// undo takes back what the pass proved and authenticated, when the pass
+// ends with an error or the save of what it recorded fails: a key first
+// proven in it, other than one the person's unlocker gave, is proven no
+// more, and a key file that authenticated in it is no longer authenticated,
+// so the next pass authenticates them again and finds again which file
+// vouches for each such key. Only plan decides that a key first proven in a
+// pass stays proven (the slice 4 plan's 4.3, point 3); without the undo, a
+// key that a pass ended early had proven would count in the next pass as
+// proven before it, and vouch for itself (finding
+// fit/vouching-lost-on-canceled-pass). The roots stay: the person's
+// unlocker gave them.
+func (p *keyPass) undo() {
+	for k := range p.newly {
+		if !k.root {
+			k.proven = false
+		}
+	}
+	for _, f := range p.files {
+		if f.fresh {
+			f.st.auth, f.fresh = nil, false
+		}
+	}
 }
 
 // prepare reads what the pass starts from: the recorded key files, the

@@ -119,8 +119,9 @@ type Clock interface {
 
 // The errors of a vault session (design 5.1, 7.7; the slice 4 plan's 2.2).
 var (
-	// ErrStaleKey: the unlocker opens only a superseded key's key files, or
-	// a saved key opens none (5.2 step 4, F-213, M2-D68).
+	// ErrStaleKey: the unlocker opens only key files of keys this device
+	// records as superseded, or as retired with no key file of the key
+	// recorded, or a saved key opens none (5.2 step 4, F-213, M2-D68).
 	ErrStaleKey = errors.New("engine: this saved key or old password does not open the vault's current key; unlock with the newest password")
 	// ErrNotEmpty: Create found a file in keys/ that a reader would
 	// consider (F-084).

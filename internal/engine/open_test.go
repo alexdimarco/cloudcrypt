@@ -505,6 +505,107 @@ func TestOpenRefusesOlderKey(t *testing.T) {
 	}
 }
 
+// TestOpenRefusesRetiredKey checks that an unlocker that opens only key
+// files of a key this device records as retired, and of which it records no
+// key file, is refused with ErrStaleKey, as one of a superseded key is, so a
+// device never goes back to an older key because someone typed an old
+// password (F-213, as draft 7 amends its last sentence; design 5.2 step 4;
+// M2-D68 with its note of 2026-12-12; finding
+// old-password-retired-key-becomes-current of the review of slice 4's part
+// A). The device joined with K2's password while K1's key file was not in
+// keys/, as after a partial sync, so it recorded K1 as retired, from K2's
+// history block, and not as superseded. Then K1's key file arrives:
+//   - K1's password, K1's keychain key, and K1's password when joining, are
+//     each refused, and nothing is written to the vault folder or to this
+//     device's state;
+//   - a holder of the old key K1 has also written a K1 key file of fileGen
+//     1000: K1's password is still refused, so that file's numbers are never
+//     recorded;
+//   - that holder has instead written a K1 key file that lists a key K9 it
+//     made, and K9's key file: K1's password is still refused, since only the
+//     keys of the key files an unlocker opens itself count, not those their
+//     history blocks give.
+//
+// In each case K2's password then opens the vault, with K1 superseded, since
+// K2's history gives K1's key (F-167), and the marks of K2's key file.
+//
+// Rules: F-213, F-167.
+// Break it by: refuse only an unlocker whose keys are all recorded as
+// superseded, as before draft 7's amendment of F-213.
+func TestOpenRefusesRetiredKey(t *testing.T) {
+	tv := newTestVault(t, "retired key")
+	k1, k2, k9 := tv.newKey(0), tv.newKey(1), tv.newKey(0)
+	const p1, p2, holders = "the first password", "the second password", "the holder's password"
+	f1 := tv.keyFile(k1, 0, p1)
+	f2 := tv.keyFile(k2, 1, p2, withHistory(k1))
+	type file struct {
+		gen uint64
+		b   []byte
+	}
+	type unlocker struct {
+		name string
+		u    Unlocker
+	}
+	byK1 := []unlocker{{"K1's password", Unlocker{Password: []byte(p1), VaultID: tv.ID}}}
+	for _, c := range []struct {
+		name      string
+		files     []file
+		unlockers []unlocker
+	}{
+		{"K1's key file alone", nil, append(byK1,
+			unlocker{"K1's keychain key", Unlocker{VaultKey: &k1.Key, KeyID: k1.ID, VaultID: tv.ID}},
+			unlocker{"K1's password, joining", Unlocker{Password: []byte(p1)}})},
+		{"a holder's K1 key file of fileGen 1000", []file{{1000, tv.keyFile(k1, 1000, holders)}}, byK1},
+		{"a holder's K1 key file listing a key it made", []file{
+			{1000, tv.keyFile(k1, 1000, holders, withHistory(k9))},
+			{1001, tv.keyFile(k9, 1001, holders)},
+		}, byK1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			o, _ := testOptions(t, "retired key "+c.name)
+			f := newVaultFolder(t)
+			s := newRecordingFolder(f)
+			putKeyFile(t, f, 1, f2)
+			mustOpen(t, s, Unlocker{Password: []byte(p2), VaultID: tv.ID}, o).Close()
+			if a := loadAnchors(t, o.StateRoot, tv.ID); !sameIDs(a.Retired, [][16]byte{k1.ID}) || len(a.Superseded) != 0 || recordsKey(a, k1) {
+				t.Fatalf("after joining with K2's password, anchors records retired %x and superseded %x; want K1 retired alone, and no key file of K1", a.Retired, a.Superseded)
+			}
+			putKeyFile(t, f, 0, f1)
+			for _, fl := range c.files {
+				putKeyFile(t, f, fl.gen, fl.b)
+			}
+
+			before := stateFiles(t, o.StateRoot)
+			for _, u := range c.unlockers {
+				v, err := Open(t.Context(), s, u.u, o)
+				if err == nil {
+					v.Close()
+				}
+				if !errors.Is(err, ErrStaleKey) {
+					t.Errorf("%s: Open gives %v, want ErrStaleKey", u.name, err)
+				}
+			}
+			if n := countCalls(s.Calls(), "PutNew"); n != 0 {
+				t.Errorf("%d PutNew calls, want none", n)
+			}
+			if after := stateFiles(t, o.StateRoot); !maps.EqualFunc(after, before, bytes.Equal) {
+				t.Error("the refused Opens changed this device's state")
+			}
+
+			v, st := openStatus(t, s, Unlocker{Password: []byte(p2), VaultID: tv.ID}, o)
+			defer v.Close()
+			a := loadAnchors(t, o.StateRoot, tv.ID)
+			if !slices.Contains(a.Superseded, k1.ID) || recordsKey(a, k1) || a.MarkFileGen != 1 || a.MarkKeyGen != 1 {
+				t.Errorf("with K2's password, anchors records superseded %x, K1's key files: %v, and marks %d and %d; want K1 superseded and not recorded, and K2's marks, 1 and 1",
+					a.Superseded, recordsKey(a, k1), a.MarkFileGen, a.MarkKeyGen)
+			}
+			if item := v.KeyForKeychain(); item.KeyID != k2.ID || len(st.Locked) != 0 || len(st.Stops) != 0 {
+				t.Errorf("with K2's password, KeyForKeychain gives key %x, Locked %+v and stops %+v; want K2's key, and neither", item.KeyID, st.Locked, st.Stops)
+			}
+		})
+	}
+}
+
 // stateFiles returns the bytes of every file under root, by path relative to
 // it.
 func stateFiles(tb testing.TB, root string) map[string][]byte {

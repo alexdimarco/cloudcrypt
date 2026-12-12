@@ -8,7 +8,9 @@ package engine
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
+	"errors"
 	"maps"
 	"os"
 	"path/filepath"
@@ -393,6 +395,149 @@ func TestKeyFilesOverBudget(t *testing.T) {
 		}
 		if item := v.KeyForKeychain(); item.KeyID != k2.ID {
 			t.Errorf("after the replacement, KeyForKeychain gives key %x; want K2's", item.KeyID)
+		}
+	})
+}
+
+// TestCanceledKeyPassProvesNothing checks that a key-file pass that ends
+// early, or whose save fails, leaves no key proven that it alone proved and
+// no key file authenticated that it authenticated, so a key never vouches
+// for itself in a later pass (the slice 4 plan's 4.3, point 3; finding
+// fit/vouching-lost-on-canceled-pass of the review of slice 4's part A). As
+// in TestKeyFilesOverBudget's "an unrecorded file proves nothing", past a
+// file budget of 3, a holder of the current key K1 writes a K1 key file that
+// lists a key K9 it made, and two key files of K9:
+//   - a refresh is canceled while the pass reads K9's second key file, after
+//     K9's first one authenticated under the key the K1 file gives: the
+//     refresh gives context.Canceled, and the ring holds no proven key for
+//     K9 and K9's first key file is not authenticated;
+//   - the control: the same refresh, not canceled, leaves the same.
+//
+// In both, the next refresh counts the K1 file alone past the budget, and
+// once the owner's replacement K2 is unlocked and two refreshes follow, no
+// key file of K9 is recorded and K9 never becomes a current key (F-213),
+// with no stop. Within a file budget of 4, where the K1 file is recorded and
+// supersedes K9, a refresh whose save of keyfiles fails leaves neither K9's
+// key proven nor the K1 file authenticated, and the next refresh records the
+// K1 file, with K9 superseded.
+//
+// Rules: F-213.
+// Break it by: drop the undo that keyPass.run defers for an error return.
+func TestCanceledKeyPassProvesNothing(t *testing.T) {
+	tv := newTestVault(t, "canceled pass")
+	k1, k2, k9 := tv.newKey(0), tv.newKey(1), tv.newKey(0)
+	const p1, p2, holders = "the first password", "the second password", "the holder's password"
+	var files [][]byte
+	for gen := range uint64(3) {
+		files = append(files, tv.keyFile(k1, gen, p1))
+	}
+	lister := tv.keyFile(k1, 3, holders, withHistory(k9))
+	f9 := [][]byte{tv.keyFile(k9, 1, holders), tv.keyFile(k9, 2, holders)}
+	replacement := tv.keyFile(k2, 4, p2, withHistory(k1))
+	// held reports whether the session's ring holds a proven key for K9, and
+	// whether the session authenticated the key file b.
+	held := func(v *Vault, b []byte) (k9Proven, bAuth bool) {
+		v.gate.Lock()
+		defer v.gate.Unlock()
+		return v.ring.provenKey(k9.ID) != nil, v.keys.authenticated(sha256.Sum256(b))
+	}
+
+	for _, canceled := range []bool{true, false} {
+		name := "canceled while K9's second key file is read"
+		if !canceled {
+			name = "not canceled"
+		}
+		t.Run(name, func(t *testing.T) {
+			o, _ := testOptions(t, "canceled pass "+name)
+			o = withBudget(o, func(b *keyBudget) { b.files = 3 })
+			f := newVaultFolder(t)
+			s := newRecordingFolder(f)
+			for gen, b := range files {
+				putKeyFile(t, f, uint64(gen), b)
+			}
+			v := mustOpen(t, s, Unlocker{Password: []byte(p1), VaultID: tv.ID}, o)
+			defer v.Close()
+			putKeyFile(t, f, 3, lister)
+			putKeyFile(t, f, 1, f9[0])
+			second := putKeyFile(t, f, 2, f9[1])
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			gets := 0
+			s.failCalls(func(c storeCall) error {
+				// The refresh reads each new key file once as it reads
+				// keys/, and the pass reads it again to authenticate it.
+				if c.Method == "Get" && c.Name == second {
+					if gets++; gets == 2 && canceled {
+						cancel()
+						return errInjected
+					}
+				}
+				return nil
+			})
+			_, err := v.Refresh(ctx)
+			s.failCalls(nil)
+			if errors.Is(err, context.Canceled) != canceled || gets != 2 {
+				t.Fatalf("the refresh gives %v after %d reads of K9's second key file; want context.Canceled: %v, after 2", err, gets, canceled)
+			}
+			if k9Proven, f9Auth := held(v, f9[0]); k9Proven || f9Auth {
+				t.Errorf("after the refresh, the ring holds K9's key as proven: %v, and K9's first key file is authenticated: %v; want neither, since only the unrecorded K1 file gives K9's key", k9Proven, f9Auth)
+			}
+			mustRefresh(t, v)
+			if st := v.Status(); !overBudget(st, 1) {
+				t.Errorf("after the next refresh, Status counts %d over the budget; want 1, the K1 file alone", st.KeyFilesOverBudget)
+			}
+
+			putKeyFile(t, f, 4, replacement)
+			if err := v.Unlock(t.Context(), Unlocker{Password: []byte(p2), VaultID: tv.ID}); err != nil {
+				t.Fatalf("Unlock with K2's password: %v", err)
+			}
+			for range 2 {
+				mustRefresh(t, v)
+			}
+			a := loadAnchors(t, o.StateRoot, tv.ID)
+			if recordsKey(a, k9) || !slices.Contains(a.Superseded, k1.ID) {
+				t.Errorf("after the replacement, anchors records K9's key files: %v, and superseded %x; want K9 recorded nowhere and K1 superseded", recordsKey(a, k9), a.Superseded)
+			}
+			if st := v.Status(); !overBudget(st, 0) || len(st.Locked) != 0 {
+				t.Errorf("after the replacement, Status counts %d over the budget, Locked %+v and stops %+v; want 0 and no stop", st.KeyFilesOverBudget, st.Locked, st.Stops)
+			}
+			if item := v.KeyForKeychain(); item.KeyID != k2.ID {
+				t.Errorf("after the replacement, KeyForKeychain gives key %x; want K2's", item.KeyID)
+			}
+		})
+	}
+
+	t.Run("the save fails", func(t *testing.T) {
+		o, _ := testOptions(t, "canceled pass save fails")
+		o = withBudget(o, func(b *keyBudget) { b.files = 4 })
+		o, dir := withFaultDir(o)
+		f := newVaultFolder(t)
+		for gen, b := range files {
+			putKeyFile(t, f, uint64(gen), b)
+		}
+		v := mustOpen(t, f, Unlocker{Password: []byte(p1), VaultID: tv.ID}, o)
+		defer v.Close()
+		putKeyFile(t, f, 3, lister)
+		putKeyFile(t, f, 1, f9[0])
+		dir().failCalls(func(call string) error {
+			if call == "SaveKeyFiles" {
+				return errInjected
+			}
+			return nil
+		})
+		_, err := v.Refresh(t.Context())
+		dir().failCalls(nil)
+		if !errors.Is(err, errInjected) {
+			t.Fatalf("the refresh whose save of keyfiles fails gives %v; want the injected failure", err)
+		}
+		if k9Proven, listerAuth := held(v, lister); k9Proven || listerAuth {
+			t.Errorf("after the failed save, the ring holds K9's key as proven: %v, and the K1 file that lists K9 is authenticated: %v; want neither", k9Proven, listerAuth)
+		}
+		mustRefresh(t, v)
+		a := loadAnchors(t, o.StateRoot, tv.ID)
+		if len(a.Entries) != 4 || recordsKey(a, k9) || !sameIDs(a.Superseded, [][16]byte{k9.ID}) {
+			t.Errorf("after the next refresh, anchors holds %d entries, K9's: %v, and superseded %x; want K1's four, and K9 superseded", len(a.Entries), recordsKey(a, k9), a.Superseded)
 		}
 	})
 }

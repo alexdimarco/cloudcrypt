@@ -43,7 +43,8 @@ func (v *Vault) Refresh(ctx context.Context) (changed bool, err error) {
 // step 1): the first-seen times of key files not delivered are saved as at
 // Open, a failed save stops the refresh before it publishes anything, and
 // the facts Status reports change only once state holds what they rest on
-// (design 6.3).
+// (design 6.3). A pass whose save fails takes back what it proved and
+// authenticated, as one that ends with an error does (keyPass.undo).
 func (v *Vault) refreshKeys(ctx context.Context, now time.Time) error {
 	rows, err := v.keys.reread(ctx, v.s, v.o.Floor, now, v.o.Limits.FullListing)
 	if err != nil {
@@ -57,6 +58,7 @@ func (v *Vault) refreshKeys(ctx context.Context, now time.Time) error {
 		return err
 	}
 	if err := v.ss.saveKeys(v.keys, res); err != nil {
+		res.undo()
 		return err
 	}
 	v.publishKeys(res)

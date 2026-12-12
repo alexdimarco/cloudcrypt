@@ -10,7 +10,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
 )
@@ -30,19 +29,25 @@ var errUnlockOtherVault = errors.New("engine: the unlocker expects another vault
 // when the pass runs in memory and nothing is saved. Merging the segments
 // that waited for that key comes with the segments, later in slice 4.
 //
+// An unlocker that opens a key file of a key this device records as
+// superseded, or as retired with no key file of the key recorded, gives
+// ErrStaleKey and changes nothing (F-213 as draft 7 amends it; M2-D68), as
+// at Open. When no untried file opens, the unlocker is also tried, within
+// what is left of F-077's caps, on the files of keys/ of such keys that the
+// session has authenticated, which it never tries otherwise, so an old
+// password is told it is old there too.
+//
 // When no file opens, a password or a recovery key gives an error of class
-// wire.Waiting while a file it could try is listed at its correct name but
-// not delivered, or not ready, with a name's fileGen above that of every
-// delivered file it could try, first seen less than Limits.Grace ago: it may
-// be the file the unlocker opens, so a correct password is not called wrong
-// (M2R-21; the plan's 3.1 step 5, whose rule Open applies too)
-// [judgement: the fileGen and the 24 hours are Open's]. Otherwise a password
-// or a recovery key gives format.ErrUnlock, and a saved key ErrStaleKey, as
-// at Open (design 5.2 step 4). An unlocker
-// that opens only a key file of a key this device records as superseded
-// gives ErrStaleKey and changes nothing (F-213). A recovery key of another
-// vault gives format.ErrRecoveryKeyOtherVault (F-146). Unlock never writes
-// to the vault folder.
+// wire.Waiting while a file is listed at its correct name but not
+// delivered, or not ready, with a name's fileGen above that of every
+// delivered key file of the vault, first seen less than Limits.Grace ago: it
+// may be the file the unlocker opens, so a correct password is not called
+// wrong (M2R-21; the plan's 3.1 step 5, the rule Open applies) [judgement:
+// the fileGen and the 24 hours are Open's]. Otherwise a password or a
+// recovery key gives format.ErrUnlock, and a saved key ErrStaleKey, as at
+// Open (design 5.2 step 4). A recovery key of another vault gives
+// format.ErrRecoveryKeyOtherVault (F-146). Unlock never writes to the vault
+// folder.
 func (v *Vault) Unlock(ctx context.Context, u Unlocker) error {
 	if err := u.check(); err != nil {
 		return err
@@ -69,13 +74,23 @@ func (v *Vault) Unlock(ctx context.Context, u Unlocker) error {
 	if err := v.ss.noteKeyFiles(rows, now); err != nil {
 		return err
 	}
+	stale := staleKeys(v.anchors)
+	budget := &tryBudget{}
 	op := &opener{ctx: ctx, s: v.s, u: &u, o: &v.o, now: now, rows: v.keys.untried(rows)}
-	opened, sum, err := op.unlockPresent(v.vaultID, &tryBudget{})
+	opened, sum, err := op.unlockPresent(v.vaultID, budget)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
-		if u.VaultKey == nil && op.arriving(v.vaultID, v.ss.timers) {
+		old := &opener{ctx: ctx, s: v.s, u: &u, o: &v.o, now: now, rows: v.keys.authenticatedOf(rows, stale)}
+		if found, _, oerr := old.unlockPresent(v.vaultID, budget); oerr == nil {
+			found.Wipe()
+			return ErrStaleKey
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if u.VaultKey == nil && op.arriving(rows, v.vaultID, v.ss.timers) {
 			return waiting(errKeyFileArriving)
 		}
 		if u.RecoveryKey != nil && errors.Is(err, format.ErrRecoveryKeyOtherVault) {
@@ -86,7 +101,7 @@ func (v *Vault) Unlock(ctx context.Context, u Unlocker) error {
 		return err
 	}
 	keyID := opened.Header.KeyID
-	if slices.Contains(v.anchors.Superseded, keyID) {
+	if stale(keyID) {
 		opened.Wipe()
 		return ErrStaleKey
 	}
@@ -103,6 +118,7 @@ func (v *Vault) Unlock(ctx context.Context, u Unlocker) error {
 		return err
 	}
 	if err := v.ss.saveKeys(v.keys, res); err != nil {
+		res.undo()
 		return err
 	}
 	v.publishKeys(res)
