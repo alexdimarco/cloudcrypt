@@ -149,12 +149,12 @@ func wantFlat(t *testing.T, what string, n int, cost func(n int) int) {
 // bound (mergeAllocBound, design 11.5), which the walks' own sets passed
 // nearly eight times over at n = 1,024; and each result is the fresh
 // merge's.
+// Rules: F-208.
 // Break it by: in incPlacer.cycles, give each walk of its first pass, over
 // the previous snapshot's edges, a new cycleWalk of its own (old :=
 // cycleWalk{edge: oldEdge, hint: len(p.region)} inside its loop), so that
 // it walks up to the top of the edges again; the edited chain then reads
 // about four times as many rows at n = 1,024 as at 512.
-// Rules: F-208.
 func TestPlacementWalksChainsOnce(t *testing.T) {
 	ghost := costNode(0xff, 0)
 	for _, c := range []struct {
@@ -214,9 +214,9 @@ func TestPlacementWalksChainsOnce(t *testing.T) {
 // snapshot before showed of each, its missing parent id included. Each
 // reads a number of node rows that grows about as n does, from n = 512 to
 // 1,024, and the merge's result is the fresh merge's.
+// Rules: F-205, F-211.
 // Break it by: in Snapshot.missingOf, leave out the memo's lookup, so that
 // each row walks up to the orphan root again.
-// Rules: F-205, F-211.
 func TestOrphanRootFoundOnce(t *testing.T) {
 	ghost := costNode(0xfe, 0)
 	type run struct{ canonical, conflicts, merge int }
@@ -622,6 +622,7 @@ func TestStatusesReadWaitsOnce(t *testing.T) {
 // tests/cost-source-check-reads-one-file and
 // round-d/tests/cost-tests-miss-scans-outside-the-two-lists).
 // wantListsReadThroughCounters says what the two do not see.
+// Rules: F-206.
 // Break it by: in incPlacer.childrenPrev, put back commit 19c4170's loops
 // in place of the indexes' lookups: for _, y := range prev.waits {
 // visit(y); if parentIs(y) && !fn(y) { return } }, and lo, hi =
@@ -638,7 +639,6 @@ func TestStatusesReadWaitsOnce(t *testing.T) {
 // change to the package's files, in a scratch copy, not through go test
 // -overlay: the source check parses the files on disk (finding
 // cuts-memory-tests/tests/source-check-break-lines-need-disk).
-// Rules: F-206.
 func TestChildrenPrevReadsListsOnce(t *testing.T) {
 	wantListsReadThroughCounters(t)
 	for _, c := range []struct {
@@ -689,10 +689,10 @@ func TestChildrenPrevReadsListsOnce(t *testing.T) {
 // node rows, a row counted once for each head row of it read, that the
 // last merge of each reads grow about as n does, from n = 256 to 512, and
 // each result is the fresh merge's.
+// Rules: F-205, F-206.
 // Break it by: in incPlacer.supported, in place of nearOf and hasCopyIn,
 // walk every head of every node of prev.multi that the call did not derive
 // again, for each candidate, and read the copies of each with a head in c.
-// Rules: F-205, F-206.
 func TestSupportedReadsCopiesOnce(t *testing.T) {
 	for _, c := range []struct {
 		name string
@@ -745,9 +745,9 @@ func TestSupportedReadsCopiesOnce(t *testing.T) {
 // node rows at n = 512 as at 1,024, in the Builder's snapshot, a merge's
 // and Decode's. Each gives the n+1-th name, and after a merge that deletes
 // the folder named "Recovered (CloudCrypt 5)", the name it frees.
+// Rules: F-210.
 // Break it by: in Snapshot.RecoveredName, Stat and Collides, find the name
 // with recoveredName instead of reading recName.
-// Rules: F-210.
 func TestRecoveredNameKept(t *testing.T) {
 	taken := func(i int) string {
 		switch i {
@@ -840,12 +840,12 @@ func TestRecoveredNameKept(t *testing.T) {
 // among 256 entries at both sizes: a writer that chooses ids with a common
 // prefix keeps that cost for the one or two members whose suffix is
 // shorter than the shared prefix.
+// Rules: F-209.
 // Break it by: in Snapshot.matches, in exact mode, look at every entry of
 // the name's hash span, not only those that show with no suffix, which come
 // first, so that the Stats of the two members that keep the name read their
 // whole groups; or at every entry of a cut's hash span, not only those
 // whose node id begins with the cut's bytes.
-// Rules: F-209.
 func TestStatFindsSuffixedNameByID(t *testing.T) {
 	dir, dir2 := costNode(27, 0), costNode(27, 1)
 	wantFlat(t, "Stat of members of a collision group", 512, func(n int) int {

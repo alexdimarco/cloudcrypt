@@ -102,11 +102,13 @@ var errNilSnapshot = errors.New("tree: Merge needs a snapshot; Empty gives the o
 // changes prev, which stays valid for whoever holds it. On an error it
 // returns only the error: one wrapping ErrStore for a failed read of the
 // Store (layout L-5), or ErrEntry for an entry no decoded record can be,
-// or a refused-version map holding a base list no decoded record holds,
-// which keeps the whole call out. For any record set, the result answers
-// every query as the fresh merge of that set does (design 3.5). The engine
-// rebuilds instead of removing more than a quarter of the records, or
-// accepting the folder (layout decision L-10).
+// or a refused-version map holding a refused version recorded under the
+// root node, which is no record's node (F-125), or a base list no decoded
+// record holds (checkRefused), which keeps the whole call out. For any
+// record set, the result answers every query as the fresh merge of that
+// set does (design 3.5). The engine rebuilds instead of removing more than
+// a quarter of the records, or accepting the folder (layout decision
+// L-10).
 func Merge(prev *Snapshot, in Input) (*Snapshot, Changes, error) {
 	if prev == nil {
 		return nil, Changes{}, errNilSnapshot

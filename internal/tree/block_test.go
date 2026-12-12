@@ -241,7 +241,9 @@ func chunkPutRow(loc format.ChunkLocation, object, offset, plain uint64) []byte 
 // here or elsewhere, over 1 MiB; each at its bound decodes. It also checks
 // that no prefix of a valid block, and no single changed byte, makes the
 // decoder panic.
-// Break it by: in decodeRows, skip the check of the block's node id.
+// Break it by: in decodeRows, skip the check of the block's node id; or,
+// in decodeChunk, skip the check of a pack entry's offset and its frame's
+// end, or that of an inline entry's plain length.
 func TestBlockDecodeRefusals(t *testing.T) {
 	n, other := nid(1), nid(2)
 	at := Ref{Off: 1000}

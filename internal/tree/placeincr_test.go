@@ -322,9 +322,9 @@ func TestFolderIndexPages(t *testing.T) {
 // back. After each merge, in each of the three ways of layout 3.5, the
 // index and the node rows are the full placement's, and Stat of x.txt
 // finds the node that keeps the name.
+// Rules: F-209.
 // Break it by: in incPlacer.write, leave out the moves of the entries whose
 // node starts or stops showing with a suffix (moved).
-// Rules: F-209.
 func TestFolderIndexMovesUnsuffixedFirst(t *testing.T) {
 	a, b, c := format.NodeID{0x4e, 0x10}, format.NodeID{0x4e, 0x30}, format.NodeID{0x4e, 0x20}
 	steps := []struct {

@@ -341,7 +341,10 @@ func goneAt(c *Snapshot, block uint64, kind format.NodeKind) {
 // offset below 42 or whose frame ends past 33,554,336, and an inline chunk
 // row over 1 MiB, while each such field at its bound decodes.
 // Break it by: in checker.placement, leave out the comparison of a node
-// row's rendered parent.
+// row's rendered parent; or, in cacheReader.smallTables, leave out the
+// refusedFault check of each refused version; or, in checker.chunks, leave
+// out a pack row's bounds on its offset and its frame's end, or an inline
+// row's bound on its plain length.
 func TestCacheDecodeRefusals(t *testing.T) {
 	s, st, key, enc := encodeSet(t, 1)
 	if _, _, err := Decode(bytes.NewReader(enc), int64(len(enc)), st); err != nil {
