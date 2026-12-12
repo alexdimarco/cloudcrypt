@@ -794,11 +794,13 @@ func TestCacheDecodeNeverPanics(t *testing.T) {
 // takes "Recovered" would change the paths of the first part's nodes in
 // Recovered, and the collision keys of names that are not ASCII (F-209),
 // which depend on the build's Unicode tables, as the cache key's Unicode
-// field records. The last part, added for CodeVersion 7 in folder Names
-// and on nodes 0x50 to 0x52, holds a node whose winner and conflict copy
-// wait for different parents, only the copy's root released (findings
-// rules/f207-release-keyed-by-node), and a loop of counted bases at one
-// place in a collision group (rules/f209-psince-loop-decoder-overflow).
+// field records; goldenNamesSet holds both, for TestCodeVersionPinnedNames
+// (open item open/pinned-set-gaps). The last part, added for CodeVersion
+// 7 in folder Names and on nodes 0x50 to 0x52, holds a node whose winner
+// and conflict copy wait for different parents, only the copy's root
+// released (findings rules/f207-release-keyed-by-node), and a loop of
+// counted bases at one place in a collision group
+// (rules/f209-psince-loop-decoder-overflow).
 func goldenSet() ([]Entry, map[format.VersionID]Refused, map[Root]bool) {
 	F, a, b, c, k, K := nid(1), nid(2), nid(3), nid(4), nid(5), nid(6)
 	o, X, Y, s1 := nid(7), nid(8), nid(9), nid(10)
@@ -1011,11 +1013,22 @@ func goldenSet() ([]Entry, map[format.VersionID]Refused, map[Root]bool) {
 // but the two goldenSet names (finding
 // tests/codeversion-pin-claims-too-much), so a change to one of those
 // rules fails here; a change whose effect no case of the set shows, such
-// as one that only larger sets or other orders reach, does not.
+// as one that only larger sets or other orders reach, does not. The two
+// it names are TestCodeVersionPinnedNames's.
 // Break it by: change the first entry of suffixLengths from 8 to 9,
 // without raising CodeVersion.
 func TestCodeVersionPinned(t *testing.T) {
 	entries, refused, release := goldenSet()
+	checkPinned(t, "", entries, refused, release)
+}
+
+// checkPinned builds the fresh merge of a fixed set and compares its cache
+// bytes and its tree listing with the golden files of the current
+// CodeVersion whose names begin with prefix, in testdata: prefix +
+// "cache-v<N>.golden" and prefix + "canonical-v<N>.golden". With
+// -update-tree-golden it writes them instead, only when neither exists.
+func checkPinned(t *testing.T, prefix string, entries []Entry, refused map[format.VersionID]Refused, release map[Root]bool) {
+	t.Helper()
 	st := newMemStore()
 	b := NewBuilder(st)
 	if err := b.Add(entries); err != nil {
@@ -1033,8 +1046,8 @@ func TestCodeVersionPinned(t *testing.T) {
 	}
 	listing := canonical(t, s)
 
-	cachePath := filepath.Join("testdata", fmt.Sprintf("cache-v%d.golden", CodeVersion))
-	listingPath := filepath.Join("testdata", fmt.Sprintf("canonical-v%d.golden", CodeVersion))
+	cachePath := filepath.Join("testdata", fmt.Sprintf("%scache-v%d.golden", prefix, CodeVersion))
+	listingPath := filepath.Join("testdata", fmt.Sprintf("%scanonical-v%d.golden", prefix, CodeVersion))
 	if *updateGolden {
 		for _, p := range []string{cachePath, listingPath} {
 			if _, err := os.Stat(p); err == nil {
@@ -1066,6 +1079,132 @@ func TestCodeVersionPinned(t *testing.T) {
 			at++
 		}
 		t.Errorf("the cache bytes of the fixed set changed at byte %d (%d bytes, golden %d); raise CodeVersion and write new golden files", at, cache.Len(), len(wantCache))
+	}
+}
+
+// goldenNamesSet is the second fixed record set of the pinned tests, for
+// the two outcomes goldenSet leaves out (open item open/pinned-set-gaps of
+// slice 2's review), so that a change to either fails
+// TestCodeVersionPinnedNames until CodeVersion is raised. In the root,
+// "Recovered", "RECOVERED (cloudcrypt)" and "recovered (CLOUDCRYPT 3)" take
+// Recovered's name and its first lengthened form but not its second, so
+// Recovered shows as "Recovered (CloudCrypt 2)" (F-210): a count that
+// starts elsewhere, or skips 2, gives another name. In folder Unicode,
+// each group's names have equal collision keys by F-209's fold, each
+// member written one unit after the one before, so the first keeps its
+// name and the others take suffixes: NFC and NFD with letter case; the
+// Kelvin sign, k and K; the sharp s and the capital sharp s, but not
+// "STRASSE", which simple folding keeps apart; Greek words with tonos,
+// one with a final sigma; U+1FB3 and alpha iota, through U+0345, whose
+// fold class's representative is the capital iota, not the mark; a Hangul
+// syllable and its two jamo; fullwidth A and a, apart from ASCII A; the
+// Angstrom sign, A with ring and a with a combining ring; the long s and
+// S; one name in letter cases of its extension; stray bytes, which stay
+// in place; and 31 combining marks, before the last of which the key
+// holds U+034F. Two names that collide directly in Recovered and a
+// released orphan root are there too. Every character is one that folds
+// and decomposes the same way under Unicode 15 and 17, as M2 design 3.5
+// asks [judgement: each was assigned by Unicode 5.1, and Unicode keeps
+// assigned characters' canonical decompositions]; the cache key's Unicode
+// field is fixed, as for goldenSet.
+func goldenNamesSet() ([]Entry, map[format.VersionID]Refused, map[Root]bool) {
+	N, X := nid(0x0e), nid(0x9f)
+	file := func(v string, n, p format.NodeID, name string, w int64) Entry {
+		return filePut(v, n, p, name, w, inline(v, 10))
+	}
+	entries := []Entry{
+		file("gn-r1", nid(0x01), root, "Recovered", 1),
+		file("gn-r2", nid(0x02), root, "RECOVERED (cloudcrypt)", 2),
+		file("gn-r3", nid(0x03), root, "recovered (CLOUDCRYPT 3)", 3),
+		folderPut("gn-N", N, root, "Unicode", 1),
+		// Directly in Recovered: under a file, two names that collide,
+		// and an orphan root that the release set names.
+		file("gn-u1", nid(0x04), nid(0x01), "\u00e9t\u00e9.txt", 1),
+		file("gn-u2", nid(0x05), nid(0x02), "E\u0301TE\u0301.TXT", 2),
+		file("gn-o", nid(0x06), X, "\u00dcn\u00efc\u00f6d\u00e9.txt", 3),
+	}
+	release := map[Root]bool{{Node: nid(0x06), Missing: X}: true}
+	n := byte(0x10)
+	for i, group := range [][]string{
+		{"caf\u00e9.txt", "CAFE\u0301.TXT"},
+		{"\u212aelvin", "kelvin", "KELVIN"},
+		{"stra\u00dfe", "STRA\u1e9eE"},
+		{"STRASSE"},
+		{"\u03c3\u03bf\u03c6\u03af\u03b1", "\u03a3\u039f\u03a6\u038a\u0391"},
+		{"\u03bb\u03cc\u03b3\u03bf\u03c2", "\u039b\u038c\u0393\u039f\u03a3"},
+		{"\u1fb3", "\u03b1\u03b9"},
+		{"\uac00", "\u1100\u1161"},
+		{"\uff21", "\uff41"},
+		{"A"},
+		{"\u212b", "\u00c5", "a\u030a"},
+		{"\u017ftar", "STAR"},
+		{"\u65e5\u672c.txt", "\u65e5\u672c.TXT"},
+		{"a\xffB", "A\xffb"},
+		{"a" + strings.Repeat("\u0301", 31), "A" + strings.Repeat("\u0301", 31)},
+	} {
+		for j, name := range group {
+			entries = append(entries, file(fmt.Sprintf("gn-%d-%d", i, j), nid(n), N, name, int64(1+j)))
+			n++
+		}
+	}
+	return entries, nil, release
+}
+
+// TestCodeVersionPinnedNames pins CodeVersion as TestCodeVersionPinned
+// does, for goldenNamesSet, the second fixed set, with golden files of its
+// own whose names begin "names-" (open item open/pinned-set-gaps of slice
+// 2's review): Recovered's lengthened names (F-210), and collision keys of
+// names that are not ASCII, among them names whose keys fold together
+// (F-209). A change to Recovered's lengthening, or to one Unicode fold,
+// such as the capital sharp s's, therefore fails here until CodeVersion is
+// raised and new golden files are written with -update-tree-golden.
+// Break it by: in Snapshot.recoveredName, number the lengthened names
+// from 3, writing i+1 for i, without raising CodeVersion, so that
+// Recovered shows as "Recovered (CloudCrypt 4)".
+func TestCodeVersionPinnedNames(t *testing.T) {
+	entries, refused, release := goldenNamesSet()
+	checkPinned(t, "names-", entries, refused, release)
+}
+
+// TestGoldenNamesSetOutcomes checks that goldenNamesSet's cases give the
+// outcomes its comment names, so that what TestCodeVersionPinnedNames
+// pins stays what it says: Recovered's name, the members of each group
+// that keep their names and those that take suffixes, and the names that
+// fold apart.
+// Break it by: in names.foldRune, return the capital sharp s U+1E9E as
+// it is, so that "STRA\u1e9eE" keeps its name.
+func TestGoldenNamesSetOutcomes(t *testing.T) {
+	entries, refused, release := goldenNamesSet()
+	s := fresh(t, entries, refused, release)
+	if name, shown := s.RecoveredName(); name != "Recovered (CloudCrypt 2)" || !shown {
+		t.Errorf("RecoveredName: %q, %v; want Recovered (CloudCrypt 2), shown", name, shown)
+	}
+	stored := make(map[format.NodeID]string)
+	for _, e := range entries {
+		stored[e.Node] = e.Name
+	}
+	suffixed := func(n format.NodeID) string { return ruleSuffixed(stored[n], hexN(n, 8)) }
+	want := map[format.NodeID]string{
+		nid(0x01): "/Recovered", nid(0x02): "/RECOVERED (cloudcrypt)", nid(0x03): "/recovered (CLOUDCRYPT 3)",
+		nid(0x04): "/Recovered (CloudCrypt 2)/" + stored[nid(0x04)],
+		nid(0x05): "/Recovered (CloudCrypt 2)/" + suffixed(nid(0x05)),
+		nid(0x06): "/Recovered (CloudCrypt 2)/" + stored[nid(0x06)],
+	}
+	n := byte(0x10)
+	for _, size := range []int{2, 3, 2, 1, 2, 2, 2, 2, 2, 1, 3, 2, 2, 2, 2} {
+		for j := range size {
+			want[nid(n)] = "/Unicode/" + stored[nid(n)]
+			if j > 0 {
+				want[nid(n)] = "/Unicode/" + suffixed(nid(n))
+			}
+			n++
+		}
+	}
+	if len(want) != len(entries)-1 {
+		t.Fatalf("%d paths for %d files: the groups' sizes do not match goldenNamesSet", len(want), len(entries)-1)
+	}
+	for nd, p := range want {
+		wantPath(t, s, nd, p)
 	}
 }
 

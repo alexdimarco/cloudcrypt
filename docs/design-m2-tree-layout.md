@@ -353,6 +353,8 @@ func Decode(r io.Reader, max int64, st Store) (*Snapshot, CacheKey, error)
 
 *(Note beside the original, 2026-12-11, by an agent for the main Claude session, after the review of M2's slice 2 (finding rules/f207-release-keyed-by-node): `Finish` takes `release map[Root]bool`, as `Input.Release` does: the release set names orphan roots, each by its node and the parent id that holds it back (M2 design 5.3.1, and the note of this date beside the M2 design's 3.2), not nodes, so that a node's winner and each of its conflict copies are released on their own. Read that type for `release map[format.NodeID]bool`.)*
 
+*(Note beside the original, 2026-12-12, by an agent for the main Claude session: finding rules/rules/release-apart-overstated of the review of slice 2's fixes, MINOR. The note above, of 2026-12-11, says that the release set names roots "so that a node's winner and each of its conflict copies are released on their own". That holds for roots that different parent ids hold back. Two of them that one parent id holds back are one root, as the comment on `Root` in `internal/tree/api.go` says, with one first-seen time, and the one pair that names it releases both: a winner and a conflict copy that wait for one missing folder show together. The note of 2026-12-11 beside the M2 design's 3.2 says so, and F-207 now does too (its amendment of 2026-12-12, which names an orphan root by its node id and that parent id).)*
+
 ```go
 package engine
 

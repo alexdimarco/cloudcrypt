@@ -256,14 +256,16 @@ func (g *wideGen) fixed() {
 }
 
 // loops adds two loops of counted bases at one parent id and name, which
-// only records whose ids are not the hashes of their bytes can make
-// (F-129), each in a collision group, so that the placement-since F-209
-// gives a loop decides which name takes a suffix (finding
-// rules/f209-psince-loop-decoder-overflow): node 0x1c's two versions,
-// written at 10 and 20, that name only each other, under its head written
-// at 30, beside node 0x1d's name written at 15; and node 0x2f's two,
-// written at 5 and 7, one of which also names a version written at 50,
-// under its head written at 60, beside node 0x2b's name written at 40.
+// only records whose ids are not the hashes of their bytes (F-129), as
+// here, or a refused-version map whose base ids are not its versions' own
+// (F-200, F-218), can make, each in a collision group, so that the
+// placement-since F-209 gives a loop decides which name takes a suffix
+// (finding rules/f209-psince-loop-decoder-overflow): node 0x1c's two
+// versions, written at 10 and 20, that name only each other, under its
+// head written at 30, beside node 0x1d's name written at 15; and node
+// 0x2f's two, written at 5 and 7, one of which also names a version
+// written at 50, under its head written at 60, beside node 0x2b's name
+// written at 40.
 // The random part has written its records by then, so it does not change.
 func (g *wideGen) loops() {
 	p := g.pre
@@ -1278,9 +1280,7 @@ type copyKey struct {
 }
 
 // rulePlace is where rules F-206 to F-210 put one rendered node, or one
-// conflict copy. name is "" where F-209 does not say: a folder that holds
-// a node whose counted bases loop, which only records no writer can make
-// give.
+// conflict copy.
 type rulePlace struct {
 	how     int
 	edge    format.NodeID // ruleFolder: the folder
@@ -1586,13 +1586,15 @@ func wantPlacement(t *testing.T, s *Snapshot, rules map[format.NodeID]*ruleNode,
 		want := fmt.Sprintf("shown %v, waiting %v, missing %x, orphan %v", pl.shown, !pl.shown, pl.missing[:2], pl.how == ruleOrphan)
 		got := fmt.Sprintf("shown %v, waiting %v, missing %x, orphan %v", v.Shown, v.Waiting, v.Missing[:2], v.OrphanRoot)
 		if pl.shown {
-			inRec := pl.how == ruleRecovered || pl.how == ruleOrphan
-			name := v.RenderedName
+			// Every shown node has a name by F-209, so an empty one is
+			// the oracle's slip, never a case to pass over (finding
+			// rules/tests/oracle-name-comment-stale).
 			if pl.name == "" {
-				name = ""
+				t.Fatalf("node %x shows, and the rules give it no name", n[:2])
 			}
+			inRec := pl.how == ruleRecovered || pl.how == ruleOrphan
 			want += fmt.Sprintf(", in %x, in Recovered %v, why %d, name %q", pl.edge[:2], inRec, pl.why, pl.name)
-			got += fmt.Sprintf(", in %x, in Recovered %v, why %d, name %q", v.RenderedParent[:2], v.InRecovered, v.Why, name)
+			got += fmt.Sprintf(", in %x, in Recovered %v, why %d, name %q", v.RenderedParent[:2], v.InRecovered, v.Why, v.RenderedName)
 		}
 		if rn := rules[n]; rn.deleted() && v.State != StateKept {
 			got += ", not kept for its children"

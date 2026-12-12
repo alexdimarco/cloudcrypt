@@ -7,7 +7,9 @@
 package tree
 
 import (
+	"crypto/sha256"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
@@ -68,7 +70,9 @@ func TestPlacementSinceFromBases(t *testing.T) {
 // placement-since, the smallest that such a base of theirs outside the
 // loop has, or, with none, the smallest written time among them, whichever
 // of them a walk meets first. Only records whose ids are not the hashes of
-// their bytes can make a loop (F-129). Node n's b (written 10) and c (20)
+// their bytes (F-129), as here, or a refused-version map whose base ids are
+// not its versions' own (F-200, F-218; TestPlacementSinceOfARefusedLoop),
+// can make a loop. Node n's b (written 10) and c (20)
 // name each other, and its head v (30) names b: all three have 10, so n
 // keeps f.txt beside node m's F.TXT, written at 15. Node p's a1 (5) and a2
 // (7) name each other, a1 also names a0 (50), and its head top (60) names
@@ -120,6 +124,91 @@ func TestPlacementSinceOfALoop(t *testing.T) {
 		buildEach(t, nil, entries, check)
 		for _, spill := range []bool{false, true} {
 			check(t, mergeEach(t, spill, entries...))
+		}
+	}
+}
+
+// TestPlacementSinceOfARefusedLoop checks that a loop of counted bases at
+// one place gets F-209's placement-since for loops when each record's id
+// is the SHA-256 of its bytes, as in a vault (F-129), and the loop comes
+// from a refused-version map whose base ids are not its versions' own
+// (F-200, F-218), as damage, tampering or a slip in recording F-218's
+// facts could leave it (finding
+// rules/rules/f209-loop-source-claim-incomplete): so the loop rule cannot
+// be skipped for records whose ids are their hashes. Node n's v1 (written
+// 10) names r1 and v2 (20) names r2, two refused versions of n that the
+// map gives v2 and v1 as bases, so v1 and v2 are each other's counted
+// base; its head v3 (30) names v1. All three have 10, so n keeps f.txt
+// beside node m's F.TXT, written at 15. Each of eight labellings of the
+// records' contents, which order their ids and so where a walk over them
+// starts, gives those placement-sinces and paths, fresh in every order and
+// merged one record at a time with the map, spilled and not.
+// Break it by: in deriving.placementSince, never call loopSince.
+func TestPlacementSinceOfARefusedLoop(t *testing.T) {
+	n, m := nid(1), nid(2)
+	for i := range 8 {
+		hashed := func(e Entry, label string) Entry {
+			t.Helper()
+			raw := appendRecord(nil, &e)
+			rec, err := format.DecodeRecord(raw)
+			if err != nil {
+				t.Fatalf("labelling %d: section 7 refuses %s: %v", i, label, err)
+			}
+			e.Version = sha256.Sum256(raw)
+			if rec.VersionID != e.Version {
+				t.Fatalf("labelling %d: %s's version id is not the hash of its bytes", i, label)
+			}
+			labelMu.Lock()
+			labelOf[e.Version] = label
+			labelMu.Unlock()
+			return e
+		}
+		put := func(label string, node format.NodeID, name string, written int64, bases ...format.VersionID) Entry {
+			e := filePut(label, node, root, name, written, inline(fmt.Sprint(label, "-", i), 1))
+			e.Base = bases
+			return hashed(e, label)
+		}
+		r1, r2 := vid(fmt.Sprint("r1-", i)), vid(fmt.Sprint("r2-", i))
+		v1, v2 := put("v1", n, "f.txt", 10, r1), put("v2", n, "f.txt", 20, r2)
+		v3, w := put("v3", n, "f.txt", 30, v1.Version), put("w", m, "F.TXT", 15)
+		refused := map[format.VersionID]Refused{
+			r1: {Node: n, Base: []format.VersionID{v2.Version}},
+			r2: {Node: n, Base: []format.VersionID{v1.Version}},
+		}
+		entries := []Entry{v1, v2, v3, w}
+		check := func(t *testing.T, s *Snapshot) {
+			t.Helper()
+			for _, c := range []struct {
+				e      Entry
+				bases  []format.VersionID
+				psince int64
+			}{{v1, []format.VersionID{v2.Version}, 10}, {v2, []format.VersionID{v1.Version}, 10}, {v3, []format.VersionID{v1.Version}, 10}} {
+				view, ok, err := s.Version(n, c.e.Version)
+				if err != nil || !ok {
+					t.Fatalf("labelling %d: Version(%s): %v, %v", i, lbl(c.e.Version), ok, err)
+				}
+				if !slices.Equal(view.Bases, c.bases) || view.PlacementSince != c.psince {
+					t.Errorf("labelling %d: %s counts %s, placement-since %d; want %s, %d", i, lbl(c.e.Version), labels(view.Bases), view.PlacementSince, labels(c.bases), c.psince)
+				}
+			}
+			wantPath(t, s, n, "/f.txt")
+			wantPath(t, s, m, "/F ("+hexN(m, 8)+").TXT")
+		}
+		buildEach(t, refused, entries, check)
+		for _, spill := range []bool{false, true} {
+			s := Empty(newMemStore())
+			for _, e := range entries {
+				var err error
+				if s, _, err = Merge(s, Input{Add: []Entry{e}, Refused: refused}); err != nil {
+					t.Fatalf("Merge: %v", err)
+				}
+				if spill {
+					if s, err = s.Spill(); err != nil {
+						t.Fatalf("Spill: %v", err)
+					}
+				}
+			}
+			check(t, s)
 		}
 	}
 }

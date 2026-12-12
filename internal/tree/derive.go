@@ -723,7 +723,9 @@ func (dv *deriving) step5() {
 // have set below them. A version's aux names the record whose written
 // time is its placement-since, or is -1 for one its seed gives
 // (d.seeded). A walk that meets a loop of such bases, which only records
-// whose ids are not the hashes of their bytes give (F-129), would give an
+// whose ids are not the hashes of their bytes (F-129), or a refused-version
+// map whose base ids are not its versions' own (F-200, F-218), give
+// (finding rules/rules/f209-loop-source-claim-incomplete), would give an
 // answer that depends on where it starts, so loopSince then gives every
 // version its placement-since by F-209's rule for loops (finding
 // rules/f209-psince-loop-decoder-overflow).
@@ -828,9 +830,10 @@ func (dv *deriving) sinceFrom(x, src int32, ps int64) {
 // with Tarjan's algorithm, which closes a component only once every
 // component that its members' bases lead to is closed, so each takes its
 // placement-since from bases that have theirs. Only a node whose bases
-// loop reaches it, which no vault's bytes give (F-129), so the merge of a
-// vault never pays for its working memory: two numbers and three marks
-// per row, and a frame for each row on its walk.
+// loop reaches it, which no vault's bytes give (F-129), and no
+// refused-version map recorded faithfully from them (F-218), so the merge
+// of a vault never pays for its working memory: two numbers and three
+// marks per row, and a frame for each row on its walk.
 func (dv *deriving) loopSince(samePlace func(x, y int32) bool) {
 	d, ws := dv.d, dv.ws
 	n := ws.len()

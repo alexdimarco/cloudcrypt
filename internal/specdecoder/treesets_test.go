@@ -34,19 +34,21 @@ import (
 var treeSetsFile = flag.String("tree-sets", filepath.Join("..", "..", "testdata", "tree-sets", "sets.txt.gz"), "the tree sets' file TestTreeSets reads")
 
 // fileTreeSet is one record set of the file: its records, its refused
-// versions, and the reference's tree listing.
+// versions, its release set, and the reference's tree listing.
 type fileTreeSet struct {
 	name    string
 	recs    []record
 	refused map[string]refusedVersion
+	release map[orphanRoot]bool
 	tree    []byte
 }
 
 // readTreeSets reads the tree sets' file: a gzip stream of lines, "#"
 // lines skipped, each set "set" and its name, a "record" line per record
 // (version id and bytes, in hex), a "refused" line per refused version
-// (version id, node id and base ids, in hex), a "tree" line per line of
-// the listing, and "end".
+// (version id, node id and base ids, in hex), a "release" line per orphan
+// root of the release set (node id and the id that holds it back, in hex,
+// F-207), a "tree" line per line of the listing, and "end".
 func readTreeSets(path string) ([]fileTreeSet, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -68,7 +70,7 @@ func readTreeSets(path string) ([]fileTreeSet, error) {
 		switch {
 		case strings.HasPrefix(line, "#"):
 		case word == "set" && cur == nil:
-			sets = append(sets, fileTreeSet{name: rest, refused: map[string]refusedVersion{}})
+			sets = append(sets, fileTreeSet{name: rest, refused: map[string]refusedVersion{}, release: map[orphanRoot]bool{}})
 			cur = &sets[len(sets)-1]
 		case cur == nil:
 			return nil, fail("a line outside a set")
@@ -102,6 +104,14 @@ func readTreeSets(path string) ([]fileTreeSet, error) {
 				r.bases = append(r.bases, string(b))
 			}
 			cur.refused[string(ids[0])] = r
+		case word == "release":
+			node, holder, ok := strings.Cut(rest, " ")
+			n, err1 := hex.DecodeString(node)
+			h, err2 := hex.DecodeString(holder)
+			if !ok || err1 != nil || err2 != nil || len(n) != 16 || len(h) != 16 {
+				return nil, fail("a release line that does not read")
+			}
+			cur.release[orphanRoot{string(n), string(h)}] = true
 		case word == "tree":
 			cur.tree = append(cur.tree, rest+"\n"...)
 		case line == "end":
@@ -149,17 +159,24 @@ func treeSetRecord(version, raw []byte) (record, error) {
 }
 
 // TestTreeSets merges each record set of the tree sets' file with the
-// decoder's tree, with the set's refused versions and no orphan root
-// released, and requires its tree listing to equal the reference merge's,
-// byte for byte (F-211). The sets are those the reference's property tests
-// generate: wide sets, where conflicts, groups, moves whose chain meets a
-// delete or a refused version, folders kept for their children, cycles,
-// orphan roots under parents with no version or of a kind not known,
-// collisions, bases across nodes, loops of bases at one place, copies in
-// several segments and equal and negative written times occur often;
-// cache sets and random sets; FuzzMerge's seeds; and the fixed set that
-// holds a case of each outcome of F-199 to F-210. It fails, never skips,
-// when the file is missing, and when it holds no set.
+// decoder's tree, with the set's refused versions and its release set
+// (F-207 since its amendment of 2026-12-12; finding
+// rules/rules/f207-root-identity-unstated), and requires its tree listing
+// to equal the reference merge's, byte for byte (F-211). The sets are
+// those the reference's property tests generate: wide sets, where
+// conflicts, groups, moves whose chain meets a delete or a refused
+// version, folders kept for their children, cycles, orphan roots under
+// parents with no version or of a kind not known, released or not, the
+// roots of one node released together or apart, collisions, bases across
+// nodes, loops of bases at one place, copies in several segments and equal
+// and negative written times occur often; cache sets and random sets;
+// FuzzMerge's seeds; the fixed set that holds a case of each outcome of
+// F-199 to F-210; and the fixed set of names that are not ASCII, whose
+// collision keys fold together, and of Recovered's lengthened names. Some
+// of their records hold field values that section 7 refuses, as the
+// file's header counts (F-127), so on those the two trees are compared
+// outside the specification. It fails, never skips, when the file is
+// missing, and when it holds no set.
 // It cites the rules that no line of ci/rules-later.txt holds: F-200,
 // F-202, F-203 and F-207 wait there for doctor's tests and the engine's
 // orphan clock, though the sets reach their merge too.
@@ -178,7 +195,7 @@ func TestTreeSets(t *testing.T) {
 	}
 	differ := 0
 	for _, set := range sets {
-		tr, err := mergeTree(set.recs, set.refused)
+		tr, err := mergeTree(set.recs, set.refused, set.release)
 		var got []byte
 		if err == nil {
 			got = tr.listing()

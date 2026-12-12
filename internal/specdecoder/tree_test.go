@@ -56,6 +56,14 @@ type refusedVersion struct {
 	bases []string
 }
 
+// orphanRoot names an orphan root (F-207): its node id and the parent id
+// that holds it back, the parent id of the version it is placed from, or
+// the node's own id for a folder kept for its children with no version to
+// place it from. A device's release set is a set of them.
+type orphanRoot struct {
+	node, holder string
+}
+
 // tversion is a merged put, move or delete: a version (F-199), unless it is
 // a move whose chain reaches a delete (F-202).
 type tversion struct {
@@ -114,6 +122,7 @@ const (
 type tree struct {
 	versions  map[string]*tversion      // every merged put, move and delete, by version id
 	refused   map[string]refusedVersion // the device's refused versions, by version id
+	release   map[orphanRoot]bool       // the device's release set (F-207)
 	nodes     map[string]*tnode         // every node that has a version, by node id
 	items     []*titem
 	recovered string // the name Recovered shows under (F-210)
@@ -121,9 +130,9 @@ type tree struct {
 }
 
 // mergeTree merges records into the tree of a device that refused the
-// versions refused and released no orphan root (section 7).
-func mergeTree(recs []record, refused map[string]refusedVersion) (*tree, error) {
-	t := &tree{versions: map[string]*tversion{}, refused: refused, nodes: map[string]*tnode{}}
+// versions refused and whose release set is release (section 7).
+func mergeTree(recs []record, refused map[string]refusedVersion, release map[orphanRoot]bool) (*tree, error) {
+	t := &tree{versions: map[string]*tversion{}, refused: refused, release: release, nodes: map[string]*tnode{}}
 	discards := map[string][]string{} // targets, by the discard's node id
 	for _, r := range recs {
 		switch r.kind {
@@ -446,7 +455,9 @@ func (t *tree) walk(id string) {
 }
 
 // place makes the items and finds where each one's parent id puts it
-// (F-206, F-207).
+// (F-206, F-207). An orphan root that the release set names, by its node
+// id and the id that holds it back, is placed under Recovered, and the
+// placements of a node that one parent id holds back are one such root.
 func (t *tree) place() error {
 	for _, id := range slices.Sorted(maps.Keys(t.nodes)) {
 		n := t.nodes[id]
@@ -480,6 +491,11 @@ func (t *tree) place() error {
 			return fmt.Errorf("node %x is placed in folder %x, which is deleted and not kept for its children", it.node.id, p)
 		default:
 			it.at, it.in = atFolder, q
+		}
+	}
+	for _, it := range t.items {
+		if it.at == atOrphan && t.release[orphanRoot{it.node.id, it.holder}] {
+			it.at, it.holder = atRecovered, ""
 		}
 	}
 	return nil
@@ -553,34 +569,55 @@ func (t *tree) nameAll() {
 // of their node id. It returns the collision keys of the names shown.
 func (t *tree) nameChildren(items []*titem) map[string]bool {
 	byPlace := func(a, b *titem) int {
-		if c := cmp.Compare(t.since(a.from), t.since(b.from)); c != 0 {
+		if c := cmp.Compare(t.itemSince(a), t.itemSince(b)); c != 0 {
 			return c
 		}
 		return strings.Compare(a.node.id, b.node.id)
 	}
 	groups := map[string][]*titem{}
 	for _, it := range items {
-		key := string(collisionKey([]byte(it.from.name)))
+		key := string(collisionKey([]byte(stored(it))))
 		groups[key] = append(groups[key], it)
 	}
 	shown := map[string]bool{}
 	var others []*titem
 	for key, g := range groups {
 		slices.SortFunc(g, byPlace)
-		g[0].name, shown[key] = g[0].from.name, true
+		g[0].name, shown[key] = stored(g[0]), true
 		others = append(others, g[1:]...)
 	}
 	slices.SortFunc(others, byPlace)
 	for _, it := range others {
 		id := hex.EncodeToString([]byte(it.node.id))
 		for _, n := range []int{8, 16, 32} {
-			if it.name = suffixed(it.from.name, id[:n]); !shown[string(collisionKey([]byte(it.name)))] {
+			if it.name = suffixed(stored(it), id[:n]); !shown[string(collisionKey([]byte(it.name)))] {
 				break
 			}
 		}
 		shown[string(collisionKey([]byte(it.name)))] = true
 	}
 	return shown
+}
+
+// stored is the stored name an item is named from (F-209): that of the
+// version it is placed from, or, for a folder kept for its children with
+// no version to place it from, shown once released directly under
+// Recovered, its node id in 32 lower-case hex characters.
+func stored(it *titem) string {
+	if it.from == nil {
+		return hex.EncodeToString([]byte(it.node.id))
+	}
+	return it.from.name
+}
+
+// itemSince is an item's placement-since (F-209): that of the version it
+// is placed from, or 0 for a folder kept for its children with no version
+// to place it from.
+func (t *tree) itemSince(it *titem) int64 {
+	if it.from == nil {
+		return 0
+	}
+	return t.since(it.from)
 }
 
 // since is a version's placement-since (F-209): its written time, unless
@@ -753,7 +790,7 @@ func vaultTree(v *vault) ([]byte, error) {
 	for _, id := range slices.Sorted(maps.Keys(v.segs)) {
 		recs = append(recs, v.segs[id].records...)
 	}
-	t, err := mergeTree(recs, nil)
+	t, err := mergeTree(recs, nil, nil)
 	if err != nil {
 		return nil, err
 	}

@@ -27,10 +27,11 @@ type treeKit struct {
 	t       *testing.T
 	recs    []record
 	refused map[string]refusedVersion
+	release map[orphanRoot]bool
 }
 
 func newTreeKit(t *testing.T) *treeKit {
-	return &treeKit{t: t, refused: map[string]refusedVersion{}}
+	return &treeKit{t: t, refused: map[string]refusedVersion{}, release: map[orphanRoot]bool{}}
 }
 
 // treeRoot is the root's id as a parent id (F-125).
@@ -146,6 +147,13 @@ func (k *treeKit) refuse(version, node []byte, bases ...[]byte) {
 	k.refused[string(version)] = r
 }
 
+// releaseRoot puts in the release set the orphan root of node that the
+// parent id holder holds back, or, for a folder kept for its children with
+// no version to place it from, its own id (F-207).
+func (k *treeKit) releaseRoot(node, holder []byte) {
+	k.release[orphanRoot{string(node), string(holder)}] = true
+}
+
 // packed is the chunk list of content as one chunk in a pack (F-126).
 func packed(content string) []byte {
 	if content == "" {
@@ -163,7 +171,7 @@ func inlined(content string) []byte {
 // merge merges the kit's records.
 func (k *treeKit) merge() *tree {
 	k.t.Helper()
-	tr, err := mergeTree(k.recs, k.refused)
+	tr, err := mergeTree(k.recs, k.refused, k.release)
 	if err != nil {
 		k.t.Fatalf("mergeTree: %v", err)
 	}
@@ -935,4 +943,96 @@ func TestTreeRecovered(t *testing.T) {
 			nodeLine(bn, "live", "folder", b2, tpath("B"), "-"),
 			nodeLine(an, "live", "folder", a1, tpath("B", "A"), "-"))
 	})
+}
+
+// TestTreeRelease checks the release set as F-207 says since its amendment
+// of 2026-12-12 (finding rules/rules/f207-root-identity-unstated): an
+// orphan root is named by its node id and the parent id that holds it
+// back, or, for a folder kept for its children with no version to place it
+// from, by its own id; the placements of a node that one parent id holds
+// back are one root; and a pair in the release set places its root under
+// Recovered, with everything under it, where F-209 names it among
+// Recovered's children. Folder A waits under X with the file in it, and
+// (A, X) shows both. File b's winner waits under Y and its conflict head
+// under Z: (b, Z) shows the copy in Recovered while the winner waits, (b,
+// Y) too shows the winner, and (b, Y) alone sends the copy back to wait.
+// File c's winner and conflict head both wait under W, one root, which (c,
+// W) shows whole. Folder K, deleted and kept for its child with no version
+// to place it from, waits on its own id; (K, K) shows it under its id in
+// 32 lower-case hex characters, whose placement-since is 0, so it keeps
+// that name beside node e, released too, stored under the same id in
+// upper case and written at 1, which takes a suffix. A pair that names no
+// orphan root, (d, X) for a node d in the root, changes nothing.
+// F-207 waits in ci/rules-later.txt for the engine's orphan clock, so this
+// cites the rules of the names, Recovered and the listing it checks.
+// Rules: F-209, F-210, F-211.
+// Break it by: in tree_test.go, make place release an orphan root when the
+// release set names any root of its node, so that (b, Z) shows b's winner
+// too.
+func TestTreeRelease(t *testing.T) {
+	k := newTreeKit(t)
+	X, Y, Z, W, X2 := nid("X"), nid("Y"), nid("Z"), nid("W"), nid("X2")
+	an, in := nid("A"), nid("in")
+	a1 := k.folder(an, X, "A", 10)
+	in1 := k.file(in, an, "in", 20, "in1")
+	b := nid("b")
+	b0 := k.file(b, treeRoot, "b", 1, "b0")
+	b1 := k.file(b, Z, "b", 20, "b1", b0)
+	b2 := k.file(b, Y, "b", 30, "b2", b0)
+	c := nid("c")
+	c0 := k.file(c, treeRoot, "c", 1, "c0")
+	c1 := k.file(c, W, "c", 20, "c1", c0)
+	c2 := k.file(c, W, "c", 30, "c2", c0)
+	kn, kc := nid("K"), nid("kc")
+	k.del(kn, 30, k.del(kn, 20, k.folder(kn, treeRoot, "K", 10)))
+	kc1 := k.file(kc, kn, "kc", 40, "kc1")
+	kHex := hex.EncodeToString(kn)
+	e := nid("e")
+	e1 := k.file(e, X2, strings.ToUpper(kHex), 1, "e1")
+	d := nid("d")
+	d1 := k.file(d, treeRoot, "d", 1, "d1")
+
+	waits := []string{
+		nodeLine(an, "live", "folder", a1, "-", waitOn(X)),
+		nodeLine(in, "live", "file", in1, "-", waitOn(X)),
+		nodeLine(b, "live", "file", b2, "-", waitOn(Y)),
+		conflictLine(b, b1, "-", waitOn(Z)),
+		nodeLine(c, "live", "file", c2, "-", waitOn(W)),
+		conflictLine(c, c1, "-", waitOn(W)),
+		nodeLine(kn, "kept", "folder", nil, "-", waitOn(kn)),
+		nodeLine(kc, "live", "file", kc1, "-", waitOn(kn)),
+		nodeLine(e, "live", "file", e1, "-", waitOn(X2)),
+		nodeLine(d, "live", "file", d1, tpath("d"), "-"),
+	}
+	k.check("none released", waits...)
+
+	k.releaseRoot(d, X)
+	k.check("a pair that names no orphan root", waits...)
+
+	for _, r := range [][2][]byte{{an, X}, {b, Z}, {c, W}, {kn, kn}, {e, X2}} {
+		k.releaseRoot(r[0], r[1])
+	}
+	shown := []string{
+		nodeLine(an, "live", "folder", a1, tpath("Recovered", "A"), "-"),
+		nodeLine(in, "live", "file", in1, tpath("Recovered", "A", "in"), "-"),
+		nodeLine(c, "live", "file", c2, tpath("Recovered", "c"), "-"),
+		conflictLine(c, c1, tpath("Recovered"), "-"),
+		nodeLine(kn, "kept", "folder", nil, tpath("Recovered", kHex), "-"),
+		nodeLine(kc, "live", "file", kc1, tpath("Recovered", kHex, "kc"), "-"),
+		nodeLine(e, "live", "file", e1, tpath("Recovered", strings.ToUpper(kHex)+" ("+hex.EncodeToString(e)[:8]+")"), "-"),
+		nodeLine(d, "live", "file", d1, tpath("d"), "-"),
+	}
+	k.check("the copy's root released, not the winner's", append(slices.Clone(shown),
+		nodeLine(b, "live", "file", b2, "-", waitOn(Y)),
+		conflictLine(b, b1, tpath("Recovered"), "-"))...)
+
+	k.releaseRoot(b, Y)
+	k.check("both of b's roots released", append(slices.Clone(shown),
+		nodeLine(b, "live", "file", b2, tpath("Recovered", "b"), "-"),
+		conflictLine(b, b1, tpath("Recovered"), "-"))...)
+
+	delete(k.release, orphanRoot{string(b), string(Z)})
+	k.check("the winner's root alone", append(slices.Clone(shown),
+		nodeLine(b, "live", "file", b2, tpath("Recovered", "b"), "-"),
+		conflictLine(b, b1, "-", waitOn(Z)))...)
 }

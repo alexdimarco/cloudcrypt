@@ -361,7 +361,10 @@ func (s *Snapshot) rootOf(r uint32) Root {
 
 // releases reports whether the release set names orphan root rt. A node's
 // own placement and each of its conflict copies are roots of their own,
-// released apart (finding rules/f207-release-keyed-by-node).
+// released apart (finding rules/f207-release-keyed-by-node), but two of
+// them that one parent id holds back are one root, released together
+// (finding rules/rules/release-apart-overstated): a winner and a copy
+// waiting for one missing folder show once that one root is released.
 func (s *Snapshot) releases(rt Root) bool { return s.small.release[rt] }
 
 // resolve gives each rendered node its status by going up its edges, which

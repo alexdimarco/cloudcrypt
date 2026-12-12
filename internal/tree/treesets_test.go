@@ -9,11 +9,13 @@ package tree
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"encoding/binary"
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -30,13 +32,22 @@ import (
 // on random sets as on the golden vaults (M2 design 11.1, 11.4; known item
 // (l) of slice 2's review). The decoder imports nothing of this module
 // (F-153), so the sets reach it as the golden vaults' tree listings do: as
-// files the reference's generator writes, never by hand. Each record is
-// the bytes section 7 gives it, under the version id its set gives it,
-// which is a label's hash and not the record's (F-129), so that sets with
-// records no writer makes, such as loops of bases, are compared too. The
-// listing is that of a device that refused the set's refused versions and
-// released no orphan root, since the decoder has no release step (F-211's
-// reading for the golden vaults).
+// files the reference's generator writes, never by hand. Each record is in
+// section 7's layout, its kind, its body's length and its fields in
+// ascending order of tag, with the field values the generators give, under
+// the version id its set gives it, which is a label's hash and not the
+// record's (F-129), so that sets with records no writer makes, such as
+// loops of bases, are compared too. Some of those field values are ones
+// section 7 refuses: a pack entry whose offset is below 42 (F-127), which
+// makes a vault's segment malformed (F-172) before any merge, so on such a
+// record the two trees are compared on an input outside the specification
+// (finding rules/tests/tree-sets-not-section7-bytes). The file's header
+// counts the records that format.DecodeRecord, section 7's reader of one
+// record, refuses, so TestTreeSetsFile keeps the count true: 64 of the
+// 3,551 records, each for a pack entry, when this was written on
+// 2026-12-12. Each listing is that of a device that refused the set's
+// refused versions and released the orphan roots of its release set
+// (F-207), as the decoder now does too.
 
 // updateTreeSets is the flag that writes the tree sets' file from the
 // generators and the reference merge.
@@ -53,15 +64,18 @@ var treeSetsPath = filepath.Join("..", "..", "testdata", "tree-sets", "sets.txt.
 
 // treeSetsHeader opens the file's text; the decoder skips lines that start
 // with "#".
-const treeSetsHeader = `# CloudCrypt tree sets, format 1. Written by internal/tree's TestTreeSetsFile
+const treeSetsHeader = `# CloudCrypt tree sets, format 2. Written by internal/tree's TestTreeSetsFile
 # with -update-tree-sets, from the record sets of its property tests'
 # generators, and read by internal/specdecoder's TestTreeSets. Do not edit.
 # Each set: "set" and its name; a "record" line per record, as many as the
-# set holds, copies included, with its version id (64 hex) and its bytes as
-# section 7 encodes them (hex); a "refused" line per refused version, with
-# its version id, node id (32 hex) and base ids; a "tree" line per line of
-# the reference merge's tree listing (F-211), with no orphan root
-# released; and "end".
+# set holds, copies included, with its version id (64 hex) and its bytes
+# (hex) in section 7's layout, with the field values the generators give,
+# some of which section 7 refuses (F-127, F-172); a "refused" line per
+# refused version, with its version id, node id (32 hex) and base ids; a
+# "release" line per orphan root of the set's release set, with its node
+# id and the id that holds it back (32 hex each, F-207); a "tree" line per
+# line of the reference merge's tree listing (F-211) with those refused
+# versions and that release set; and "end".
 `
 
 // treeSet is one record set of the file.
@@ -69,11 +83,13 @@ type treeSet struct {
 	name    string
 	entries []Entry
 	refused map[format.VersionID]Refused
+	release map[Root]bool
 }
 
 // treeSets returns the sets the file holds, in order: wide sets, cache
 // sets, random sets and FuzzMerge's seeds as their generators make them,
-// the fixed set of TestCodeVersionPinned and the deleted nodes' set
+// the fixed sets of TestCodeVersionPinned and TestCodeVersionPinnedNames,
+// and the deleted nodes' set
 // [judgement: enough seeds of each to hold every case the generators make,
 // in a file of about a quarter of a MiB]. With many, it gives many more
 // seeds of each generator and four large wide sets, for a file written by
@@ -85,38 +101,42 @@ func treeSets(many bool) []treeSet {
 	}
 	var out []treeSet
 	for seed := range wide {
-		entries, refused, _, _ := wideSet(seed)
-		out = append(out, treeSet{fmt.Sprint("wide ", seed), entries, refused})
+		entries, refused, release, _ := wideSet(seed)
+		out = append(out, treeSet{fmt.Sprint("wide ", seed), entries, refused, release})
 	}
 	for seed := range cache {
-		entries, refused, _, _ := cacheSet(seed)
-		out = append(out, treeSet{fmt.Sprint("cache ", seed), entries, refused})
+		entries, refused, release, _ := cacheSet(seed)
+		out = append(out, treeSet{fmt.Sprint("cache ", seed), entries, refused, release})
 	}
 	for seed := range random {
 		entries, refused, _ := randomSet(seed)
-		out = append(out, treeSet{fmt.Sprint("random ", seed), entries, refused})
+		out = append(out, treeSet{fmt.Sprint("random ", seed), entries, refused, nil})
 	}
 	for i, data := range fuzzMergeSeeds() {
 		if fs := decodeFuzzMergeSet(data); fs != nil {
-			out = append(out, treeSet{fmt.Sprint("fuzz seed ", i), fs.kept, fs.refused})
+			out = append(out, treeSet{fmt.Sprint("fuzz seed ", i), fs.kept, fs.refused, fs.release})
 		}
 	}
 	for seed := range large {
-		entries, refused, _, _ := largeWideSet(seed)
-		out = append(out, treeSet{fmt.Sprint("large wide ", seed), entries, refused})
+		entries, refused, release, _ := largeWideSet(seed)
+		out = append(out, treeSet{fmt.Sprint("large wide ", seed), entries, refused, release})
 	}
-	entries, refused, _ := goldenSet()
-	out = append(out, treeSet{"golden", entries, refused})
-	out = append(out, treeSet{"deleted", deletedSet(), nil})
+	entries, refused, release := goldenSet()
+	out = append(out, treeSet{"golden", entries, refused, release})
+	entries, refused, release = goldenNamesSet()
+	out = append(out, treeSet{"golden names", entries, refused, release})
+	out = append(out, treeSet{"deleted", deletedSet(), nil, nil})
 	return out
 }
 
-// appendRecord appends e's record as section 7 encodes it: the kind byte,
+// appendRecord appends e's record in section 7's layout: the kind byte,
 // the body's length as a uvarint and the body, the fields of e's kind in
-// ascending order of tag, each a tag, a uvarint length and the value. A
-// move or a delete with no base and a put with no base leave the base
-// field out, as a record of no base would; a kind the merge ignores has an
-// empty body.
+// ascending order of tag, each a tag, a uvarint length and the value, with
+// e's values as they are, so the record is one section 7 refuses where a
+// value is (F-127, F-172), such as a pack entry's offset below 42. A move
+// or a delete with no base and a put with no base leave the base field
+// out, as a record of no base would; a kind the merge ignores has an empty
+// body.
 func appendRecord(b []byte, e *Entry) []byte {
 	var body []byte
 	field := func(tag byte, v []byte) {
@@ -190,15 +210,18 @@ func appendRecord(b []byte, e *Entry) []byte {
 	return append(b, body...)
 }
 
-// treeSetsText returns the file's text: the header, and each set with its
-// records, its refused versions in ascending order of id and the reference
-// merge's tree listing. It fails the test when two records of a set have
-// one version id but different bytes, which the decoder and the merge
-// could each keep differently (F-199 makes them one version).
+// treeSetsText returns the file's text: the header, with a line that
+// counts the records section 7 refuses, and each set with its records, its
+// refused versions in ascending order of id, its release set in ascending
+// order of node id and then of the id that holds the root back, and the
+// reference merge's tree listing with both. It fails the test when two
+// records of a set have one version id but different bytes, which the
+// decoder and the merge could each keep differently (F-199 makes them one
+// version).
 func treeSetsText(t *testing.T, many bool) string {
 	t.Helper()
 	var sb strings.Builder
-	sb.WriteString(treeSetsHeader)
+	records, refusedRecords := 0, 0
 	for _, set := range treeSets(many) {
 		fmt.Fprintf(&sb, "set %s\n", set.name)
 		seen := make(map[format.VersionID][]byte)
@@ -209,6 +232,10 @@ func treeSetsText(t *testing.T, many bool) string {
 				t.Fatalf("set %s: two records of version %s differ", set.name, lbl(e.Version))
 			}
 			seen[e.Version] = rec
+			records++
+			if _, err := format.DecodeRecord(rec); err != nil {
+				refusedRecords++
+			}
 			fmt.Fprintf(&sb, "record %x %x\n", e.Version[:], rec)
 		}
 		ids := slices.SortedFunc(func(yield func(format.VersionID) bool) {
@@ -226,14 +253,21 @@ func treeSetsText(t *testing.T, many bool) string {
 			}
 			sb.WriteString("\n")
 		}
-		for _, line := range strings.SplitAfter(canonical(t, fresh(t, set.entries, set.refused, nil)), "\n") {
+		roots := slices.SortedFunc(maps.Keys(set.release), func(a, b Root) int {
+			return cmp.Or(bytes.Compare(a.Node[:], b.Node[:]), bytes.Compare(a.Missing[:], b.Missing[:]))
+		})
+		for _, rt := range roots {
+			fmt.Fprintf(&sb, "release %x %x\n", rt.Node[:], rt.Missing[:])
+		}
+		for _, line := range strings.SplitAfter(canonical(t, fresh(t, set.entries, set.refused, set.release)), "\n") {
 			if line != "" {
 				sb.WriteString("tree " + line)
 			}
 		}
 		sb.WriteString("end\n")
 	}
-	return sb.String()
+	count := fmt.Sprintf("# %d of the file's %d records hold a field value that section 7 refuses\n# (format.DecodeRecord refuses them), so a reader of a vault would refuse\n# their segments before any merge.\n", refusedRecords, records)
+	return treeSetsHeader + count + sb.String()
 }
 
 // TestTreeSetsFile checks that the tree sets' file holds, byte for byte
