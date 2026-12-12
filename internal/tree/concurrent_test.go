@@ -14,6 +14,7 @@ import (
 	"math/rand/v2"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -93,13 +94,29 @@ func wantReading(t *testing.T, what string, got, want reading, cache bool) {
 // every reading must equal the one the same work gives alone. The
 // snapshots are the Builder's of a random set, and wide sets' merged in
 // steps, with rows in the Store and in the overlay, one decoded from its
-// cache. It also fails unless concurrentQueries names each exported method
-// of the Snapshot but Spill, and nothing else. Finding
+// cache; and the Builder's of crowdedSet, which those sets never make: a
+// page of the column of places of chunk rows (more than chunkChain rows of
+// one chunk id), a node past the bound on the names memory keeps
+// (nfUnlisted), and a second page of the name arena (over 64 KiB of
+// names), which its writers' merges change too, as the round checks
+// (finding tests/tests/concurrent-queries-race-reach). It also fails
+// unless concurrentQueries names each exported method of the Snapshot but
+// Spill, and nothing else. Finding
 // concurrency/concurrent-queries-test-covers-six-queries: it ran six
-// queries, and beside no merge or spill.
+// queries, and beside no merge or spill. What the race detector sees is
+// bounded: memStore takes one mutex in each of Read, Append and Scan, and
+// Go's mutex tells the detector that each unlock happens before the next
+// lock, so the goroutines are ordered at every Store call they make, and
+// two accesses on either side of such a call are reported only in the
+// interleavings that leave no call of the Store between them, which a run
+// may not happen to take [judgement]; and the gate keeps spills from
+// running at once, as the engine does.
 // Break it by: in Snapshot.Heads, record the node asked in a field of the
 // Snapshot, and run the test with -race; or count the calls of
-// Snapshot.LosingFolders in a field of the Snapshot, likewise.
+// Snapshot.LosingFolders in a field of the Snapshot, likewise; or, in
+// sparseTable.set, write in place a page the table does not own, so that
+// a merge changes the places of the snapshot it came from, which only the
+// crowded set's round meets.
 func TestSnapshotConcurrentQueries(t *testing.T) {
 	var api []string
 	for i := range reflect.TypeFor[*Snapshot]().NumMethod() {
@@ -125,6 +142,22 @@ func TestSnapshotConcurrentQueries(t *testing.T) {
 		in := roundInputs(r, more, refused, nil, refused3, release, sid(2))
 		queryRound(t, querySet{slices.Concat(entries, more), refused, nodes}, base, in, 8)
 	})
+	t.Run("a crowded set", func(t *testing.T) {
+		entries, more, nodes := crowdedSet()
+		base := build(t, nil, entries...)
+		after, _, err := Merge(base, Input{Add: more})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c0, c1 := crowding(base), crowding(after)
+		t.Logf("crowdedSet: the snapshot has %+v, and with the writers' records merged %+v", c0, c1)
+		if c0.pages == 0 || c0.unlisted == 0 || c0.arena < 2 || c1.places == c0.places || c1.unlisted == 0 || c1.arena < 2 || c1.names == c0.names {
+			t.Fatalf("crowdedSet: the snapshot has %+v, and with the writers' records merged %+v; want a page of chunk places, a node marked nfUnlisted and two pages of names in each, and other places and more names after", c0, c1)
+		}
+		r := rand.New(rand.NewPCG(5, 0xc0))
+		in := roundInputs(r, more, nil, nil, nil, nil, sid(5))
+		queryRound(t, querySet{slices.Concat(entries, more), nil, nodes}, base, in, 3)
+	})
 	for seed := range uint64(2) {
 		t.Run(fmt.Sprint("wide set ", seed), func(t *testing.T) {
 			entries, refused, release, nodes := wideSet(seed)
@@ -143,6 +176,86 @@ func TestSnapshotConcurrentQueries(t *testing.T) {
 			queryRound(t, querySet{entries, refused, nodes}, u.s, in, 3)
 		})
 	}
+}
+
+// crowdedSet returns the records of a snapshot that holds what the other
+// query sets of TestSnapshotConcurrentQueries do not, and the records its
+// writers merge, which change each of the three: the column of places of
+// chunk rows, with more than chunkChain files of one chunk (14 put, then 4
+// more put and 3 edited to content of their own); a node past the bound on
+// the names memory keeps, a file whose put names maxNodeNames + 2 ids that
+// no record has (then an edit of it, naming 3 more); and more than one
+// page of the name arena, with 70 files of names of 1,000 bytes (then 10
+// more, and 6 of them renamed). It also returns every node the records
+// name.
+func crowdedSet() (entries, more []Entry, nodes []format.NodeID) {
+	dir, u := nid(0x50), nid(0x52)
+	same := inline("crowded same", 7)
+	entries = append(entries, in(folderPut("cr-dir", dir, root, "crowded", 1), 1, 0))
+	nodes = append(nodes, dir, u)
+	sameNode := func(i int) format.NodeID { return format.NodeID{0x4e, 0x51, byte(i)} }
+	longNode := func(i int) format.NodeID { return format.NodeID{0x4e, 0x53, byte(i)} }
+	longName := func(i, gen int) string { return fmt.Sprintf("%03d %d %s", i, gen, strings.Repeat("n", 990)) }
+	for i := range 14 {
+		entries = append(entries, in(filePut(fmt.Sprint("cr-same", i), sameNode(i), dir, fmt.Sprint("same ", i), 2, same), 1, 1+i))
+		nodes = append(nodes, sameNode(i))
+	}
+	absent := make([]string, maxNodeNames+2)
+	for i := range absent {
+		absent[i] = fmt.Sprint("cr-absent", i)
+	}
+	entries = append(entries, in(filePut("cr-u0", u, dir, "unlisted", 2, inline("cr-u0", 3), absent...), 2, 0))
+	for i := range 70 {
+		entries = append(entries, in(filePut(fmt.Sprint("cr-long", i), longNode(i), dir, longName(i, 0), 3, inline(fmt.Sprint("cr-long", i), 3)), 3, i))
+		nodes = append(nodes, longNode(i))
+	}
+	// The writers' records, interleaved so that each quarter roundInputs
+	// cuts holds records of each kind.
+	for i := range 10 {
+		var es []Entry
+		if i < 4 {
+			n := sameNode(14 + i)
+			es = append(es, in(filePut(fmt.Sprint("cr-same", 14+i), n, dir, fmt.Sprint("same ", 14+i), 4, same), 4, i))
+			nodes = append(nodes, n)
+		}
+		if i < 3 {
+			es = append(es, in(filePut(fmt.Sprint("cr-same-edit", i), sameNode(i), dir, fmt.Sprint("same ", i), 5, inline(fmt.Sprint("cr-same-edit", i), 7), fmt.Sprint("cr-same", i)), 5, i))
+		}
+		if i == 2 {
+			es = append(es, in(filePut("cr-u1", u, dir, "unlisted", 5, inline("cr-u1", 3), "cr-u0", "cr-absent-more0", "cr-absent-more1", "cr-absent-more2"), 5, 3))
+		}
+		n := longNode(70 + i)
+		es = append(es, in(filePut(fmt.Sprint("cr-long", 70+i), n, dir, longName(70+i, 0), 6, inline(fmt.Sprint("cr-long", 70+i), 3)), 6, i))
+		nodes = append(nodes, n)
+		if i < 6 {
+			es = append(es, in(move(fmt.Sprint("cr-long-move", i), longNode(i), dir, longName(i, 1), 6, fmt.Sprint("cr-long", i)), 6, 10+i))
+		}
+		more = append(more, es...)
+	}
+	return entries, more, nodes
+}
+
+// crowded is what crowding counts of a snapshot.
+type crowded struct {
+	pages, places int // pages of the column of places, and chunk rows with a place
+	unlisted      int // nodes marked nfUnlisted
+	arena, names  int // pages of the name arena, and the bytes its last uses
+}
+
+// crowding counts what crowdedSet is to put in a snapshot.
+func crowding(s *Snapshot) crowded {
+	c := crowded{pages: s.cplace.made(), arena: len(s.names.pages), names: int(s.names.used)}
+	for r := range s.chunks.len() {
+		if s.placeOf(r) != 0 {
+			c.places++
+		}
+	}
+	for r := uint32(rowRecovered + 1); r < s.nodes.len(); r++ {
+		if s.nodes.at(r).flags&nfUnlisted != 0 {
+			c.unlisted++
+		}
+	}
+	return c
 }
 
 // roundInputs returns queryRound's inputs: entries cut in four, each

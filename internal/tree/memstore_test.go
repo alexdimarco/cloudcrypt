@@ -12,7 +12,9 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"strings"
 	"sync"
+	"testing"
 )
 
 // memHeader stands for the state header and generation a real store file
@@ -131,3 +133,42 @@ func (m *memStore) size() int64 {
 
 // Interface check.
 var _ Store = (*memStore)(nil)
+
+// TestMemStoreScanSeesBlocksBeforeIt checks that the tests' Store keeps the
+// contract Store.Scan states, as state.Log does: an Append that runs while
+// a Scan goes on adds no block to that Scan, and the next Scan gives it
+// (finding open/store-scan-append-contract of slice 2's review). The
+// concurrent tests run a removal's Scan beside the gate's spills, so they
+// rely on it.
+// Break it by: in memStore.Scan, read each frame's place from the store's
+// length at each step, instead of listing the frames when it begins.
+func TestMemStoreScanSeesBlocksBeforeIt(t *testing.T) {
+	st := newMemStore()
+	if _, err := st.Append([][]byte{[]byte("a"), []byte("b")}); err != nil {
+		t.Fatal(err)
+	}
+	scan := func(during func() error) []string {
+		var seen []string
+		err := st.Scan(func(_ Ref, b []byte) error {
+			seen = append(seen, string(b))
+			if len(seen) == 1 && during != nil {
+				return during()
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("Scan: %v", err)
+		}
+		return seen
+	}
+	got := scan(func() error {
+		_, err := st.Append([][]byte{[]byte("c")})
+		return err
+	})
+	if want := "a b"; strings.Join(got, " ") != want {
+		t.Errorf("a Scan during which c was appended gave %q, want %q", got, want)
+	}
+	if got, want := scan(nil), "a b c"; strings.Join(got, " ") != want {
+		t.Errorf("the next Scan gave %q, want %q", got, want)
+	}
+}

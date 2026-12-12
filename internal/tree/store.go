@@ -23,10 +23,20 @@ type Store interface {
 	// Append adds blocks after everything appended before, without
 	// flushing, and returns where each one is. Calls never overlap.
 	Append(blocks [][]byte) ([]Ref, error)
-	// Scan calls fn with every block appended so far, in file order. A
-	// block is valid only until fn returns: Scan may reuse its bytes for
-	// the next block, as state.Log.Scan does, so fn copies whatever it
-	// keeps, and the tree keeps nothing of a scanned block.
+	// Scan calls fn with every block appended before it began, in file
+	// order. It may run concurrently with other calls, an Append among
+	// them, as state.Log.Scan may, which reads up to the length the log
+	// records when it begins, a length an Append moves only once its write
+	// is done: so Scan gives every block of each Append that returned
+	// before it began, no block of an Append that began after it, and, of
+	// an Append that runs as it begins, all of its blocks or none. The tree
+	// needs no more: every block of a snapshot was appended before any call
+	// on that snapshot began, and a block that another snapshot appends at
+	// the same time only adds ids to a rebuilt Bloom filter, or derives a
+	// node again for nothing (rebuildBloom, merger.findAffected). A block
+	// is valid only until fn returns: Scan may reuse its bytes for the next
+	// block, as state.Log.Scan does, so fn copies whatever it keeps, and
+	// the tree keeps nothing of a scanned block.
 	Scan(fn func(r Ref, block []byte) error) error
 }
 
