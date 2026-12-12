@@ -310,3 +310,40 @@ func TestFolderIndexPages(t *testing.T) {
 		t.Fatalf("one removal and one addition shared %d of %d pages, want at least %d", got, len(before.pages), want)
 	}
 }
+
+// TestFolderIndexMovesUnsuffixedFirst checks that a merge keeps each hash's
+// folder entries whose nodes show with no collision suffix first, as the
+// full placement orders them (folderEntryCompare; finding
+// tests/hostile/recovered-name-per-stat-unsuffixed-member), when a node
+// starts or stops keeping its stored name without its own entry changing:
+// file a (written at 5) keeps x.txt beside b's X.TXT (6); then c (1), whose
+// node id lies between theirs, arrives and takes the plain name, so a's
+// entry moves behind c's; then c's segment is removed and a takes the name
+// back. After each merge, in each of the three ways of layout 3.5, the
+// index and the node rows are the full placement's, and Stat of x.txt
+// finds the node that keeps the name.
+// Break it by: in incPlacer.write, leave out the moves of the entries whose
+// node starts or stops showing with a suffix (moved).
+// Rules: F-209.
+func TestFolderIndexMovesUnsuffixedFirst(t *testing.T) {
+	a, b, c := format.NodeID{0x4e, 0x10}, format.NodeID{0x4e, 0x30}, format.NodeID{0x4e, 0x20}
+	steps := []struct {
+		st   step
+		keep format.NodeID
+	}{
+		{step{add: []Entry{in(filePut("uf-a", a, root, "x.txt", 5, inline("uf-a", 3)), 1, 0), in(filePut("uf-b", b, root, "X.TXT", 6, inline("uf-b", 3)), 1, 1)}}, a},
+		{step{add: []Entry{in(filePut("uf-c", c, root, "x.txt", 1, inline("uf-c", 3)), 2, 0)}}, c},
+		{step{remove: []wire.ObjectID{sid(2)}}, a},
+	}
+	for mode, name := range modeNames {
+		u := newRunner(t, mode, 1)
+		for i, st := range steps {
+			u.merge(st.st)
+			what := fmt.Sprintf("%s, step %d", name, i)
+			wantPlacedAsFull(t, what, u.s)
+			if v, ok := u.s.Stat("/x.txt"); !ok || v.ID != st.keep {
+				t.Fatalf("%s: Stat(/x.txt) gave %x, %v; want %x", what, v.ID[:2], ok, st.keep[:2])
+			}
+		}
+	}
+}

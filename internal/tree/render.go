@@ -114,11 +114,15 @@ func isHex(s string) bool {
 // in the folder index, then again with a suffix taken out (layout 2.2). In
 // the second mode a child whose stored name has the key counts even when it
 // shows with a suffix, since its group's first member shows that stored
-// name. In exact mode a child that shows with a suffix matches through the
-// cut its rendered name was made by, whose hex characters are the first of
-// its node id's, in lower case (withSuffix); so for each cut it looks only
-// at the entries whose node id begins with the cut's bytes, and not at
-// every member of a group whose size a writer chooses (finding
+// name. In exact mode a child that shows with no suffix matches only
+// through the first lookup, and the index keeps such children first among
+// their hash's entries, so it stops at the first child that shows with one
+// (finding tests/hostile/recovered-name-per-stat-unsuffixed-member); and a
+// child that shows with a suffix matches through the cut its rendered name
+// was made by, whose hex characters are the first of its node id's, in
+// lower case (withSuffix); so for each cut it looks only at the entries
+// whose node id begins with the cut's bytes, and not at every member of a
+// group whose size a writer chooses (finding
 // hostile/recovered-name-per-stat). Another cut can meet such a child only
 // as well, so fn is called with the same children.
 func (s *Snapshot) matches(f uint32, name string, exact bool, fn func(r uint32) bool) {
@@ -127,6 +131,9 @@ func (s *Snapshot) matches(f uint32, name string, exact bool, fn func(r uint32) 
 	for i := lo; i < hi; i++ {
 		r := s.folders.at(i).node
 		visit(r)
+		if exact && s.nodes.at(r).suffix != 0 {
+			break
+		}
 		stored := s.storedName(r)
 		if exact && (s.nodes.at(r).suffix != 0 || stored != name) || !exact && collisionKey(stored) != key {
 			continue

@@ -9,7 +9,11 @@ package tree
 import (
 	"bytes"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
+	"slices"
 	"testing"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
@@ -127,41 +131,65 @@ func wantFlat(t *testing.T, what string, n int, cost func(n int) int) {
 // placement does, and not once for each row below it (findings
 // equivalence/deep-chain-quadratic and hostile/deep-chain-walks): a chain
 // of n nested folders merged into the empty snapshot in one call; the
-// same chain under a parent no record has, so that it waits; and the chain
+// same chain under a parent no record has, so that it waits; the chain
 // closed into a ring by its first folder's parent, a cycle of n folders
-// whose latest edge goes unused. The node rows each merge reads grow about
-// as n does, from n = 512 to 1,024, where walking up to the top of the
-// chain from each row read about n times n / 2; one Merge of each
-// allocates within FuzzMerge's bound (mergeAllocBound, design 11.5), which
-// the walks' own sets passed nearly eight times over at n = 1,024; and
-// each result is the fresh merge's.
-// Break it by: in incPlacer.cycles, give each walk a new cycleWalk of its
-// own, so that it walks up to the top of the edges again.
+// whose latest edge goes unused; and every folder of a chain merged before
+// given a new version in its place, in one call, so that the walks over
+// the previous snapshot's edges, the first pass of incPlacer.cycles, start
+// from n rows that existed before, which no case merged into the empty
+// snapshot reaches (finding tests/tests/cycles-first-pass-untested). The
+// node rows each counted merge reads grow about as n does, from n = 512
+// to 1,024, where walking up to the top of the chain from each row read
+// about n times n / 2; one Merge of each allocates within FuzzMerge's
+// bound (mergeAllocBound, design 11.5), which the walks' own sets passed
+// nearly eight times over at n = 1,024; and each result is the fresh
+// merge's.
+// Break it by: in incPlacer.cycles, give each walk of its first pass, over
+// the previous snapshot's edges, a new cycleWalk of its own (old :=
+// cycleWalk{edge: oldEdge, hint: len(p.region)} inside its loop), so that
+// it walks up to the top of the edges again; the edited chain then reads
+// about four times as many rows at n = 1,024 as at 512.
 // Rules: F-208.
 func TestPlacementWalksChainsOnce(t *testing.T) {
 	ghost := costNode(0xff, 0)
 	for _, c := range []struct {
 		name string
-		make func(n int) []Entry
+		// make returns what a first call merges into the empty snapshot,
+		// nothing for the first three, and the records of the call that
+		// is counted.
+		make func(n int) (first, then []Entry)
 	}{
-		{"a chain of n folders", func(n int) []Entry { return costChain(1, n, root, 1) }},
-		{"a chain of n folders under a parent no record has", func(n int) []Entry { return costChain(2, n, ghost, 1) }},
-		{"a ring of n folders", func(n int) []Entry {
+		{"a chain of n folders", func(n int) ([]Entry, []Entry) { return nil, costChain(1, n, root, 1) }},
+		{"a chain of n folders under a parent no record has", func(n int) ([]Entry, []Entry) { return nil, costChain(2, n, ghost, 1) }},
+		{"a ring of n folders", func(n int) ([]Entry, []Entry) {
 			es := costChain(3, n, root, 1)
 			es[0].Parent = costNode(3, n-1)
-			return es
+			return nil, es
+		}},
+		{"every folder of a chain of n folders edited", func(n int) ([]Entry, []Entry) {
+			chain := costChain(30, n, root, 1)
+			edits := make([]Entry, 0, n)
+			for i, e := range chain {
+				edits = append(edits, in(folderPut(fmt.Sprint("cost chain 30 edit ", i), e.Node, e.Parent, e.Name, 2, lbl(e.Version)), 2, i))
+			}
+			return chain, edits
 		}},
 	} {
 		wantLinear(t, c.name+", merged in one call", 512, func(n int) int {
-			es := c.make(n)
-			s, visits := mergeCounted(t, Empty(newMemStore()), Input{Add: es})
-			wantFresh(t, fmt.Sprintf("%s, n = %d", c.name, n), s, es)
+			first, then := c.make(n)
+			prev := Empty(newMemStore())
+			if len(first) > 0 {
+				prev, _ = mergeCounted(t, prev, Input{Add: first})
+			}
+			all := append(slices.Clone(first), then...)
+			s, visits := mergeCounted(t, prev, Input{Add: then})
+			wantFresh(t, fmt.Sprintf("%s, n = %d", c.name, n), s, all)
 			var err error
-			got := mergeAllocated(func() { _, _, err = Merge(Empty(newMemStore()), Input{Add: es}) })
+			got := mergeAllocated(func() { _, _, err = Merge(prev, Input{Add: then}) })
 			if err != nil {
 				t.Fatal(err)
 			}
-			if bound := mergeAllocBound(es); got > bound {
+			if bound := mergeAllocBound(all); got > bound {
 				t.Errorf("%s, n = %d: one Merge allocated %d bytes, over FuzzMerge's bound of %d", c.name, n, got, bound)
 			}
 			return visits
@@ -218,6 +246,51 @@ func TestOrphanRootFoundOnce(t *testing.T) {
 	wantLinear(t, "the merge in which the chain's parent arrives", 512, func(n int) int { return measure(n).merge })
 }
 
+// wantListsReadThroughCounters fails the test unless placeincr.go reads a
+// list of waiting rows (a waits field) only in incPlacer.prevWaits, and the
+// rows shown in Recovered (folderSpan or folderEntries of rowRecovered)
+// only in incPlacer.prevRecovered, which report each row they hand out to
+// the counting hook; so a scan of either list for each row, whether or not
+// it keeps the rows it reads, adds to the node rows the cost tests count
+// (finding tests/tests/statuses-cost-test-blind-to-prefix-scan). Two other
+// functions name them once a call: lists, which keeps the new snapshot's
+// list of waiting rows, and recovered, which asks only whether Recovered
+// shows a row.
+func wantListsReadThroughCounters(t *testing.T) {
+	t.Helper()
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "placeincr.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waits := map[string]bool{"prevWaits": true, "lists": true}
+	recovered := map[string]bool{"prevRecovered": true, "recovered": true}
+	for _, d := range f.Decls {
+		fn, ok := d.(*ast.FuncDecl)
+		if !ok || fn.Body == nil {
+			continue
+		}
+		name := fn.Name.Name
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.SelectorExpr:
+				if x.Sel.Name == "waits" && !waits[name] {
+					t.Errorf("%s: %s reads a list of waiting rows, which only incPlacer.prevWaits may read, so the cost tests count every row it reads", fset.Position(x.Pos()), name)
+				}
+			case *ast.CallExpr:
+				sel, ok := x.Fun.(*ast.SelectorExpr)
+				if !ok || sel.Sel.Name != "folderSpan" && sel.Sel.Name != "folderEntries" || len(x.Args) != 1 {
+					break
+				}
+				if arg, ok := x.Args[0].(*ast.Ident); ok && arg.Name == "rowRecovered" && !recovered[name] {
+					t.Errorf("%s: %s reads the rows shown in Recovered, which only incPlacer.prevRecovered may read, so the cost tests count every row it reads", fset.Position(x.Pos()), name)
+				}
+			}
+			return true
+		})
+	}
+}
+
 // TestStatusesReadWaitsOnce checks that when a row's status changes
 // (shown or waiting, F-207), the incremental placement finds the rows that
 // waited in it through an index of the previous snapshot's waiting rows
@@ -228,10 +301,18 @@ func TestOrphanRootFoundOnce(t *testing.T) {
 // n waiting folders in it, then the parent's put arrives; and a chain of n
 // nested folders waits under a parent no record has, then the parent's put
 // arrives. The node rows the last merge of each reads grow about as n
-// does, from n = 512 to 1,024, and each result is the fresh merge's.
-// Break it by: in incPlacer.statuses, find the rows that waited in each
-// row whose status changed by scanning all of prev.waits.
+// does, from n = 512 to 1,024, and each result is the fresh merge's. The
+// count holds every row a scan of the waiting rows reads, kept or not:
+// placeincr.go reads them only through incPlacer.prevWaits, which counts
+// each (wantListsReadThroughCounters; finding
+// tests/tests/statuses-cost-test-blind-to-prefix-scan, whose scan of the
+// waiting rows read every row and counted only those it kept, and passed).
+// Break it by: in incPlacer.statuses, put back commit 19c4170's loop in
+// place of the index's lookup: for _, y := range prev.waits { if n :=
+// prev.nodes.at(y); n.flags&nfOrphan == 0 && n.rparent == f { kids =
+// append(kids, y) } }.
 func TestStatusesReadWaitsOnce(t *testing.T) {
+	wantListsReadThroughCounters(t)
 	for _, c := range []struct {
 		name string
 		make func(n int) (first []Entry, then Entry)
@@ -280,12 +361,20 @@ func TestStatusesReadWaitsOnce(t *testing.T) {
 // keeps it (F-206); and the same with n nodes shown in Recovered, each
 // placed in a file, in place of the waiting files. The node rows the last
 // merge of each reads grow about as n does, from n = 512 to 1,024, and
-// each result is the fresh merge's.
-// Break it by: in incPlacer.childrenPrev, find the rows that waited, or
-// showed in Recovered, with x as their parent by scanning all of
-// prev.waits and Recovered's rows.
+// each result is the fresh merge's. The count holds every row a scan of
+// either list reads, kept or not: placeincr.go reads them only through
+// incPlacer.prevWaits and incPlacer.prevRecovered, which count each
+// (wantListsReadThroughCounters; finding
+// tests/tests/statuses-cost-test-blind-to-prefix-scan).
+// Break it by: in incPlacer.childrenPrev, put back commit 19c4170's loops
+// in place of the indexes' lookups: for _, y := range prev.waits {
+// visit(y); if parentIs(y) && !fn(y) { return } }, and lo, hi =
+// prev.folderSpan(rowRecovered), then the same over prev.folders.at(i).node
+// for i from lo to hi, with parentIs(y) true when prev.placementOf(y) has
+// x as its parent.
 // Rules: F-206.
 func TestChildrenPrevReadsListsOnce(t *testing.T) {
+	wantListsReadThroughCounters(t)
 	for _, c := range []struct {
 		name string
 		make func(n int) (first, then []Entry)
@@ -467,57 +556,69 @@ func TestRecoveredNameKept(t *testing.T) {
 
 // TestStatFindsSuffixedNameByID checks that Stat finds a child that shows
 // with a collision suffix (F-209) among the members of its group whose node
-// id begins with the suffix's bytes, and does not render every member of
-// the group, whose size a writer chooses (finding
-// hostile/recovered-name-per-stat, the related cost its review measured):
-// in a folder of n files under one name, beside a file whose stored name is
-// one member's name with a 16-character suffix, so that member takes 32,
-// Stat of members that show with 8, 16 and 32 characters and of that file
-// reads about as many node rows at n = 512 as at 1,024, and each finds the
-// node it names, as Stat of the first member, which shows with no suffix,
-// does. Members i and j of this set share their ids' first 4 bytes when
-// i / 256 = j / 256, which is how most take 16 characters, so the member
-// with 8 is looked for among 256 entries at both sizes: a writer that
-// chooses ids with a common prefix keeps that cost for the one or two
-// members whose suffix is shorter than the shared prefix.
+// id begins with the suffix's bytes, and the member that shows with no
+// suffix among the group's entries that show so, which the folder index
+// keeps first, and does not render or read every member of the group,
+// whose size a writer chooses (finding hostile/recovered-name-per-stat,
+// the related cost its review measured, and finding
+// tests/hostile/recovered-name-per-stat-unsuffixed-member): in a folder of
+// n files under one name, beside a file whose stored name is one member's
+// name with a 16-character suffix, so that member takes 32, Stat of the
+// member that shows with no suffix, of members that show with 8, 16 and 32
+// characters and of that file reads about as many node rows at n = 512 as
+// at 1,024, and each finds the node it names; and so does Stat of a
+// second folder's group of n, whose member that keeps the name has the
+// largest node id, by its earlier placement-since. Members i and j of the
+// first set share their ids' first 4 bytes when i / 256 = j / 256, which
+// is how most take 16 characters, so the member with 8 is looked for
+// among 256 entries at both sizes: a writer that chooses ids with a common
+// prefix keeps that cost for the one or two members whose suffix is
+// shorter than the shared prefix.
 // Break it by: in Snapshot.matches, in exact mode, look at every entry of
-// the cut's hash span, not only those whose node id begins with the cut's
-// bytes.
+// the name's hash span, not only those that show with no suffix, which come
+// first, so that the Stats of the two members that keep the name read their
+// whole groups; or at every entry of a cut's hash span, not only those
+// whose node id begins with the cut's bytes.
 // Rules: F-209.
 func TestStatFindsSuffixedNameByID(t *testing.T) {
-	dir := costNode(27, 0)
+	dir, dir2 := costNode(27, 0), costNode(27, 1)
 	wantFlat(t, "Stat of members of a collision group", 512, func(n int) int {
-		es := []Entry{in(folderPut("cost dir27", dir, root, "dir", 1), 1, 0)}
-		es = append(es, costFiles(28, n, func(int) format.NodeID { return dir }, "", 1, 2)...)
-		for i := 1; i <= n; i++ {
-			es[i].Name = "Same Name.txt"
+		es := []Entry{in(folderPut("cost dir27", dir, root, "dir", 1), 1, 0), in(folderPut("cost dir27b", dir2, root, "dir2", 1), 1, 1)}
+		for _, e := range costFiles(28, n, func(int) format.NodeID { return dir }, "", 1, 2) {
+			e.Name = "Same Name.txt"
+			es = append(es, e)
+		}
+		for i, e := range costFiles(31, n, func(int) format.NodeID { return dir2 }, "", 2, 4) {
+			e.Name = "Other Name.txt"
+			if i == n-1 {
+				e.Written, e.Modified = 1, 1 // the largest id keeps the name
+			}
+			es = append(es, e)
 		}
 		thirtyTwo := costNode(28, 5)
 		decoy := fmt.Sprintf("Same Name (%x).txt", thirtyTwo[:8])
 		es = append(es, in(filePut("cost decoy", costNode(29, 0), dir, decoy, 1, inline("decoy", 3)), 3, 0))
 		s, _ := mergeCounted(t, Empty(newMemStore()), Input{Add: es})
-		probes := map[format.NodeID]int{costNode(28, 0): 0, costNode(28, 1): 8, costNode(28, 7): 16, thirtyTwo: 32, costNode(29, 0): 0}
+		probes := map[format.NodeID]int{costNode(28, 0): 0, costNode(28, 1): 8, costNode(28, 7): 16, thirtyTwo: 32, costNode(29, 0): 0, costNode(31, n-1): 0}
 		paths := make(map[format.NodeID]string)
 		for id, k := range probes {
 			v, ok := s.Node(id)
 			if r, _ := s.nodeRowOf(id); !ok || !v.Shown || int(s.nodes.at(r).suffix) != k {
 				t.Fatalf("n = %d: node %x shows as %q, suffix %d; want a suffix of %d", n, id[:5], v.RenderedName, s.nodes.at(r).suffix, k)
 			}
-			paths[id] = "/dir/" + v.RenderedName
-		}
-		stat := func(id format.NodeID) {
-			if v, ok := s.Stat(paths[id]); !ok || v.ID != id {
-				t.Fatalf("n = %d: Stat(%q) gave %x, %v; want %x", n, paths[id], v.ID[:5], ok, id[:5])
+			folder := "/dir2/"
+			if v.Parent == dir {
+				folder = "/dir/"
 			}
+			paths[id] = folder + v.RenderedName
 		}
-		// The first member's entry is found among its group's, which share
-		// its hash and are in order of node id, not of suffix: Stat of it
-		// reads the group, so it is checked but not counted.
-		stat(costNode(28, 0))
+		if paths[costNode(31, n-1)] != "/dir2/Other Name.txt" {
+			t.Fatalf("n = %d: the second group's last member shows at %q", n, paths[costNode(31, n-1)])
+		}
 		return visitsOf(func() {
-			for id := range paths {
-				if id != costNode(28, 0) {
-					stat(id)
+			for id, path := range paths {
+				if v, ok := s.Stat(path); !ok || v.ID != id {
+					t.Fatalf("n = %d: Stat(%q) gave %x, %v; want %x", n, path, v.ID[:5], ok, id[:5])
 				}
 			}
 		})

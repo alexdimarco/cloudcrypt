@@ -17,7 +17,8 @@ import (
 // shown node, the folder it shows in (the root's row, Recovered's or a
 // shown folder's), and the first 8 bytes of the SHA-256 of the collision
 // key of the name it is shown under before any suffix. The index holds one
-// entry per shown node, sorted by folder, hash and node id. There is no
+// entry per shown node, sorted by folder, hash, whether the node shows
+// with a suffix, and node id (Snapshot.folderEntryCompare). There is no
 // index by rendered name: a lookup goes by collision key (Snapshot.matches).
 type folderEntry struct {
 	folder uint32
@@ -233,9 +234,10 @@ func (s *Snapshot) hashSpan(f uint32, h uint64) (lo, hi uint32) {
 }
 
 // idSpan returns the index range [lo, hi) of folder row f's entries whose
-// key hash is h and whose node id begins with prefix, at most 16 bytes:
-// the entries of one hash are in order of node id, so those are next to
-// each other.
+// key hash is h, whose node shows with a suffix, and whose node id begins
+// with prefix, at most 16 bytes: the entries of one hash whose nodes show
+// with a suffix follow those that show with none, in order of node id, so
+// those are next to each other.
 func (s *Snapshot) idSpan(f uint32, h uint64, prefix []byte) (lo, hi uint32) {
 	after := func(e *folderEntry, past bool) bool {
 		switch {
@@ -243,6 +245,8 @@ func (s *Snapshot) idSpan(f uint32, h uint64, prefix []byte) (lo, hi uint32) {
 			return e.folder > f
 		case e.hash != h:
 			return e.hash > h
+		case s.nodes.at(e.node).suffix == 0:
+			return false
 		}
 		c := bytes.Compare(s.nodes.at(e.node).id[:len(prefix)], prefix)
 		return c > 0 || !past && c == 0

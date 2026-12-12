@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"cmp"
 	"fmt"
+	"iter"
 	"maps"
 	"slices"
 
@@ -405,6 +406,39 @@ func (p *incPlacer) childrenPrev(x uint32, fn func(y uint32) bool) {
 	}
 }
 
+// prevWaits yields each node row that prev kept waiting, reporting each to
+// the counting hook (visit) as it hands it out. It and prevRecovered are
+// the only places this file reads prev's waiting rows or the rows prev
+// showed in Recovered (TestStatusesReadWaitsOnce and
+// TestChildrenPrevReadsListsOnce check the source), so the cost tests
+// count every row any scan of those lists reads, whether or not the scan
+// keeps it (finding tests/tests/statuses-cost-test-blind-to-prefix-scan).
+func (p *incPlacer) prevWaits() iter.Seq[uint32] {
+	return func(yield func(uint32) bool) {
+		for _, y := range p.prev.waits {
+			visit(y)
+			if !yield(y) {
+				return
+			}
+		}
+	}
+}
+
+// prevRecovered yields each node row that prev showed directly in
+// Recovered, reporting each to the counting hook as prevWaits does.
+func (p *incPlacer) prevRecovered() iter.Seq[uint32] {
+	return func(yield func(uint32) bool) {
+		prev := p.prev
+		lo, hi := prev.folderSpan(rowRecovered)
+		for _, e := range prev.folders.appendRange(nil, lo, hi) {
+			visit(e.node)
+			if !yield(e.node) {
+				return
+			}
+		}
+	}
+}
+
 // indexWaits builds waitsPlaced and waitsIn, reading prev.waits once.
 func (p *incPlacer) indexWaits() {
 	if p.waitsIndexed {
@@ -412,8 +446,7 @@ func (p *incPlacer) indexWaits() {
 	}
 	p.waitsIndexed = true
 	prev := p.prev
-	for _, y := range prev.waits {
-		visit(y)
+	for y := range p.prevWaits() {
 		if pv, ok := prev.placementOf(y); ok {
 			p.waitsPlaced = append(p.waitsPlaced, keyedRow{key: pv.parent, row: y})
 		}
@@ -433,11 +466,9 @@ func (p *incPlacer) indexRecovered() {
 	}
 	p.recIndexed = true
 	prev := p.prev
-	lo, hi := prev.folderSpan(rowRecovered)
-	for _, e := range prev.folders.appendRange(nil, lo, hi) {
-		visit(e.node)
-		if pv, ok := prev.placementOf(e.node); ok {
-			p.recPlaced = append(p.recPlaced, keyedRow{key: pv.parent, row: e.node})
+	for y := range p.prevRecovered() {
+		if pv, ok := prev.placementOf(y); ok {
+			p.recPlaced = append(p.recPlaced, keyedRow{key: pv.parent, row: y})
 		}
 	}
 	p.recPlaced.sort()
@@ -818,19 +849,31 @@ func (p *incPlacer) write() map[uint32]bool {
 	s.folders.apply(removes, adds, s.folderEntryCompare)
 
 	suffixes := make(map[uint32]uint8)
+	// moved holds the entries whose node starts or stops showing with a
+	// suffix: the index keeps each hash's nodes that show with none first
+	// (folderEntryCompare), so each leaves the place its node row's suffix
+	// gives it before the node rows change, and takes the place its new
+	// suffix gives it after.
+	var moved []folderEntry
 	for _, f := range sortedRows(touched) {
 		es := s.folderEntries(f)
 		named := make(map[uint32]uint8)
 		nameFolder(s, es, nil, func(r uint32, k uint8) { named[r] = k })
 		for _, e := range es {
 			visit(e.node)
+			k, was := named[e.node], s.nodes.at(e.node).suffix
+			if (k == 0) != (was == 0) {
+				moved = append(moved, e)
+			}
 			if rs, ok := p.region[e.node]; ok {
-				rs.suffix = named[e.node]
-			} else if k := named[e.node]; k != s.nodes.at(e.node).suffix {
+				rs.suffix = k
+			} else if k != was {
 				suffixes[e.node] = k
 			}
 		}
 	}
+	slices.SortFunc(moved, s.folderEntryCompare)
+	s.folders.apply(moved, nil, s.folderEntryCompare)
 
 	written := make(map[uint32]bool, len(rows))
 	for _, y := range rows {
@@ -845,6 +888,8 @@ func (p *incPlacer) write() map[uint32]bool {
 		s.nodes.mut(y).suffix = suffixes[y]
 		written[y] = true
 	}
+	slices.SortFunc(moved, s.folderEntryCompare)
+	s.folders.apply(nil, moved, s.folderEntryCompare)
 	if touched[rowRoot] {
 		// Recovered's name depends only on the names shown in the root
 		// (F-210), which change only in a folder named again.

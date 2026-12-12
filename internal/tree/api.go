@@ -60,7 +60,12 @@ import (
 // version of its node that names none, which reaches no id as it did; the
 // cache holds that refused version and the move's one base, and the
 // listing is version 7's, line for line.
-const CodeVersion = 8
+//
+// Version 9: the folder index keeps, of each hash's entries, those whose
+// nodes show with no collision suffix first (finding
+// tests/hostile/recovered-name-per-stat-unsuffixed-member), so the cache
+// holds its entries in that order; the trees are those of version 8.
+const CodeVersion = 9
 
 // Entry is one record of a merged segment, copied out of format.Record,
 // whose Raw and Fields alias the segment body (M2 design 3.1, 3.2). The

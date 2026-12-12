@@ -461,13 +461,13 @@ func (p *placer) folderOf(r uint32) uint32 {
 }
 
 // names runs step 9 (F-209) in every folder that shows, the root and
-// Recovered included, and returns the folder index's entries, sorted by
-// folder, key hash and node id. In each folder the children whose stored
-// names have equal collision keys form a group, ordered by
-// placement-since and node id; the first member keeps its name, and the
-// other members of every group, in ascending order of (placement-since,
-// node id), get a suffix of 8 hex characters, or 16 or 32 when that name's
-// key equals the key of a name already shown in the folder.
+// Recovered included, and returns the folder index's entries in its order
+// (folderEntryCompare). In each folder the children whose stored names
+// have equal collision keys form a group, ordered by placement-since and
+// node id; the first member keeps its name, and the other members of
+// every group, in ascending order of (placement-since, node id), get a
+// suffix of 8 hex characters, or 16 or 32 when that name's key equals the
+// key of a name already shown in the folder.
 func (p *placer) names() []folderEntry {
 	s := p.s
 	var entries []folderEntry
@@ -476,7 +476,10 @@ func (p *placer) names() []folderEntry {
 			entries = append(entries, folderEntry{folder: p.folderOf(r), node: r, hash: keyHash(collisionKey(s.storedName(r)))})
 		}
 	}
-	slices.SortFunc(entries, s.folderEntryCompare)
+	slices.SortFunc(entries, func(a, b folderEntry) int {
+		return cmp.Or(cmp.Compare(a.folder, b.folder), cmp.Compare(a.hash, b.hash),
+			bytes.Compare(s.nodes.at(a.node).id[:], s.nodes.at(b.node).id[:]))
+	})
 	for lo := 0; lo < len(entries); {
 		hi := lo + 1
 		for hi < len(entries) && entries[hi].folder == entries[lo].folder {
@@ -485,14 +488,50 @@ func (p *placer) names() []folderEntry {
 		nameFolder(s, entries[lo:hi], nil, func(r uint32, n uint8) { p.suffix[r] = n })
 		lo = hi
 	}
+	unsuffixedFirst(entries, func(r uint32) bool { return p.suffix[r] != 0 })
 	return entries
 }
 
-// folderEntryCompare orders folder index entries by folder, key hash and
-// node id (layout 2.2).
+// folderEntryCompare orders folder index entries by folder, key hash,
+// whether the node shows with a collision suffix, the nodes that show with
+// none first, and node id (layout 2.2, as the note of 2026-12-12 beside it
+// changes it): so the member of a group that keeps its stored name, the
+// one a lookup in exact mode can find before any suffixed member, is the
+// first of its hash's entries, and Stat of it reads no other member of
+// its group (finding tests/hostile/recovered-name-per-stat-unsuffixed-member).
+// A node's suffix is read from its node row.
 func (s *Snapshot) folderEntryCompare(a, b folderEntry) int {
+	na, nb := s.nodes.at(a.node), s.nodes.at(b.node)
 	return cmp.Or(cmp.Compare(a.folder, b.folder), cmp.Compare(a.hash, b.hash),
-		bytes.Compare(s.nodes.at(a.node).id[:], s.nodes.at(b.node).id[:]))
+		cmpBool(na.suffix != 0, nb.suffix != 0), bytes.Compare(na.id[:], nb.id[:]))
+}
+
+// unsuffixedFirst puts, in each run of es with one folder and hash, the
+// entries whose node shows with no suffix (suffixed false) before the
+// others, each part keeping its order: from entries ordered by folder, hash
+// and node id, the folder index's order for those suffixes.
+func unsuffixedFirst(es []folderEntry, suffixed func(r uint32) bool) {
+	var later []folderEntry
+	for lo := 0; lo < len(es); {
+		hi := lo + 1
+		for hi < len(es) && es[hi].folder == es[lo].folder && es[hi].hash == es[lo].hash {
+			hi++
+		}
+		if hi-lo > 1 {
+			run, k := es[lo:hi], 0
+			later = later[:0]
+			for _, e := range run {
+				if suffixed(e.node) {
+					later = append(later, e)
+				} else {
+					run[k] = e
+					k++
+				}
+			}
+			copy(run[k:], later)
+		}
+		lo = hi
+	}
 }
 
 // since orders two node rows by placement-since, then node id (F-209).

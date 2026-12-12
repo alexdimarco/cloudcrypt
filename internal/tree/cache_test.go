@@ -8,7 +8,6 @@ package tree
 
 import (
 	"bytes"
-	"cmp"
 	"errors"
 	"flag"
 	"fmt"
@@ -473,10 +472,7 @@ func TestCacheDecodeRefusals(t *testing.T) {
 			change(&e)
 			es = append(es, e)
 		}
-		slices.SortFunc(es, func(a, b folderEntry) int {
-			return cmp.Or(cmp.Compare(a.folder, b.folder), cmp.Compare(a.hash, b.hash),
-				bytes.Compare(c.nodes.at(a.node).id[:], c.nodes.at(b.node).id[:]))
-		})
+		slices.SortFunc(es, c.folderEntryCompare)
 		c.folders = newFolderIndex(es)
 	}
 	cases := []struct {
