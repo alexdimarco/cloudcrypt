@@ -389,7 +389,15 @@ func TestUnmergedSeenRowWaitsForItsFile(t *testing.T) {
 	// published step as its context ends, merged one of an arrival of three
 	// segments of ten records, three steps, through the recording store s:
 	// the names of the arrival's segments, relative to log/, and how many
-	// of them its view shows.
+	// of them its view shows. The three lie in one shard folder, so one batch
+	// of the listing holds them, saved before its first published step, and
+	// the stop leaves two rows of the seen set unmerged (the main Claude
+	// session's decision on finding pending-holds-whole-arrival of the
+	// review of slice 4's part B1, which the owner will confirm: a listing
+	// saves and merges what it admits in batches, one or more for each shard
+	// folder, so an arrival spread over three shard folders would be three
+	// batches, and the stop at the first published step would leave the
+	// other two shard folders to the next refresh's listing, unread).
 	stopped := func(t *testing.T, name string) (v *Vault, s *recordingFolder, clock *fakeClock, names []string, shown func() int) {
 		t.Helper()
 		o, clock := testOptions(t, name)
@@ -405,6 +413,7 @@ func TestUnmergedSeenRowWaitsForItsFile(t *testing.T) {
 		s = newRecordingFolder(f)
 		v = mustOpen(t, s, lv.u, o)
 		t.Cleanup(func() { v.Close() })
+		var segs [][]byte
 		var tags []byte
 		for i := range 3 {
 			tag := byte(20 + i)
@@ -412,7 +421,17 @@ func TestUnmergedSeenRowWaitsForItsFile(t *testing.T) {
 			for j := range 10 {
 				recs = append(recs, folderPut(tag, byte(j+1), 1))
 			}
+			// Each segment drawn has a salt of its own, so another object id;
+			// the test's source is deterministic, so this draws the same
+			// segments, in the first one's shard folder, on every run.
 			b := lv.tv.segmentOf(lv.k1, tag, 1, [32]byte{}, recs...)
+			for n := 0; i > 0 && wire.ObjectIDOf(b)[0] != wire.ObjectIDOf(segs[0])[0]; n++ {
+				if n > 1<<14 {
+					t.Fatal("no segment of the test vault falls in the shard folder of the arrival's first")
+				}
+				b = lv.tv.segmentOf(lv.k1, tag, 1, [32]byte{}, recs...)
+			}
+			segs = append(segs, b)
 			plantFile(t, f.Root(), "log/"+segName(b), b)
 			names = append(names, segName(b))
 			tags = append(tags, tag)

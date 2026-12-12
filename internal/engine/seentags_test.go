@@ -49,10 +49,15 @@ import (
 //     still holds that segment's folder.
 //   - In a vault folder of its own, the segments of the tags 40 and 41
 //     arrive together, and the refresh's save of seen/tags fails after their
-//     seen/xx files were saved, as a crash between the two leaves state. The
-//     reopen's repair reads both segments again, keeps the 3 merged tags and
-//     the six tags of the segment it merges last, by object id, and counts
-//     the six others. A reopen under a budget of 5 then saves seen/tags
+//     seen/xx files were saved, as a crash between the two leaves state; the
+//     session lists through a store that lists every shard at once, so one
+//     batch of its listing holds both segments, which lie in two shard
+//     folders (a listing saves what it admits in batches, one or more for
+//     each shard folder, as the main Claude session decided on finding
+//     pending-holds-whole-arrival of the review of slice 4's part B1, which
+//     the owner will confirm). The reopen's repair reads both segments
+//     again, keeps the 3 merged tags and the six tags of the segment it
+//     merges last, by object id, and counts the six others. A reopen under a budget of 5 then saves seen/tags
 //     within it, as for a seen/tags that an earlier build saved past the
 //     budget: the 3 merged tags and the last 2 of those six, counting 4.
 //
@@ -229,7 +234,7 @@ func TestSeenTagsWithinBudget(t *testing.T) {
 	fc := newVaultFolder(t)
 	putKeyFile(t, fc, 0, lv.kf0)
 	plantFile(t, fc.Root(), "log/"+segName(s01), s01)
-	v = mustOpen(t, fc, lv.u, oc)
+	v = mustOpen(t, newRecordingStore(fc), lv.u, oc)
 	for _, s := range [][]byte{s40, s41} {
 		plantFile(t, fc.Root(), "log/"+segName(s), s)
 	}

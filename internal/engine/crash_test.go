@@ -18,7 +18,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
 	"github.com/alexdimarco/cloudcrypt/internal/state"
@@ -164,21 +166,40 @@ func listing(t *testing.T, v *Vault) string {
 // plan's 3.5; design 5.3 step 9 and 6.3). Between Open and a refresh, the
 // vault folder gains a password change of the key K1, a key file cut short
 // at its own name, two segments, s3, after s1 of the same tag, whose seen
-// list names another tag's sequence number 7, and s4, and a segment cut
-// short at its own name. The refresh then saves, in this order: timers,
-// with the first-seen time of the key file cut short; the password change's
-// keyfiles copy, then its anchors entry; each segment's facts file; the
-// seen/xx files of their shards, then seen/tags; then timers, with the
-// first-seen time of the segment cut short; and only then publishes a view,
-// so every save of the refresh comes before the first view it publishes.
+// list names another tag's sequence number 7, and s4, and two segments cut
+// short at their own names, s6 in a shard folder listed before those of s3
+// and s4, and s5 in one listed after them. The refresh then saves, in this
+// order: timers, with the first-seen time of the key file cut short; the
+// password change's keyfiles copy, then its anchors entry; then, for each
+// shard folder of log/ that holds s3 or s4, in the order the listing lists
+// them, the batch of what it admitted there: each segment's facts file, the
+// seen/xx file of the shard, then seen/tags, then timers when the listing
+// changed them, as the first-seen time of a segment cut short does, and
+// only then the view of the batch's published step, which shows the
+// segments of the batches saved so far and no other; and timers once the
+// listing ends, when it changed them since. So no view is published before
+// state holds every segment it shows (design 5.3 step 9, the reason of
+// which, "so a planner never acts on a view that state does not remember",
+// holds for every published view).
+//
+// The first version of this test, from the second half of sub-step 7, asked
+// every save of the refresh to come before the first view it publishes, one
+// order across the whole refresh: since the main Claude session's decision
+// on finding pending-holds-whole-arrival of the review of slice 4's part
+// B1, which the owner will confirm, a listing saves and merges what it
+// admits in batches as it goes (the plan's 3.2 step 2: each shard
+// "processed and dropped before the next"), so the order is asked of each
+// published view instead.
 //
 // Each of those saves is then failed in turn, through the plan's wrapper of
 // the state folder (faultDir, Options.openDir), each in a session of its
 // own, as a crash there would leave state, and so are the load of keyfiles
 // and of a seen/xx file that the refresh makes, and the save of seen/tags
 // with a value over a cap of its kind (state.ErrOverCap). Each time:
-//   - the refresh fails and publishes nothing new: no view through the seam
-//     Options.published, and the session's view is the one before;
+//   - the refresh fails, and publishes only the views of the batches whose
+//     saves all came before the failure, each showing only their segments,
+//     so no view shows a segment whose save failed or did not come; with no
+//     such view, the session's view is the one before;
 //   - Status.LastStateWriteFailure gives the time of the failure and its
 //     class: a write that failed, a read that failed, or a value over a cap
 //     (M2R-55);
@@ -193,6 +214,15 @@ func listing(t *testing.T, v *Vault) string {
 //     segment whose seen row was not saved, s4's, which left the folder, is
 //     removed (the plan's 3.1 step 8), so there is a facts file for each
 //     segment of the seen set and none other.
+//
+// Each of those failures is also made once in a session that goes on, and
+// so is a store error on packs/ after log/ was listed (finding
+// failed-save-delays-merge-until-full-listing of the same review): the
+// next refresh, a minute later and long before the next full listing,
+// shows s3 and s4, and state then holds what the plan's 3.5 asks, since a
+// shard folder's time is kept only once the saves of its batch succeed (the
+// plan's 3.5: "Every step can be repeated, so the next refresh repairs a
+// crash between two writes").
 //
 // The two crashes of the plan's 3.5 that its repairs at Open answer are then
 // made apart, each in a session of its own: a keyfiles copy with no anchors
@@ -213,11 +243,77 @@ func TestRefreshCrashOrder(t *testing.T) {
 	s4 := tv.segmentOf(k1, 4, 1, [32]byte{}, folderPut(4, 1, 1))
 	s5 := tv.segmentOf(k1, 5, 1, [32]byte{}, folderPut(5, 1, 1))
 	named := map[[16]byte]uint64{{3}: 7}
+	// arrival holds the segments a refresh admits, with the folder each puts.
+	arrival := []struct {
+		b    []byte
+		node format.NodeID
+	}{{s3, format.NodeID{1, 2}}, {s4, format.NodeID{4, 1}}}
+	shardOf := func(b []byte) string { return wire.ObjectIDOf(b).Shard() }
+	// s6, cut short at its own name too, lies in a shard folder listed before
+	// those of s3 and s4, so that the first batch saves timers before its
+	// view: each segment drawn has a salt of its own, and the test's source
+	// is deterministic, so this picks the same s6 on every run.
+	var s6 []byte
+	for n := 1; s6 == nil; n++ {
+		if n > 1<<12 {
+			t.Fatal("no segment of the test vault falls in a shard folder before those of s3 and s4")
+		}
+		b := tv.segmentOf(k1, 6, 1, [32]byte{}, folderPut(6, 1, 1))
+		if shardOf(b) < min(shardOf(s3), shardOf(s4)) {
+			s6 = b
+		}
+	}
+	cutShort := map[string]bool{shardOf(s5): true, shardOf(s6): true}
+
+	// The order of a refresh with no fault (want), the saves among calls of
+	// faultDir and "publish" for each view: the key-file pass's saves, then
+	// the batch of each shard folder that holds a segment of the arrival, in
+	// the order of the shard folders' names, which is the listing's, with
+	// timers when the shard folder of s5 or s6, cut short, came before, then
+	// timers once the listing ends if such a shard folder came after the
+	// last batch. shown holds, for each view in turn, the segments of the
+	// arrival it shows: those of the batches saved before it.
+	want := []string{"SaveTimers", "SaveKeyFiles", "SaveAnchors"}
+	var shown [][]bool
+	have := make([]bool, len(arrival))
+	timersDue := false
+	shardNames := []string{shardOf(s5), shardOf(s6)}
+	for _, a := range arrival {
+		shardNames = append(shardNames, shardOf(a.b))
+	}
+	slices.Sort(shardNames)
+	for _, sh := range slices.Compact(shardNames) {
+		timersDue = timersDue || cutShort[sh]
+		in := 0
+		for i, a := range arrival {
+			if shardOf(a.b) == sh {
+				in++
+				have[i] = true
+				want = append(want, "SaveFacts")
+			}
+		}
+		if in == 0 {
+			continue
+		}
+		want = append(want, "SaveSeenShard", "SaveSeenTags")
+		if timersDue {
+			want = append(want, "SaveTimers")
+			timersDue = false
+		}
+		want = append(want, "publish")
+		shown = append(shown, slices.Clone(have))
+	}
+	if timersDue {
+		want = append(want, "SaveTimers")
+	}
 
 	// session is one session of a vault folder holding K1's key file, s1 and
-	// s2, opened through a faultDir, to which the arrival is then added.
+	// s2, opened through a recordingFolder s and a faultDir, to which the
+	// arrival is then added; marks holds, for each view published, how many
+	// calls of the faultDir came before it.
 	type session struct {
 		f     *store.Folder
+		s     *recordingFolder
 		o     Options
 		clock *fakeClock
 		dir   func() *faultDir
@@ -242,16 +338,48 @@ func TestRefreshCrashOrder(t *testing.T) {
 		for _, s := range [][]byte{s1, s2} {
 			plantFile(t, f.Root(), "log/"+segName(s), s)
 		}
-		v := mustOpen(t, f, lv.u, o)
+		s := newRecordingFolder(f)
+		v := mustOpen(t, s, lv.u, o)
 		t.Cleanup(func() { v.Close() })
 		vs.take()
 		putKeyFile(t, f, 1, kf1)
 		plantFile(t, f.Root(), "keys/"+keyFileName(cut, 5), cut[:len(cut)/2])
-		for _, s := range [][]byte{s3, s4} {
-			plantFile(t, f.Root(), "log/"+segName(s), s)
+		for _, a := range arrival {
+			plantFile(t, f.Root(), "log/"+segName(a.b), a.b)
 		}
 		plantFile(t, f.Root(), "log/"+segName(s5), s5[:60])
-		return &session{f: f, o: o, clock: clock, dir: dir, vs: vs, marks: marks, v: v}
+		plantFile(t, f.Root(), "log/"+segName(s6), s6[:60])
+		return &session{f: f, s: s, o: o, clock: clock, dir: dir, vs: vs, marks: marks, v: v}
+	}
+	// events returns the saves among the faultDir's calls from start, with
+	// "publish" where each view after start was published.
+	events := func(ss *session, start int) []string {
+		calls := ss.dir().Calls()
+		var out []string
+		m := 0
+		for i := start; i <= len(calls); i++ {
+			for ; m < len(*ss.marks) && (*ss.marks)[m] <= i; m++ {
+				if (*ss.marks)[m] == i {
+					out = append(out, "publish")
+				}
+			}
+			if i < len(calls) && strings.HasPrefix(calls[i], "Save") {
+				out = append(out, calls[i])
+			}
+		}
+		return out
+	}
+	// wantViews fails t unless views are the first len(views) views of
+	// shown, each showing exactly the segments of the arrival shown says.
+	wantViews := func(t *testing.T, views []*Snapshot) {
+		t.Helper()
+		for i, view := range views {
+			for j, a := range arrival {
+				if _, ok := view.Node(a.node); ok != shown[i][j] {
+					t.Errorf("view %d of the refresh shows the folder of the arrival's segment %d: %v, want %v", i+1, j+1, ok, shown[i][j])
+				}
+			}
+		}
 	}
 	// reopen closes the session, takes s4 out of the folder, and opens it
 	// again with no fault, then opens it on another device: both views give
@@ -278,33 +406,46 @@ func TestRefreshCrashOrder(t *testing.T) {
 		}
 		wantConsistent(t, when, readState(t, o.StateRoot, tv.ID), [][]byte{lv.kf0, kf1}, named)
 	}
+	// goOn refreshes the session a minute after a refresh that failed, long
+	// before the next full listing, and checks that its view shows the whole
+	// arrival, and that state, once the session is closed, holds what the
+	// plan's 3.5 asks.
+	goOn := func(t *testing.T, ss *session, when string) {
+		t.Helper()
+		ss.clock.Advance(time.Minute)
+		mustRefresh(t, ss.v)
+		for j, a := range arrival {
+			if _, ok := ss.v.Snapshot().Node(a.node); !ok {
+				t.Errorf("%s: the refresh a minute later does not show the folder of the arrival's segment %d; want the next refresh to repair it (the plan's 3.5)", when, j+1)
+			}
+		}
+		if err := ss.v.Close(); err != nil {
+			t.Fatal(err)
+		}
+		wantConsistent(t, when, readState(t, ss.o.StateRoot, tv.ID), [][]byte{lv.kf0, kf1}, named)
+	}
 
 	// The refresh with no fault: every save, in the order of the plan's 3.5,
-	// before the first view it publishes.
-	ss := open(t, "crash order saves")
-	start := len(ss.dir().Calls())
-	*ss.marks = nil
-	mustRefresh(t, ss.v)
-	calls := ss.dir().Calls()[start:]
-	shards := map[byte]bool{wire.ObjectIDOf(s3)[0]: true, wire.ObjectIDOf(s4)[0]: true}
-	want := []string{"SaveTimers", "SaveKeyFiles", "SaveAnchors", "SaveFacts", "SaveFacts"}
-	for range shards {
-		want = append(want, "SaveSeenShard")
-	}
-	want = append(want, "SaveSeenTags", "SaveTimers")
-	if got := saves(calls); !slices.Equal(got, want) {
-		t.Fatalf("the refresh saves %v, want %v", got, want)
-	}
-	if len(*ss.marks) == 0 {
-		t.Fatal("the refresh published no view")
-	}
-	if first := (*ss.marks)[0] - start; slices.ContainsFunc(calls[first:], func(c string) bool { return slices.Contains(want, c) }) {
-		t.Errorf("the refresh publishes a view before it saves %v", saves(calls[first:]))
-	}
-	reopen(t, ss, "with no fault")
+	// each batch's before the view that shows it.
+	t.Run("with no fault", func(t *testing.T) {
+		ss := open(t, "crash order saves")
+		start := len(ss.dir().Calls())
+		*ss.marks = nil
+		mustRefresh(t, ss.v)
+		if got := events(ss, start); !slices.Equal(got, want) {
+			t.Fatalf("the refresh saves and publishes %v, want %v", got, want)
+		}
+		wantViews(t, ss.vs.take())
+		reopen(t, ss, "with no fault")
+	})
 
-	// failure checks a refresh whose state access fails as fail arms it.
-	failure := func(t *testing.T, name string, class StateFailureClass, arm func(d *faultDir)) {
+	// writes lists the saves of want, in order.
+	writes := saves(want)
+	// failure checks a refresh whose state access fails as arm arms it, at
+	// the save of writes at place at or just before it, and then, when
+	// goesOn is set, that the session goes on, and otherwise what a reopen
+	// finds.
+	failure := func(t *testing.T, name string, class StateFailureClass, at int, goesOn bool, arm func(d *faultDir)) {
 		ss := open(t, name)
 		before := ss.v.Snapshot()
 		arm(ss.dir())
@@ -312,41 +453,94 @@ func TestRefreshCrashOrder(t *testing.T) {
 		if !errors.Is(err, errInjected) {
 			t.Fatalf("the refresh gives %v, want the injected failure", err)
 		}
-		if n := len(ss.vs.take()); n != 0 || ss.v.Snapshot() != before {
-			t.Errorf("the failed refresh published %d views, the session's view changed: %v; want none", n, ss.v.Snapshot() != before)
+		// The views of the batches whose saves all came before the failure.
+		n, seen := 0, 0
+		for _, e := range want {
+			if e != "publish" {
+				if seen++; seen > at {
+					break
+				}
+				continue
+			}
+			n++
 		}
-		got := ss.v.Status().LastStateWriteFailure
-		if want := (StateWriteFailure{Time: ss.clock.Now(), Class: class}); got == nil || !got.Time.Equal(want.Time) || got.Class != want.Class {
-			t.Errorf("Status.LastStateWriteFailure is %+v, want %+v", got, want)
+		got := ss.vs.take()
+		if len(got) != n {
+			t.Errorf("the failed refresh published %d views, want %d: those of the batches saved before the failure", len(got), n)
+		}
+		wantViews(t, got[:min(n, len(got))])
+		wantView := before
+		if len(got) > 0 {
+			wantView = got[len(got)-1]
+		}
+		if ss.v.Snapshot() != wantView {
+			t.Error("the session's view is not the last view the failed refresh published, or, with none, the one before")
+		}
+		fail := ss.v.Status().LastStateWriteFailure
+		if want := (StateWriteFailure{Time: ss.clock.Now(), Class: class}); fail == nil || !fail.Time.Equal(want.Time) || fail.Class != want.Class {
+			t.Errorf("Status.LastStateWriteFailure is %+v, want %+v", fail, want)
+		}
+		ss.dir().failNthWrite(0)
+		ss.dir().failCalls(nil)
+		if goesOn {
+			goOn(t, ss, name)
+			return
 		}
 		reopen(t, ss, name)
 	}
-	for i, call := range want {
-		name := fmt.Sprintf("write %d, %s", i+1, call)
-		t.Run(name, func(t *testing.T) {
-			failure(t, name, StateWriteFailed, func(d *faultDir) { d.failNthWrite(i + 1) })
-		})
+	// once returns a failCalls function that fails the first call named
+	// call with err, and no other.
+	once := func(call string, err error) func(string) error {
+		done := false
+		return func(c string) error {
+			if c != call || done {
+				return nil
+			}
+			done = true
+			return err
+		}
 	}
-	for _, c := range []struct {
-		call  string
-		class StateFailureClass
-		err   error
-	}{
-		{"LoadKeyFiles", StateReadFailed, errInjected},
-		{"LoadSeenShard", StateReadFailed, errInjected},
-		{"SaveSeenTags", StateOverCap, fmt.Errorf("%w: %w", errInjected, state.ErrOverCap)},
-	} {
-		t.Run(c.call+" fails", func(t *testing.T) {
-			failure(t, c.call+" fails", c.class, func(d *faultDir) {
-				d.failCalls(func(call string) error {
-					if call == c.call {
-						return c.err
-					}
-					return nil
-				})
+	for _, goesOn := range []bool{false, true} {
+		suffix := ""
+		if goesOn {
+			suffix = ", the session goes on"
+		}
+		for i, call := range writes {
+			name := fmt.Sprintf("write %d, %s%s", i+1, call, suffix)
+			t.Run(name, func(t *testing.T) {
+				failure(t, name, StateWriteFailed, i, goesOn, func(d *faultDir) { d.failNthWrite(i + 1) })
 			})
-		})
+		}
+		for _, c := range []struct {
+			call  string
+			class StateFailureClass
+			err   error
+			at    int
+		}{
+			{"LoadKeyFiles", StateReadFailed, errInjected, 1},
+			{"LoadSeenShard", StateReadFailed, errInjected, slices.Index(writes, "SaveSeenShard")},
+			{"SaveSeenTags", StateOverCap, fmt.Errorf("%w: %w", errInjected, state.ErrOverCap), slices.Index(writes, "SaveSeenTags")},
+		} {
+			name := c.call + " fails" + suffix
+			t.Run(name, func(t *testing.T) {
+				failure(t, name, c.class, c.at, goesOn, func(d *faultDir) { d.failCalls(once(c.call, c.err)) })
+			})
+		}
 	}
+	t.Run("packs/ cannot be listed once, the session goes on", func(t *testing.T) {
+		ss := open(t, "crash order packs")
+		ss.s.failCalls(func(c storeCall) error {
+			if c.Method == "ShardTimes" && c.Kind == store.KindPack {
+				return errOffline
+			}
+			return nil
+		})
+		if _, err := ss.v.Refresh(t.Context()); !errors.Is(err, errOffline) {
+			t.Fatalf("the refresh whose listing of packs/ fails gives %v, want the store's error", err)
+		}
+		ss.s.failCalls(nil)
+		goOn(t, ss, "packs/ failed once")
+	})
 
 	// The two crashes of the plan's 3.5 made apart.
 	t.Run("a copy with no entry, its key file gone", func(t *testing.T) {

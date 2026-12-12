@@ -14,12 +14,14 @@ package engine
 // which part A's reading of keys/ (refresh.go, keys.go) answers.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -763,5 +765,267 @@ func TestListingOneShardAtATime(t *testing.T) {
 				t.Errorf("after two listings, the file of AB/ was read %d times, want 1", got)
 			}
 		})
+	}
+}
+
+// errUnlistable is the error a test's store gives for a shard folder it
+// cannot list now, as one whose permissions deny reading for a while.
+var errUnlistable = errors.New("engine test: the shard folder cannot be listed now")
+
+// TestUnlistableShardFolderNotReady checks that a shard folder of log/ or
+// packs/ that the store cannot list now is not ready, as a file that cannot
+// be read now is, and never stops Open or a refresh (design 5.4, "Read
+// errors", with its note of 2026-12-12; F-023), as the main Claude session
+// decided on finding unlistable-shard-folder-stops-open of the review of
+// slice 4's part B1, which the owner will confirm. A store wrapper fails
+// the listing of the shard folders log/zz and packs/zz (F-017 makes any
+// folder directly inside log/ or packs/ a shard folder); the review made
+// such a folder with permissions that deny reading, which differ by system
+// and which root ignores.
+//   - log/zz holds a segment of the vault under a name that does not fit it,
+//     read by content (F-019), merged and identified while zz could be
+//     listed. Once zz cannot be listed, a full listing succeeds and the view
+//     still shows the segment's folder; and nothing in zz counts as gone:
+//     timers keeps the file's identification, and the segment's row keeps
+//     the name it records although a copy at the segment's correct name is
+//     then listed.
+//   - Status.Waiting.NotDelivered counts each of the two folders from the
+//     first listing that could not list it, and timers keeps that first-seen
+//     time: a restart, whose Open succeeds, keeps it, and F-188's report
+//     comes 24 hours after it, not at 23.
+//   - Each folder is tried again 1, 2, 4 and 8 minutes after each try at
+//     the same folder time, a full listing not trying it sooner, and at
+//     once when its time changes, after which its wait is 1 minute again.
+//   - Once the folder can be listed, its next try lists it, and the count
+//     and the first-seen times go.
+//   - A failure of store.ShardTimer.ShardTimes, the listing of log/ itself,
+//     still fails the refresh.
+//
+// Rules: F-188, F-023, F-017.
+// Break it by: stop the listing with the store's error when a shard folder
+// cannot be listed.
+func TestUnlistableShardFolderNotReady(t *testing.T) {
+	lv := newListingVault(t, "unlistable shard")
+	o, clock := testOptions(t, "unlistable shard")
+	f := newVaultFolder(t)
+	root := f.Root()
+	putKeyFile(t, f, 0, lv.kf0)
+	b := lv.tv.segmentOf(lv.k1, 3, 1, [32]byte{}, folderPut(3, 1, 1))
+	id := wire.ObjectIDOf(b)
+	odd := "log/zz/" + id.String() + ".ccj"
+	plantFile(t, root, odd, b)
+	plantFile(t, root, "packs/zz/"+wire.ObjectIDOf([]byte("a pack")).String()+".ccp", []byte("a pack"))
+	s := newRecordingFolder(f)
+	v := mustOpen(t, s, lv.u, o)
+	defer func() { v.Close() }()
+	if _, ok := v.Snapshot().Node(format.NodeID{3, 1}); !ok {
+		t.Fatal("while zz could be listed, the segment in it did not merge")
+	}
+	if _, ok := misnamedIn(loadTimers(t, o.StateRoot, lv.tv.ID), odd); !ok {
+		t.Fatal("while zz could be listed, timers does not identify the segment in it")
+	}
+
+	folders := []string{"log/zz/", "packs/zz/"}
+	s.failCalls(func(c storeCall) error {
+		if (c.Method == "List" || c.Method == "ListEach") && c.Kind != store.KindKey && c.Name == "zz" {
+			return errUnlistable
+		}
+		return nil
+	})
+	// tries returns how many times the store was asked to list a folder zz,
+	// of either kind, since the last call of tries.
+	seen := len(s.Calls())
+	tries := func() int {
+		calls := s.Calls()
+		n := 0
+		for _, c := range calls[seen:] {
+			if (c.Method == "List" || c.Method == "ListEach") && c.Name == "zz" {
+				n++
+			}
+		}
+		seen = len(calls)
+		return n
+	}
+	plantFile(t, root, "log/"+segName(b), b)
+	clock.Advance(o.Limits.FullListing)
+	first := clock.Now()
+	mustRefresh(t, v)
+	if n := tries(); n != 2 {
+		t.Fatalf("the full listing tried to list the folders zz %d times, want 2", n)
+	}
+	wantWait(t, "once zz cannot be listed", v.Status().Waiting.NotDelivered, 2, 0, first)
+	tm := loadTimers(t, o.StateRoot, lv.tv.ID)
+	for _, name := range folders {
+		if got, ok := firstSeenOf(tm, name); !ok || !got.Equal(first) {
+			t.Errorf("timers gives %s the first-seen time %v (%v), want %v", name, got, ok, first)
+		}
+	}
+	if _, ok := misnamedIn(tm, odd); !ok {
+		t.Error("timers dropped the identification of a file in a shard folder that was not listed")
+	}
+	if e, ok := recordedEntry(t, o.StateRoot, lv.tv.ID, id); !ok || e.Name != odd {
+		t.Errorf("the segment's row records the name %q (%v), want %q: a file in a shard folder not listed counts as gone", e.Name, ok, odd)
+	}
+	if _, ok := v.Snapshot().Node(format.NodeID{3, 1}); !ok {
+		t.Error("once zz cannot be listed, the view lacks the folder of the segment in it")
+	}
+
+	// The back-off of design 5.4, from the first failed listing: tries at 1,
+	// 3, 7 and 15 minutes, the full listing at 10 minutes not trying sooner.
+	for _, step := range []struct {
+		at    time.Duration
+		tries int
+	}{
+		{30 * time.Second, 0}, {time.Minute, 2}, {2 * time.Minute, 0}, {3 * time.Minute, 2},
+		{5 * time.Minute, 0}, {7 * time.Minute, 2}, {o.Limits.FullListing, 0}, {15 * time.Minute, 2},
+	} {
+		clock.Set(first.Add(step.at))
+		mustRefresh(t, v)
+		if n := tries(); n != step.tries {
+			t.Fatalf("%v after the first failed listing, the refresh tried to list the folders zz %d times, want %d (design 5.4's back-off)", step.at, n, step.tries)
+		}
+	}
+	// A time that changes is tried at once, and the wait is 1 minute again.
+	setModTime(t, root, "log/zz", fakeEpoch.Add(2*time.Second))
+	clock.Set(first.Add(16 * time.Minute))
+	mustRefresh(t, v)
+	if n := tries(); n != 1 {
+		t.Errorf("once log/zz's time changed, the refresh tried to list it %d times, want 1", n)
+	}
+	clock.Set(first.Add(17 * time.Minute))
+	mustRefresh(t, v)
+	if n := tries(); n != 1 {
+		t.Errorf("a minute after log/zz's time changed, the refresh tried to list it %d times, want 1", n)
+	}
+
+	// A restart while zz cannot be listed: Open succeeds and keeps the
+	// first-seen times, and F-188's report comes 24 hours after them.
+	if err := v.Close(); err != nil {
+		t.Fatal(err)
+	}
+	v = mustOpen(t, s, lv.u, o)
+	wantWait(t, "after a restart", v.Status().Waiting.NotDelivered, 2, 0, first)
+	if _, ok := v.Snapshot().Node(format.NodeID{3, 1}); !ok {
+		t.Error("after a restart, the view lacks the folder of the segment in zz")
+	}
+	clock.Set(first.Add(o.Limits.Grace - time.Hour))
+	mustRefresh(t, v)
+	wantWait(t, "at 23 hours", v.Status().Waiting.NotDelivered, 2, 0, first)
+	clock.Set(first.Add(o.Limits.Grace))
+	mustRefresh(t, v)
+	wantWait(t, "at 24 hours", v.Status().Waiting.NotDelivered, 2, 2, first)
+
+	// A failure to list log/ itself still fails the refresh.
+	s.failCalls(func(c storeCall) error {
+		if c.Method == "ShardTimes" && c.Kind == store.KindSegment {
+			return errUnlistable
+		}
+		return nil
+	})
+	clock.Set(first.Add(o.Limits.Grace + time.Minute))
+	if _, err := v.Refresh(t.Context()); !errors.Is(err, errUnlistable) {
+		t.Errorf("a refresh whose listing of log/ itself fails gives %v, want the store's error", err)
+	}
+
+	// Once zz can be listed, its next try lists it.
+	s.failCalls(nil)
+	tries()
+	clock.Set(first.Add(o.Limits.Grace + o.Limits.FullListing + time.Minute))
+	mustRefresh(t, v)
+	if n := tries(); n != 2 {
+		t.Errorf("once zz can be listed, the refresh at its next try listed the folders zz %d times, want 2", n)
+	}
+	wantWait(t, "once zz can be listed", v.Status().Waiting.NotDelivered, 0, 0, time.Time{})
+	tm = loadTimers(t, o.StateRoot, lv.tv.ID)
+	for _, name := range folders {
+		if _, ok := firstSeenOf(tm, name); ok {
+			t.Errorf("once zz can be listed, timers still holds a first-seen time for %s", name)
+		}
+	}
+}
+
+// TestCloseEndsListing checks that Close does not wait for a refresh's
+// listing to end (design 5.1; the slice 4 plan's 2.3 and 3.3), as finding
+// close-waits-for-listing of the review of slice 4's part B1 asked: Close
+// ends the session's context before it takes the gate, and a listing checks
+// it between two files, as a merge does between two steps. A refresh lists
+// a shard folder, listed before every other, of 30 junk files under names
+// that do not fit, each read by content and refused (F-019), and then the
+// shard folders of two segments of the vault. While the refresh's read of
+// the first junk file is held, Close begins; once that read goes on, the
+// refresh reads no other file of log/ and gives context.Canceled, and Close
+// returns. A reopen then gives the tree listing of a fresh merge (F-211),
+// the two segments merged: what the listing cut short did not reach, the
+// next Open's listing reads.
+//
+// Rules: F-211.
+// Break it by: check only the refresh's own context between two files of a
+// listing, not the session's.
+func TestCloseEndsListing(t *testing.T) {
+	lv := newListingVault(t, "close ends listing")
+	v, s, o, clock := lv.open(t, "close ends listing")
+	root := s.folder.Root()
+	// "0 junk" comes before every shard folder named by hexadecimal digits,
+	// since a space comes before every digit and letter.
+	const junk = 30
+	for i := range junk {
+		plantFile(t, root, fmt.Sprintf("log/0 junk/junk-%02d.ccj", i), []byte(fmt.Sprintf("junk %d", i)))
+	}
+	segs := [][]byte{lv.tv.segment(lv.k1, 1), lv.tv.segment(lv.k1, 2)}
+	for _, b := range segs {
+		plantFile(t, root, "log/"+segName(b), b)
+	}
+	started, release := make(chan struct{}), make(chan struct{})
+	var held atomic.Bool
+	var after atomic.Int32
+	s.failCalls(func(c storeCall) error {
+		if c.Method != "Get" || c.Kind != store.KindSegment {
+			return nil
+		}
+		if held.CompareAndSwap(false, true) {
+			close(started)
+			<-release
+			return nil
+		}
+		after.Add(1)
+		return nil
+	})
+	clock.Advance(time.Minute)
+	refreshed := make(chan error, 1)
+	go func() {
+		_, err := v.Refresh(t.Context())
+		refreshed <- err
+	}()
+	<-started
+	closed := make(chan error, 1)
+	go func() { closed <- v.Close() }()
+	// Close ends the session's context before it waits at the gate.
+	<-v.life.Done()
+	close(release)
+	if err := <-refreshed; !errors.Is(err, context.Canceled) {
+		t.Errorf("the refresh that Close cut short gives %v, want context.Canceled", err)
+	}
+	if err := <-closed; err != nil {
+		t.Fatal(err)
+	}
+	if n := after.Load(); n != 0 {
+		t.Errorf("after Close began, the refresh read %d more files of log/, want 0: Close waited for the listing", n)
+	}
+
+	s.failCalls(nil)
+	v2 := mustOpen(t, s, lv.u, o)
+	got := listing(t, v2)
+	for i := range segs {
+		if _, ok := v2.Snapshot().Node(format.NodeID{byte(i + 1), 1}); !ok {
+			t.Errorf("the reopen does not show the folder of segment %d, which the listing cut short did not reach", i+1)
+		}
+	}
+	v2.Close()
+	fo, _ := testOptions(t, "close ends listing fresh")
+	fresh := mustOpen(t, s.folder, lv.u, fo)
+	want := listing(t, fresh)
+	fresh.Close()
+	if got != want {
+		t.Errorf("the reopen's tree listing is\n%s\nwant a fresh merge's\n%s", got, want)
 	}
 }

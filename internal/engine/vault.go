@@ -45,9 +45,9 @@ type Options struct {
 	// Limits are the engine's times: DefaultLimits() outside tests.
 	Limits Limits
 
-	// budget, openDir, countPass, published, caps and tagBudget are seams
-	// for the engine's own tests, unexported so that no caller sets them (the
-	// slice 4 plan's 2.1 and 2.2). budget lowers the budgets of key files of
+	// budget, openDir, countPass, published, caps, tagBudget, batchBytes and
+	// countBatch are seams for the engine's own tests, unexported so that no
+	// caller sets them (the slice 4 plan's 2.1 and 2.2). budget lowers the budgets of key files of
 	// the plan's section 5, so a test reaches them with a few files; nil gives
 	// defaultKeyBudget, the plan's numbers. openDir opens this device's
 	// state folder of a vault in place of state.Open, so a test can wrap it
@@ -69,6 +69,16 @@ type Options struct {
 	// reaches it with a few tags; 0 gives defaultSeenTagsBudget, the plan's
 	// number.
 	tagBudget int
+	// batchBytes lowers the bound of what a listing holds of the segments
+	// it admits before it saves and merges them (batchBudget), so a test
+	// reaches it with a few segments; 0 gives batchBudget. countBatch, when
+	// set, is given what each batch held as the listing saves it, so a test
+	// bounds what a refresh or Open holds with counts rather than with heap
+	// figures (the main Claude session's decision on finding
+	// pending-holds-whole-arrival of the review of slice 4's part B1, which
+	// the owner will confirm).
+	batchBytes int
+	countBatch func(batchCounts)
 }
 
 // seenTagsBudget returns the most tags seen/tags keeps in this session.
@@ -77,6 +87,15 @@ func (o *Options) seenTagsBudget() int {
 		return o.tagBudget
 	}
 	return defaultSeenTagsBudget
+}
+
+// batchBound returns the bound of what a listing of this session holds of
+// the segments it admits before it saves and merges them.
+func (o *Options) batchBound() int {
+	if o.batchBytes > 0 {
+		return o.batchBytes
+	}
+	return batchBudget
 }
 
 // keyBudget returns the budgets of key files this session keeps to.
@@ -221,8 +240,9 @@ type Vault struct {
 	// read by Status without it.
 	tagsDropped atomic.Int64
 	// life ends when Close begins, so that a refresh stops between two
-	// published steps of a merge rather than make Close wait for the rest
-	// (the plan's 2.3 and 3.3).
+	// published steps of a merge, or between two files of a listing, rather
+	// than make Close wait for the rest (the plan's 2.3 and 3.3; finding
+	// close-waits-for-listing of the review of slice 4's part B1).
 	life context.Context
 	end  context.CancelFunc
 

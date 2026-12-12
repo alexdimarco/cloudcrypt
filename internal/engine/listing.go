@@ -32,7 +32,25 @@ import (
 // each Limits.FullListing. Each shard is listed and handled before the
 // next, so a listing holds about one shard's files, and through a
 // store.BatchLister at most one batch of them (layout condition LR-18; the
-// plan's R8).
+// plan's R8). The segments it admits are handled the same way: saved and
+// merged in batches as the listing goes, a batch ending at the end of each
+// shard folder or once what it holds reaches batchBudget, and then dropped,
+// so what a refresh or Open holds of them does not grow with their number;
+// a shard folder's time is kept only once the saves of its batch succeed,
+// so a shard folder whose batch was not saved is listed at the next
+// refresh (lister.flush; the main Claude session's decisions on findings
+// pending-holds-whole-arrival and failed-save-delays-merge-until-full-
+// listing of the review of slice 4's part B1, which the owner will
+// confirm). A shard folder of log/ or packs/ that the store cannot list now
+// is not ready, as a file that cannot be read now is (design 5.4, "Read
+// errors"): what the listing knew of its files is kept, none counts as
+// gone, it is listed again after design 5.4's back-off or once its time
+// changes, and its first-seen time is kept in timers and counted in
+// Status.Waiting.NotDelivered (lister.notReady; the main Claude session's
+// decision on finding unlistable-shard-folder-stops-open, which the owner
+// will confirm). A listing stops between two files once the refresh's
+// context or the session has ended (Close), as the merge does between two
+// steps (finding close-waits-for-listing).
 //
 // A file of log/ that is new, or whose size or time changed, is read whole
 // and identified (format.IdentifySegment): under a name that fits F-014 its
@@ -93,7 +111,10 @@ func sigOf(it store.Item) fileSig { return fileSig{size: it.Size, mtime: it.ModT
 // over.
 type listSession struct {
 	// shardTimes holds, for each kind, the time the store gave each shard
-	// folder when it was last listed (store.ShardTimer).
+	// folder when it was last listed (store.ShardTimer), kept once the
+	// listing of the folder ended and the saves of the batch that holds its
+	// admitted files succeeded; a folder whose listing is under way, or
+	// failed, has none, so the next listing lists it.
 	shardTimes map[store.Kind]map[string]time.Time
 	// lastFull is when every shard of both kinds was last listed: at Open,
 	// then each Limits.FullListing.
@@ -142,6 +163,11 @@ type listSession struct {
 	// row a merge could not read or open, listed at the next refresh so its
 	// file is classed again (Vault.merge).
 	recheck map[string]bool
+	// unlisted holds, by name relative to the vault folder ending in "/",
+	// each shard folder of log/ or packs/ that the store could not list when
+	// last tried, not ready (design 5.4, "Read errors"): its time as the
+	// store last gave it, its first-seen time and its next try (notReady).
+	unlisted map[string]*arrival
 }
 
 // namedFile is a file of log/ read under its own name that is not in the
@@ -158,7 +184,9 @@ type namedFile struct {
 	epoch uint64
 }
 
-// arrival is a file of log/ not delivered or not ready.
+// arrival is a file of log/ not delivered or not ready, or a shard folder
+// of log/ or packs/ that cannot be listed now, whose change signal is then
+// its time alone (listSession.unlisted).
 type arrival struct {
 	sig fileSig
 	// firstSeen is when this device first saw it not delivered, in
@@ -218,6 +246,7 @@ func newListSession(t *state.Timers, capBytes int) *listSession {
 		capBytes:   capBytes,
 		over:       map[string]*shardOver{},
 		recheck:    map[string]bool{},
+		unlisted:   map[string]*arrival{},
 	}
 	for _, m := range t.Misnamed {
 		if strings.HasPrefix(m.Name, "log/") {
@@ -252,7 +281,9 @@ var shardNames = func() (names [256]string) {
 // 5.8); it is published whole and never changed.
 type listFacts struct {
 	// notDelivered holds the first-seen times of the files of log/ listed
-	// but not delivered or not ready (F-018, F-188).
+	// but not delivered or not ready (F-018, F-188), and of the shard
+	// folders of log/ and packs/ that cannot be listed now, one for each
+	// folder, which Status counts beside them (Waiting.NotDelivered).
 	notDelivered []time.Time
 	// newerFiles counts the files of log/ refused by F-028 or F-030, a
 	// warn-only line (design 5.5 step 1, M2-D51), and held the segments
@@ -269,62 +300,67 @@ type listFacts struct {
 // are new, changed, or due to be read again (the slice 4 plan's 3.2 steps 2
 // and 3): every shard at Open (atOpen) and at each full listing, otherwise
 // the shards whose time changed and those that hold a file whose next try
-// has come or whose class rests on keys that changed. A store error stops
-// it (design 6.3); what it read is kept, and the next listing saves it.
+// has come or whose class rests on keys that changed. A shard folder that
+// the store cannot list now is not ready (notReady), and is tried again as
+// design 5.4's back-off has it. Any other store error stops it (design
+// 6.3): a failure to list keys/, log/ or packs/ themselves, or of
+// store.ShardTimer.ShardTimes, or of the one listing of every shard at once
+// that a store without ShardTimer gets. What it read is kept, and the next
+// listing saves it. It stops, with the error, between two files once ctx
+// or the session has ended (Vault.ended), as the merge does between two
+// steps.
 //
 // A listing is full at Open, once Limits.FullListing has passed since the
 // last full one, and when the clock has gone back behind it, so a clock
-// that went back does not put off the next full listing (design 6.4).
+// that went back does not put off the next full listing (design 6.4). A
+// shard folder that is not ready is not listed in full by it: what the
+// listing knew of its files stays, none counting as gone.
 //
 // Each delivered file of log/ it reads is classified (classify; design 5.5;
-// the plan's 3.2 step 4), and the segments to merge are returned: those
-// admitted under a current key, each with its facts file written (M2R-9),
-// and the rows of the seen set whose records the tree does not hold whose
-// segment it found, under any name, delivered and opened. A failed write of
-// a facts file stops it as a store error does. So are returned the updates
-// of rows of the seen set (rowUpdate; copies): the new size and time of a
-// row's file read again under the row's name, and, for a row at whose name
-// no file is listed, the name, size and time of a delivered copy, which
-// the refresh saves with the seen set (saveFresh). What the listing keeps in
-// timers is saved, and what Status reports published, once the seen set is
-// saved and before the merge publishes its first step (saveListing; design
-// 5.3 step 9; the plan's 3.2 step 9 and 3.5).
-func (v *Vault) listFolder(ctx context.Context, now time.Time, atOpen bool) (map[wire.ObjectID]*pendingSeg, map[wire.ObjectID]rowUpdate, error) {
+// the plan's 3.2 step 4). The segments admitted under a current key, each
+// with its facts file written (M2R-9), and the rows of the seen set whose
+// records the tree does not hold whose segment it found, under any name,
+// delivered and opened, are handled in batches as it goes (flush): each
+// batch is saved, the rows of its fresh segments in the seen set, with the
+// updates of rows the listing found with them (rowUpdate), then seen/tags,
+// then timers, then merged in published steps, and dropped, a batch ending
+// at the end of each shard folder or once it holds batchBudget. A failed
+// save stops it as a store error does. It returns the updates of the rows
+// at whose name no file is listed that take the name, size and time of a
+// delivered copy (copies), which the refresh saves once it ends, and
+// whether it published a view.
+func (v *Vault) listFolder(ctx context.Context, now time.Time, atOpen bool) (map[wire.ObjectID]rowUpdate, bool, error) {
 	ls := v.list
 	full := atOpen || now.Before(ls.lastFull) || !now.Before(ls.lastFull.Add(v.o.Limits.FullListing))
 	ls.epoch++
 	current := v.currentKeys()
 	ls.noteKeys(v.ring, current)
 	l := &lister{
-		ctx: ctx, s: v.s, ls: ls, now: now, full: full, fullEvery: v.o.Limits.FullListing, seen: v.ss.firstSeenOf("log/"),
-		ring: v.ring, current: current, set: v.seen, ss: v.ss, pending: map[wire.ObjectID]*pendingSeg{},
-		copies: map[wire.ObjectID]*rowCopy{}, ups: map[wire.ObjectID]rowUpdate{}, foundOther: map[wire.ObjectID]bool{},
+		ctx: ctx, v: v, s: v.s, ls: ls, now: now, full: full, atOpen: atOpen, fullEvery: v.o.Limits.FullListing,
+		seen: v.ss.firstSeenOf("log/", "packs/"), ring: v.ring, current: current, set: v.seen, ss: v.ss,
+		budget: v.o.batchBound(), pending: map[wire.ObjectID]*pendingSeg{}, ups: map[wire.ObjectID]rowUpdate{},
+		copies: map[wire.ObjectID]*rowCopy{}, foundOther: map[wire.ObjectID]bool{},
 	}
 	l.due = ls.dueShards(now)
 	for _, kind := range listedKinds {
 		if err := l.list(kind); err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return nil, nil, ctxErr
-			}
-			return nil, nil, fmt.Errorf("engine: listing %v/: %w", kind, err)
+			return nil, l.published, err
 		}
 	}
 	if full {
 		ls.lastFull = now
 		maps.DeleteFunc(ls.refused, func(_ wire.ObjectID, r *idRefusal) bool { return r.epoch != ls.epoch })
 	}
-	l.recordCopies()
-	return l.pending, l.ups, nil
+	return l.recordCopies(), l.published, nil
 }
 
-// saveListing saves timers, when what the listing holds of log/ changed
-// and timers is not of a newer schema (design 6.1; S4-7 leaves timers
-// written), and then publishes what Status reports of the listing, so that
-// the facts Status reports change only once state holds what they rest on
-// (design 6.3). It runs before the merge publishes anything (design 5.3
-// step 9), so a failed save of timers stops the refresh before it publishes
-// a view; the next listing saves them.
-func (v *Vault) saveListing() error {
+// saveTimers saves timers, when what the listing holds of log/ and packs/
+// changed and timers is not of a newer schema (design 6.1; S4-7 leaves
+// timers written). A listing saves them with each batch, before the batch's
+// first published step (design 5.3 step 9), so a failed save of timers
+// stops the refresh before it publishes a view showing the batch; and once
+// it ends (saveListing). The next listing saves what a failed save left.
+func (v *Vault) saveTimers() error {
 	t, changed := v.list.timers(v.ss.timers)
 	if changed && !v.ss.timersNewer {
 		if err := v.ss.dir.SaveTimers(t); err != nil {
@@ -332,6 +368,16 @@ func (v *Vault) saveListing() error {
 		}
 	}
 	v.ss.timers = t
+	return nil
+}
+
+// saveListing saves timers once a listing ends (saveTimers), and then
+// publishes what Status reports of the listing, so that the facts Status
+// reports change only once state holds what they rest on (design 6.3).
+func (v *Vault) saveListing() error {
+	if err := v.saveTimers(); err != nil {
+		return err
+	}
 	v.lfacts.Store(v.list.facts(v.currentKeys()))
 	return nil
 }
@@ -388,16 +434,23 @@ func (ls *listSession) noteKeys(ring *keyRing, current map[[16]byte]bool) {
 // change"), and those that hold the file of a seen row that a merge could
 // not read (recheck). A first-seen time ahead of now, and a next try more
 // than its wait ahead of now, are first set back to now: the clock went
-// back (design 6.4).
+// back (design 6.4); so are those of the shard folders that are not ready,
+// whose next tries listNow reads.
 func (ls *listSession) dueShards(now time.Time) map[string]bool {
 	due := map[string]bool{}
-	for rel, a := range ls.arriving {
+	back := func(a *arrival) {
 		if a.firstSeen > now.UnixNano() {
 			a.firstSeen = now.UnixNano()
 		}
 		if a.next.Sub(now) > a.wait {
 			a.next = now
 		}
+	}
+	for _, a := range ls.unlisted {
+		back(a)
+	}
+	for rel, a := range ls.arriving {
+		back(a)
 		if !now.Before(a.next) {
 			due[shardOf(rel)] = true
 		}
@@ -435,28 +488,40 @@ func (ls *listSession) dueShards(now time.Time) map[string]bool {
 	return due
 }
 
-// timers returns t with what the listing keeps of log/: a first-seen time
-// for each file not delivered or not ready, and the identification of each
-// misnamed file, each in name order after the entries of other folders,
-// which are kept as t holds them. It returns t itself, and false, when the
-// entries of log/ are those t holds.
+// timers returns t with what the listing keeps of log/ and packs/: a
+// first-seen time for each file of log/ not delivered or not ready, and for
+// each shard folder of either that cannot be listed now, named relative to
+// the vault folder with a final "/", so no file's name is the same
+// [judgement: timers.NotDelivered names files, and F-188's clock is the
+// same for a folder]; and the identification of each misnamed file of log/;
+// each in name order after the entries of other folders, which are kept as
+// t holds them. It returns t itself, and false, when the entries of log/
+// and packs/ are those t holds.
 func (ls *listSession) timers(t *state.Timers) (*state.Timers, bool) {
 	inLog := func(name string) bool { return strings.HasPrefix(name, "log/") }
+	listed := func(name string) bool { return inLog(name) || strings.HasPrefix(name, "packs/") }
+	firsts := map[string]int64{}
+	for rel, a := range ls.arriving {
+		firsts[rel] = a.firstSeen
+	}
+	for rel, a := range ls.unlisted {
+		firsts[rel] = a.firstSeen
+	}
 	var nd []state.NotDeliveredFile
-	for _, rel := range slices.Sorted(maps.Keys(ls.arriving)) {
-		nd = append(nd, state.NotDeliveredFile{Name: rel, FirstSeen: ls.arriving[rel].firstSeen})
+	for _, rel := range slices.Sorted(maps.Keys(firsts)) {
+		nd = append(nd, state.NotDeliveredFile{Name: rel, FirstSeen: firsts[rel]})
 	}
 	var mis []state.MisnamedFile
 	for _, rel := range slices.Sorted(maps.Keys(ls.misnamed)) {
 		m := ls.misnamed[rel]
 		mis = append(mis, state.MisnamedFile{Name: rel, Size: uint64(m.sig.size), ModTime: m.sig.mtime, ObjectID: m.id})
 	}
-	if slices.Equal(nd, slices.DeleteFunc(slices.Clone(t.NotDelivered), func(f state.NotDeliveredFile) bool { return !inLog(f.Name) })) &&
+	if slices.Equal(nd, slices.DeleteFunc(slices.Clone(t.NotDelivered), func(f state.NotDeliveredFile) bool { return !listed(f.Name) })) &&
 		slices.Equal(mis, slices.DeleteFunc(slices.Clone(t.Misnamed), func(m state.MisnamedFile) bool { return !inLog(m.Name) })) {
 		return t, false
 	}
 	out := *t
-	out.NotDelivered = append(slices.DeleteFunc(slices.Clone(t.NotDelivered), func(f state.NotDeliveredFile) bool { return inLog(f.Name) }), nd...)
+	out.NotDelivered = append(slices.DeleteFunc(slices.Clone(t.NotDelivered), func(f state.NotDeliveredFile) bool { return listed(f.Name) }), nd...)
 	out.Misnamed = append(slices.DeleteFunc(slices.Clone(t.Misnamed), func(m state.MisnamedFile) bool { return inLog(m.Name) }), mis...)
 	return &out, true
 }
@@ -470,6 +535,9 @@ func (ls *listSession) timers(t *state.Timers) (*state.Timers, bool) {
 func (ls *listSession) facts(current map[[16]byte]bool) *listFacts {
 	f := &listFacts{}
 	for _, a := range ls.arriving {
+		f.notDelivered = append(f.notDelivered, time.Unix(0, a.firstSeen))
+	}
+	for _, a := range ls.unlisted {
 		f.notDelivered = append(f.notDelivered, time.Unix(0, a.firstSeen))
 	}
 	held := map[wire.ObjectID]bool{}
@@ -502,12 +570,13 @@ func (ls *listSession) facts(current map[[16]byte]bool) *listFacts {
 	return f
 }
 
-// firstSeenOf returns the first-seen times that timers holds for the files
-// whose names begin with prefix, by name relative to the vault folder.
-func (ss *sessionState) firstSeenOf(prefix string) map[string]int64 {
+// firstSeenOf returns the first-seen times that timers holds for the files,
+// and the shard folders, whose names begin with one of prefixes, by name
+// relative to the vault folder.
+func (ss *sessionState) firstSeenOf(prefixes ...string) map[string]int64 {
 	m := map[string]int64{}
 	for _, nd := range ss.timers.NotDelivered {
-		if strings.HasPrefix(nd.Name, prefix) {
+		if slices.ContainsFunc(prefixes, func(p string) bool { return strings.HasPrefix(nd.Name, p) }) {
 			m[nd.Name] = nd.FirstSeen
 		}
 	}
@@ -517,40 +586,52 @@ func (ss *sessionState) firstSeenOf(prefix string) map[string]int64 {
 // lister is one listing of log/ and packs/.
 type lister struct {
 	ctx       context.Context
+	v         *Vault
 	s         store.Store
 	ls        *listSession
 	now       time.Time
 	full      bool
+	atOpen    bool
 	fullEvery time.Duration
 	// due holds the shards of log/ that hold a file whose next try has
-	// come, and seen the first-seen times timers holds for files of log/.
+	// come, and seen the first-seen times timers holds for files of log/
+	// and shard folders of log/ and packs/.
 	due  map[string]bool
 	seen map[string]int64
 	// ring and current are the keys the session holds and the current
 	// ones, set the seen set, and ss this device's state of the vault, for
-	// classification (design 5.5). pending holds the segments to merge,
-	// and kept about the bytes of the records they keep.
+	// classification (design 5.5).
 	ring    *keyRing
 	current map[[16]byte]bool
 	set     *seenSet
 	ss      *sessionState
-	pending map[wire.ObjectID]*pendingSeg
-	kept    int
+	// The batch (flush): pending holds the segments to merge since the last
+	// batch, ups the updates of rows found with them (rowUpdate), tags what
+	// the fresh ones give seen/tags, and held about what the batch holds in
+	// memory, which ends it once it reaches budget. published is set once a
+	// batch, or a save that started S4-7, published a view.
+	pending   map[wire.ObjectID]*pendingSeg
+	ups       map[wire.ObjectID]rowUpdate
+	tags      tagFold
+	held      int
+	budget    int
+	published bool
 	// shard is the shard folder of log/ being listed, "" for every shard at
 	// once, whose files past the budget of S4-11 count in ls.over[shard].
 	shard string
 
 	// What the listing finds of the seen set's files, for the updates of
-	// its rows (rowUpdate). ups holds the updates. copies holds, for a row,
-	// the delivered copy found under a name other than the row's that
-	// F-021's order puts first (noteCopy). found marks, by the seen set's
-	// shard and the row's place in it, each row whose correct name, the one
-	// it records, the listing listed, one bit a row of a listed shard, and
-	// foundOther each row whose recorded other name it listed (F-019).
-	// segShards holds the shard folders of log/ there are now, and
-	// segListed those the listing listed; allListed is set when it listed
-	// every one, as a full listing and a store without store.ShardTimer do.
-	ups        map[wire.ObjectID]rowUpdate
+	// its rows that copies give (recordCopies). copies holds, for a row, the
+	// delivered copy found under a name other than the row's that F-021's
+	// order puts first (noteCopy). found marks, by the seen set's shard and
+	// the row's place in it, each row whose correct name, the one it
+	// records, the listing listed, one bit a row of a listed shard, and
+	// foundOther each row whose recorded other name it listed (F-019); a
+	// row that a batch adds is marked as its file is (flush). segShards
+	// holds the shard folders of log/ there are now, and segListed those the
+	// listing listed; allListed is set when it listed every one, as a full
+	// listing with no shard folder that is not ready, and a store without
+	// store.ShardTimer, do.
 	copies     map[wire.ObjectID]*rowCopy
 	found      [256][]uint64
 	foundOther map[wire.ObjectID]bool
@@ -558,6 +639,37 @@ type lister struct {
 	segListed  map[string]bool
 	allListed  bool
 }
+
+// batchCounts is what a batch of a listing held as it was saved
+// (Options.countBatch): the segments to merge, fresh and rows of the seen
+// set, the tags of their seen lists folded, and the bytes it counted toward
+// its bound.
+type batchCounts struct {
+	segments, tags, bytes int
+}
+
+// batchBudget bounds what a listing holds of the segments it admits
+// between their classification and their merge: their rows to save, the
+// records kept for the merge, the tags their seen lists give seen/tags, and
+// the updates of rows found with them. Once it is reached, and at the end
+// of each shard folder, the batch is saved, merged and dropped (flush), so
+// what a refresh or Open holds of them does not grow with their number
+// (layout condition LR-18; the plan's 3.2 step 2: each shard "processed and
+// dropped before the next") [judgement: the 1 MiB that sub-step 7 kept of
+// records for the merge; the main Claude session's decision on finding
+// pending-holds-whole-arrival, which the owner will confirm]. A batch may
+// pass it by what one segment brings, which keeps its records only while
+// they fit (keep).
+const batchBudget = 1 << 20
+
+// pendingCost is about what a segment to merge costs in a batch besides its
+// records and its tags: its pendingSeg, its place in the batch's map and its
+// name [judgement: pendingSeg is 224 bytes, measured with unsafe.Sizeof on
+// darwin/arm64, Go 1.26.0, in a scratch test not kept]; upCost is what an
+// update of a row costs.
+func pendingCost(rel string) int { return 320 + len(rel) }
+
+func upCost(rel string) int { return 96 + len(rel) }
 
 // rowCopy is a delivered file of a seen row's segment under a name other
 // than the row's: its name relative to the vault folder and its change
@@ -572,110 +684,301 @@ type rowCopy struct {
 // keys, taken now, so every folder F-017 makes a shard folder is listed. A
 // store without store.ShardTimer cannot name its shards, so it gets one
 // listing of every shard at once, as design 5.4 gives it a full listing
-// each refresh, a listing held whole unless the store lists in batches. The
-// entries of the files that the shards listed no longer hold are then
-// dropped, and so are those of shard folders that have gone.
+// each refresh, a listing held whole unless the store lists in batches.
+//
+// Each shard folder's batch is saved at its end, and only then is the time
+// the store gave the folder kept, so a folder whose listing or saves did
+// not end is listed at the next listing (the plan's 3.5: "Every step can be
+// repeated, so the next refresh repairs a crash between two writes"); the
+// batch is then merged (endShard). A shard folder that the store cannot
+// list now is not ready (notReady): it keeps no time, and is listed again
+// once its time changes or its next try comes (listNow). The entries of the
+// files that the shards listed no longer hold are then dropped, and so are
+// those of shard folders that have gone, but not those of a folder that is
+// not ready: nothing in it counts as gone.
 func (l *lister) list(kind store.Kind) error {
 	st, ok := l.s.(store.ShardTimer)
 	if !ok {
-		if err := l.listShard(kind, ""); err != nil {
+		failed, err := l.listShard(kind, "")
+		switch {
+		case err != nil:
+			return err
+		case failed != nil:
+			return fmt.Errorf("engine: listing %v/: %w", kind, failed)
+		}
+		if err := l.endShard(nil); err != nil {
 			return err
 		}
 		if kind == store.KindSegment {
 			l.allListed = true
 		}
-		l.sweep(kind, nil)
+		l.sweep(kind, func(string) bool { return true })
 		return nil
 	}
 	times, err := st.ShardTimes(l.ctx, kind)
 	if err != nil {
-		return err
+		if e := l.v.ended(l.ctx); e != nil {
+			return e
+		}
+		return fmt.Errorf("engine: listing %v/: %w", kind, err)
 	}
 	last := l.ls.shardTimes[kind]
+	if last == nil {
+		last = map[string]time.Time{}
+		l.ls.shardTimes[kind] = last
+	}
 	listed := map[string]bool{}
 	for _, shard := range slices.Sorted(maps.Keys(times)) {
-		if old, ok := last[shard]; ok && old.Equal(times[shard]) && !l.full && !(kind == store.KindSegment && l.due[shard]) {
+		if !l.listNow(kind, shard, times[shard], last) {
 			continue
 		}
-		if err := l.ctx.Err(); err != nil {
+		if err := l.v.ended(l.ctx); err != nil {
 			return err
 		}
-		if err := l.listShard(kind, shard); err != nil {
+		// The folder's time is kept again only once its batch is saved.
+		delete(last, shard)
+		failed, err := l.listShard(kind, shard)
+		if err != nil {
 			return err
 		}
-		listed[shard] = true
+		if failed != nil {
+			l.notReady(kind, shard, times[shard])
+		}
+		err = l.endShard(func() {
+			if failed == nil {
+				last[shard] = times[shard]
+				delete(l.ls.unlisted, folderName(kind, shard))
+				listed[shard] = true
+			}
+		})
+		if err != nil {
+			return err
+		}
 	}
-	l.ls.shardTimes[kind] = times
+	there := func(shard string) bool { _, ok := times[shard]; return ok }
+	maps.DeleteFunc(last, func(shard string, _ time.Time) bool { return !there(shard) })
+	maps.DeleteFunc(l.ls.unlisted, func(name string, _ *arrival) bool {
+		return strings.HasPrefix(name, kindFolder(kind)) && !there(shardOf(name))
+	})
 	if kind == store.KindSegment {
-		for shard := range l.ls.over {
-			if _, ok := times[shard]; !ok {
-				delete(l.ls.over, shard)
-			}
+		maps.DeleteFunc(l.ls.over, func(shard string, _ *shardOver) bool { return !there(shard) })
+		maps.DeleteFunc(l.ls.recheck, func(shard string, _ bool) bool { return !there(shard) })
+		all := true
+		for shard := range times {
+			all = all && listed[shard]
 		}
-		for shard := range l.ls.recheck {
-			if _, ok := times[shard]; !ok {
-				delete(l.ls.recheck, shard)
-			}
-		}
-		l.segShards, l.segListed, l.allListed = times, listed, l.full
+		l.segShards, l.segListed, l.allListed = times, listed, l.full && all
 	}
-	if l.full {
-		// Every shard folder there is was listed, so an entry the listing
-		// did not list is of a file gone, also in a shard folder that went
-		// while the device was off.
-		l.sweep(kind, nil)
-		return nil
-	}
-	for shard := range last {
-		if _, ok := times[shard]; !ok {
-			listed[shard] = true
-		}
-	}
-	l.sweep(kind, listed)
+	// A shard folder listed, or gone, has lost the files the listing did
+	// not list, also one that went while the device was off; one not listed,
+	// as one that is not ready, keeps them.
+	l.sweep(kind, func(shard string) bool { return listed[shard] || !there(shard) })
 	return nil
 }
+
+// listNow reports whether the listing lists the shard folder shard of kind,
+// whose time the store gives as t now, last holding the times kept: one
+// that is not ready once its time changed or its next try has come, whatever
+// the listing (design 5.4's back-off); any other at a full listing, when it
+// has no time kept or its time changed, and, of log/, when it holds a file
+// due to be read again (due).
+func (l *lister) listNow(kind store.Kind, shard string, t time.Time, last map[string]time.Time) bool {
+	if a := l.ls.unlisted[folderName(kind, shard)]; a != nil {
+		return a.sig.mtime != t.UnixNano() || !l.now.Before(a.next)
+	}
+	old, ok := last[shard]
+	return l.full || !ok || !old.Equal(t) || kind == store.KindSegment && l.due[shard]
+}
+
+// kindFolder returns the name of the folder of kind relative to the vault
+// folder, with its final "/": "log/" or "packs/".
+func kindFolder(kind store.Kind) string {
+	if kind == store.KindPack {
+		return "packs/"
+	}
+	return "log/"
+}
+
+// folderName returns the name of the shard folder shard of kind relative to
+// the vault folder, with a final "/", as timers keeps a folder that is not
+// ready (listSession.unlisted).
+func folderName(kind store.Kind, shard string) string { return kindFolder(kind) + shard + "/" }
+
+// listFailure wraps an error of a listing's handler of a file, or of its
+// batch, so that listShard tells it from the store's own errors.
+type listFailure struct{ err error }
+
+func (e *listFailure) Error() string { return e.err.Error() }
+func (e *listFailure) Unwrap() error { return e.err }
 
 // listShard lists the shard folder shard of kind, "" for every shard at
 // once, and handles each file it holds as it comes: through a
 // store.BatchLister a batch at a time, so a shard folder that someone filled
 // with very many files costs time, not memory (the plan's R8), and
-// otherwise with List.
-func (l *lister) listShard(kind store.Kind, shard string) error {
+// otherwise with List. An error of a file's handler, of a batch's saves or
+// merge (flush) or the end of the listing's context or of the session is
+// returned as err. The store's own failure to list the folder is returned
+// as failed: what the listing counted past the budget of S4-11 in the
+// folder is then as its last listing counted it, the files it handled
+// before the failure staying handled.
+func (l *lister) listShard(kind store.Kind, shard string) (failed, err error) {
 	handle := l.segment
+	var overBefore *shardOver
 	if kind == store.KindPack {
 		handle = l.pack
 	} else {
 		// What the last listing of this shard folder counted past the
-		// budget of S4-11 is counted again from its files.
+		// budget of S4-11 is counted again from its files; and its files are
+		// classed again, those of seen rows a merge could not read among
+		// them, which a merge of this listing marks again.
 		l.shard = shard
+		overBefore = l.ls.over[shard]
 		delete(l.ls.over, shard)
+		if shard == "" {
+			clear(l.ls.recheck)
+		} else {
+			delete(l.ls.recheck, shard)
+		}
 	}
 	each := func(items []store.Item) error {
 		for _, it := range items {
 			if err := handle(it); err != nil {
-				return err
+				return &listFailure{err}
 			}
 		}
 		return nil
 	}
-	var err error
 	if bl, ok := l.s.(store.BatchLister); ok {
-		err = bl.ListEach(l.ctx, kind, shard, each)
+		failed = bl.ListEach(l.ctx, kind, shard, each)
 	} else {
 		var items []store.Item
-		if items, err = l.s.List(l.ctx, kind, shard); err == nil {
-			err = each(items)
+		if items, failed = l.s.List(l.ctx, kind, shard); failed == nil {
+			failed = each(items)
 		}
 	}
-	// The files of seen rows that a merge could not read are classed again
-	// once their shard folder is listed whole.
+	var lf *listFailure
 	switch {
-	case err != nil || kind != store.KindSegment:
-	case shard == "":
-		clear(l.ls.recheck)
-	default:
-		delete(l.ls.recheck, shard)
+	case failed == nil:
+		return nil, nil
+	case errors.As(failed, &lf):
+		return nil, lf.err
 	}
+	if err := l.v.ended(l.ctx); err != nil {
+		return nil, err
+	}
+	if kind == store.KindSegment {
+		delete(l.ls.over, shard)
+		if overBefore != nil {
+			l.ls.over[shard] = overBefore
+		}
+	}
+	return failed, nil
+}
+
+// notReady records that the store could not list the shard folder shard of
+// kind, whose time it gave as t, now: the folder is not ready, as a file
+// that cannot be read now is, never damage (design 5.4, "Read errors"; the
+// main Claude session's decision on finding
+// unlistable-shard-folder-stops-open of the review of slice 4's part B1,
+// which the owner will confirm). Its first-seen time is the one timers holds
+// for it, or now, so F-188's report covers it across restarts, and
+// Status.Waiting.NotDelivered counts it; it is listed again once its time
+// changes, or else after its wait, which is 1 minute after a try that found
+// its time changed or new, and twice the last one after a try at the same
+// time, up to Limits.FullListing (listNow), as a file not delivered is
+// (arrive).
+func (l *lister) notReady(kind store.Kind, shard string, t time.Time) {
+	name := folderName(kind, shard)
+	a := l.ls.unlisted[name]
+	if a == nil {
+		first := l.now.UnixNano()
+		if seen, ok := l.seen[name]; ok && seen <= first {
+			first = seen
+		}
+		a = &arrival{firstSeen: first}
+		l.ls.unlisted[name] = a
+	}
+	l.backOff(a, fileSig{mtime: t.UnixNano()})
+}
+
+// backOff sets the next try of a, a file not delivered or not ready or a
+// shard folder that cannot be listed, tried now with the change signal sig
+// (design 5.4): 1 minute after a try that found it changed or new, twice
+// the last wait after a try at the same signal, up to Limits.FullListing.
+func (l *lister) backOff(a *arrival, sig fileSig) {
+	w := retryFirst
+	if a.wait > 0 && a.sig == sig {
+		w = 2 * a.wait
+	}
+	w = min(w, l.fullEvery)
+	a.sig, a.wait, a.next, a.epoch = sig, w, l.now.Add(w), l.ls.epoch
+}
+
+// endShard ends the listing of a shard folder: its batch is saved, then
+// commit, when set, keeps what the listing learnt of the folder, its time,
+// and the batch is merged (flush).
+func (l *lister) endShard(commit func()) error {
+	if err := l.saveBatch(); err != nil {
+		return err
+	}
+	if commit != nil {
+		commit()
+	}
+	return l.mergeBatch()
+}
+
+// flush saves the batch, merges it and drops it, in the middle of a shard
+// folder once the batch holds its budget.
+func (l *lister) flush() error {
+	if err := l.saveBatch(); err != nil {
+		return err
+	}
+	return l.mergeBatch()
+}
+
+// saveBatch saves the batch in the plan's 3.5 order (design 5.3 step 9;
+// 6.3): the facts files of its fresh segments were written as each was
+// admitted; then their rows and the updates of rows in their seen/xx files,
+// then seen/tags (saveFresh); then timers (saveTimers). Only then may a
+// view that shows them be published (mergeBatch). The rows the batch added
+// to the seen set are marked listed at the names they record, as their
+// files were, so the copies of their segments that the listing finds do not
+// take their place (recordCopies).
+func (l *lister) saveBatch() error {
+	if len(l.pending) == 0 && len(l.ups) == 0 {
+		return nil
+	}
+	if l.v.o.countBatch != nil {
+		l.v.o.countBatch(batchCounts{segments: len(l.pending), tags: len(l.tags.touched), bytes: l.held})
+	}
+	published, err := l.v.saveFresh(l.pending, l.ups, &l.tags, l.atOpen)
+	l.published = l.published || published
+	if err != nil {
+		return err
+	}
+	if err := l.v.saveTimers(); err != nil {
+		return err
+	}
+	for _, p := range l.pending {
+		if p.fresh {
+			id, fits := segmentNamed(p.rel)
+			l.markFound(p.rel, id, fits)
+		}
+	}
+	l.ups, l.tags = map[wire.ObjectID]rowUpdate{}, tagFold{}
+	return nil
+}
+
+// mergeBatch merges the segments of the batch in published steps (merge),
+// and drops the batch.
+func (l *lister) mergeBatch() error {
+	pend := l.pending
+	l.pending, l.held = map[wire.ObjectID]*pendingSeg{}, 0
+	if len(pend) == 0 {
+		return nil
+	}
+	published, err := l.v.merge(l.ctx, pend, l.atOpen)
+	l.published = l.published || published
 	return err
 }
 
@@ -698,7 +1001,27 @@ func (l *lister) pack(store.Item) error { return nil }
 // as a copy of the row's segment under another name is noted as one
 // (noteCopy), and each file listed at the name a row records marks the
 // row's file listed (markFound).
+//
+// It first stops the listing once its context or the session has ended
+// (Close), so that Close waits for one file, not for the rest of the
+// listing (finding close-waits-for-listing of the review of slice 4's part
+// B1); and once the batch holds its budget, it saves and merges the batch
+// before the next file (flush).
 func (l *lister) segment(it store.Item) error {
+	if err := l.v.ended(l.ctx); err != nil {
+		return err
+	}
+	if err := l.handle(it); err != nil {
+		return err
+	}
+	if l.held >= l.budget {
+		return l.flush()
+	}
+	return nil
+}
+
+// handle handles the file of log/ it as segment says.
+func (l *lister) handle(it store.Item) error {
 	rel := "log/" + it.Name
 	sig := sigOf(it)
 	id, fits := segmentNamed(rel)
@@ -780,9 +1103,11 @@ func (l *lister) markFound(rel string, id wire.ObjectID, fits bool) {
 	if i < 0 || l.set.shards[id[0]].rows[i].flags&rowMisnamed != 0 {
 		return
 	}
+	// A batch adds rows to the seen set as the listing goes, after the
+	// rows' places it marked.
 	bits := l.found[id[0]]
-	if bits == nil {
-		bits = make([]uint64, (len(l.set.shards[id[0]].rows)+63)/64)
+	if need := (len(l.set.shards[id[0]].rows) + 63) / 64; len(bits) < need {
+		bits = append(bits, make([]uint64, need-len(bits))...)
 		l.found[id[0]] = bits
 	}
 	bits[i/64] |= 1 << (i % 64)
@@ -794,7 +1119,7 @@ func (l *lister) listedAt(r *seenRow) bool {
 		return l.foundOther[r.id]
 	}
 	i, bits := l.set.index(r.id), l.found[r.id[0]]
-	return i >= 0 && bits != nil && bits[i/64]&(1<<(i%64)) != 0
+	return i >= 0 && i/64 < len(bits) && bits[i/64]&(1<<(i%64)) != 0
 }
 
 // noteCopy notes rel, of log/ with the change signal sig, as a delivered
@@ -814,19 +1139,26 @@ func (l *lister) noteCopy(id wire.ObjectID, rel string, sig fileSig) {
 	l.copies[id] = &rowCopy{rel: rel, sig: sig}
 }
 
-// recordCopies runs once the listing is done: a row of the seen set at
-// whose recorded name the listing listed no file, when it listed that name's
-// shard folder, or that folder is gone, and for which it found a delivered
-// copy under another name, takes the copy's name, size and time (rowUpdate),
-// which the refresh saves in the row's seen/xx file before it publishes
-// anything (saveFresh), so the next rebuild reads the copy (the main Claude
-// session's decision on findings renamed-seen-segment-dropped-after-restart
-// and renamed-merged-segment-never-merged-after-restart, which the owner will
-// confirm; F-019, F-021). A file still listed at the recorded name, though
-// not delivered, keeps the name it is [judgement: the decision's "no longer
-// listed"; the next Open then reads the copy in the listing, as for any row
-// its rebuild cannot read].
-func (l *lister) recordCopies() {
+// recordCopies runs once the listing is done, and returns the updates of
+// rows that copies give: a row of the seen set at whose recorded name the
+// listing listed no file, when it listed that name's shard folder, or that
+// folder is gone, and for which it found a delivered copy under another
+// name, takes the copy's name, size and time (rowUpdate), which the refresh
+// saves in the row's seen/xx file once the listing ends (refreshFolder), so
+// the next rebuild reads the copy (the main Claude session's decision on
+// findings renamed-seen-segment-dropped-after-restart and
+// renamed-merged-segment-never-merged-after-restart, which the owner will
+// confirm; F-019, F-021). A row merged from such a copy in a batch of the
+// listing is shown before its seen/xx file records the copy's name: a crash
+// between the two leaves the row its old name, which the next Open's
+// rebuild cannot read and whose copy its listing then reads and merges, as
+// for any row its rebuild cannot read [judgement: F-021's order needs every
+// copy the listing finds, so the name is known only once it ends]. A file
+// still listed at the recorded name, though not delivered, keeps the name it
+// is [judgement: the decision's "no longer listed"; the next Open then reads
+// the copy in the listing, as for any row its rebuild cannot read].
+func (l *lister) recordCopies() map[wire.ObjectID]rowUpdate {
+	ups := map[wire.ObjectID]rowUpdate{}
 	for id, c := range l.copies {
 		r := l.set.row(id)
 		if r == nil || l.listedAt(r) {
@@ -837,8 +1169,9 @@ func (l *lister) recordCopies() {
 				continue
 			}
 		}
-		l.ups[id] = rowUpdate{name: c.rel, sig: c.sig}
+		ups[id] = rowUpdate{name: c.rel, sig: c.sig}
 	}
+	return ups
 }
 
 // read reads the file of log/ it, of name rel and change signal sig, and
@@ -899,6 +1232,9 @@ func (l *lister) read(it store.Item, rel string, sig fileSig, claimed wire.Objec
 	atRow := r != nil && l.set.name(r) == rel
 	switch {
 	case atRow && !r.matches(sig) && r.flags&rowGone == 0:
+		if _, ok := l.ups[id]; !ok {
+			l.held += upCost(rel)
+		}
 		l.ups[id] = rowUpdate{name: rel, sig: sig}
 	case !atRow:
 		l.noteCopy(id, rel, sig)
@@ -919,12 +1255,6 @@ func (l *lister) read(it store.Item, rel string, sig fileSig, claimed wire.Objec
 	return nil
 }
 
-// keepBudget bounds the bytes of records that the segments a listing
-// admits keep for the merge, which then reads the others again (the plan's
-// 3.3) [judgement: a refresh of a few segments reads each once, and a large
-// arrival holds about one step's records at a time].
-const keepBudget = 1 << 20
-
 // classify classes the delivered segment b, read under rel with the change
 // signal sig, whose bytes have the object id id (design 5.5; the plan's 3.2
 // step 4), and returns its class with the key id it rests on:
@@ -933,13 +1263,15 @@ const keepBudget = 1 << 20
 //     any name, a misnamed file being used exactly as if it were correctly
 //     named (F-019, F-021); one whose records the tree does not hold that no
 //     key held opens now is segSeenWaiting, read again once the keys held
-//     change; a copy of a segment admitted in this listing, or classified
-//     before under its own name, answers as it did, and so does one of an
-//     object id refused before, but for a class that rests on the keys held
-//     when they changed since, so a segment is decrypted once however many
-//     copies hold it (F-021, F-162); a refusal under its own name is not
-//     taken, since a file there past the cap was refused before its bytes
-//     were hashed, and a header is read again at little cost;
+//     change; a copy of a segment admitted in this listing's batch, or
+//     classified before under its own name, answers as it did, one of a
+//     segment that an earlier batch saved being of the seen set now, and so
+//     does one of an object id refused before, but for a class that rests
+//     on the keys held when they changed since, so a segment is decrypted
+//     once however many copies hold it (F-021, F-162); a refusal under its
+//     own name is not taken, since a file there past the cap was refused
+//     before its bytes were hashed, and a header is read again at little
+//     cost;
 //   - its header refused: of another minor or for a newer reader, segNewer
 //     (F-028, F-030; warn-only, M2-D51), otherwise segRefused (F-161);
 //   - under a key id the device does not hold, segNoKey (F-187); under one
@@ -949,10 +1281,11 @@ const keepBudget = 1 << 20
 //   - opened under a key that is not current, a retired one, segRetired
 //     (S4-2);
 //   - opened under a current key, segAdmitted: its facts file is written
-//     (M2R-9), and it joins the segments to merge, with its seen row and
-//     its records while they fit keepBudget; while a durable state file is
-//     damaged or newer (S4-7), nothing new is merged and no facts file is
-//     written.
+//     (M2R-9), and it joins the batch of segments to merge, with its seen
+//     row and its records while they fit the batch's budget, its seen list
+//     folded into the batch's tags for seen/tags (tagFold) and not kept;
+//     while a durable state file is damaged or newer (S4-7), nothing new is
+//     merged and no facts file is written.
 //
 // A failed write of a facts file is its only error.
 func (l *lister) classify(id wire.ObjectID, rel string, sig fileSig, b []byte) (segClass, [16]byte, error) {
@@ -965,6 +1298,7 @@ func (l *lister) classify(id wire.ObjectID, rel string, sig fileSig, b []byte) (
 					return segSeenWaiting, key, nil
 				}
 				p := &pendingSeg{id: id, rel: rel, key: key}
+				l.held += pendingCost(rel)
 				l.keep(p, seg, len(b))
 				l.pending[id] = p
 			}
@@ -997,22 +1331,23 @@ func (l *lister) classify(id wire.ObjectID, rel string, sig fileSig, b []byte) (
 	if err := l.ss.saveFacts(id, factsOf(seg)); err != nil {
 		return 0, h.KeyID, err
 	}
-	p := &pendingSeg{id: id, rel: rel, key: h.KeyID, fresh: true, entry: seenEntryOf(b, seg, rel, sig.mtime), named: slices.Clone(seg.Seen)}
+	p := &pendingSeg{id: id, rel: rel, key: h.KeyID, fresh: true, entry: seenEntryOf(b, seg, rel, sig.mtime)}
+	l.held += pendingCost(rel) + foldTagCost*l.tags.add(id, &p.entry, seg.Seen)
 	l.keep(p, seg, len(b))
 	l.pending[id] = p
 	return segAdmitted, h.KeyID, nil
 }
 
 // keep gives p the records of its segment seg, of size bytes, for the
-// merge, while what the pending segments keep stays within keepBudget, a
+// merge, while what the batch holds stays within its budget (batchBudget), a
 // segment's records being taken at about twice its size until they are
 // copied [judgement]; past it, the merge reads the segment again.
 func (l *lister) keep(p *pendingSeg, seg *format.Segment, size int) {
-	if l.kept+2*size > keepBudget {
+	if l.held+2*size > l.budget {
 		return
 	}
 	p.ents = entriesOf(p.id, seg)
-	l.kept += entriesSize(p.ents)
+	l.held += entriesSize(p.ents)
 }
 
 // arrive records that the file rel is not delivered or not ready (design
@@ -1030,12 +1365,7 @@ func (l *lister) arrive(rel string, sig fileSig, claimed wire.ObjectID, fits boo
 		a = &arrival{firstSeen: first}
 		l.ls.arriving[rel] = a
 	}
-	w := retryFirst
-	if a.wait > 0 && a.sig == sig {
-		w = 2 * a.wait
-	}
-	w = min(w, l.fullEvery)
-	a.sig, a.wait, a.next, a.epoch = sig, w, l.now.Add(w), l.ls.epoch
+	l.backOff(a, sig)
 	l.ls.dropMisnamed(rel)
 	l.ls.dropMisRefused(rel)
 	if fits {
@@ -1078,15 +1408,16 @@ func (ls *listSession) forget(rel string, claimed wire.ObjectID, fits bool) {
 	}
 }
 
-// sweep drops the entries of the files of log/ in the shards listed, nil
-// for every shard, that the listing did not list.
-func (l *lister) sweep(kind store.Kind, listed map[string]bool) {
+// sweep drops the entries of the files of log/ that the listing did not
+// list in the shard folders that swept says it lists whole or that have
+// gone.
+func (l *lister) sweep(kind store.Kind, swept func(shard string) bool) {
 	if kind != store.KindSegment {
 		return
 	}
 	cur := l.ls.epoch
 	gone := func(rel string, epoch uint64) bool {
-		return epoch != cur && (listed == nil || listed[shardOf(rel)])
+		return epoch != cur && swept(shardOf(rel))
 	}
 	maps.DeleteFunc(l.ls.arriving, func(rel string, a *arrival) bool { return gone(rel, a.epoch) })
 	for rel, m := range l.ls.misnamed {
@@ -1100,7 +1431,7 @@ func (l *lister) sweep(kind store.Kind, listed map[string]bool) {
 		}
 	}
 	for b, named := range l.ls.named {
-		if listed == nil || listed[shardNames[b]] {
+		if swept(shardNames[b]) {
 			for id, n := range named {
 				if n.epoch != cur {
 					l.ls.dropNamed(id)
