@@ -44,8 +44,8 @@ jobs:
   test:
     name: ${{ matrix.os }}, Go ${{ matrix.go }}
     runs-on: ${{ matrix.os }}
-    # Estimated [judgement]: about 15 minutes with the newest Go, the fuzz
-    # smoke of 24 targets about 13 of them, and about 2 with the oldest. At
+    # Estimated [judgement]: about 16 minutes with the newest Go, the fuzz
+    # smoke of 25 targets about 14 of them, and about 2 with the oldest. At
     # 21 targets the newest Go's jobs took 12 to 13 minutes on all three
     # systems, the fuzz smoke 11 to 12 of them (CI run 48384035456, commit
     # aad2637).
@@ -185,13 +185,14 @@ jobs:
   # Go, in a job of its own, so that its time does not add to the fuzz
   # smoke's and a failure in either does not skip the other. go test stops a
   # test binary after 10 minutes unless told otherwise. internal/tree's tests
-  # took 245 seconds under the race detector on an Apple M4 Max (commit
-  # 6541bd6). Under the race detector this workflow ran M1's engine and
-  # format tests 3.2 and 5.4 times slower than that Mac did (commit
-  # aad2637), so the tree's may take 13 to 22 minutes here [judgement]; each
-  # test binary gets 45 minutes, about twice that. Estimated job time: 15 to
-  # 25 minutes [judgement]. The job's limit is above the step's, so a test
-  # that hangs ends in go test's goroutine dump, not a cancelled job.
+  # took 370 seconds under the race detector on an Apple M4 Max (commit
+  # 3dac2ea), 64 of them in TestMergeLargeSetsEachStep, the slowest. Under
+  # the race detector this workflow ran M1's engine and format tests 3.2 and
+  # 5.4 times slower than that Mac did (commit aad2637), so the tree's may
+  # take 20 to 33 minutes here [judgement]; each test binary gets 45
+  # minutes, 1.35 to 2.3 times that. Estimated job time: 22 to 36 minutes
+  # [judgement]. The job's limit is above the step's, so a test that hangs
+  # ends in go test's goroutine dump, not a cancelled job.
   race:
     name: ubuntu-latest, newest Go, race detector
     runs-on: ubuntu-latest
@@ -215,22 +216,23 @@ jobs:
         run: CGO_ENABLED=1 go test -race -count=1 -timeout 45m ./...
 
   # Ten minutes per fuzz target, nightly (design 11.2, [judgement] there), on
-  # Linux with the newest Go [judgement]. One job would need about 241
-  # minutes for 24 targets, so the list is split into shards, each a job of
+  # Linux with the newest Go [judgement]. One job would need about 251
+  # minutes for 25 targets, so the list is split into shards, each a job of
   # its own, that run side by side (M2 design 9.6, condition M2R-40).
   # ci/fuzz.sh puts target k of ci/fuzz-targets.txt, counting from 0, in
   # shard k % n + 1 of n, and runs each shard's targets newest first.
-  # Estimated time per shard of 8 targets: about 81 minutes [judgement], 10
-  # minutes of fuzzing per target, about 2 seconds more to build and list it
-  # (as in the per-change smoke), and a minute to set up. Add a shard to the
-  # list below before a shard would hold more than 10 targets, about 101
-  # minutes. The benchmarks of M2 design 9 get nightly jobs of their own
-  # (M2 design 9.6, slice 8).
+  # Estimated time per shard [judgement]: shard 1 holds 9 targets, about 91
+  # minutes, and shards 2 and 3 hold 8, about 81: 10 minutes of fuzzing per
+  # target, about 2 seconds more to build and list it (as in the per-change
+  # smoke), and a minute to set up. Add a shard to the list below before a
+  # shard would hold more than 10 targets, about 101 minutes. The
+  # benchmarks of M2 design 9 get nightly jobs of their own (M2 design 9.6,
+  # slice 8).
   fuzz-nightly:
     name: Nightly fuzz, shard ${{ matrix.shard }}, 10 minutes per target
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 150 # [judgement]: a shard of 8 targets takes about 81
+    timeout-minutes: 150 # [judgement]: a shard of 9 targets takes about 91
     strategy:
       fail-fast: false # a shard that fails does not cancel the others
       matrix:
