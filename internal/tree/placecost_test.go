@@ -13,7 +13,9 @@ import (
 	"go/parser"
 	"go/token"
 	"io"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
@@ -246,49 +248,206 @@ func TestOrphanRootFoundOnce(t *testing.T) {
 	wantLinear(t, "the merge in which the chain's parent arrives", 512, func(n int) int { return measure(n).merge })
 }
 
-// wantListsReadThroughCounters fails the test unless placeincr.go reads a
-// list of waiting rows (a waits field) only in incPlacer.prevWaits, and the
-// rows shown in Recovered (folderSpan or folderEntries of rowRecovered)
-// only in incPlacer.prevRecovered, which report each row they hand out to
-// the counting hook; so a scan of either list for each row, whether or not
-// it keeps the rows it reads, adds to the node rows the cost tests count
-// (finding tests/tests/statuses-cost-test-blind-to-prefix-scan). Two other
-// functions name them once a call: lists, which keeps the new snapshot's
-// list of waiting rows, and recovered, which asks only whether Recovered
-// shows a row.
+// waitsReaders names the functions of the package that may read a list of
+// waiting rows (Snapshot's waits field), each with how it reads it: the
+// first reports every row it hands out to the counting hook, and each other
+// reads the list at most once a call, as reading its code shows (finding
+// tests/cost-source-check-reads-one-file). wantListsReadThroughCounters
+// checks that no other function reads it, not how often these are called.
+var waitsReaders = map[string]string{
+	"incPlacer.prevWaits":     "yields prev's waiting rows, reporting each to the counting hook",
+	"incPlacer.lists":         "keeps the new snapshot's list: a search for each row placed again, and one copy when a row joins or leaves it",
+	"merger.changes":          "one pass over the new snapshot's waiting rows, for those whose rendering a change above them may have changed",
+	"Snapshot.fork":           "copies the list's slice to the new snapshot",
+	"Snapshot.deriveRowLists": "builds the list from the node rows, once in the Builder's placement and once in Decode",
+}
+
+// recoveredReaders names, as waitsReaders does, the functions that may read
+// the rows shown in Recovered: that call folderSpan or folderEntries with
+// rowRecovered, or a function that hands one of them its parameter, such
+// as listRow.
+var recoveredReaders = map[string]string{
+	"incPlacer.prevRecovered": "yields the rows prev showed in Recovered, reporting each to the counting hook",
+	"incPlacer.recovered":     "asks only whether Recovered shows a row",
+	"Snapshot.recoveredShown": "asks only whether Recovered shows a row, once in the Builder's placement and once in Decode",
+	"Snapshot.ListRecovered":  "the query that lists Recovered's children, through listRow",
+}
+
+// wantListsReadThroughCounters fails the test unless, in every non-test Go
+// file of the package, only the functions waitsReaders names read a list
+// of waiting rows (a waits field), and only those recoveredReaders names
+// read the rows shown in Recovered, and each of them does. So a scan of
+// either list that any other function makes, for each row or not, keeping
+// the rows it reads or not, fails the test, wherever it is written, and
+// one through incPlacer.prevWaits or prevRecovered adds every row it
+// reads to the node rows the cost tests count (findings
+// tests/tests/statuses-cost-test-blind-to-prefix-scan and
+// tests/cost-source-check-reads-one-file, whose scan, moved into a
+// Snapshot method of folder.go, passed while the check read placeincr.go
+// alone). It reads the source, without types: a function is named as
+// Type.method, a call matched by the name of the function it calls, a read
+// of Recovered seen where the argument is rowRecovered itself, and a
+// function hands folderSpan its parameter when it passes that parameter to
+// it, or to such a function, as it is. It does not see a scan written
+// inside one of the functions named, a call of one that reads its list
+// once for each row (only prevWaits and prevRecovered count what they
+// read), a read through a copy of the list or a function value, or a
+// folder argument computed otherwise, such as a variable set to
+// rowRecovered or a read of the folder index (folders) by its own search.
 func wantListsReadThroughCounters(t *testing.T) {
 	t.Helper()
-	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, "placeincr.go", nil, 0)
+	files, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)
 	}
-	waits := map[string]bool{"prevWaits": true, "lists": true}
-	recovered := map[string]bool{"prevRecovered": true, "recovered": true}
-	for _, d := range f.Decls {
-		fn, ok := d.(*ast.FuncDecl)
-		if !ok || fn.Body == nil {
+	fset := token.NewFileSet()
+	type decl struct {
+		name string // Type.method or function; a place for other declarations
+		node ast.Node
+	}
+	var decls []decl
+	var funcs []*ast.FuncDecl
+	for _, file := range files {
+		if strings.HasSuffix(file, "_test.go") {
 			continue
 		}
-		name := fn.Name.Name
-		ast.Inspect(fn.Body, func(n ast.Node) bool {
+		f, err := parser.ParseFile(fset, file, nil, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range f.Decls {
+			if fn, ok := d.(*ast.FuncDecl); ok {
+				decls = append(decls, decl{funcName(fn), fn})
+				if fn.Body != nil {
+					funcs = append(funcs, fn)
+				}
+				continue
+			}
+			decls = append(decls, decl{"the declaration at " + fset.Position(d.Pos()).String(), d})
+		}
+	}
+	if len(funcs) == 0 {
+		t.Fatal("found no function in the package's files")
+	}
+
+	// passes holds, by the name of a function, the indexes of the
+	// parameters it hands to folderSpan or folderEntries as the folder
+	// row, itself or through another such function.
+	passes := map[string]map[int]bool{"folderSpan": {0: true}, "folderEntries": {0: true}}
+	for changed := true; changed; {
+		changed = false
+		for _, fn := range funcs {
+			params := make(map[string]int)
+			i := 0
+			for _, field := range fn.Type.Params.List {
+				for _, id := range field.Names {
+					params[id.Name] = i
+					i++
+				}
+				if len(field.Names) == 0 {
+					i++
+				}
+			}
+			name := fn.Name.Name
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				c, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				for k := range passes[calleeName(c)] {
+					if j, ok := params[argName(c, k)]; ok && !passes[name][j] {
+						if passes[name] == nil {
+							passes[name] = make(map[int]bool)
+						}
+						passes[name][j], changed = true, true
+					}
+				}
+				return true
+			})
+		}
+	}
+
+	readsWaits, readsRecovered := make(map[string]bool), make(map[string]bool)
+	for _, d := range decls {
+		ast.Inspect(d.node, func(n ast.Node) bool {
 			switch x := n.(type) {
 			case *ast.SelectorExpr:
-				if x.Sel.Name == "waits" && !waits[name] {
-					t.Errorf("%s: %s reads a list of waiting rows, which only incPlacer.prevWaits may read, so the cost tests count every row it reads", fset.Position(x.Pos()), name)
-				}
-			case *ast.CallExpr:
-				sel, ok := x.Fun.(*ast.SelectorExpr)
-				if !ok || sel.Sel.Name != "folderSpan" && sel.Sel.Name != "folderEntries" || len(x.Args) != 1 {
+				if x.Sel.Name != "waits" {
 					break
 				}
-				if arg, ok := x.Args[0].(*ast.Ident); ok && arg.Name == "rowRecovered" && !recovered[name] {
-					t.Errorf("%s: %s reads the rows shown in Recovered, which only incPlacer.prevRecovered may read, so the cost tests count every row it reads", fset.Position(x.Pos()), name)
+				readsWaits[d.name] = true
+				if _, ok := waitsReaders[d.name]; !ok {
+					t.Errorf("%s: %s reads a list of waiting rows, which only the functions waitsReaders names read, incPlacer.prevWaits counting each row it hands out, so that the cost tests count every row a scan reads", fset.Position(x.Pos()), d.name)
+				}
+			case *ast.CallExpr:
+				for k := range passes[calleeName(x)] {
+					if argName(x, k) != "rowRecovered" {
+						continue
+					}
+					readsRecovered[d.name] = true
+					if _, ok := recoveredReaders[d.name]; !ok {
+						t.Errorf("%s: %s reads the rows shown in Recovered (%s of rowRecovered), which only the functions recoveredReaders names read, incPlacer.prevRecovered counting each row it hands out, so that the cost tests count every row a scan reads", fset.Position(x.Pos()), d.name, calleeName(x))
+					}
 				}
 			}
 			return true
 		})
 	}
+	for _, list := range []struct {
+		name  string
+		names map[string]string
+		reads map[string]bool
+	}{{"waitsReaders", waitsReaders, readsWaits}, {"recoveredReaders", recoveredReaders, readsRecovered}} {
+		for name := range list.names {
+			if !list.reads[name] {
+				t.Errorf("%s names %s, which does not read its list: take it out, so that the list names only the readers", list.name, name)
+			}
+		}
+	}
+}
+
+// funcName names fn as waitsReaders does: Type.method for a method, the
+// function's name otherwise.
+func funcName(fn *ast.FuncDecl) string {
+	if fn.Recv == nil || len(fn.Recv.List) == 0 {
+		return fn.Name.Name
+	}
+	typ := fn.Recv.List[0].Type
+	if star, ok := typ.(*ast.StarExpr); ok {
+		typ = star.X
+	}
+	switch x := typ.(type) {
+	case *ast.IndexExpr:
+		typ = x.X
+	case *ast.IndexListExpr:
+		typ = x.X
+	}
+	if id, ok := typ.(*ast.Ident); ok {
+		return id.Name + "." + fn.Name.Name
+	}
+	return fn.Name.Name
+}
+
+// calleeName returns the name of the function or method c calls, or "".
+func calleeName(c *ast.CallExpr) string {
+	switch f := c.Fun.(type) {
+	case *ast.Ident:
+		return f.Name
+	case *ast.SelectorExpr:
+		return f.Sel.Name
+	}
+	return ""
+}
+
+// argName returns the name of c's argument k when it is an identifier, or
+// "".
+func argName(c *ast.CallExpr, k int) string {
+	if k < len(c.Args) {
+		if id, ok := c.Args[k].(*ast.Ident); ok {
+			return id.Name
+		}
+	}
+	return ""
 }
 
 // TestStatusesReadWaitsOnce checks that when a row's status changes
@@ -302,15 +461,21 @@ func wantListsReadThroughCounters(t *testing.T) {
 // nested folders waits under a parent no record has, then the parent's put
 // arrives. The node rows the last merge of each reads grow about as n
 // does, from n = 512 to 1,024, and each result is the fresh merge's. The
-// count holds every row a scan of the waiting rows reads, kept or not:
-// placeincr.go reads them only through incPlacer.prevWaits, which counts
-// each (wantListsReadThroughCounters; finding
+// count holds every row that a scan of the waiting rows through
+// incPlacer.prevWaits reads, kept or not, since it reports each row it
+// hands out; and the source check, wantListsReadThroughCounters, fails the
+// test when a function of the package's non-test files reads them other
+// than those waitsReaders names, wherever it is written (findings
 // tests/tests/statuses-cost-test-blind-to-prefix-scan, whose scan of the
-// waiting rows read every row and counted only those it kept, and passed).
+// waiting rows read every row, counted only those it kept, and passed, and
+// tests/cost-source-check-reads-one-file, where the same scan in folder.go
+// passed). wantListsReadThroughCounters says what the two do not see.
 // Break it by: in incPlacer.statuses, put back commit 19c4170's loop in
 // place of the index's lookup: for _, y := range prev.waits { if n :=
 // prev.nodes.at(y); n.flags&nfOrphan == 0 && n.rparent == f { kids =
-// append(kids, y) } }.
+// append(kids, y) } }; or put that loop, over s.waits, in a Snapshot
+// method of folder.go and call it there (finding
+// tests/cost-source-check-reads-one-file).
 func TestStatusesReadWaitsOnce(t *testing.T) {
 	wantListsReadThroughCounters(t)
 	for _, c := range []struct {
@@ -361,17 +526,24 @@ func TestStatusesReadWaitsOnce(t *testing.T) {
 // keeps it (F-206); and the same with n nodes shown in Recovered, each
 // placed in a file, in place of the waiting files. The node rows the last
 // merge of each reads grow about as n does, from n = 512 to 1,024, and
-// each result is the fresh merge's. The count holds every row a scan of
-// either list reads, kept or not: placeincr.go reads them only through
-// incPlacer.prevWaits and incPlacer.prevRecovered, which count each
-// (wantListsReadThroughCounters; finding
-// tests/tests/statuses-cost-test-blind-to-prefix-scan).
+// each result is the fresh merge's. The count holds every row that a scan
+// of either list through incPlacer.prevWaits or incPlacer.prevRecovered
+// reads, kept or not, since each reports every row it hands out; and the
+// source check, wantListsReadThroughCounters, fails the test when a
+// function of the package's non-test files reads either list other than
+// those waitsReaders and recoveredReaders name, wherever it is written
+// (findings tests/tests/statuses-cost-test-blind-to-prefix-scan and
+// tests/cost-source-check-reads-one-file). wantListsReadThroughCounters
+// says what the two do not see.
 // Break it by: in incPlacer.childrenPrev, put back commit 19c4170's loops
 // in place of the indexes' lookups: for _, y := range prev.waits {
 // visit(y); if parentIs(y) && !fn(y) { return } }, and lo, hi =
 // prev.folderSpan(rowRecovered), then the same over prev.folders.at(i).node
 // for i from lo to hi, with parentIs(y) true when prev.placementOf(y) has
-// x as its parent.
+// x as its parent; or move the second of those loops, without its visits,
+// into a Snapshot method of folder.go that takes the folder row as a
+// parameter, and call it there with rowRecovered (finding
+// tests/cost-source-check-reads-one-file).
 // Rules: F-206.
 func TestChildrenPrevReadsListsOnce(t *testing.T) {
 	wantListsReadThroughCounters(t)
