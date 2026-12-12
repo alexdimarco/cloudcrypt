@@ -207,22 +207,38 @@ func ascending(ids []format.VersionID) bool {
 	return true
 }
 
-// checkRefused refuses with ErrEntry a refused-version map that holds a
-// base list no decoded record holds, as checkBase refuses an entry's (F-172's
-// field table): more than 256 ids, or ids out of ascending order or one id
-// twice (finding merge/checkentry-accepts-format-refused-fields). The map
-// does not hold a refused version's kind, so a move's one base and a
-// delete's at least one cannot be checked here.
+// checkRefused refuses with ErrEntry a refused-version map that decoded
+// records cannot give: one holding a refused version that refusedFault
+// finds fault with.
 func checkRefused(refused map[format.VersionID]Refused) error {
 	for id, r := range refused {
-		switch {
-		case len(r.Base) > maxBases:
-			return fmt.Errorf("%w: refused version %x: %d base ids, more than %d", ErrEntry, id[:8], len(r.Base), maxBases)
-		case !ascending(r.Base):
-			return fmt.Errorf("%w: refused version %x: base ids out of ascending order, or one twice", ErrEntry, id[:8])
+		if why := refusedFault(&r); why != "" {
+			return fmt.Errorf("%w: refused version %x: %s", ErrEntry, id[:8], why)
 		}
 	}
 	return nil
+}
+
+// refusedFault returns why refused version r is one that decoded records
+// cannot give, or "" when it can be: one recorded under the root node,
+// which is no record's node (F-125; finding
+// round-d/merge/errentry-doc-omits-refused-map-gaps), or one whose base
+// list no decoded record holds, as checkBase refuses an entry's (F-172's
+// field table): more than 256 ids, or ids out of ascending order or one id
+// twice (finding merge/checkentry-accepts-format-refused-fields). The map
+// does not hold a refused version's kind, so a move's one base and a
+// delete's at least one cannot be checked here. Merge and Finish refuse
+// such a map (checkRefused), and Decode a cache holding such a version.
+func refusedFault(r *Refused) string {
+	switch {
+	case r.Node.IsRoot():
+		return "recorded under the root node, which is no record's node"
+	case len(r.Base) > maxBases:
+		return fmt.Sprintf("%d base ids, more than %d", len(r.Base), maxBases)
+	case !ascending(r.Base):
+		return "base ids out of ascending order, or one twice"
+	}
+	return ""
 }
 
 // checkChunkRef refuses a chunk-list entry the record decoder never gives
@@ -770,7 +786,12 @@ func takeIDs(r *blockReader, rs *rowSet, w *row, ids *[]format.VersionID, n int,
 }
 
 // decodeChunk decodes one chunk-list entry into rs, or, with skip, checks
-// it and keeps nothing.
+// it and keeps nothing. Beside its fields' ranges it checks the bounds
+// checkChunkRef keeps, which no entry Merge accepts passes, so that a
+// block holds no entry Merge would refuse (finding
+// round-d/cache/decode-admits-what-merge-refuses-since-cbbe461): a pack
+// entry at an offset of 42 or more whose frame ends at maxFrameEnd at
+// most, and an inline entry of 1 MiB at most.
 func decodeChunk(r *blockReader, rs *rowSet, objects []uint32, skip bool) {
 	c := chunkEntry{loc: format.ChunkLocation(r.u8("chunk location"))}
 	if r.err == nil && c.loc != format.InPack && c.loc != format.InlineHere && c.loc != format.InlineElsewhere {
@@ -791,8 +812,14 @@ func decodeChunk(r *blockReader, rs *rowSet, objects []uint32, skip bool) {
 		c.offset = r.u32("chunk offset")
 	}
 	plain := r.uvarint("plain length")
-	if r.err == nil && (plain == 0 || plain > format.MaxChunkSize) {
+	switch {
+	case r.err != nil:
+	case plain == 0 || plain > format.MaxChunkSize:
 		r.fail(errBlockMalformed, "plain length")
+	case c.loc == format.InPack && (c.offset < format.ObjectHeaderSize || uint64(c.offset)+plain+sealOverhead > maxFrameEnd):
+		r.fail(errBlockMalformed, "pack frame")
+	case c.loc != format.InPack && plain > format.MaxInlineSize:
+		r.fail(errBlockMalformed, "inline plain length")
 	}
 	if r.err != nil || skip {
 		return

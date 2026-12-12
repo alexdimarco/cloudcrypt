@@ -1017,6 +1017,11 @@ func (c *cacheReader) smallTables(s *Snapshot, nameOffs []uint32) {
 		if c.err == nil && i > 0 && bytes.Compare(lastID[:], id[:]) >= 0 {
 			c.fail("refused versions not in ascending order")
 		}
+		// A refused version Merge refuses, which no snapshot holds (finding
+		// round-d/cache/decode-admits-what-merge-refuses-since-cbbe461).
+		if why := refusedFault(&rf); c.err == nil && why != "" {
+			c.fail("refused version: " + why)
+		}
 		lastID = id
 		t.refused[id] = rf
 	}

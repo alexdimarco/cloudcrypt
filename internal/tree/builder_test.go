@@ -100,9 +100,8 @@ func refusedEntries(a format.NodeID) []refusedEntry {
 	}
 }
 
-// refusedMap is a refused-version map that holds a base list no decoded
-// record holds, which Merge and Finish refuse with ErrEntry, and what makes
-// it so.
+// refusedMap is a refused-version map that decoded records cannot give,
+// which Merge and Finish refuse with ErrEntry, and what makes it so.
 type refusedMap struct {
 	name    string
 	refused map[format.VersionID]Refused
@@ -111,9 +110,11 @@ type refusedMap struct {
 // refusedMaps returns, for each way a base list can be one no decoded
 // record holds (F-172's table, as the record decoder's readBase keeps it),
 // a map of one refused version of node a with such a list (finding
-// merge/checkentry-accepts-format-refused-fields). A refused version's
-// kind is not in the map, so a move's one base and a delete's at least one
-// are not among them.
+// merge/checkentry-accepts-format-refused-fields); and a map of one refused
+// version recorded under the root node, which is no record's node (F-125;
+// finding round-d/merge/errentry-doc-omits-refused-map-gaps). A refused
+// version's kind is not in the map, so a move's one base and a delete's at
+// least one are not among them.
 func refusedMaps(a format.NodeID) []refusedMap {
 	tooMany := make([]string, maxBases+1)
 	for i := range tooMany {
@@ -127,17 +128,18 @@ func refusedMaps(a format.NodeID) []refusedMap {
 		{"a refused version of 257 base ids", one(baseIDs(tooMany...)...)},
 		{"a refused version whose base ids are out of ascending order", one(xy[1], xy[0])},
 		{"a refused version that names a base id twice", one(xy[0], xy[0])},
+		{"a refused version recorded under the root node", map[format.VersionID]Refused{vid("bad refused"): {Node: root, Base: xy}}},
 	}
 }
 
 // TestBuilderRefusesEntries checks that Add refuses with ErrEntry each entry
 // that no decoded record can be (refusedEntries), keeps nothing of it, and
 // goes on; and that Finish refuses with ErrEntry a refused-version map that
-// holds a base list no decoded record holds (refusedMaps), and can be
-// called again.
+// decoded records cannot give (refusedMaps), and can be called again.
 // Break it by: in checkEntry, accept a version of the root node; or in
-// checkChunkRef, accept a pack entry at offset 41; or in checkRefused,
-// accept a base id twice.
+// checkChunkRef, accept a pack entry at offset 41; or in refusedFault,
+// accept a base id twice, or a refused version recorded under the root
+// node.
 func TestBuilderRefusesEntries(t *testing.T) {
 	a := nid(1)
 	for _, tc := range refusedEntries(a) {

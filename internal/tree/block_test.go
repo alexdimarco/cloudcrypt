@@ -200,12 +200,45 @@ func packRow(object uint64) []byte {
 	return binary.AppendUvarint(b, 0)
 }
 
+// chunkPutRow writes a file put row of one chunk at loc, with object
+// number object (for locations 0x01 and 0x03), offset (for 0x01) and plain
+// length plain.
+func chunkPutRow(loc format.ChunkLocation, object, offset, plain uint64) []byte {
+	id := vid("raw chunk put")
+	b := append([]byte{byte(format.KindPut), byte(format.NodeFile)}, id[:]...)
+	b = binary.BigEndian.AppendUint64(b, 7)
+	b = binary.AppendUvarint(b, 0) // parent number
+	b = binary.AppendUvarint(b, 0) // name number
+	b = binary.AppendUvarint(b, plain)
+	b = binary.BigEndian.AppendUint64(b, 7)
+	b = binary.AppendUvarint(b, 1)
+	c := cid("raw chunk")
+	b = append(b, byte(loc))
+	b = append(b, c[:]...)
+	if loc == format.InPack || loc == format.InlineElsewhere {
+		b = binary.AppendUvarint(b, object)
+	}
+	if loc == format.InPack {
+		b = binary.AppendUvarint(b, offset)
+	}
+	b = binary.AppendUvarint(b, plain)
+	b = binary.AppendUvarint(b, 0) // no base
+	b = binary.AppendUvarint(b, 0) // segment row
+	return binary.AppendUvarint(b, 0)
+}
+
 // TestBlockDecodeRefusals checks the block decoder's refusals that
 // condition LR-9 asks for, since a checksum finds damage but not a
 // reference to another valid block: a block of another node than the one
 // walked; a previous block that does not lie wholly before the block, so
 // that a chain walk could loop; and a row number out of range, whether a
-// Home's segment row or a number in the block's own tables. It also checks
+// Home's segment row or a number in the block's own tables. It refuses too
+// a chunk entry that Merge has refused since finding
+// merge/checkentry-accepts-format-refused-fields, so that no block the
+// tree writes holds it (finding
+// round-d/cache/decode-admits-what-merge-refuses-since-cbbe461): of a pack
+// at an offset below 42 or whose frame ends past 33,554,336, or inline,
+// here or elsewhere, over 1 MiB; each at its bound decodes. It also checks
 // that no prefix of a valid block, and no single changed byte, makes the
 // decoder panic.
 // Break it by: in decodeRows, skip the check of the block's node id.
@@ -238,6 +271,14 @@ func TestBlockDecodeRefusals(t *testing.T) {
 		{"parent number out of range", assemble(n, 0, 1, parents, names, 0, moveRow(1, 0, 2)), n, errBlockRange},
 		{"name number out of range", assemble(n, 0, 1, parents, names, 0, moveRow(0, 1, 2)), n, errBlockRange},
 		{"object number out of range", assemble(n, 0, 1, parents, names, 1, packRow(1)), n, errBlockRange},
+		{"pack entry at offset 42", assemble(n, 0, 1, parents, names, 1, chunkPutRow(format.InPack, 0, format.ObjectHeaderSize, 10)), n, nil},
+		{"pack entry at offset 41", assemble(n, 0, 1, parents, names, 1, chunkPutRow(format.InPack, 0, format.ObjectHeaderSize-1, 10)), n, errBlockMalformed},
+		{"pack entry whose frame ends at 33,554,336", assemble(n, 0, 1, parents, names, 1, chunkPutRow(format.InPack, 0, maxFrameEnd-10-sealOverhead, 10)), n, nil},
+		{"pack entry whose frame ends past 33,554,336", assemble(n, 0, 1, parents, names, 1, chunkPutRow(format.InPack, 0, maxFrameEnd-10-sealOverhead+1, 10)), n, errBlockMalformed},
+		{"inline entry of 1 MiB", assemble(n, 0, 1, parents, names, 0, chunkPutRow(format.InlineHere, 0, 0, format.MaxInlineSize)), n, nil},
+		{"inline entry over 1 MiB", assemble(n, 0, 1, parents, names, 0, chunkPutRow(format.InlineHere, 0, 0, format.MaxInlineSize+1)), n, errBlockMalformed},
+		{"inline entry elsewhere of 1 MiB", assemble(n, 0, 1, parents, names, 1, chunkPutRow(format.InlineElsewhere, 0, 0, format.MaxInlineSize)), n, nil},
+		{"inline entry elsewhere over 1 MiB", assemble(n, 0, 1, parents, names, 1, chunkPutRow(format.InlineElsewhere, 0, 0, format.MaxInlineSize+1)), n, errBlockMalformed},
 		{"no rows", assemble(n, 0, 0, parents, names, 0), n, errBlockMalformed},
 		{"bytes after the last row", append(assemble(n, 0, 1, parents, names, 0, moveRow(0, 0, 2)), 0), n, errBlockMalformed},
 	} {

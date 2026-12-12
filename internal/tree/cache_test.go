@@ -332,7 +332,14 @@ func goneAt(c *Snapshot, block uint64, kind format.NodeKind) {
 // set does not name, and a suffix step 9 does not give, or none where it
 // gives one; and a head whose Home, or a move head whose content source,
 // is a segment that left the set, which no removal leaves (finding
-// cache/decode-accepts-heads-in-removed-segment).
+// cache/decode-accepts-heads-in-removed-segment); and what Merge has
+// refused since finding merge/checkentry-accepts-format-refused-fields, so
+// that no snapshot holds it (finding
+// round-d/cache/decode-admits-what-merge-refuses-since-cbbe461): a refused
+// version whose base list is out of ascending order or names an id twice,
+// or that is recorded under the root node, a chunk row of a pack at an
+// offset below 42 or whose frame ends past 33,554,336, and an inline chunk
+// row over 1 MiB, while each such field at its bound decodes.
 // Break it by: in checker.placement, leave out the comparison of a node
 // row's rendered parent.
 func TestCacheDecodeRefusals(t *testing.T) {
@@ -451,6 +458,41 @@ func TestCacheDecodeRefusals(t *testing.T) {
 	}
 	if !okHead || !okSrc {
 		t.Fatalf("the set lacks a segment that holds a head's Home and no move's content source (%v), or one that holds a move's content source and no head's Home (%v)", okHead, okSrc)
+	}
+	// A chunk row of a pack and an inline one, and a refused version, to
+	// take past the bounds Merge keeps (finding
+	// round-d/cache/decode-admits-what-merge-refuses-since-cbbe461).
+	var packChunk, inlineChunk uint32
+	for i := uint32(1); i < s.chunks.len(); i++ {
+		switch s.chunks.at(i).loc() {
+		case format.InPack:
+			packChunk = i
+		case format.InlineHere:
+			inlineChunk = i
+		}
+	}
+	if packChunk == 0 || inlineChunk == 0 {
+		t.Fatalf("the set lacks a chunk row of a pack (%d) or an inline one (%d)", packChunk, inlineChunk)
+	}
+	// refuse gives c a refused-version map of its own that holds, beside
+	// the set's, a refused version recorded under node with base list base.
+	refuse := func(c *Snapshot, node format.NodeID, base ...format.VersionID) {
+		c.small.refused = maps.Clone(c.small.refused)
+		if c.small.refused == nil {
+			c.small.refused = make(map[format.VersionID]Refused)
+		}
+		c.small.refused[vid("cache refused")] = Refused{Node: node, Base: base}
+	}
+	xy := baseIDs("cache refused x", "cache refused y")
+	// frameEnd moves the pack chunk row so that its frame ends at end, and
+	// inlineLen gives the inline one plain length n.
+	frameEnd := func(c *Snapshot, end uint32) {
+		cr := c.chunks.mut(packChunk)
+		cr.offset = end - cr.plain() - sealOverhead
+	}
+	inlineLen := func(c *Snapshot, n uint32) {
+		cr := c.chunks.mut(inlineChunk)
+		cr.plainLoc = packPlainLoc(n, cr.loc())
 	}
 	// leave marks segment row seg as left the set, as a removal does, and
 	// gives the snapshot the highest level the other segments give.
@@ -592,6 +634,31 @@ func TestCacheDecodeRefusals(t *testing.T) {
 		// source there (layout section 6).
 		{"head whose Home is a segment that left the set", func(c *Snapshot) { leave(c, headSeg) }}, // cache/decode-accepts-heads-in-removed-segment
 		{"move source in a segment that left the set", func(c *Snapshot) { leave(c, srcSeg) }},      // cache/decode-accepts-heads-in-removed-segment
+		// What Merge refuses since commit cbbe461, which no snapshot holds
+		// (round-d/cache/decode-admits-what-merge-refuses-since-cbbe461).
+		{"refused base list out of ascending order", func(c *Snapshot) { refuse(c, nid(20), xy[1], xy[0]) }},
+		{"refused base list naming an id twice", func(c *Snapshot) { refuse(c, nid(20), xy[0], xy[0]) }},
+		{"refused version recorded under the root node", func(c *Snapshot) { refuse(c, root, xy...) }},
+		{"chunk row of a pack at offset 41", func(c *Snapshot) { c.chunks.mut(packChunk).offset = format.ObjectHeaderSize - 1 }},
+		{"chunk row of a pack whose frame ends past 33,554,336", func(c *Snapshot) { frameEnd(c, maxFrameEnd+1) }},
+		{"inline chunk row over 1 MiB", func(c *Snapshot) { inlineLen(c, format.MaxInlineSize+1) }},
+	}
+	// Those fields at their bounds decode.
+	for _, tc := range []struct {
+		name string
+		do   func(c *Snapshot)
+	}{
+		{"a refused version with an ascending base list", func(c *Snapshot) { refuse(c, nid(20), xy...) }},
+		{"a chunk row of a pack at offset 42", func(c *Snapshot) { c.chunks.mut(packChunk).offset = format.ObjectHeaderSize }},
+		{"a chunk row of a pack whose frame ends at 33,554,336", func(c *Snapshot) { frameEnd(c, maxFrameEnd) }},
+		{"an inline chunk row of 1 MiB", func(c *Snapshot) { inlineLen(c, format.MaxInlineSize) }},
+	} {
+		c := corrupt(s)
+		tc.do(c)
+		b := reencode(t, c, key)
+		if _, _, err := Decode(bytes.NewReader(b), int64(len(b)), st); err != nil {
+			t.Errorf("%s: Decode: %v; want it decoded", tc.name, err)
+		}
 	}
 	// The directory those cases change decodes as it is.
 	valid := corrupt(s)

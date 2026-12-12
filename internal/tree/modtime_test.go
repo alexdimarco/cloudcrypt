@@ -258,9 +258,20 @@ func TestFastPathGivesContentBlocks(t *testing.T) {
 // reference names (layout section 8, cut 5): a reference that names
 // another block of the node's, which Decode cannot tell from the right one
 // since it reads no block, gives an error wrapping ErrStore, never another
-// version's modified time, before and after a cache round trip.
+// version's modified time, before and after a cache round trip. So does a
+// reference to another node's block, the case cut 5 took out of
+// TestCacheDecodeRefusals (finding
+// cuts-memory-tests/tests/cut5-replaced-case-unpinned): a folder's head
+// and an empty file's head each given a file's content block, after a
+// round trip, after a move of the node on the fast path, whose head takes
+// the put's content and so the same block, and after a spill and a second
+// round trip. Three guards each refuse those: the block decoder's check of
+// the block's node, the search for the put's version id and Home, and the
+// comparison with what memory keeps of the head.
 // Break it by: in blockReads.content, take the block's first put row
-// without comparing its version id and Home.
+// without comparing its version id and Home; for another node's block,
+// also decode the block whatever node it holds (decodeAnyBlock) and leave
+// out readContent's comparison with what memory keeps of the head.
 func TestHeadsRefuseAWrongContentBlock(t *testing.T) {
 	F := nid(1)
 	st := newMemStore()
@@ -317,4 +328,62 @@ func TestHeadsRefuseAWrongContentBlock(t *testing.T) {
 		t.Fatalf("Decode: %v; it reads no block, so it cannot refuse this", err)
 	}
 	refused(t, d)
+
+	// Another node's block: file f's, given to folder G's head and to
+	// empty file e's.
+	G, f, e := nid(2), nid(3), nid(4)
+	s2, st2 := spilled(t,
+		in(folderPut("g0", G, root, "G", 20), 1, 0),
+		in(filePut("f0", f, root, "f.txt", 21, inline("f0", 5)), 2, 0),
+		in(filePut("e0", e, root, "e.txt", 22, content{}), 3, 0),
+	)
+	headOf := func(s *Snapshot, n format.NodeID) uint32 {
+		r, ok := s.nodeRowOf(n)
+		if !ok {
+			t.Fatalf("no node row of %x", n[:2])
+		}
+		return s.nodes.at(r).head
+	}
+	for _, tc := range []struct {
+		name string
+		node format.NodeID
+		put  string
+	}{{"the folder's head", G, "g0"}, {"the empty file's head", e, "e0"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			refusedOf := func(what string, s *Snapshot) {
+				t.Helper()
+				if hs, err := s.Heads(tc.node); !errors.Is(err, ErrStore) {
+					t.Errorf("%s: Heads = %d heads, %v; want an error wrapping ErrStore", what, len(hs), err)
+				}
+			}
+			c := corrupt(s2)
+			*c.crefs.mut(headOf(c, tc.node)) = *c.crefs.at(headOf(c, f))
+			refusedOf("given another node's block", c)
+			d, err := damagedRoundTrip(t, c, st2)
+			if err != nil {
+				t.Fatalf("Decode: %v; it reads no block, so it cannot refuse this", err)
+			}
+			refusedOf("after a round trip", d)
+			var next *Snapshot
+			mv := in(move("mv of "+tc.put, tc.node, root, "moved", 30, tc.put), 4, 0)
+			fast, slow := pathsDuring(func() { next, _, err = Merge(d, Input{Add: []Entry{mv}}) })
+			if err != nil || fast != 1 || slow != 0 {
+				t.Fatalf("the merge of a move: %v, %d nodes on the fast path and %d on the slow; want the fast path", err, fast, slow)
+			}
+			if h := headOf(next, tc.node); next.heads.at(h).kind() != format.KindMove || *next.crefs.at(h) != *next.crefs.at(headOf(next, f)) {
+				t.Fatal("after the move, the node's head is no move that names the file's block")
+			}
+			refusedOf("after a move on the fast path", next)
+			sp, err := next.Spill()
+			if err != nil {
+				t.Fatal(err)
+			}
+			refusedOf("after a spill", sp)
+			d2, err := damagedRoundTrip(t, sp, st2)
+			if err != nil {
+				t.Fatalf("Decode after the spill: %v", err)
+			}
+			refusedOf("after a spill and a second round trip", d2)
+		})
+	}
 }

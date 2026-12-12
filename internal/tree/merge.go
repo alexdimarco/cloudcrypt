@@ -67,6 +67,15 @@ var plantTreeBug bool
 // where each place only tests it.
 var peakHook func(peakPoint)
 
+// peakRows is, while peakHook runs at the slow path's place, how many rows
+// the slow path's working set holds, and -1 once that call returns: the
+// node's new rows and its chain, which the call must come before the set
+// lets go of. The slow path sets it only when peakHook is set, which only
+// tests do, so that a test's hook can see the chain alive
+// (TestPeakHookPlaces; finding
+// cuts-memory-tests/tests/peakhook-places-slow-path-before-gone).
+var peakRows int
+
 // peakPoint names a place where the tree calls peakHook.
 type peakPoint int
 
@@ -450,7 +459,9 @@ func (m *merger) node(r uint32, adds []added) error {
 	if peakHook != nil {
 		// The chain's rows and what is derived from them are alive
 		// (condition LR-15).
+		peakRows = ws.len()
 		peakHook(peakSlowPath)
+		peakRows = -1
 	}
 	if err := m.addNew(r, rs, k); err != nil {
 		return err

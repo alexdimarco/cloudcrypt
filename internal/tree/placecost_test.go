@@ -336,15 +336,17 @@ var uncountedReaders = map[string]map[string]string{
 // argument is rowRecovered itself, and a function hands folderSpan its
 // parameter when it passes that parameter to it, or to such a function,
 // as it is. Neither the count nor this check sees a scan, repeated for each
-// row, that reads no node row and no pair: of the waiting rows or the rows
-// in Recovered inside a function those lists name, or through a named
-// function called for each row; of a copy of node rows or pairs made once;
-// of a list or table that holds node rows' numbers but is not the node
-// table, such as the head rows, the folder index's entries (folders), the
-// nodes with two or more heads (multi), a small table, a map or a copy of
-// a list, when it compares the numbers alone; or of the rows in Recovered
-// found through a folder argument computed otherwise, such as a variable
-// set to rowRecovered.
+// row, written inside a function uncountedReaders names, which reads node
+// rows or pairs uncounted by design, such as a search of every row in
+// Snapshot.nodeRowOf through indexedID; nor one that reads no node row and
+// no pair: of the waiting rows or the rows in Recovered inside a function
+// those lists name, or through a named function called for each row; of a
+// copy of node rows or pairs made once; of a list or table that holds node
+// rows' numbers but is not the node table, such as the head rows, the
+// folder index's entries (folders), the nodes with two or more heads
+// (multi), a small table, a map or a copy of a list, when it compares the
+// numbers alone; or of the rows in Recovered found through a folder
+// argument computed otherwise, such as a variable set to rowRecovered.
 func wantListsReadThroughCounters(t *testing.T) {
 	t.Helper()
 	files, err := filepath.Glob("*.go")

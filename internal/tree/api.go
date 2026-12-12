@@ -474,14 +474,17 @@ type VersionRef struct {
 // size is not the sum of its chunks' plain lengths (F-127), or is 2^48 or
 // more; a folder put with a size, a chunk or the executable bit; a record
 // index below 0 or above 2^32-1; and a row too large for one block. Of a
-// refused-version map it refuses a base list of more than 256 ids, or with
-// ids out of ascending order or one id twice. It does not refuse a record
-// longer than the format's 1 MiB that fits a block, an entry of an inline
-// chunk that its segment's inline table does not hold, which only the
-// segment says, or a raise-min-writer's level, which a reader refuses at 0
-// and above its segment's writer level; and it ignores the fields an
-// entry's kind does not carry. It is a caller's error, not a refusal of
-// vault bytes: the engine passes only decoded records.
+// refused-version map it refuses a refused version recorded under the root
+// node, which is no record's node (F-125), and a base list of more than 256
+// ids, or with ids out of ascending order or one id twice. It does not
+// refuse a record longer than the format's 1 MiB that fits a block; an
+// entry of an inline chunk that its segment's inline table does not hold,
+// which only the segment says; a raise-min-writer's level, which a reader
+// refuses at 0 and above its segment's writer level; or a refused version's
+// base count for its kind, a move's other than one or a delete's none,
+// since the map holds no kind; and it ignores the fields an entry's kind
+// does not carry. It is a caller's error, not a refusal of vault bytes:
+// the engine passes only decoded records.
 var ErrEntry = errors.New("tree: an entry that no decoded record can be")
 
 // ErrCache refuses merged-tree cache bytes that Decode cannot use: more than

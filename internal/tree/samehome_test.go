@@ -77,7 +77,8 @@ func contentAnswers(s *Snapshot, n format.NodeID, id format.VersionID, chunks ..
 // (rowSet.loadPrefixed). With 2,100 versions of the node between x1 and its
 // twin in one call, Spill puts the two in different blocks of the node,
 // and Heads, Chunk and Version answer as without the twin before and after
-// it and after a round trip (Snapshot.movedHeads).
+// it and after a round trip (Snapshot.movedHeads). Finding
+// cuts-equivalence/equivalence/content-row-first-match-same-home.
 // Rules: F-199.
 // Break it by: in blockReads.content, return the block's first put row
 // with the head's version id and Home; or, in Snapshot.movedHeads, send a
@@ -135,12 +136,12 @@ func TestTwinsAnswerAsTheKeptCopy(t *testing.T) {
 						}
 					}
 				}
-				spilled, err := s.Spill()
+				sp, err := s.Spill()
 				if err != nil {
 					t.Fatal(err)
 				}
 				var buf bytes.Buffer
-				if err := spilled.Encode(&buf, CacheKey{StoreLen: st.size()}); err != nil {
+				if err := sp.Encode(&buf, CacheKey{StoreLen: st.size()}); err != nil {
 					t.Fatal(err)
 				}
 				decoded, _, err := Decode(bytes.NewReader(buf.Bytes()), int64(buf.Len()), st)
@@ -150,7 +151,7 @@ func TestTwinsAnswerAsTheKeptCopy(t *testing.T) {
 				for _, at := range []struct {
 					name string
 					s    *Snapshot
-				}{{"merged", s}, {"spilled", spilled}, {"decoded", decoded}} {
+				}{{"merged", s}, {"spilled", sp}, {"decoded", decoded}} {
 					if got := everything(t, at.s, asked, nodes); got != want {
 						t.Errorf("%s: answers otherwise than the fresh merge without the twin: %s", at.name, firstDiff(got, want))
 					}
@@ -196,12 +197,12 @@ func TestTwinsAnswerAsTheKeptCopy(t *testing.T) {
 			if s.ov.blocks.len() < 3 {
 				t.Fatalf("%s: the merge put %d blocks in the overlay, want 3", c.name, s.ov.blocks.len())
 			}
-			spilled, err := s.Spill()
+			sp, err := s.Spill()
 			if err != nil {
 				t.Fatal(err)
 			}
 			var buf bytes.Buffer
-			if err := spilled.Encode(&buf, CacheKey{StoreLen: st.size()}); err != nil {
+			if err := sp.Encode(&buf, CacheKey{StoreLen: st.size()}); err != nil {
 				t.Fatal(err)
 			}
 			decoded, _, err := Decode(bytes.NewReader(buf.Bytes()), int64(buf.Len()), st)
@@ -211,7 +212,7 @@ func TestTwinsAnswerAsTheKeptCopy(t *testing.T) {
 			for _, at := range []struct {
 				name string
 				s    *Snapshot
-			}{{"merged", s}, {"spilled", spilled}, {"decoded", decoded}} {
+			}{{"merged", s}, {"spilled", sp}, {"decoded", decoded}} {
 				if got := contentAnswers(at.s, B, y1.Version, chunks...); got != want {
 					t.Errorf("%s, %s: answers\n%s\nwant, as the fresh merge without the twin:\n%s", c.name, at.name, got, want)
 				}
@@ -226,9 +227,10 @@ func TestTwinsAnswerAsTheKeptCopy(t *testing.T) {
 // (F-199): each set, its twins with it, fed to the Builder shuffled with
 // copies sent again, and to Merge as a shuffled partition the three ways
 // of layout 3.5, answers every query, the twins' chunks asked too, as the
-// fresh merge of the set without them does. The twins are drawn from a
-// random stream of their own, so the other property tests' sets and orders
-// are as they were.
+// fresh merge of the set without them does (finding
+// cuts-equivalence/equivalence/content-row-first-match-same-home). The
+// twins are drawn from a random stream of their own, so the other property
+// tests' sets and orders are as they were.
 // Rules: F-199.
 // Break it by: in blockReads.content, return the block's first put row
 // with the head's version id and Home.

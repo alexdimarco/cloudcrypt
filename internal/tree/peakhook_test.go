@@ -13,11 +13,13 @@ import (
 )
 
 // hookCall is one call of peakHook, with the Store's reads and length at
-// that moment.
+// that moment, and the rows the slow path's working set held then
+// (peakRows).
 type hookCall struct {
 	at    peakPoint
 	reads int
 	size  int64
+	rows  int
 }
 
 // recordHook sets peakHook, until the test ends, to append each call to
@@ -27,7 +29,7 @@ func recordHook(t *testing.T, st *memStore, calls *[]hookCall) {
 	peakHook = func(at peakPoint) {
 		st.mu.Lock()
 		defer st.mu.Unlock()
-		*calls = append(*calls, hookCall{at: at, reads: st.reads, size: int64(len(st.data))})
+		*calls = append(*calls, hookCall{at: at, reads: st.reads, size: int64(len(st.data)), rows: peakRows})
 	}
 	t.Cleanup(func() { peakHook = nil })
 }
@@ -36,13 +38,17 @@ func recordHook(t *testing.T, st *memStore, calls *[]hookCall) {
 // layout condition LR-15, each once its transient is built and before it
 // is gone. Finish calls it once, after the largest node's chain is read and
 // before any other chain is. The slow path calls it once for each node it
-// derives, after the node's chain is read from the Store; the fast path
-// never does. Merge calls it once per call, after every other call. Spill
-// calls it once for each batch of blocks it hands the Store and once for a
-// node whose blocks go to the Store one at a time, each time before the
-// Store has those blocks.
+// derives, after the node's chain is read from the Store and while its
+// working set still holds the chain: its 2,999 rows and the late version
+// (peakRows; finding
+// cuts-memory-tests/tests/peakhook-places-slow-path-before-gone); the fast
+// path never does. Merge calls it once per call, after every other call.
+// Spill calls it once for each batch of blocks it hands the Store and once
+// for a node whose blocks go to the Store one at a time, each time before
+// the Store has those blocks.
 // Break it by: delete the call to peakHook at any one of its places, such
-// as the one in appender.send.
+// as the one in appender.send; or, in merger.node, move the slow path's
+// call after the working set's reset (ws.reset and d.reset).
 func TestPeakHookPlaces(t *testing.T) {
 	a, b, c := nid(0x61), nid(0x62), nid(0x63)
 	year, late := autosaved(a, 3000, 10)
@@ -93,6 +99,9 @@ func TestPeakHookPlaces(t *testing.T) {
 	expect("a late version", peakSlowPath, peakMerge)
 	if calls[0].reads <= reads0 {
 		t.Fatal("the slow path called peakHook before it read the node's chain")
+	}
+	if calls[0].rows != len(year)-2+1 {
+		t.Fatalf("the slow path called peakHook while its working set held %d rows, want the chain's %d and the late version", calls[0].rows, len(year)-2)
 	}
 
 	// The fast path: an edit of b's head.

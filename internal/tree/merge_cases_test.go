@@ -521,8 +521,8 @@ func TestMergeStoreErrors(t *testing.T) {
 
 // TestMergeRefusesEntries checks that Merge refuses with ErrEntry each
 // entry no decoded record can be (refusedEntries), and each refused-version
-// map that holds a base list no decoded record holds (refusedMaps), merging
-// nothing of the call, and refuses no snapshot at all.
+// map that decoded records cannot give (refusedMaps), merging nothing of
+// the call, and refuses no snapshot at all.
 // Break it by: in Merge, skip checkEntry; or skip checkRefused.
 func TestMergeRefusesEntries(t *testing.T) {
 	s := mergeEach(t, false, edit("a0", nid(1), 1))

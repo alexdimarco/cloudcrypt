@@ -278,7 +278,11 @@ func (k *checker) heads() {
 	}
 }
 
-// chunks checks each chunk row on its own.
+// chunks checks each chunk row on its own: its fields' ranges, and the
+// bounds checkChunkRef keeps, which no entry Merge accepts passes (finding
+// round-d/cache/decode-admits-what-merge-refuses-since-cbbe461): a row of a
+// pack at an offset of 42 or more whose frame ends at maxFrameEnd at most,
+// and an inline row of 1 MiB at most.
 func (k *checker) chunks() {
 	s := k.s
 	objects := s.objects.len()
@@ -291,11 +295,12 @@ func (k *checker) chunks() {
 		ok := cr.plainLoc>>27 == 0 && cr.plain() != 0 && cr.plain() <= format.MaxChunkSize
 		switch cr.loc() {
 		case format.InPack:
-			ok = ok && cr.object < objects
+			ok = ok && cr.object < objects && cr.offset >= format.ObjectHeaderSize &&
+				uint64(cr.offset)+uint64(cr.plain())+sealOverhead <= maxFrameEnd
 		case format.InlineHere:
-			ok = ok && cr.object == 0 && cr.offset == 0
+			ok = ok && cr.object == 0 && cr.offset == 0 && cr.plain() <= format.MaxInlineSize
 		case format.InlineElsewhere:
-			ok = ok && cr.object < objects && cr.offset == 0
+			ok = ok && cr.object < objects && cr.offset == 0 && cr.plain() <= format.MaxInlineSize
 		default:
 			ok = false
 		}
