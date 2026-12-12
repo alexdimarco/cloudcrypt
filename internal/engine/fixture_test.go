@@ -14,7 +14,6 @@ package engine
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -844,33 +843,23 @@ func (v *testVault) segmentOf(k testKey, tag byte, seq uint64, prev [32]byte, re
 	return b
 }
 
-// held returns the segment b, sealed under k, with an intent record after
-// its records, sealed again: a kind that format 0 reserves, with the
-// must-understand bit set (F-123), so that format.OpenSegmentChain holds the
-// segment (F-036) though its body is otherwise whole, which
-// format.EncodeSegment refuses to write (F-177). It seals as F-099 and F-048
-// say: the 42-byte header as it was, and the body, whose records run to its
-// end (F-115), under the log key of the header's salt (offset 26), with the
-// associated data cc0/ad/segment and the SHA-256 of the header.
-func (v *testVault) held(k testKey, b []byte) []byte {
+// held returns a segment of the vault sealed under k, as segmentOf gives
+// it, with an intent record after recs: a kind that format 0 reserves, with
+// the must-understand bit set (F-123), so that format.OpenSegmentChain holds
+// the segment (F-036) though its body is otherwise whole. format.EncodeSegment
+// refuses to write it (F-177), so format's test-only writer
+// format.TestOnlyEncodeSegmentWithIntent seals it, and the engine's tests
+// parse no vault bytes themselves (CONTRIBUTING.md: only internal/wire and
+// internal/format parse bytes from the vault folder; finding
+// held-fixture-seals-segment-in-engine-tests of the review of slice 4's part
+// B1). The fixture checks that OpenSegmentChain holds it.
+func (v *testVault) held(k testKey, tag byte, seq uint64, prev [32]byte, recs ...format.Record) []byte {
 	v.tb.Helper()
-	header := b[:format.ObjectHeaderSize]
-	lk, err := seal.FileKey(&k.Key, header[26:42], seal.PurposeLog)
+	s := &format.Segment{DeviceTag: [16]byte{tag}, Seq: seq, Prev: prev, Time: int64(seq), Label: "engine test"}
+	out, err := format.TestOnlyEncodeSegmentWithIntent(v.src, &k.Key, k.ID, s, recs)
 	if err != nil {
-		v.tb.Fatal(err)
+		v.tb.Fatalf("TestOnlyEncodeSegmentWithIntent: %v", err)
 	}
-	defer lk.Wipe()
-	sum := sha256.Sum256(header)
-	ad := append([]byte("cc0/ad/segment"), sum[:]...)
-	body, err := seal.Open(&lk, b[format.ObjectHeaderSize:], ad)
-	if err != nil {
-		v.tb.Fatalf("opening the segment to hold: %v", err)
-	}
-	sealed, err := seal.Seal(v.src, &lk, append(body, 0x86, 0x00), ad)
-	if err != nil {
-		v.tb.Fatal(err)
-	}
-	out := append(bytes.Clone(header), sealed...)
 	if s, held, err := format.OpenSegmentChain(out, &k.Key); err != nil || !held || s == nil {
 		v.tb.Fatalf("the fixture's segment is not held: %v, held %v, %v", s, held, err)
 	}

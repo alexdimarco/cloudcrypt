@@ -462,6 +462,84 @@ func TestMisnamedRefusalByObjectID(t *testing.T) {
 	})
 }
 
+// TestKeyFileRetriesAfterClockGoesBack checks that a clock that goes back
+// puts off neither the retries of key files nor the full listing of keys/
+// (design 6.4), as the listing of log/ has it (TestNotDeliveredReportedAfter24h,
+// TestListingOneShardAtATime): part A's reading of keys/ (keySession) had no
+// such guard for its retries and its full listing, only for first-seen times
+// (sub-step 6's builder's open item, which the slice 4 plan's note of
+// 2026-12-12 beside sub-step 6 records). At Open, keys/ holds the vault's
+// key file, a key file cut short at its own name, which is not delivered
+// (F-018), and a copy of another key file under a conflict name, cut short,
+// which is refused (F-162). The clock then goes back an hour, and:
+//   - the next refresh reads the cut-short key file again, its next try being
+//     more than its wait ahead of now (F-188), and its first-seen time, ahead
+//     of now, is reset to now, in timers and in Status, which reports it 24
+//     hours after the reset and not at 23;
+//   - the same refresh is a full listing of keys/, the last one being ahead of
+//     now, so it reads the refused copy again, at the same size and time
+//     (F-162); the next full listing comes Limits.FullListing after it, not
+//     before.
+//
+// Rules: F-188, F-162, F-018.
+// Break it by: in keySession.reread, leave a next try more than its wait
+// ahead of now as it is (the cut-short key file is not read again), or
+// leave a last full listing ahead of now as it is (the refused copy is not
+// read again).
+func TestKeyFileRetriesAfterClockGoesBack(t *testing.T) {
+	lv := newListingVault(t, "key file clock back")
+	o, clock := testOptions(t, "key file clock back")
+	f := newVaultFolder(t)
+	root := f.Root()
+	putKeyFile(t, f, 0, lv.kf0)
+	cut := lv.tv.keyFile(lv.k1, 1, "a new password")
+	cname := keyFileName(cut, 1)
+	plantFile(t, root, "keys/"+cname, cut[:len(cut)/2])
+	other := lv.tv.keyFile(lv.k1, 2, "another password")
+	cp := strings.TrimSuffix(keyFileName(other, 2), ".cck") + " (1).cck"
+	plantFile(t, root, "keys/"+cp, other[:40])
+	s := newRecordingFolder(f)
+	v := mustOpen(t, s, lv.u, o)
+	defer v.Close()
+	reads := func(name string) int { return gets(s.Calls(), store.KindKey, name) }
+	if reads(cname) != 1 || reads(cp) != 1 {
+		t.Fatalf("Open read the cut-short key file %d times and the refused copy %d times, want once each", reads(cname), reads(cp))
+	}
+	wantWait(t, "at Open", v.Status().Waiting.NotDelivered, 1, 0, fakeEpoch)
+
+	back := fakeEpoch.Add(-time.Hour)
+	clock.Set(back)
+	mustRefresh(t, v)
+	if got := reads(cname); got != 2 {
+		t.Errorf("after the clock went back an hour, the cut-short key file was read %d times, want 2: its next try was more than its wait ahead of now", got)
+	}
+	if got := reads(cp); got != 2 {
+		t.Errorf("after the clock went back an hour, the refused copy was read %d times, want 2: the last full listing of keys/ was ahead of now", got)
+	}
+	wantWait(t, "after the clock went back", v.Status().Waiting.NotDelivered, 1, 0, back)
+	if at, ok := firstSeenOf(loadTimers(t, o.StateRoot, lv.tv.ID), "keys/"+cname); !ok || !at.Equal(back) {
+		t.Errorf("after the clock went back, timers holds the first-seen time %v (%v) of the cut-short key file; want %v", at, ok, back)
+	}
+
+	clock.Set(back.Add(o.Limits.FullListing - time.Second))
+	mustRefresh(t, v)
+	if got := reads(cp); got != 2 {
+		t.Errorf("before the next full listing, the refused copy was read %d times, want 2", got)
+	}
+	clock.Set(back.Add(o.Limits.FullListing))
+	mustRefresh(t, v)
+	if got := reads(cp); got != 3 {
+		t.Errorf("at the next full listing, the refused copy was read %d times, want 3", got)
+	}
+
+	clock.Set(back.Add(23 * time.Hour))
+	mustRefresh(t, v)
+	wantWait(t, "23 hours after the reset", v.Status().Waiting.NotDelivered, 1, 0, back)
+	clock.Set(back.Add(24 * time.Hour))
+	mustRefresh(t, v)
+	wantWait(t, "24 hours after the reset", v.Status().Waiting.NotDelivered, 1, 1, back)
+}
+
 // TestReadErrorIsNotReady checks that a file that cannot be read now, as an
 // online-only file whose provider has not fetched it yet, is "not ready":
 // treated as a file not delivered, retried, and never refused as damaged

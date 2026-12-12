@@ -222,7 +222,10 @@ func TestNewerFormatSegmentHeld(t *testing.T) {
 	for _, rec := range opened.Records() {
 		v1 = rec.VersionID
 	}
-	s1 := lv.tv.held(lv.k1, plain)
+	// The fixture seals the held segment through format's test-only writer
+	// (finding held-fixture-seals-segment-in-engine-tests of the review of
+	// slice 4's part B1), with put1's bytes as plain holds them.
+	s1 := lv.tv.held(lv.k1, 7, 1, [32]byte{}, put1)
 	plant(s1)
 	mustRefresh(t, v)
 	st = v.Status()

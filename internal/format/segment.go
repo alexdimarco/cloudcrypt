@@ -383,6 +383,37 @@ func (s *Segment) decodeInline(r *wire.Reader, chunkIDKey *seal.Key) (map[ChunkI
 // and an inline chunk that no chunk-list entry of the segment names
 // (F-113): readers accept those two, so only the writer can keep them out.
 func EncodeSegment(src *seal.Source, vaultKey *seal.Key, keyID [16]byte, s *Segment, records []Record) ([]byte, error) {
+	return encodeSegment(src, vaultKey, keyID, s, records, false)
+}
+
+// intentRecord is an intent record with no field: the kind that format 0
+// reserves for garbage collection, 0x86, with the must-understand bit set,
+// and a body of 0 bytes (section 7's kinds; F-123).
+var intentRecord = []byte{0x86, 0x00}
+
+// TestOnlyEncodeSegmentWithIntent is EncodeSegment with an intent record
+// (intentRecord) after records, for the tests of a segment that a reader
+// holds (F-036; design M2 5.5.1): format 0 reserves the kind, so
+// EncodeSegment refuses to write it (F-123, F-177), and a reader of this
+// build treats it as an unknown kind with the must-understand bit set, so
+// OpenSegment refuses the segment as "unsupported" with ErrMustUnderstand
+// and OpenSegmentChain gives it back held, with the body fields s gives.
+// It checks s and records as EncodeSegment does, and refuses with
+// ErrWouldBeRefused, before anything is drawn or sealed, a segment that
+// EncodeSegment refuses or whose body the intent record would take past
+// 16 MiB (F-117); it draws from src in the same order, so the header, its
+// salt included, is the one EncodeSegment writes from the same stream.
+//
+// It is for tests only (design M2 2.2), as TestOnlyEncodeKeyFileWithMinWriter
+// is. It stays in a non-test file so other packages' tests can use it; the
+// internal/archtest rule fails any non-test file that refers to it.
+func TestOnlyEncodeSegmentWithIntent(src *seal.Source, vaultKey *seal.Key, keyID [16]byte, s *Segment, records []Record) ([]byte, error) {
+	return encodeSegment(src, vaultKey, keyID, s, records, true)
+}
+
+// encodeSegment is EncodeSegment, with an intent record after records when
+// intent is set (TestOnlyEncodeSegmentWithIntent).
+func encodeSegment(src *seal.Source, vaultKey *seal.Key, keyID [16]byte, s *Segment, records []Record, intent bool) ([]byte, error) {
 	if vaultKey == nil {
 		return nil, fmt.Errorf("format: %w", seal.ErrNilKey)
 	}
@@ -411,6 +442,12 @@ func EncodeSegment(src *seal.Source, vaultKey *seal.Key, keyID [16]byte, s *Segm
 	idk.Wipe()
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrWouldBeRefused, err)
+	}
+	if intent {
+		if len(body)+len(intentRecord) > segMaxBody {
+			return nil, fmt.Errorf("%w: segment body above 16 MiB", ErrWouldBeRefused)
+		}
+		body = append(body, intentRecord...)
 	}
 	if h.Salt, err = src.Salt(); err != nil {
 		return nil, fmt.Errorf("format: %w", err)

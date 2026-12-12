@@ -188,7 +188,8 @@ var (
 // returns nil when nothing stands in the place of any of the three, or an
 // error that satisfies errors.Is(err, ErrLayout) and names, for each of the
 // three, the entry standing in its place (the first one found, if there are
-// several). A kind folder that does not exist yet is not an error. The engine
+// several); Folder's joins one *LayoutError for each, which says which
+// folder it is. A kind folder that does not exist yet is not an error. The engine
 // asks it when it opens a vault (design M2 5.2 step 1), so the person is
 // told why a vault waits, rather than shown one that waits for ever.
 type LayoutChecker interface {

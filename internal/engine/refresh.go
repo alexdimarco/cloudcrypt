@@ -15,6 +15,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/alexdimarco/cloudcrypt/internal/store"
 	"github.com/alexdimarco/cloudcrypt/internal/tree"
 	"github.com/alexdimarco/cloudcrypt/internal/wire"
 )
@@ -25,13 +26,16 @@ import (
 // Its step 0 asks the store's layout check (the slice 1 note beside design
 // 5.3): while an entry stands in the place of keys/, packs/ or log/, with
 // no real folder of exactly that name there (F-198), Status lists
-// StopLayout and the refresh reads nothing more, so that no folder stood in
-// for is taken as empty: the last key-file pass's results and the key
-// files' timers are kept, no segment not yet in the seen set is merged, and
-// the view does not turn report-only for it. The store's check names the
-// entries only in its error's text, so the engine cannot tell which of the
-// three is stood in for, and reads none of them [judgement]. The next
-// refresh whose check passes ends the stop.
+// StopLayout, and the refresh lists only the folders not stood in for, so
+// that no folder stood in for is taken as empty (layoutStoodIn; the plan's
+// 3.2 step 0). With keys/ stood in for, the last key-file pass's results
+// and the key files' timers are kept, and no segment not yet in the seen set
+// is merged, since F-212 puts keys/ before any segment; with log/ stood in
+// for, no file of it is read, and nothing of what the session knows of it
+// counts as gone. The view does not turn report-only for it. The next
+// refresh whose check passes ends the stop, and its listing is full, so
+// that it reads what the folder stood in for held, and the segments held
+// back, at once.
 //
 // Its first step reads keys/ before anything else (F-212, as slice 4 needs
 // it): keys/ is listed in full, each key file that is new or changed is
@@ -81,32 +85,59 @@ func (v *Vault) Refresh(ctx context.Context) (changed bool, err error) {
 		return false, err
 	}
 	now := v.o.Clock.Now()
-	if broken, err := v.layoutBroken(ctx); err != nil || broken {
+	aside, err := v.layoutStoodIn(ctx)
+	if err != nil {
 		return false, err
 	}
-	if changed, err = v.refreshKeys(ctx, now); err != nil {
-		return changed, err
+	if !aside[store.KindKey] {
+		if changed, err = v.refreshKeys(ctx, now); err != nil {
+			return changed, err
+		}
 	}
-	published, err := v.refreshFolder(ctx, now, false)
+	published, err := v.refreshFolder(ctx, now, false, aside)
 	return changed || published, err
 }
 
-// layoutBroken is Refresh's step 0 (the slice 4 plan's 3.2 step 0): it
-// asks the store's layout check, when the store has one, and reports
-// whether an entry stands in the place of keys/, packs/ or log/ (F-198,
-// M2R-31), which sets StopLayout until a check passes again. Any other
-// error of the check stops the refresh.
-func (v *Vault) layoutBroken(ctx context.Context) (bool, error) {
-	err := checkLayout(ctx, v.s)
+// layoutStoodIn is Refresh's step 0 (the slice 4 plan's 3.2 step 0): it
+// asks the store's layout check, when the store has one, and returns the
+// kinds whose folder, keys/, packs/ or log/, an entry stands in the place
+// of (F-198, M2R-31), none when the check passes; one stood in for sets
+// StopLayout until a check passes again. The store's error joins one
+// store.LayoutError for each such folder, read with errors.As; an error
+// that wraps store.ErrLayout but holds no store.LayoutError, as another
+// store's check may give, counts all three [judgement: no folder is taken
+// as empty]. Any other error of the check stops the refresh.
+func (v *Vault) layoutStoodIn(ctx context.Context) (map[store.Kind]bool, error) {
+	var err error
+	if lc, ok := v.s.(store.LayoutChecker); ok {
+		err = lc.CheckLayout(ctx)
+	}
 	switch {
 	case err == nil:
 		v.layout.Store(false)
-		return false, nil
-	case errors.Is(err, ErrLayout):
-		v.layout.Store(true)
-		return true, nil
+		return nil, nil
+	case !errors.Is(err, store.ErrLayout):
+		return nil, fmt.Errorf("engine: checking the vault folder's layout: %w", err)
 	}
-	return false, err
+	v.layout.Store(true)
+	parts := []error{err}
+	var joined interface{ Unwrap() []error }
+	if errors.As(err, &joined) {
+		parts = joined.Unwrap()
+	}
+	aside := map[store.Kind]bool{}
+	for _, part := range parts {
+		var le *store.LayoutError
+		if errors.As(part, &le) {
+			aside[le.Kind] = true
+		}
+	}
+	if len(aside) == 0 {
+		for _, kind := range []store.Kind{store.KindKey, store.KindPack, store.KindSegment} {
+			aside[kind] = true
+		}
+	}
+	return aside, nil
 }
 
 // refreshKeys is Refresh's first step, keys/ first (the slice 4 plan's 3.2
@@ -148,9 +179,11 @@ func (v *Vault) refreshKeys(ctx context.Context, now time.Time) (bool, error) {
 // listing (saveListing); and then it merges the rows whose merge a refresh
 // stopped before their step (Vault.stopped), which state holds already. It
 // reports whether it published a view; at Open (atOpen) it publishes none,
-// Open publishing once at its end (the plan's 3.1 step 9).
-func (v *Vault) refreshFolder(ctx context.Context, now time.Time, atOpen bool) (published bool, err error) {
-	ups, published, err := v.listFolder(ctx, now, atOpen)
+// Open publishing once at its end (the plan's 3.1 step 9). The folders of
+// the kinds aside, which an entry stands in the place of (layoutStoodIn),
+// are not listed (listFolder).
+func (v *Vault) refreshFolder(ctx context.Context, now time.Time, atOpen bool, aside map[store.Kind]bool) (published bool, err error) {
+	ups, published, err := v.listFolder(ctx, now, atOpen, aside)
 	if err != nil {
 		return published, err
 	}

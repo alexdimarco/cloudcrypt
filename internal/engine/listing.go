@@ -133,8 +133,11 @@ type listSession struct {
 	shardTimes map[store.Kind]map[string]int64
 	farFolders map[store.Kind]int
 	// lastFull is when every shard of both kinds was last listed: at Open,
-	// then each Limits.FullListing.
+	// then each Limits.FullListing. fullNext is set once a listing left out
+	// a folder that an entry stood in the place of (Refresh's step 0), until
+	// a full listing that leaves out none.
 	lastFull time.Time
+	fullNext bool
 	// epoch counts the listings.
 	epoch uint64
 	// named holds, by object id and in a map for each first byte, so for
@@ -345,6 +348,16 @@ type listFacts struct {
 // shard folder that is not ready is not listed in full by it: what the
 // listing knew of its files stays, none counting as gone.
 //
+// The folders of the kinds aside, which an entry stands in the place of
+// (Refresh's step 0, layoutStoodIn; the slice 4 plan's 3.2 step 0), are not
+// listed: what the session knows of their files stays, none counting as
+// gone. With keys/ aside, a segment not yet in the seen set is held back,
+// not merged (classify), since F-212 puts keys/ before any segment. The
+// first listing that has no kind aside after one that had is full, so it
+// reads what a folder stood in for held and the segments held back at once
+// [judgement: a listing during which a folder was stood in for is not a
+// full listing, the plan's 3.2 step 0 says].
+//
 // Each delivered file of log/ it reads is classified (classify; design 5.5;
 // the plan's 3.2 step 4). The segments admitted under a current key, each
 // with its facts file written (M2R-9), and the rows of the seen set whose
@@ -358,21 +371,25 @@ type listFacts struct {
 // at whose name no file is listed that take the name, size and time of a
 // delivered copy (copies), which the refresh saves once it ends, and
 // whether it published a view.
-func (v *Vault) listFolder(ctx context.Context, now time.Time, atOpen bool) (map[wire.ObjectID]rowUpdate, bool, error) {
+func (v *Vault) listFolder(ctx context.Context, now time.Time, atOpen bool, aside map[store.Kind]bool) (map[wire.ObjectID]rowUpdate, bool, error) {
 	ls := v.list
-	full := atOpen || now.Before(ls.lastFull) || !now.Before(ls.lastFull.Add(v.o.Limits.FullListing))
+	full := atOpen || ls.fullNext && len(aside) == 0 || now.Before(ls.lastFull) || !now.Before(ls.lastFull.Add(v.o.Limits.FullListing))
 	ls.epoch++
 	current := v.currentKeys()
 	ls.noteKeys(v.ring, current)
 	l := &lister{
 		ctx: ctx, v: v, s: v.s, ls: ls, now: now, full: full, atOpen: atOpen, fullEvery: v.o.Limits.FullListing,
 		seen: v.ss.firstSeenOf("log/", "packs/"), ring: v.ring, current: current, set: v.seen, ss: v.ss,
-		budget: v.o.batchBound(), pending: map[wire.ObjectID]*pendingSeg{}, ups: map[wire.ObjectID]rowUpdate{},
+		keysAside: aside[store.KindKey],
+		budget:    v.o.batchBound(), pending: map[wire.ObjectID]*pendingSeg{}, ups: map[wire.ObjectID]rowUpdate{},
 		copies: map[wire.ObjectID]*rowCopy{}, foundOther: map[wire.ObjectID]bool{},
 		goneFirst: 2*ls.bytes > ls.capBytes, folderBytes: v.o.tableCaps().folderBytes,
 	}
 	l.due = ls.dueShards(now)
 	for _, kind := range listedKinds {
+		if aside[kind] {
+			continue
+		}
 		if err := l.list(kind); err != nil {
 			return nil, l.published, err
 		}
@@ -380,6 +397,7 @@ func (v *Vault) listFolder(ctx context.Context, now time.Time, atOpen bool) (map
 	if full {
 		ls.lastFull = now
 	}
+	ls.fullNext = len(aside) > 0 || ls.fullNext && !full
 	return l.recordCopies(), l.published, nil
 }
 
@@ -640,6 +658,10 @@ type lister struct {
 	current map[[16]byte]bool
 	set     *seenSet
 	ss      *sessionState
+	// keysAside is set while an entry stands in the place of keys/
+	// (Refresh's step 0), when no segment not yet in the seen set is
+	// admitted into a batch (classify).
+	keysAside bool
 	// The batch (flush): pending holds the segments to merge since the last
 	// batch, ups the updates of rows found with them (rowUpdate), tags what
 	// the fresh ones give seen/tags, and held about what the batch holds in
@@ -1710,7 +1732,10 @@ func (l *lister) read(it store.Item, rel string, sig fileSig, claimed wire.Objec
 //     they fit the batch's budget, its seen list
 //     folded into the batch's tags for seen/tags (tagFold) and not kept;
 //     while a durable state file is damaged or newer (S4-7), nothing new is
-//     merged and no facts file is written.
+//     merged and no facts file is written, and so while an entry stands in
+//     the place of keys/ (keysAside; the plan's 3.2 step 0, since F-212
+//     puts keys/ before any segment), the segment being read again at the
+//     first listing after the layout is put right, which is full.
 //
 // A failed write of a facts file is its only error.
 func (l *lister) classify(id wire.ObjectID, rel string, sig fileSig, b []byte) (segClass, [16]byte, error) {
@@ -1749,7 +1774,7 @@ func (l *lister) classify(id wire.ObjectID, rel string, sig fileSig, b []byte) (
 		return c, h.KeyID, nil
 	case !l.current[h.KeyID]:
 		return segRetired, h.KeyID, nil
-	case l.ss.durableBad:
+	case l.ss.durableBad, l.keysAside:
 		return segAdmitted, h.KeyID, nil
 	}
 	if err := l.ss.saveFacts(id, factsOf(seg)); err != nil {

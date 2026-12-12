@@ -807,7 +807,7 @@ func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha
 		v.abandon()
 		return nil, err
 	}
-	if _, err := v.refreshFolder(op.ctx, op.now, true); err != nil {
+	if _, err := v.refreshFolder(op.ctx, op.now, true, nil); err != nil {
 		v.abandon()
 		return nil, err
 	}

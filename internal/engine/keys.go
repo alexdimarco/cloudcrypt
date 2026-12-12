@@ -589,7 +589,21 @@ func (ks *keySession) file(sum [sha256.Size]byte) *fileState {
 // authenticated or Locks only from a row, and the cap gives rows by rank,
 // not by the keys held [judgement].
 func (ks *keySession) reread(ctx context.Context, s store.Store, floor seal.Floor, now time.Time, fullEvery time.Duration, keep *keyKeeper) ([]keyRow, error) {
-	full := !now.Before(ks.lastFull.Add(fullEvery))
+	// After the clock went back, neither a retry nor the full listing is put
+	// off (design 6.4), as the listing of log/ has it (listSession.dueShards,
+	// Vault.listFolder): a next try more than its wait ahead of now is moved
+	// to now, and a last full listing ahead of now makes this one full; a
+	// first-seen time ahead of now is reset to now when timers is written
+	// (keyFileTimers). Sub-step 6's builder left these guards to the main
+	// Claude session, which gave them to the fix round of the review of
+	// slice 4's part B1.
+	for name, r := range ks.retry {
+		if r.next.Sub(now) > r.wait {
+			r.next = now
+			ks.retry[name] = r
+		}
+	}
+	full := now.Before(ks.lastFull) || !now.Before(ks.lastFull.Add(fullEvery))
 	prev := map[string]*keyRow{}
 	for i := range ks.rows {
 		prev[ks.rows[i].name] = &ks.rows[i]

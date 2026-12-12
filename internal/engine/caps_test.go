@@ -264,7 +264,9 @@ func TestPlantedFilesBounded(t *testing.T) {
 		for _, b := range [][]byte{
 			patchU16(tv.segment(k1, 60), 6, 2),
 			patchU16(patchU16(tv.segment(k1, 61), 6, 2), 8, 2),
-			tv.held(k1, tv.segmentOf(k1, 62, 1, [32]byte{}, folderPut(62, 1, 1))),
+			// Sealed through format's test-only writer (finding
+			// held-fixture-seals-segment-in-engine-tests).
+			tv.held(k1, 62, 1, [32]byte{}, folderPut(62, 1, 1)),
 		} {
 			plantFile(t, f.Root(), "log/"+segName(b), b)
 		}

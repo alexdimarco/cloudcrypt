@@ -385,8 +385,8 @@ func (f *Folder) lookKind(dir string) (kindState, string, error) {
 // entry that is not a folder stands where keys/, packs/ or log/ would be,
 // with no real folder of that name (proposed F-198; LayoutChecker). For
 // each of the three folders it names the entry standing in its place, the
-// first one found if there are several, each in an error that wraps
-// ErrLayout.
+// first one found if there are several, each in a *LayoutError, which wraps
+// ErrLayout, and it joins them (errors.Join).
 func (f *Folder) CheckLayout(ctx context.Context) error {
 	var errs []error
 	for _, kind := range []Kind{KindKey, KindPack, KindSegment} {
@@ -399,13 +399,42 @@ func (f *Folder) CheckLayout(ctx context.Context) error {
 		case err != nil:
 			return fmt.Errorf("store: layout: %w", err)
 		case state == kindStandIn:
-			errs = append(errs, fmt.Errorf("store: %s: %w", standIn(dir, entry), ErrLayout))
+			errs = append(errs, &LayoutError{Kind: kind, Entry: entry})
 		case state == kindNotFolder:
-			errs = append(errs, fmt.Errorf("store: %q is not a folder: %w", entry, ErrLayout))
+			errs = append(errs, &LayoutError{Kind: kind, Entry: entry, notFolder: true})
 		}
 	}
 	return errors.Join(errs...)
 }
+
+// LayoutError is the error CheckLayout gives for one of the vault folder's
+// keys/, packs/ and log/ in whose place an entry stands (proposed F-198):
+// Kind is the kind whose folder it is, and Entry the name of the entry
+// standing there, the first one found if there are several. It wraps
+// ErrLayout, and its text names Entry. CheckLayout joins one for each such
+// folder, so a caller tells which folders are stood in for by asking
+// errors.As of each error the join holds, and lists the others.
+type LayoutError struct {
+	Kind  Kind
+	Entry string
+	// notFolder: Entry has the folder's exact name and is not a folder;
+	// otherwise it is a link of that name, or a name that differs from it
+	// only in letter case (standIn).
+	notFolder bool
+}
+
+// Error names Entry and how it stands in the folder's place, as
+// CheckLayout's error did before it gave a LayoutError.
+func (e *LayoutError) Error() string {
+	if e.notFolder {
+		return fmt.Sprintf("store: %q is not a folder: %v", e.Entry, ErrLayout)
+	}
+	dir, _, _ := e.Kind.folder()
+	return fmt.Sprintf("store: %s: %v", standIn(dir, e.Entry), ErrLayout)
+}
+
+// Unwrap returns ErrLayout.
+func (e *LayoutError) Unwrap() error { return ErrLayout }
 
 // kindDir returns the path of the kind folder dir when the vault folder
 // holds it (lookKind), or "" when a reader finds no such folder there: none
