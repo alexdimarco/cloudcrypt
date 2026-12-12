@@ -33,6 +33,7 @@ internal/sim
 edges:
 cmd/cloudcrypt -> internal/seal
 cmd/cloudcrypt -> internal/store
+internal/engine -> internal/store
 internal/engine -> internal/format
 internal/engine -> internal/tree
 internal/engine -> internal/wire

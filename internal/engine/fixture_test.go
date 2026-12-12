@@ -17,6 +17,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -40,6 +43,94 @@ var (
 
 // errInjected is the error the fixtures fail a call with.
 var errInjected = errors.New("engine test: an injected failure")
+
+// testOptions returns the Options of a test session: a state root in a
+// temporary folder, which the test removes when it ends, so no test reaches
+// real app data (M2-D49); the test floor; the deterministic source of name
+// (F-151), so what the session draws is the same on every run; a fake
+// clock, which it also returns; and the design's limits and chunk sizes.
+func testOptions(tb testing.TB, name string) (Options, *fakeClock) {
+	tb.Helper()
+	clock := newFakeClock()
+	return Options{
+		StateRoot: tb.TempDir(),
+		Floor:     testFloor,
+		Source:    seal.TestOnlySource("engine " + name),
+		Clock:     clock,
+		Label:     "engine test",
+		Chunking:  DefaultChunkParams(),
+		Limits:    DefaultLimits(),
+	}, clock
+}
+
+// confirmTwoGroups confirms groups 1 and 2 of d's recovery key as shown, as
+// setup does once the person typed them back, so that Create may write.
+func confirmTwoGroups(tb testing.TB, d *VaultDraft) {
+	tb.Helper()
+	groups := strings.Split(d.RecoveryKeyText(), "-")
+	for _, g := range []int{1, 2} {
+		if g >= len(groups) || !d.ConfirmGroup(g, groups[g]) {
+			tb.Fatalf("ConfirmGroup(%d) refused the group as RecoveryKeyText shows it", g)
+		}
+	}
+}
+
+// plantFile writes b at rel under root, "/" separating its parts, making
+// the folders it needs, as a sync client or a person would put a file
+// there: no store, no name check and no temporary name.
+func plantFile(tb testing.TB, root, rel string, b []byte) {
+	tb.Helper()
+	p := filepath.Join(root, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		tb.Fatal(err)
+	}
+	if err := os.WriteFile(p, b, 0o644); err != nil {
+		tb.Fatal(err)
+	}
+}
+
+// plantFolder makes the folder rel under root, and the folders it needs.
+func plantFolder(tb testing.TB, root, rel string) {
+	tb.Helper()
+	if err := os.MkdirAll(filepath.Join(root, filepath.FromSlash(rel)), 0o755); err != nil {
+		tb.Fatal(err)
+	}
+}
+
+// readFile returns the bytes of the file at rel under root.
+func readFile(tb testing.TB, root, rel string) []byte {
+	tb.Helper()
+	b, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return b
+}
+
+// filesUnder returns every file and folder below root, relative to it with
+// "/" separators, in lexical order, so a test can see that nothing was
+// written there; a root that does not exist holds nothing.
+func filesUnder(tb testing.TB, root string) []string {
+	tb.Helper()
+	var found []string
+	err := filepath.WalkDir(root, func(p string, _ fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if p != root {
+			rel, err := filepath.Rel(root, p)
+			if err != nil {
+				return err
+			}
+			found = append(found, filepath.ToSlash(rel))
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		tb.Fatal(err)
+	}
+	return found
+}
 
 // newVaultFolder returns the store of a new, empty vault folder in a
 // temporary folder, which the test removes when it ends.

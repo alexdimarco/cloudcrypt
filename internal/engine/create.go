@@ -1,0 +1,262 @@
+// Copyright 2026 DiMarco Technology Solutions Inc
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+package engine
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"math/bits"
+	"strings"
+	"sync"
+
+	"github.com/alexdimarco/cloudcrypt/internal/format"
+	"github.com/alexdimarco/cloudcrypt/internal/seal"
+	"github.com/alexdimarco/cloudcrypt/internal/state"
+	"github.com/alexdimarco/cloudcrypt/internal/store"
+	"github.com/alexdimarco/cloudcrypt/internal/wire"
+)
+
+// The first key file's numbers: fileGen 0 (F-054), and key generation 0,
+// the key the alpha design's 8.1 calls K_0, as the vectors' vaults have it.
+const (
+	firstFileGen = 0
+	firstKeyGen  = 0
+)
+
+// recoveryGroups is how many groups a recovery key is shown in (F-142):
+// the version character and four fingerprint characters, the 52 key
+// characters in 13 groups of four, and the check character alone.
+const recoveryGroups = 15
+
+// readBackGroups is how many different groups of the recovery key the
+// person must type back before Create writes anything (design 8.1, 5.1;
+// M2-D59).
+const readBackGroups = 2
+
+// VaultDraft is a new vault that is not written yet (design 5.1, M2-D59):
+// its vault id, its first vault key with that key's id, and its recovery
+// key, which NewVault drew. Setup shows RecoveryKeyText, asks the person to
+// type two groups of it back, hands each to ConfirmGroup, and then calls
+// Create, which refuses until two different groups were confirmed. The
+// recovery key exists only inside the draft, which Create, once it has made
+// the vault, and Wipe wipe; setup holds no copy but the text it shows. A
+// draft is safe for concurrent use.
+type VaultDraft struct {
+	o Options
+
+	mu       sync.Mutex
+	vaultID  [16]byte
+	keyID    [16]byte
+	key      seal.Key // the first vault key, of key generation 0
+	recovery seal.Key
+	// confirmed has bit g set once group g was confirmed.
+	confirmed uint16
+	wiped     bool
+}
+
+// NewVault draws a new vault from o.Source: its vault id, its first vault
+// key, that key's id and a recovery key, in that order (F-039), and writes
+// nothing (design 5.1, 8.1). It refuses Options that no session could use
+// (a StateRoot that is not absolute, no Clock) before it draws, so that
+// setup never shows a recovery key for a vault that Create could not make.
+func NewVault(o Options) (*VaultDraft, error) {
+	if err := o.check(); err != nil {
+		return nil, err
+	}
+	d := &VaultDraft{o: o}
+	var err error
+	if d.vaultID, err = o.Source.ID(); err == nil {
+		if d.key, err = o.Source.Key(); err == nil {
+			if d.keyID, err = o.Source.ID(); err == nil {
+				d.recovery, err = o.Source.Key()
+			}
+		}
+	}
+	if err != nil {
+		d.Wipe()
+		return nil, fmt.Errorf("engine: drawing a new vault: %w", err)
+	}
+	return d, nil
+}
+
+// RecoveryKeyText returns the recovery key's displayed form, for setup to
+// show (F-137 to F-142): 15 groups separated by "-", the version character
+// and the vault id's fingerprint first. A wiped draft gives "".
+func (d *VaultDraft) RecoveryKeyText() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.wiped {
+		return ""
+	}
+	return format.FormatRecoveryKey(&d.recovery, d.vaultID)
+}
+
+// ConfirmGroup reports whether typed reads, under the typing rules of F-143,
+// as group number group, counted from 0, of the 15 groups the recovery key
+// is shown in (F-142), compared in constant time
+// (format.RecoveryGroupMatches); and when it does, the draft remembers the
+// group as confirmed, for Create. A text that does not match, or that holds
+// a character F-143 refuses, and a group number outside 0 to 14, confirm
+// nothing and take back no group confirmed before. A wiped draft confirms
+// nothing.
+func (d *VaultDraft) ConfirmGroup(group int, typed string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.wiped || group < 0 || group >= recoveryGroups {
+		return false
+	}
+	if !format.RecoveryGroupMatches(format.FormatRecoveryKey(&d.recovery, d.vaultID), group, typed) {
+		return false
+	}
+	d.confirmed |= 1 << uint(group)
+	return true
+}
+
+// Create makes the vault in the vault folder of s: it writes the vault's
+// first key file into an empty keys/ folder, create-only, records it in
+// this device's state, and returns the vault's session (design 5.1; F-084,
+// F-054, F-154). The key file has fileGen 0 and key generation 0, a password
+// slot for password under the Argon2id numbers argon, which M4's setup
+// measures on the creating device (design 6.2) and which must meet
+// Options.Floor (F-075), and a recovery slot for the draft's recovery key
+// (F-061).
+//
+// Create refuses with ErrReadBack, writing nothing, until two different
+// groups of the recovery key were confirmed (M2-D59), and with ErrNotEmpty,
+// writing nothing, when keys/ holds any file a reader would consider
+// (F-084): files whose names begin with ".", and the system files F-236
+// names, do not count (F-016, F-017). Once the key file is written, the
+// device records it as any key file it authenticated, from the header that
+// authenticated under the drawn key (F-079, F-081): its copy in keyfiles,
+// then its entry in anchors (6.2; the slice 4 plan's 3.5). Then Create
+// wipes the draft.
+//
+// An error leaves the draft as it was, so the caller may call Create again,
+// or Wipe the draft. An error that says the key file is written leaves the
+// vault in the folder: Open, given the password, opens and records it, and
+// a second Create refuses, since keys/ is no longer empty.
+func (d *VaultDraft) Create(ctx context.Context, s store.Store, password []byte, argon seal.ArgonParams) (*Vault, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if bits.OnesCount16(d.confirmed) < readBackGroups {
+		return nil, ErrReadBack
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	o := d.o
+	b, err := format.EncodeKeyFile(o.Source, o.Floor, &format.KeyFileSpec{
+		VaultID: d.vaultID, KeyID: d.keyID, KeyGen: firstKeyGen, FileGen: firstFileGen,
+		Argon: argon, VaultKey: &d.key, Password: password, RecoveryKey: &d.recovery,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("engine: making the first key file: %w", err)
+	}
+	// Read the file back as any reader would, and record what authenticated.
+	kf, err := format.ParseKeyFile(b, o.Floor)
+	if err != nil {
+		return nil, fmt.Errorf("engine: reading back the first key file: %w", err)
+	}
+	opened, err := kf.UnlockWithVaultKey(&d.key)
+	if err != nil {
+		return nil, fmt.Errorf("engine: reading back the first key file: %w", err)
+	}
+	defer opened.Wipe()
+	h := opened.Header
+	now := o.Clock.Now()
+
+	// keys/ is listed just before the write, after the slow key derivation,
+	// so that the time in which another device could make a vault in the
+	// same folder unseen is short (the slice 4 plan's Q22).
+	empty, err := keysEmpty(ctx, s)
+	if err != nil {
+		return nil, fmt.Errorf("engine: listing keys/: %w", err)
+	}
+	if !empty {
+		return nil, ErrNotEmpty
+	}
+	// State is opened before the vault folder is written, so that a state
+	// root that cannot be used stops Create while nothing is written.
+	dir, err := state.Open(o.StateRoot, h.VaultID)
+	if err != nil {
+		return nil, fmt.Errorf("engine: opening this device's state for the new vault: %w", err)
+	}
+	defer dir.Close()
+	name := strings.TrimPrefix(format.KeyFilePath(h.FileGen, wire.ObjectIDOf(b)), "keys/")
+	if err := s.PutNew(ctx, store.KindKey, name, bytes.NewReader(b)); err != nil {
+		return nil, fmt.Errorf("engine: writing the first key file: %w", err)
+	}
+
+	if err := dir.SaveKeyFiles(&state.KeyFiles{Files: [][]byte{b}}); err != nil {
+		return nil, fmt.Errorf("engine: the first key file is written, but recording it in this device's state failed: %w", err)
+	}
+	// The first key file has no history and no cutoff block (F-065), so its
+	// entry has neither, and it alone sets the marks (F-081).
+	if err := dir.SaveAnchors(&state.Anchors{
+		VaultID:     h.VaultID,
+		MarkFileGen: h.FileGen,
+		MarkKeyGen:  h.KeyGen,
+		Entries: []state.KeyFileEntry{{
+			SHA256: sha256.Sum256(b), FileGen: h.FileGen, KeyID: h.KeyID, KeyGen: h.KeyGen,
+			MinWriter: h.MinWriter, FirstAuthenticated: now.UnixNano(),
+		}},
+	}); err != nil {
+		return nil, fmt.Errorf("engine: the first key file is written, but recording it in this device's state failed: %w", err)
+	}
+	d.wipeLocked()
+	// The session comes with Open (the slice 4 plan's sub-step 4), which
+	// Create is to run here with the key it drew; until then the Vault
+	// holds nothing.
+	return &Vault{}, nil
+}
+
+// errKeyFileFound ends keysEmpty's batch listing at its first batch.
+var errKeyFileFound = errors.New("engine: keys/ holds a file a reader considers")
+
+// keysEmpty reports whether keys/ holds no file a reader would consider:
+// none but files whose names begin with "." and the system files F-236
+// names, which the store leaves out (F-016, F-017; F-084). Through a
+// store.BatchLister it stops at the first batch, so a keys/ that someone
+// filled with very many files is never held as one listing (the slice 4
+// plan's 2.6, decision Q21).
+func keysEmpty(ctx context.Context, s store.Store) (bool, error) {
+	if bl, ok := s.(store.BatchLister); ok {
+		err := bl.ListEach(ctx, store.KindKey, "", func([]store.Item) error { return errKeyFileFound })
+		if errors.Is(err, errKeyFileFound) {
+			return false, nil
+		}
+		return err == nil, err
+	}
+	items, err := s.List(ctx, store.KindKey, "")
+	if err != nil {
+		return false, err
+	}
+	return len(items) == 0, nil
+}
+
+// Wipe overwrites the draft's vault key and recovery key, and forgets the
+// groups confirmed, so the draft can make no vault: RecoveryKeyText then
+// gives "", ConfirmGroup confirms nothing and Create refuses with
+// ErrReadBack. It is best effort (design 5.3): the text RecoveryKeyText
+// gave cannot be wiped. Create calls it once it has made the vault; a
+// caller that gives up a draft calls it too.
+func (d *VaultDraft) Wipe() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.wipeLocked()
+}
+
+// wipeLocked is Wipe, with d.mu held.
+func (d *VaultDraft) wipeLocked() {
+	d.key.Wipe()
+	d.recovery.Wipe()
+	d.confirmed = 0
+	d.wiped = true
+}

@@ -8,7 +8,9 @@ package engine
 
 import (
 	"errors"
+	"fmt"
 	"io"
+	"path/filepath"
 	"time"
 
 	"github.com/alexdimarco/cloudcrypt/internal/seal"
@@ -35,6 +37,19 @@ type Options struct {
 	Chunking ChunkParams
 	// Limits are the engine's times: DefaultLimits() outside tests.
 	Limits Limits
+}
+
+// check refuses Options that no session can use, before anything is drawn
+// or written: a StateRoot that is not an absolute path, which internal/state
+// refuses (6.1, M2-D49), and no Clock, the engine's only source of time.
+func (o *Options) check() error {
+	if !filepath.IsAbs(o.StateRoot) {
+		return fmt.Errorf("engine: Options.StateRoot %q is not an absolute path", o.StateRoot)
+	}
+	if o.Clock == nil {
+		return errors.New("engine: Options.Clock is nil")
+	}
+	return nil
 }
 
 // Limits holds the engine's times (design 5.1).
