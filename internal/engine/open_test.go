@@ -8,6 +8,7 @@ package engine
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -589,4 +590,92 @@ func TestOpenChoosesVaultWhenJoining(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestOpenKeepsDamagedAndNewerState checks the slice 4 plan's rule S4-7 at
+// Open (its 2.5 and 3.1 step 4; decision Q17; design 6.1, "Versions", with
+// the note of 2026-12-12): a durable state file whose two copies are
+// damaged, or that is of a newer schema, is never saved until accepting the
+// folder rebuilds it or a newer build reads it, so its stop never ends in
+// silence. The device recorded K1 and its replacement K2. With both copies
+// of anchors damaged, Open with K2's password opens the vault read-only and
+// report-only with StopStateDamaged, though anchors then holds nothing it
+// could record, and changes no state file; a second Open still stops. With
+// anchors of a newer schema, it stops with StopStateNewer instead. With
+// both copies of refused damaged and a new key file of K2 in keys/, which
+// the key-file pass authenticates, neither anchors nor keyfiles is saved.
+//
+// F-213 is the closest rule: the device records each superseded key and
+// never drops it, as a save over anchors' damaged copies would, in silence;
+// no rule covers local state's own files (the plan's decision Q15).
+//
+// Rules: F-213.
+// Break it by: save anchors and keyfiles at Open whatever their loads gave.
+func TestOpenKeepsDamagedAndNewerState(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		spoil   func(r *replaced, dir string)
+		newFile bool // put a new key file of K2 into keys/
+		stop    StopReason
+	}{
+		{"anchors damaged", func(r *replaced, dir string) {
+			plantFile(t, dir, "anchors", []byte("damaged"))
+			plantFile(t, dir, "anchors.2", []byte("damaged too"))
+		}, false, StopStateDamaged},
+		{"anchors of a newer schema", func(r *replaced, dir string) {
+			for _, name := range []string{"anchors", "anchors.2"} {
+				plantFile(t, dir, name, newerSchema(readFile(t, dir, name)))
+			}
+		}, false, StopStateNewer},
+		{"refused damaged", func(r *replaced, dir string) {
+			plantFile(t, dir, "refused", []byte("damaged"))
+			plantFile(t, dir, "refused.2", []byte("damaged too"))
+		}, true, StopStateDamaged},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newReplaced(t, "keeps state "+c.name)
+			dir := filepath.Join(r.o.StateRoot, "vaults", hex.EncodeToString(r.tv.ID[:]))
+			c.spoil(r, dir)
+			if c.newFile {
+				putKeyFile(t, r.f, 2, r.tv.keyFile(r.k2, 2, r.p2, withHistory(r.k1)))
+			}
+			before := stateFiles(t, r.o.StateRoot)
+			for range 2 {
+				v := mustOpen(t, r.s, Unlocker{Password: []byte(r.p2), VaultID: r.tv.ID}, r.o)
+				st, reportOnly := v.Status(), v.Snapshot().ReportOnly()
+				v.Close()
+				if !hasStop(st, c.stop) {
+					t.Errorf("Status.Stops is %+v, want stop %d", st.Stops, c.stop)
+				}
+				if st.NeedsNewer.StateNewer != (c.stop == StopStateNewer) {
+					t.Errorf("Status.NeedsNewer.StateNewer is %v", st.NeedsNewer.StateNewer)
+				}
+				if !reportOnly {
+					t.Error("the session's view is not report-only")
+				}
+				after := stateFiles(t, r.o.StateRoot)
+				for name, b := range before {
+					if !bytes.Equal(after[name], b) {
+						t.Errorf("Open changed the state file %s", name)
+					}
+				}
+				for name := range after {
+					if _, ok := before[name]; !ok {
+						t.Errorf("Open wrote the state file %s", name)
+					}
+				}
+			}
+		})
+	}
+}
+
+// newerSchema returns the state file b with its schema version, the u16
+// after the magic CCST, raised by one and its SHA-256 made again, as a newer
+// build would write it (design 6.1).
+func newerSchema(b []byte) []byte {
+	b = patchU16(b, 4, binary.BigEndian.Uint16(b[4:])+1)
+	end := len(b) - sha256.Size
+	sum := sha256.Sum256(b[:end])
+	copy(b[end:], sum[:])
+	return b
 }
