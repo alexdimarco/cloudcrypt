@@ -29,10 +29,9 @@ type refusedEntry struct {
 // can be one no decoded record can be (ErrEntry): among them each base
 // list the record decoder refuses (F-172's table; finding
 // merge/equivalence/move-of-two-bases-still-diverges), and each chunk-list
-// entry and size it refuses (F-127), the first of each pair past a bound
-// as the skeptic's check of commits cd01346 to 4a505ee wrote it and the
-// second one past the bound (finding
-// merge/checkentry-accepts-format-refused-fields).
+// entry and size it refuses (F-127): for each bound, the case of the
+// skeptic's check of commits cd01346 to 4a505ee and one a byte past the
+// bound (finding merge/checkentry-accepts-format-refused-fields).
 func refusedEntries(a format.NodeID) []refusedEntry {
 	bad := func(f func(e *Entry)) Entry {
 		e := edit("bad", a, 10)

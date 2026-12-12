@@ -24,13 +24,14 @@ import (
 // two directions: the tree accepts no entry that no decoded record can be,
 // which TestBuilderRefusesEntries and TestMergeRefusesEntries check case
 // by case, and it refuses none that one can be. The bounds below are
-// F-127's numbers as the specification writes them, not the tree's
-// constants, so that a wrong constant fails here.
+// F-127's and F-172's numbers as the specification writes them, not the
+// tree's constants, so that a wrong constant fails here.
 const (
 	specPackHeader = 42       // the smallest pack offset (F-127)
 	specFrameEnd   = 33554336 // the farthest a pack frame ends (F-127)
 	specInlineMax  = 1 << 20  // the largest inline entry (F-127)
 	specChunkMax   = 16 << 20 // the largest chunk (F-127)
+	specBaseMax    = 256      // the most base ids a record names (F-172)
 )
 
 // entryOf returns the Entry the engine copies out of decoded record rec
@@ -102,7 +103,7 @@ func TestCheckEntryRefusesNoDecodedRecord(t *testing.T) {
 	}
 	baseCount := func(least int) int {
 		if r.IntN(50) == 0 {
-			return maxBases
+			return specBaseMax
 		}
 		return max(least, r.IntN(4)*r.IntN(86))
 	}
