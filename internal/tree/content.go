@@ -58,9 +58,14 @@ type blockReads struct {
 
 // content returns the row of the put of node row r whose version id and
 // Home are id, seg and index, read from the block at, with the set the
-// block was decoded into, whose objects the row's chunk list names. A
-// block that cannot be read or decoded, or that holds no such row, is an
-// error, which wraps ErrStore.
+// block was decoded into, whose objects the row's chunk list names. Of
+// the block's rows with that id and Home it takes the one step 1 keeps,
+// which holderCompare orders first: two such rows are one record, which
+// no decoded record set holds twice with other content, but checkEntry
+// accepts two such entries (finding
+// cuts-equivalence/equivalence/content-row-first-match-same-home). A
+// block that cannot be read or decoded, or whose row so taken is no put,
+// is an error, which wraps ErrStore.
 func (b *blockReads) content(at uint64, r uint32, id format.VersionID, seg, index uint32) (*rowSet, *row, error) {
 	s := b.s
 	rs, ok := b.sets[at]
@@ -92,13 +97,16 @@ func (b *blockReads) content(at uint64, r uint32, id format.VersionID, seg, inde
 		}
 		b.sets[at] = rs
 	}
+	var kept *row
 	for i := range rs.len() {
-		w := rs.row(i)
-		if w.id == id && w.seg == seg && w.index == index && w.kind == format.KindPut {
-			return rs, w, nil
+		if w := rs.row(i); w.id == id && w.seg == seg && w.index == index && (kept == nil || holderCompare(rs, w, kept, s.segID) < 0) {
+			kept = w
 		}
 	}
-	return nil, nil, &StoreError{Ref: refOf(at), Err: errBlockContent}
+	if kept == nil || kept.kind != format.KindPut {
+		return nil, nil, &StoreError{Ref: refOf(at), Err: errBlockContent}
+	}
+	return rs, kept, nil
 }
 
 // list returns the chunk list of the file put of node row r whose version

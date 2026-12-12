@@ -222,7 +222,11 @@ type movedHead struct {
 // live. A head's content row is always a row of its own node, so these are
 // all the heads whose reference the spill must change: every head with
 // content whose row was in the overlay, a folder's or an empty file's too
-// (cut 5).
+// (cut 5). Of the rows with the version id and Home of a head's content,
+// the head goes to the block of the one step 1 keeps, which holderCompare
+// orders first, as blockReads.content takes it: two such rows, which only
+// entries no decoded record set holds give, may go to different blocks
+// (finding cuts-equivalence/equivalence/content-row-first-match-same-home).
 func (s *Snapshot) movedHeads(out []movedHead, r uint32, rs *rowSet, live []int, firsts []int) []movedHead {
 	for h := s.nodes.at(r).head; h != 0; h = s.heads.at(h).next {
 		if !isOvTag(*s.crefs.at(h)) {
@@ -231,13 +235,14 @@ func (s *Snapshot) movedHeads(out []movedHead, r uint32, rs *rowSet, live []int,
 		block := 0
 		if len(firsts) > 1 {
 			id, seg, index := s.contentOf(h)
+			kept := -1 // the kept row's place in live
 			for k, i := range live {
-				if w := rs.row(i); w.id == id && w.seg == seg && w.index == index {
-					for block+1 < len(firsts) && firsts[block+1] <= k {
-						block++
-					}
-					break
+				if w := rs.row(i); w.id == id && w.seg == seg && w.index == index && (kept < 0 || holderCompare(rs, w, rs.row(live[kept]), s.segID) < 0) {
+					kept = k
 				}
+			}
+			for kept >= 0 && block+1 < len(firsts) && firsts[block+1] <= kept {
+				block++
 			}
 		}
 		out = append(out, movedHead{r: r, h: h, block: block})
