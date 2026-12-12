@@ -209,10 +209,10 @@ const (
 )
 
 // Status returns the facts of the session (5.8). It never takes the gate
-// (4.2, 5.1): it reads what the last key-file pass published, and counts
-// past Limits.Grace with the clock as it reads now. Each part of the
-// session adds the facts it learns, as the slice 4 plan's section 7 builds
-// it; facts no part fills yet are zero.
+// (4.2, 5.1): it reads what the last key-file pass and the last listing of
+// log/ and packs/ published, and counts past Limits.Grace with the clock as
+// it reads now. Each part of the session adds the facts it learns, as the
+// slice 4 plan's section 7 builds it; facts no part fills yet are zero.
 func (v *Vault) Status() Status {
 	f := v.facts.Load()
 	if f == nil {
@@ -229,7 +229,11 @@ func (v *Vault) Status() Status {
 	}
 	st.KeyFileCopiesMissing = f.copiesMissing
 	st.SupersededKeyFiles, st.KeyFilesOverBudget = f.supersededFiles, f.overBudget
-	st.Waiting.NotDelivered = waitCount(f.notDelivered, v.o.Clock.Now(), v.o.Limits.Grace)
+	notDelivered := f.notDelivered
+	if lf := v.lfacts.Load(); lf != nil {
+		notDelivered = slices.Concat(notDelivered, lf.notDelivered)
+	}
+	st.Waiting.NotDelivered = waitCount(notDelivered, v.o.Clock.Now(), v.o.Limits.Grace)
 	st.Stops = f.stops()
 	return st
 }

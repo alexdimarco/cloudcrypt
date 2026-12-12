@@ -13,11 +13,9 @@ F-082 M2 The Locked state needs the fileGen F-081 records and the set-aside of d
 F-096 M2 Reusing a chunk already in a pack is the commit path of internal/engine, M2's; M1's PackBuilder only dedups inside one pack.
 F-109 M2 Choosing inline chunks or packs for a commit's new chunks is the commit path of internal/engine, M2's; M1's EncodeSegment enforces only F-110's caps, and only the vector helper makes the choice.
 F-114 M2 Reusing an inline chunk of another segment is the commit path with inline small chunks, M2's.
-F-162 M2 What a reader remembers about refused files is local state, M2's (format-spec section 11).
 F-165 M2 Stopping writes after a key file of another minor uses the device's anchors and the set-aside of doctor --accept-folder (SC-35), both M2's; the status text is the agent's (M4).
 F-185 M2 The acceptance filter for segments under retired keys is M2's (design 12, M2, condition R7-26), with M7's key-file side.
 F-187 M2 Treating a pack or segment as waiting for its key is the engine's reader, M2's; M1's decoders take the key their caller gives.
-F-188 M2 Retrying a file that is not delivered, and the 24 hours before it is reported, need the time a device first saw the file, local state M2 builds.
 F-189 M2 The effective minWriter needs the merged raise-min-writer records and the device's authenticated key files, M2's merge and anchors; its status text is the agent's (M4).
 F-197 M2 What a writer puts in a seen-list entry comes from its merge state, M2's commit path; no reader can check it from the bytes.
 

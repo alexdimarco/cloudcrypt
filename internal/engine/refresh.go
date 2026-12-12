@@ -21,11 +21,18 @@ import (
 // out and, at each Limits.FullListing, each refused misnamed one (design
 // 5.4; F-018, F-162, F-188); then the key-file pass runs as at Open, and
 // what it recorded is saved, keyfiles before anchors, unless a durable
-// state file loaded damaged or newer (S4-7). The listing of log/ and packs/
-// and the merge, the plan's 3.2 steps 2 to 9, come later in slice 4; until
-// then the view changes only when the save loaded keyfiles and found it
-// damaged or newer, which makes the view report-only (S4-7), and changed
-// says whether it did.
+// state file loaded damaged or newer (S4-7).
+//
+// Its next steps list log/ and packs/ one shard folder at a time, every
+// shard each Limits.FullListing and otherwise the shards whose time changed
+// and those that hold a file of log/ whose next try has come, and read and
+// identify the files of log/ that are new or changed, or not delivered or
+// not ready and due again (listFolder; the plan's 3.2 steps 2 and 3; F-018,
+// F-019, F-162, F-188). The classification of segments and the merge, the
+// plan's 3.2 steps 4 to 9, come later in slice 4; until then the view
+// changes only when the save of the first step loaded keyfiles and found it
+// damaged or newer, which makes the view report-only (S4-7). changed says
+// whether the view changed, also when a later step then gives an error.
 func (v *Vault) Refresh(ctx context.Context) (changed bool, err error) {
 	v.gate.Lock()
 	defer v.gate.Unlock()
@@ -35,7 +42,11 @@ func (v *Vault) Refresh(ctx context.Context) (changed bool, err error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	return v.refreshKeys(ctx, v.o.Clock.Now())
+	now := v.o.Clock.Now()
+	if changed, err = v.refreshKeys(ctx, now); err != nil {
+		return changed, err
+	}
+	return changed, v.listFolder(ctx, now, false)
 }
 
 // refreshKeys is Refresh's first step, keys/ first (the slice 4 plan's 3.2

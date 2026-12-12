@@ -15,7 +15,6 @@ import (
 	"fmt"
 	"io/fs"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
@@ -114,10 +113,14 @@ func (u *Unlocker) check() error {
 //     file of them that u opened is such a key replacement, Open gives
 //     ErrStaleKey and saves nothing (F-213, as draft 7 amends its last
 //     sentence; M2-D68; keyPass.refused).
+//  7. A full listing of log/ and packs/, one shard folder at a time, which
+//     reads and identifies each file of log/ (listFolder; the plan's 3.1
+//     step 9 as far as its 3.2 steps 2 and 3).
 //
-// The tree's cache, a full listing of log/ and packs/, and the merge (the
-// plan's 3.1 steps 7 to 9) come with later parts of slice 4; until then the
-// session's view holds no record. Status lists the stops that hold.
+// The tree's cache, the classification of segments and the merge (the
+// plan's 3.1 steps 7 to 9 and 3.2 steps 4 to 9) come with later parts of
+// slice 4; until then the session's view holds no record. Status lists the
+// stops that hold.
 func Open(ctx context.Context, s store.Store, u Unlocker, o Options) (*Vault, error) {
 	if err := o.check(); err != nil {
 		return nil, err
@@ -727,6 +730,12 @@ func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha
 	}
 	// keyfiles is held only while it is used (the slice 4 plan's 2.5).
 	ss.keyFiles = nil
+	// A full listing of log/ and packs/ (the plan's 3.1 step 9).
+	v.list = newListSession(ss.timers)
+	if err := v.listFolder(op.ctx, op.now, true); err != nil {
+		ring.wipe()
+		return nil, err
+	}
 	v.publishView(tree.Empty(noHistory{}))
 	v.publishKeys(res)
 	return v, nil
@@ -990,15 +999,7 @@ func (ss *sessionState) noteKeyFiles(rows []keyRow, now time.Time) error {
 
 // firstSeen returns the first-seen times of the key files timers holds, by
 // name relative to the vault folder.
-func (ss *sessionState) firstSeen() map[string]int64 {
-	m := map[string]int64{}
-	for _, nd := range ss.timers.NotDelivered {
-		if strings.HasPrefix(nd.Name, "keys/") {
-			m[nd.Name] = nd.FirstSeen
-		}
-	}
-	return m
-}
+func (ss *sessionState) firstSeen() map[string]int64 { return ss.firstSeenOf("keys/") }
 
 // close closes the state of a session that did not open.
 func (ss *sessionState) close() { ss.dir.Close() }

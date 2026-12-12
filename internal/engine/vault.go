@@ -179,12 +179,17 @@ type Vault struct {
 	ring    *keyRing
 	keys    *keySession
 	anchors *state.Anchors
+	// list is what the session keeps about log/ and packs/ from one
+	// listing to the next.
+	list *listSession
 
 	// snap is the newest view, facts what the last key-file pass found
-	// that Status reports, and keychain the key KeyForKeychain gives; each
-	// is replaced whole, never changed.
+	// that Status reports, lfacts what the last listing of log/ and packs/
+	// found that it reports, and keychain the key KeyForKeychain gives;
+	// each is replaced whole, never changed.
 	snap     atomic.Pointer[Snapshot]
 	facts    atomic.Pointer[keyFacts]
+	lfacts   atomic.Pointer[listFacts]
 	keychain atomic.Pointer[KeychainItem]
 }
 

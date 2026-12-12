@@ -256,6 +256,40 @@ func withCutoff(sealing testKey, retired ...testKey) func(*format.KeyFileSpec) {
 	}
 }
 
+// segment returns a segment of the vault sealed under k (F-099): one put of
+// a folder, by the device of tag {tag, 0, ...} at sequence number 1. Its
+// salt comes from the vault's deterministic source, so each call gives
+// other bytes, and another object id, that are the same on every run.
+func (v *testVault) segment(k testKey, tag byte) []byte {
+	v.tb.Helper()
+	rec := format.Record{
+		Kind: format.KindPut, NodeID: format.NodeID{tag, 1}, Name: fmt.Sprintf("folder %d", tag),
+		NodeKind: format.NodeFolder, Modified: 1, Written: 1,
+	}
+	s := &format.Segment{DeviceTag: [16]byte{tag}, Seq: 1, Time: 1, Label: "engine test"}
+	b, err := format.EncodeSegment(v.src, &k.Key, k.ID, s, []format.Record{rec})
+	if err != nil {
+		v.tb.Fatalf("EncodeSegment: %v", err)
+	}
+	return b
+}
+
+// segName returns the correct name (F-014) of the segment b, relative to
+// log/ as the store names it: "<xx>/<hash32>.ccj".
+func segName(b []byte) string {
+	return strings.TrimPrefix(format.SegmentPath(wire.ObjectIDOf(b)), "log/")
+}
+
+// setModTime sets the modification time of the file or folder at rel under
+// root, "/" separating its parts. Tests set whole even seconds, which every
+// file system they run on can hold.
+func setModTime(tb testing.TB, root, rel string, at time.Time) {
+	tb.Helper()
+	if err := os.Chtimes(filepath.Join(root, filepath.FromSlash(rel)), at, at); err != nil {
+		tb.Fatal(err)
+	}
+}
+
 // putKeyFile writes key file b, of fileGen, into s at its correct name
 // (F-015) through PutNew, and returns the name, relative to keys/.
 func putKeyFile(tb testing.TB, s store.Store, fileGen uint64, b []byte) string {
@@ -477,6 +511,48 @@ func (r *recordingFolder) ShardTimes(ctx context.Context, kind store.Kind) (map[
 }
 
 func (r *recordingFolder) ListEach(ctx context.Context, kind store.Kind, shard string, fn func([]store.Item) error) error {
+	if err := r.record(storeCall{Method: "ListEach", Kind: kind, Name: shard}); err != nil {
+		return err
+	}
+	return r.folder.ListEach(ctx, kind, shard, fn)
+}
+
+// shardStore is a recordingStore over a *store.Folder that also has the
+// folder's ShardTimer, and no other optional interface: a store that names
+// its shards but lists each with List.
+type shardStore struct {
+	*recordingStore
+	folder *store.Folder
+}
+
+var _ store.ShardTimer = (*shardStore)(nil)
+
+func newShardStore(f *store.Folder) *shardStore {
+	return &shardStore{recordingStore: newRecordingStore(f), folder: f}
+}
+
+func (r *shardStore) ShardTimes(ctx context.Context, kind store.Kind) (map[string]time.Time, error) {
+	if err := r.record(storeCall{Method: "ShardTimes", Kind: kind}); err != nil {
+		return nil, err
+	}
+	return r.folder.ShardTimes(ctx, kind)
+}
+
+// batchStore is a recordingStore over a *store.Folder that also has the
+// folder's BatchLister, and no other optional interface: a store that lists
+// in batches but cannot name its shards.
+type batchStore struct {
+	*recordingStore
+	folder *store.Folder
+}
+
+var _ store.BatchLister = (*batchStore)(nil)
+
+func newBatchStore(f *store.Folder) *batchStore {
+	return &batchStore{recordingStore: newRecordingStore(f), folder: f}
+}
+
+func (r *batchStore) ListEach(ctx context.Context, kind store.Kind, shard string, fn func([]store.Item) error) error {
 	if err := r.record(storeCall{Method: "ListEach", Kind: kind, Name: shard}); err != nil {
 		return err
 	}
