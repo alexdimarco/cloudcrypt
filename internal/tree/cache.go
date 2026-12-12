@@ -182,15 +182,21 @@ func (c *cacheWriter) key(k *CacheKey) {
 // Encode writes the in-memory part of s to w as merged-tree cache bytes
 // under key, with key.Code set to this build's CodeVersion (M2 design 6.2,
 // layout section 7). It refuses a key whose segments are not in strictly
-// ascending order, or whose StoreLen ends before a block s names, since
-// Decode would refuse what it wrote. It writes the snapshot's tables as
-// they are, but for the deleted nodes that may now leave memory, which it
-// writes to the directory of deleted nodes out of memory with those s
-// already holds there (layout section 8, cut 3): a merge leaves a node it
-// deletes in memory, and the snapshot that the cache gives back does not
-// hold it. It reads no block.
+// ascending order, or whose StoreLen is negative or ends before a block s
+// names, since Decode would refuse what it wrote. It writes the snapshot's
+// tables as they are, but for the deleted nodes that may now leave memory,
+// which it writes to the directory of deleted nodes out of memory with
+// those s already holds there (layout section 8, cut 3): a merge leaves a
+// node it deletes in memory, and the snapshot that the cache gives back
+// does not hold it. It reads no block.
 func (s *Snapshot) Encode(w io.Writer, key CacheKey) error {
 	key.Code = CodeVersion
+	// Checked here, not only against the blocks s names: a snapshot whose
+	// rows are all in the overlay names none (finding
+	// cache/encode-negative-storelen).
+	if key.StoreLen < 0 {
+		return fmt.Errorf("tree: the cache key's store length %d is negative", key.StoreLen)
+	}
 	for i := 1; i < len(key.Segments); i++ {
 		if bytes.Compare(key.Segments[i-1][:], key.Segments[i][:]) >= 0 {
 			return errors.New("tree: the cache key's segments are not in strictly ascending order")
@@ -200,7 +206,7 @@ func (s *Snapshot) Encode(w io.Writer, key CacheKey) error {
 	// each node's newest, and each head's content block, checked in place.
 	within := func(h uint64) error {
 		if h != 0 && !isOvTag(h) {
-			if ref := unpackRef(h); key.StoreLen < 0 || ref.Off+int64(ref.Len) > key.StoreLen {
+			if ref := unpackRef(h); ref.Off+int64(ref.Len) > key.StoreLen {
 				return fmt.Errorf("tree: the cache key's store length %d ends before the block at %d", key.StoreLen, ref.Off)
 			}
 		}

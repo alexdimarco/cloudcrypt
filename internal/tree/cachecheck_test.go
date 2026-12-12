@@ -14,7 +14,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/alexdimarco/cloudcrypt/internal/format"
 	"github.com/alexdimarco/cloudcrypt/internal/names"
+	"github.com/alexdimarco/cloudcrypt/internal/wire"
 )
 
 // Caches that pass every check Decode made before the fixes of findings
@@ -234,6 +236,133 @@ func TestEncodeRefusesWhatDecodeRefuses(t *testing.T) {
 		if err := c.Encode(&b, CacheKey{StoreLen: 1 << 40}); err == nil {
 			_, _, derr := Decode(bytes.NewReader(b.Bytes()), int64(b.Len()), s.st)
 			t.Errorf("%s: Encode wrote %d bytes, which Decode refuses: %v", tc.name, b.Len(), derr)
+		}
+	}
+}
+
+// TestDecodeComputesEachNameKeyOnce checks that Decode computes the
+// collision key of each shown node's stored name once, for the check of
+// the folder index's hashes, and that the check of the suffixes step 9
+// gives (nameFolder) takes those keys instead of computing a member's
+// again (finding cache/decode-step9-cost-same-name-group): a writer with
+// the key chooses the names, whose keys cost about 10 µs each at 254
+// bytes, and Decode of a folder of 40,000 files of one such name took
+// 1.04 to 1.08 s, about three keys per file [measured on commit 664a985].
+// The root holds n files named "x" and n named "X", one group whose
+// members but one get a suffix, and one named "other".
+// Break it by: in checker.folders, call nameFolder with nil keys, so that
+// it computes each member's key again.
+func TestDecodeComputesEachNameKeyOnce(t *testing.T) {
+	const n = 20
+	var entries []Entry
+	for i := range n {
+		entries = append(entries,
+			filePut(fmt.Sprint("x", i), nid(byte(0x80+i)), root, "x", int64(1+i), content{}),
+			filePut(fmt.Sprint("X", i), nid(byte(0xa0+i)), root, "X", int64(1+i), content{}))
+	}
+	entries = append(entries, filePut("other", nid(0x70), root, "other", 1, content{}))
+	s := build(t, nil, entries...)
+	var b bytes.Buffer
+	if err := s.Encode(&b, CacheKey{StoreLen: 1 << 40}); err != nil {
+		t.Fatal(err)
+	}
+	var d *Snapshot
+	var err error
+	keys := keysDuring(func() { d, _, err = Decode(bytes.NewReader(b.Bytes()), int64(b.Len()), s.st) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	suffixed := 0
+	for r := uint32(rowRecovered + 1); r < d.nodes.len(); r++ {
+		if d.nodes.at(r).suffix != 0 {
+			suffixed++
+		}
+	}
+	if suffixed != 2*n-1 {
+		t.Fatalf("%d of the decoded snapshot's nodes have a suffix; want %d", suffixed, 2*n-1)
+	}
+	for name, want := range map[string]int{"x": n, "X": n, "other": 1} {
+		if keys[name] != want {
+			t.Errorf("Decode computed the collision key of %q %d times; want %d, once for each shown node of that name", name, keys[name], want)
+		}
+	}
+}
+
+// TestRemovalReachesEveryHeadOfItsSegment checks that a removal derives
+// again every node that has a head whose Home is in the removed segment,
+// or whose content source is, even when the blocks of the node's chain name
+// another node, which no merge writes and Decode cannot check without the
+// Store: the merge then fails with ErrStore, as every merge that reads a
+// block of another node does, and the engine rebuilds. The removal finds
+// the nodes by the ids their blocks hold, so it missed such a node, which
+// kept its head, and Decode refused the next cache since it refuses a head
+// in a removed segment (finding cache/decode-accepts-heads-in-removed-segment;
+// FuzzMergeAfterDecode found it from set 1's cache with one node id
+// changed). Each node here has its rows in the Store, as after a session.
+// Break it by: in merger.findAffected, leave out the look at the heads and
+// the move heads' content sources.
+func TestRemovalReachesEveryHeadOfItsSegment(t *testing.T) {
+	f, m := nid(0x31), nid(0x32)
+	cases := []struct {
+		name    string
+		entries []Entry
+		node    format.NodeID
+		remove  wire.ObjectID
+	}{
+		{"a head's Home", []Entry{folderPut("f", f, root, "f", 1)}, f, sid(1)},
+		{"a move head's content source", []Entry{
+			in(filePut("m0", m, root, "m", 1, inline("m0", 2)), 5, 0), in(move("m1", m, root, "n", 2, "m0"), 6, 0),
+		}, m, sid(5)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, st := spilled(t, tc.entries...)
+			c := corrupt(s)
+			r, _ := c.nodeRowOf(tc.node)
+			c.nodes.mut(r).id = nid(0x41) // the blocks of its chain still name tc.node
+			d, err := damagedRoundTrip(t, c, st)
+			if err != nil {
+				t.Fatalf("Decode refused the cache whose node row names another id than its blocks: %v", err)
+			}
+			next, _, err := Merge(d, Input{Remove: []wire.ObjectID{tc.remove}})
+			if errors.Is(err, ErrStore) {
+				return
+			}
+			if err != nil {
+				t.Fatalf("Merge: %v; want nil or an error wrapping ErrStore", err)
+			}
+			if _, err := damagedRoundTrip(t, next, st); err != nil {
+				t.Fatalf("the removal kept the node's head, and Decode refused the next cache: %v", err)
+			}
+		})
+	}
+}
+
+// TestEncodeRefusesANegativeStoreLength checks that Encode refuses a key
+// whose StoreLen is negative, which Decode refuses (layout section 7),
+// whatever the snapshot names: the snapshot of no records, and one whose
+// rows are all in the overlay, name no block of the Store, so no block's
+// end is compared with StoreLen (finding cache/encode-negative-storelen).
+// Break it by: in Encode, leave out the comparison of key.StoreLen with 0
+// at its top.
+func TestEncodeRefusesANegativeStoreLength(t *testing.T) {
+	st := newMemStore()
+	overlay, _, err := Merge(Empty(st), Input{Add: []Entry{folderPut("neg", nid(1), root, "neg", 1)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inStore, err := overlay.Spill()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name string
+		s    *Snapshot
+	}{{"no records", Empty(newMemStore())}, {"rows in the overlay", overlay}, {"rows in the Store", inStore}} {
+		var b bytes.Buffer
+		if err := c.s.Encode(&b, CacheKey{StoreLen: -1}); err == nil {
+			_, _, derr := Decode(bytes.NewReader(b.Bytes()), int64(b.Len()), c.s.st)
+			t.Errorf("%s: Encode wrote %d bytes under store length -1, which Decode refuses: %v", c.name, b.Len(), derr)
 		}
 	}
 }

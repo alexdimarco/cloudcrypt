@@ -37,6 +37,12 @@ import (
 // compare the fast path with the slow path (layout 3.5).
 var forceSlow bool
 
+// pathsTaken, when not nil, is called by each Merge that succeeds with how
+// many nodes the fast path and the slow path derived. Only tests set it, to
+// count the paths a fuzz target's seeds reach (finding
+// cache/fuzzmergeafterdecode-slow-path-only).
+var pathsTaken func(fast, slow int)
+
 // plantTreeBug plants FuzzMerge's bug (M2 design 11.5): the fast path
 // then drops the pending names and waiting discards a node had,
 // keeping only its new rows'. Only a test file built with the tag
@@ -101,6 +107,9 @@ func Merge(prev *Snapshot, in Input) (*Snapshot, Changes, error) {
 	}
 	if err := m.run(&in); err != nil {
 		return nil, Changes{}, err
+	}
+	if pathsTaken != nil {
+		pathsTaken(m.fast, m.slow)
 	}
 	ch := m.changes()
 	if peakHook != nil {
@@ -265,6 +274,13 @@ func (m *merger) run(in *Input) error {
 // node this snapshot does not hold, or one derived again for nothing, never
 // hide one (the review's NOTE on the scan's scope). A deleted node out of
 // memory among them comes back to the node table (layout section 8, cut 3).
+// It also looks at the heads in memory, as section 6's step 2 first said:
+// a node with a head whose Home, or whose content source, is in a removed
+// segment holds a row of it, but the blocks of its chain may name another
+// node in a cache Decode accepted, which cannot check them without the
+// Store; derived again, such a node fails with ErrStore, where it kept the
+// head before, and Decode refused the next cache (finding
+// cache/decode-accepts-heads-in-removed-segment).
 func (m *merger) findAffected() error {
 	s := m.s
 	ids := make(map[format.NodeID]bool)
@@ -293,6 +309,17 @@ func (m *merger) findAffected() error {
 	}
 	for _, r := range s.rowsOf(slices.Collect(maps.Keys(ids))) {
 		m.affected[r] = true
+	}
+	// A free head row is all zeros, so its node row is 0.
+	for h := uint32(1); h < s.heads.len(); h++ {
+		if hr := s.heads.at(h); hr.node > rowRecovered && m.removed[uint32(hr.home>>32)] {
+			m.affected[hr.node] = true
+		}
+	}
+	for h, src := range s.small.moveSrc {
+		if m.removed[src.seg] {
+			m.affected[s.heads.at(h).node] = true
+		}
 	}
 	return nil
 }

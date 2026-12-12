@@ -424,6 +424,23 @@ func (s *Snapshot) psinceOf(r uint32) int64 {
 	return pv.psince
 }
 
+// collisionKey returns name's collision key (names.CollisionKey), which
+// costs about 0.15 µs for a 12-byte ASCII name and 9 to 10 µs for one of
+// 254 bytes that folds case by case [measured by the review of commit
+// d9f5327, and again at commit 664a985, Apple M4 Max], so the tree
+// computes it through here, where a test can count it.
+func collisionKey(name string) string {
+	if keyComputed != nil {
+		keyComputed(name)
+	}
+	return names.CollisionKey(name)
+}
+
+// keyComputed, when not nil, is called with each name whose collision key
+// the tree computes (collisionKey). Only tests set it, to count the keys
+// Decode computes (finding cache/decode-step9-cost-same-name-group).
+var keyComputed func(name string)
+
 // keyHash returns the first 8 bytes of the SHA-256 of a collision key, as
 // the folder index keeps it (layout 2.2).
 func keyHash(key string) uint64 {
@@ -456,7 +473,7 @@ func (p *placer) names() []folderEntry {
 	var entries []folderEntry
 	for r := uint32(rowRecovered + 1); r < s.nodes.len(); r++ {
 		if p.status[r] == statusShown {
-			entries = append(entries, folderEntry{folder: p.folderOf(r), node: r, hash: keyHash(names.CollisionKey(s.storedName(r)))})
+			entries = append(entries, folderEntry{folder: p.folderOf(r), node: r, hash: keyHash(collisionKey(s.storedName(r)))})
 		}
 	}
 	slices.SortFunc(entries, s.folderEntryCompare)
@@ -465,7 +482,7 @@ func (p *placer) names() []folderEntry {
 		for hi < len(entries) && entries[hi].folder == entries[lo].folder {
 			hi++
 		}
-		nameFolder(s, entries[lo:hi], func(r uint32, n uint8) { p.suffix[r] = n })
+		nameFolder(s, entries[lo:hi], nil, func(r uint32, n uint8) { p.suffix[r] = n })
 		lo = hi
 	}
 	return entries
@@ -485,8 +502,17 @@ func (s *Snapshot) since(a, b uint32) int {
 
 // nameFolder names the children of one folder, given as its index entries
 // in index order, calling set with the suffix of each member that does not
-// keep its stored name; every other child's suffix is 0.
-func nameFolder(s *Snapshot, es []folderEntry, set func(r uint32, n uint8)) {
+// keep its stored name; every other child's suffix is 0. keys is nil, or
+// holds the collision key of each entry's stored name, which the caller
+// has computed for the entry's hash, so that nameFolder computes none of
+// them again (finding cache/decode-step9-cost-same-name-group).
+func nameFolder(s *Snapshot, es []folderEntry, keys []string, set func(r uint32, n uint8)) {
+	keyOf := func(i int) string {
+		if keys != nil {
+			return keys[i]
+		}
+		return collisionKey(s.storedName(es[i].node))
+	}
 	var others []uint32
 	for lo := 0; lo < len(es); {
 		hi := lo + 1
@@ -500,8 +526,8 @@ func nameFolder(s *Snapshot, es []folderEntry, set func(r uint32, n uint8)) {
 				row uint32
 			}
 			ks := make([]keyed, 0, hi-lo)
-			for _, e := range es[lo:hi] {
-				ks = append(ks, keyed{names.CollisionKey(s.storedName(e.node)), e.node})
+			for i := lo; i < hi; i++ {
+				ks = append(ks, keyed{keyOf(i), es[i].node})
 			}
 			slices.SortFunc(ks, func(a, b keyed) int { return cmp.Or(cmp.Compare(a.key, b.key), s.since(a.row, b.row)) })
 			for i := 1; i < len(ks); i++ {
@@ -521,8 +547,8 @@ func nameFolder(s *Snapshot, es []folderEntry, set func(r uint32, n uint8)) {
 		stored, id := s.storedName(r), s.nodes.at(r).id
 		for _, n := range suffixLengths {
 			name := withSuffix(stored, hex.EncodeToString(id[:])[:n])
-			key := names.CollisionKey(name)
-			if n == 32 || !given[key] && !hasKey(s, es, key) {
+			key := collisionKey(name)
+			if n == 32 || !given[key] && !hasKey(es, key, keyOf) {
 				set(r, n)
 				given[key] = true
 				break
@@ -532,15 +558,15 @@ func nameFolder(s *Snapshot, es []folderEntry, set func(r uint32, n uint8)) {
 }
 
 // hasKey reports whether a child among es, a folder's index entries in
-// index order, has a stored name whose collision key is key. Every member
-// of a group has its group's key, and the group's first member shows under
-// its stored name, so this says whether a stored name shown in the folder
-// has that key.
-func hasKey(s *Snapshot, es []folderEntry, key string) bool {
+// index order, has a stored name whose collision key is key; keyOf gives
+// the key of the i'th entry's stored name. Every member of a group has its
+// group's key, and the group's first member shows under its stored name,
+// so this says whether a stored name shown in the folder has that key.
+func hasKey(es []folderEntry, key string, keyOf func(i int) string) bool {
 	h := keyHash(key)
 	i, _ := slices.BinarySearchFunc(es, h, func(e folderEntry, h uint64) int { return cmp.Compare(e.hash, h) })
 	for ; i < len(es) && es[i].hash == h; i++ {
-		if names.CollisionKey(s.storedName(es[i].node)) == key {
+		if keyOf(i) == key {
 			return true
 		}
 	}

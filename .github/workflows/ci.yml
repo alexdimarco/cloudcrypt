@@ -163,6 +163,20 @@ jobs:
             exit 1
           fi
 
+      # The tree's planted fuzz bugs (M2 design 11.5): each build tag plants
+      # one bug through a test-only switch, and the fuzz targets' seed
+      # corpora pass in both builds by design. Running them catches a plant
+      # that no longer builds, or that breaks a seed, before a fuzzing run
+      # that measures the signal relies on it (finding
+      # cache/planted-decode-copy-unguarded). Two builds and a second of
+      # seeds [judgement]; one Linux job is enough, since the plants hold no
+      # system-specific code.
+      - name: Planted-bug builds of the tree's fuzz targets, on their seeds
+        if: matrix.newest && runner.os == 'Linux'
+        run: |
+          go test -count=1 -tags cloudcrypt_plant_cache_bug -run '^Fuzz' ./internal/tree
+          go test -count=1 -tags cloudcrypt_plant_tree_bug -run '^Fuzz' ./internal/tree
+
       - name: Fuzz smoke, 30 seconds per target in ci/fuzz-targets.txt
         if: matrix.newest
         run: bash ci/fuzz.sh 30s

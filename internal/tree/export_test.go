@@ -51,6 +51,27 @@ func indexProbesDuring(fn func()) (slots int) {
 	return slots
 }
 
+// pathsDuring runs fn with Merge's counting hook set and returns how many
+// nodes the merges that fn ran derived by the fast path and by the slow
+// path.
+func pathsDuring(fn func()) (fast, slow int) {
+	pathsTaken = func(f, s int) { fast, slow = fast+f, slow+s }
+	defer func() { pathsTaken = nil }()
+	fn()
+	return fast, slow
+}
+
+// keysDuring runs fn with collisionKey's counting hook set and returns,
+// for each name, how many times the tree computed its collision key while
+// fn ran.
+func keysDuring(fn func()) map[string]int {
+	seen := make(map[string]int)
+	keyComputed = func(name string) { seen[name]++ }
+	defer func() { keyComputed = nil }()
+	fn()
+	return seen
+}
+
 // chainsDerivedDuring runs fn with deriveChain's counting hook set and
 // returns, for each node, how many times a query derived its chain while
 // fn ran.

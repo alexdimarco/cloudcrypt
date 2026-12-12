@@ -12,7 +12,6 @@ import (
 	"slices"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
-	"github.com/alexdimarco/cloudcrypt/internal/names"
 )
 
 // checker checks a decoded snapshot, keeping the first problem.
@@ -35,9 +34,12 @@ func (k *checker) fail(msg string, args ...any) {
 // reference that ends past the key's StoreLen or is longer than MaxBlock; a
 // repeated node, object or (among the segments that did not leave the set,
 // which are the ones indexed) segment id, a repeated tag, label or key id,
-// or a head id twice in one node; a head outside its node's list, a head or
-// chunk row nothing uses, or a winner that is not one of its kept heads; a
-// head's content block (layout section 8, cuts 1 and 5) that is not a
+// or a head id twice in one node; a head whose Home, or a move head whose
+// content source, is a segment that left the set, which no removal leaves
+// (finding cache/decode-accepts-heads-in-removed-segment); a head outside
+// its node's list, a head or chunk row nothing uses, or a winner that is
+// not one of its kept heads; a head's content block (layout section 8,
+// cuts 1 and 5) that is not a
 // block a hist value may name, or an overlay block of another node, or
 // that a head with content lacks or a head with none has; a kept head
 // first in its list with no group mark, a group mark on a head that is
@@ -69,6 +71,16 @@ func checkSnapshot(s *Snapshot, key *CacheKey) error {
 	s.derivePlaced()
 	return nil
 }
+
+// plantCacheBug plants the bug of FuzzCacheDecode and FuzzMergeAfterDecode
+// (M2 design 11.5): Decode then leaves out one check, of the folder index
+// against the nodes (checker.folders), and takes every other step as in
+// every other build. Only a test file built with the tag
+// cloudcrypt_plant_cache_bug sets it, for the runs that show the fuzzers
+// find such a bug. That tag built a copy of Decode without the check
+// before, which drifted from Decode unnoticed for four commits (finding
+// cache/planted-decode-copy-unguarded).
+var plantCacheBug bool
 
 // nodes checks each node row on its own and rebuilds the node index.
 func (k *checker) nodes() {
@@ -243,6 +255,12 @@ func (k *checker) heads() {
 		case hr.node <= rowRecovered || hr.node >= n || hr.next >= m || uint64(hr.chunks)+uint64(hr.nchunks) > c ||
 			uint32(hr.home>>32) >= segs:
 			k.fail("head row %d names a row out of range", h)
+		case s.segs.at(uint32(hr.home>>32)).flags&sfRemoved != 0:
+			// A removal derives again every node that held a row of the
+			// segment, from its other rows (layout section 6), so no head
+			// keeps a Home there (finding
+			// cache/decode-accepts-heads-in-removed-segment).
+			k.fail("head row %d's Home is a segment that left the set", h)
 		case kind == format.KindDelete:
 			if hr.parent != 0 || hr.name != 0 || hr.chunks != 0 || hr.nchunks != 0 ||
 				hr.sizeFlags != uint64(kind)<<hfKindShift {
@@ -552,6 +570,13 @@ func (k *checker) small() {
 			k.fail("a move source of head row %d", h)
 			return
 		}
+		// The put a move takes its content from is a row of the move's
+		// node, which a removal of its segment derives again (finding
+		// cache/decode-accepts-heads-in-removed-segment).
+		if s.segs.at(src.seg).flags&sfRemoved != 0 {
+			k.fail("move head row %d takes its content from a segment that left the set", h)
+			return
+		}
 	}
 	for h := uint32(1); h < m; h++ {
 		if hr := s.heads.at(h); hr.kind() == format.KindMove && hr.sizeFlags&hfWaiting == 0 {
@@ -596,8 +621,14 @@ func (k *checker) placement() {
 // stored name's collision key (finding hostile/cache-folder-hash-unchecked:
 // an entry with another hash is one no lookup finds and no merge can
 // remove), in order; and each shown node's suffix, which step 9 gives from
-// the names shown in its folder (nameFolder).
+// the names shown in its folder (nameFolder). It takes one folder at a
+// time and hands step 9 the keys the check of the hashes computed, so that
+// it computes each shown node's key once and keeps one folder's keys at a
+// time (finding cache/decode-step9-cost-same-name-group).
 func (k *checker) folders() {
+	if plantCacheBug {
+		return // the planted bug: no check of the folder index
+	}
 	s := k.s
 	n := s.nodes.len()
 	shown := 0
@@ -611,33 +642,34 @@ func (k *checker) folders() {
 		return
 	}
 	seen := make([]bool, n)
-	for i := range s.folders.len() {
-		e := s.folders.at(i)
-		if e.node <= rowRecovered || e.node >= n || seen[e.node] || !s.shown(e.node) || s.nodes.at(e.node).rparent != e.folder {
-			k.fail("folder entry %d disagrees with its node", i)
-			return
-		}
-		if e.hash != keyHash(names.CollisionKey(s.storedName(e.node))) {
-			k.fail("folder entry %d's hash is not its node's name's", i)
-			return
-		}
-		seen[e.node] = true
-		if i > 0 && s.folderEntryCompare(*s.folders.at(i - 1), *e) >= 0 {
-			k.fail("folder entries %d and %d out of order", i-1, i)
-			return
-		}
-	}
 	var es []folderEntry
+	var keys []string
 	named := make(map[uint32]uint8)
 	for lo := uint32(0); lo < s.folders.len(); {
 		f := s.folders.at(lo).folder
-		hi := lo + 1
-		for hi < s.folders.len() && s.folders.at(hi).folder == f {
-			hi++
+		keys = keys[:0]
+		hi := lo
+		for ; hi < s.folders.len() && s.folders.at(hi).folder == f; hi++ {
+			e := s.folders.at(hi)
+			if e.node <= rowRecovered || e.node >= n || seen[e.node] || !s.shown(e.node) || s.nodes.at(e.node).rparent != e.folder {
+				k.fail("folder entry %d disagrees with its node", hi)
+				return
+			}
+			key := collisionKey(s.storedName(e.node))
+			if e.hash != keyHash(key) {
+				k.fail("folder entry %d's hash is not its node's name's", hi)
+				return
+			}
+			seen[e.node] = true
+			if hi > 0 && s.folderEntryCompare(*s.folders.at(hi - 1), *e) >= 0 {
+				k.fail("folder entries %d and %d out of order", hi-1, hi)
+				return
+			}
+			keys = append(keys, key)
 		}
 		es = s.folders.appendRange(es[:0], lo, hi)
 		clear(named)
-		nameFolder(s, es, func(r uint32, x uint8) { named[r] = x })
+		nameFolder(s, es, keys, func(r uint32, x uint8) { named[r] = x })
 		for _, e := range es {
 			if s.nodes.at(e.node).suffix != named[e.node] {
 				k.fail("node row %d's suffix is not the one step 9 gives in its folder", e.node)

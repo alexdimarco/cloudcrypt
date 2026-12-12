@@ -331,7 +331,9 @@ func goneAt(c *Snapshot, block uint64, kind format.NodeKind) {
 // node in Recovered whose parent is a folder that shows, a reason for
 // Recovered other than step 8's, a released orphan root that the release
 // set does not name, and a suffix step 9 does not give, or none where it
-// gives one.
+// gives one; and a head whose Home, or a move head whose content source,
+// is a segment that left the set, which no removal leaves (finding
+// cache/decode-accepts-heads-in-removed-segment).
 // Break it by: in checker.placement, leave out the comparison of a node
 // row's rendered parent.
 func TestCacheDecodeRefusals(t *testing.T) {
@@ -427,6 +429,40 @@ func TestCacheDecodeRefusals(t *testing.T) {
 	if !okY || !okO || !okC || s.nodes.at(Y).rparent != rowRecovered || Why(s.nodes.at(Y).flags&nfWhy>>nfWhyShift) != WhyCycle ||
 		s.nodes.at(O).rparent != rowRecovered || !s.small.release[Root{Node: nid(23), Missing: nid(90)}] || s.nodes.at(collider).suffix == 0 {
 		t.Fatalf("the set lacks the cycle's folder Y in Recovered, the released orphan root O or a suffixed member of a collision group: %v %v %v", okY, okO, okC)
+	}
+	// A segment row that holds a head's Home and no move head's content
+	// source, and one that holds a move head's content source and no head's
+	// Home, so that each case meets one check (finding
+	// cache/decode-accepts-heads-in-removed-segment).
+	homes, sources := make(map[uint32]bool), make(map[uint32]bool)
+	for h := uint32(1); h < s.heads.len(); h++ {
+		homes[uint32(s.heads.at(h).home>>32)] = true
+	}
+	for _, src := range s.small.moveSrc {
+		sources[src.seg] = true
+	}
+	headSeg, okHead, srcSeg, okSrc := uint32(0), false, uint32(0), false
+	for seg := range s.segs.len() {
+		switch {
+		case !okHead && homes[seg] && !sources[seg]:
+			headSeg, okHead = seg, true
+		case !okSrc && sources[seg] && !homes[seg]:
+			srcSeg, okSrc = seg, true
+		}
+	}
+	if !okHead || !okSrc {
+		t.Fatalf("the set lacks a segment that holds a head's Home and no move's content source (%v), or one that holds a move's content source and no head's Home (%v)", okHead, okSrc)
+	}
+	// leave marks segment row seg as left the set, as a removal does, and
+	// gives the snapshot the highest level the other segments give.
+	leave := func(c *Snapshot, seg uint32) {
+		c.segs.mut(seg).flags |= sfRemoved
+		c.maxRaise = 0
+		for i := range c.segs.len() {
+			if sr := c.segs.at(i); sr.flags&sfRemoved == 0 {
+				c.maxRaise = max(c.maxRaise, sr.level)
+			}
+		}
 	}
 	// refold rebuilds the folder index after a change to its entries, so
 	// that the index agrees with the rendered parents.
@@ -555,6 +591,11 @@ func TestCacheDecodeRefusals(t *testing.T) {
 		}},
 		{"suffix that step 9 does not give", func(c *Snapshot) { c.nodes.mut(file).suffix = 8 }},
 		{"colliding name with no suffix", func(c *Snapshot) { c.nodes.mut(collider).suffix = 0 }},
+		// A segment that left the set: a removal derives again every node
+		// that held a row of it, so no head keeps its Home or its content
+		// source there (layout section 6).
+		{"head whose Home is a segment that left the set", func(c *Snapshot) { leave(c, headSeg) }}, // cache/decode-accepts-heads-in-removed-segment
+		{"move source in a segment that left the set", func(c *Snapshot) { leave(c, srcSeg) }},      // cache/decode-accepts-heads-in-removed-segment
 	}
 	// The directory those cases change decodes as it is.
 	valid := corrupt(s)

@@ -268,15 +268,23 @@ func fuzzCacheSeeds(tb testing.TB) [][2][]byte {
 // encode to a cache that decodes again and encodes to the same bytes. So a
 // snapshot that decodes but would make a later query panic is caught, and
 // so is a block that would make a chain walk panic.
-// Break it by: drop k.folders from the stages checkSnapshot runs, the bug
-// that building with -tags cloudcrypt_plant_cache_bug plants: the fuzzer
-// then finds a cache whose folder index disagrees with its nodes, on which
-// List panics or whose encoding Decode refuses, in 10 of 10 runs of 30
+// Break it by: make checker.folders return at once, the bug that building
+// with -tags cloudcrypt_plant_cache_bug plants in Decode itself
+// (plantCacheBug): the fuzzer then finds a cache whose folder index names
+// a node row out of range, on which List panics, in 8 of 10 runs of 30
 // seconds, each from an empty fuzz cache with -parallel=4 and
-// -fuzzminimizetime=1s, at 1 to 23 seconds, where it found it in 7 of 10
+// -fuzzminimizetime=1s, at 2 to 24 seconds [measured on 2026-12-11 on an
+// Apple M4 Max, under a load average of 20 to 26 from other work; one of
+// the other two runs ended at 30 seconds with the fuzzer's "context
+// deadline exceeded" and no failing input]. Each of the 8 was such a
+// panic: the round trip's Decode is the planted one too, so a cache that
+// the check refuses only for an entry's hash or order decodes again, and
+// no query panics on it [judgement, from the code]. When the plant was a
+// copy of Decode, and the round trip's Decode kept the check, the fuzzer
+// found the bug in 10 of 10 such runs, at 1 to 23 seconds, and in 7 of 10
 // before the first 24 seeds were added (finding
 // tests/fuzz-plant-signals-not-reliable) [measured on 2026-12-11 on an
-// Apple M4 Max]; a hosted runner, whose cores are slower [judgement], may
+// Apple M4 Max]. A hosted runner, whose cores are slower [judgement], may
 // find it less often.
 func FuzzCacheDecode(f *testing.F) {
 	for _, seed := range fuzzCacheSeeds(f) {

@@ -14,7 +14,6 @@ import (
 	"slices"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
-	"github.com/alexdimarco/cloudcrypt/internal/names"
 )
 
 // The incremental placement (M2 design 3.5's incremental paragraph and 3.6;
@@ -786,13 +785,13 @@ func (p *incPlacer) write() map[uint32]bool {
 		var oldE, newE folderEntry
 		if was {
 			oldName = prev.storedName(y)
-			oldE = folderEntry{folder: prev.nodes.at(y).rparent, node: y, hash: keyHash(names.CollisionKey(oldName))}
+			oldE = folderEntry{folder: prev.nodes.at(y).rparent, node: y, hash: keyHash(collisionKey(oldName))}
 		}
 		if shown {
 			newName = s.storedName(y)
 			newE = folderEntry{folder: rparent, node: y, hash: oldE.hash}
 			if !was || newName != oldName {
-				newE.hash = keyHash(names.CollisionKey(newName))
+				newE.hash = keyHash(collisionKey(newName))
 			}
 		}
 		switch {
@@ -822,7 +821,7 @@ func (p *incPlacer) write() map[uint32]bool {
 	for _, f := range sortedRows(touched) {
 		es := s.folderEntries(f)
 		named := make(map[uint32]uint8)
-		nameFolder(s, es, func(r uint32, k uint8) { named[r] = k })
+		nameFolder(s, es, nil, func(r uint32, k uint8) { named[r] = k })
 		for _, e := range es {
 			visit(e.node)
 			if rs, ok := p.region[e.node]; ok {

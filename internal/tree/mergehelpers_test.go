@@ -175,6 +175,15 @@ func renderAll(s *Snapshot, ids map[format.NodeID]bool) map[format.NodeID]string
 // rendering differs between prev and s.
 func wantChanges(t *testing.T, prev, s *Snapshot, ch Changes) {
 	t.Helper()
+	if want := changedNodes(prev, s); !slices.Equal(ch.Nodes, want) {
+		t.Fatalf("Changes: got %x, want %x", ch.Nodes, want)
+	}
+}
+
+// changedNodes returns the nodes s has a row for whose rendering differs
+// between prev and s, in ascending byte order of id: what a merge's
+// Changes from prev to s must list.
+func changedNodes(prev, s *Snapshot) []format.NodeID {
 	ids := make(map[format.NodeID]bool)
 	for r := uint32(rowRecovered + 1); r < s.nodes.len(); r++ {
 		ids[s.nodes.at(r).id] = true
@@ -187,9 +196,7 @@ func wantChanges(t *testing.T, prev, s *Snapshot, ch Changes) {
 		}
 	}
 	slices.SortFunc(want, func(x, y format.NodeID) int { return bytes.Compare(x[:], y[:]) })
-	if !slices.Equal(ch.Nodes, want) {
-		t.Fatalf("Changes: got %x, want %x", ch.Nodes, want)
-	}
+	return want
 }
 
 // partition cuts entries, shuffled, into steps of 1 to max entries, and

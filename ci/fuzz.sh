@@ -35,7 +35,13 @@
 # the bugs planted in FuzzCacheDecode and FuzzMerge in 7 of 10 runs each,
 # and in 10 of 10 and 9 of 10 once seeds one change from each bug went
 # first in their corpora (measured on 2026-12-11 on an Apple M4 Max, whose
-# cores are faster than a hosted runner's [judgement]).
+# cores are faster than a hosted runner's [judgement]). The bug planted for
+# FuzzCacheDecode and FuzzMergeAfterDecode is now in Decode itself, which
+# their round trips use too (finding cache/planted-decode-copy-unguarded),
+# so a cache only the round trip's unplanted Decode refused no longer
+# counts: such runs found it in 8 of 10 and 9 of 10 (measured on 2026-12-11
+# and 2026-12-12 on that Mac, under a load average of 20 to 29 from other
+# work). CI runs both planted builds' seeds, not their fuzzing.
 #
 # A malformed line, a target that does not exist and an empty list all fail,
 # because "go test -fuzz" with a name that matches no fuzz target passes.

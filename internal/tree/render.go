@@ -17,7 +17,6 @@ import (
 	"strings"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
-	"github.com/alexdimarco/cloudcrypt/internal/names"
 )
 
 // The queries over the rendered tree (M2 design 3.2 and 3.4, as the layout
@@ -123,13 +122,13 @@ func isHex(s string) bool {
 // hostile/recovered-name-per-stat). Another cut can meet such a child only
 // as well, so fn is called with the same children.
 func (s *Snapshot) matches(f uint32, name string, exact bool, fn func(r uint32) bool) {
-	key := names.CollisionKey(name)
+	key := collisionKey(name)
 	lo, hi := s.hashSpan(f, keyHash(key))
 	for i := lo; i < hi; i++ {
 		r := s.folders.at(i).node
 		visit(r)
 		stored := s.storedName(r)
-		if exact && (s.nodes.at(r).suffix != 0 || stored != name) || !exact && names.CollisionKey(stored) != key {
+		if exact && (s.nodes.at(r).suffix != 0 || stored != name) || !exact && collisionKey(stored) != key {
 			continue
 		}
 		if !fn(r) {
@@ -137,7 +136,7 @@ func (s *Snapshot) matches(f uint32, name string, exact bool, fn func(r uint32) 
 		}
 	}
 	for _, c := range suffixCuts(name) {
-		h := keyHash(names.CollisionKey(c.base))
+		h := keyHash(collisionKey(c.base))
 		lo, hi := s.hashSpan(f, h)
 		if exact {
 			prefix, err := hex.DecodeString(c.hex)
@@ -153,7 +152,7 @@ func (s *Snapshot) matches(f uint32, name string, exact bool, fn func(r uint32) 
 				continue
 			}
 			rn := s.renderedName(r)
-			if exact && rn == name || !exact && names.CollisionKey(rn) == key {
+			if exact && rn == name || !exact && collisionKey(rn) == key {
 				if !fn(r) {
 					return
 				}
@@ -266,7 +265,7 @@ func (s *Snapshot) Collides(folder format.NodeID, name string) bool {
 	if !ok {
 		return false
 	}
-	if f == rowRoot && s.recShown && names.CollisionKey(s.recName) == names.CollisionKey(name) {
+	if f == rowRoot && s.recShown && collisionKey(s.recName) == collisionKey(name) {
 		return true
 	}
 	return s.anyMatch(f, name, false)
