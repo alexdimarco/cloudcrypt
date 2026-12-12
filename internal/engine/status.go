@@ -1,0 +1,215 @@
+// Copyright 2026 DiMarco Technology Solutions Inc
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+package engine
+
+import (
+	"time"
+
+	"github.com/alexdimarco/cloudcrypt/internal/wire"
+)
+
+// Status holds the facts of the vault session that M4 turns into messages
+// (design 5.8, 7.5): counts, reason codes, ids and times, never a file
+// name.
+type Status struct {
+	// Locked lists each reason the vault is Locked, with the key file that
+	// causes it (7.1).
+	Locked []LockedFact
+	// ReportOnly says why planning is report-only (5.6).
+	ReportOnly ReportOnlyFact
+	// OlderVault is set while an older vault is being served (F-223; 7.1).
+	OlderVault *OlderVaultFact
+	// NeedsNewer lists the states in which this device needs a newer
+	// CloudCrypt; each stops writes.
+	NeedsNewer NeedsNewerFact
+	// NewerFiles counts the files of the vault folder refused by F-028 or
+	// F-030. It is warn-only: writes go on (5.5, M2-D51).
+	NewerFiles int
+	// Stops lists every reason Commit would refuse now (4.2).
+	Stops []WriteStop
+	// Waiting counts what the device waits for.
+	Waiting WaitingFacts
+	// SetAside lists the set-aside key files (7.7 step 3).
+	SetAside []SetAsideFact
+	// Conflicts counts the file nodes that have conflict heads.
+	Conflicts int
+	// LosingFolders counts the folder nodes whose placement lost to a later
+	// move (M2R-28). It is warn-only.
+	LosingFolders int
+	// SupersededKeyFiles counts the key files present of a superseded key,
+	// which are recorded nowhere (the slice 4 plan's Rule A). It is
+	// warn-only.
+	SupersededKeyFiles int
+	// KeyFilesOverBudget counts the authenticated key files of keys that are
+	// not superseded and that are not recorded, since recording them would
+	// pass the budget of the slice 4 plan's Rule C. While any is,
+	// StopKeyFilesOverBudget stops writes; reading and merging go on.
+	KeyFilesOverBudget int
+	// Overflow counts what is past the engine's budgets for its own tables
+	// and for timers (the slice 4 plan's 5.7).
+	Overflow OverflowFacts
+	// KeyFileCopiesMissing counts the anchors entries whose keyfiles copy is
+	// missing while their key file is not in the folder to copy it from
+	// again (the slice 4 plan's 3.5).
+	KeyFileCopiesMissing int
+	// LastStateWriteFailure is the last failure to read or write local
+	// state in this session that stopped an operation before it acted
+	// (6.3, M2R-55); nil when there was none.
+	LastStateWriteFailure *StateWriteFailure
+	// Rebuilding is true while the tree is rebuilt in the session: the
+	// published snapshot is then a placeholder that is report-only (layout
+	// LR-13).
+	Rebuilding bool
+	// StaleStoreFiles counts the old generations of the history file that
+	// the last Open could not remove (layout 4).
+	StaleStoreFiles int
+	// Merged is true when no segment is waiting or not delivered, for
+	// lastGoodSync (5.8).
+	Merged bool
+}
+
+// LockedFact is one reason the vault is Locked, and the key file that
+// causes it (7.1, 5.8).
+type LockedFact struct {
+	// Reason is StopLockedNewKey, StopLockedWeakerSettings or
+	// StopLockedOtherBuild.
+	Reason StopReason
+	// KeyFile is the key file's object id.
+	KeyFile wire.ObjectID
+}
+
+// ReportOnlyFact says why planning is report-only (5.6, 5.8). Planning is
+// also report-only while the tree is rebuilt (Status.Rebuilding).
+type ReportOnlyFact struct {
+	// Segments lists each seen segment that is missing, or that has been
+	// present but not delivered for Limits.Grace, 24 hours (F-222, M2-D18).
+	Segments []SegmentRef
+	// OtherVault is true when no key file present carries the recorded
+	// vault id and at least one carries another, by its unverified header
+	// (M2R-26).
+	OtherVault bool
+}
+
+// SegmentRef names one segment by its device tag, sequence number and
+// object id (5.6).
+type SegmentRef struct {
+	Tag      [16]byte
+	Seq      uint64
+	ObjectID wire.ObjectID
+}
+
+// OlderVaultFact describes an older vault being served (F-223; 7.1, 5.8).
+type OlderVaultFact struct {
+	// MarkFileGen and MarkKeyGen are the recorded marks.
+	MarkFileGen uint64
+	MarkKeyGen  uint32
+	// FolderFileGen and FolderKeyGen are the highest fileGen and key
+	// generation among the authenticated, not superseded key files that
+	// count as present in keys/.
+	FolderFileGen uint64
+	FolderKeyGen  uint32
+	// WriteBack is true when the newest key file of a current key has left
+	// the folder, so accepting the folder would write it back (7.7 step 2,
+	// M2R-6).
+	WriteBack bool
+}
+
+// NeedsNewerFact lists the states in which this device needs a newer
+// CloudCrypt; each stops writes (5.8, 4.2).
+type NeedsNewerFact struct {
+	// MinWriter is the key-file half of the effective minWriter when it is
+	// above this build's level (F-189, 4.10), and 0 otherwise.
+	MinWriter uint16
+	// NewerFormat counts the admitted segments held for a record of a newer
+	// format (F-036).
+	NewerFormat int
+	// StateNewer is true when a local state file is of a newer schema (6.1).
+	StateNewer bool
+}
+
+// WaitingFacts counts what the device waits for (5.8).
+type WaitingFacts struct {
+	// NotDelivered: files not delivered or not ready, key files included
+	// (F-018, F-188; 5.4).
+	NotDelivered WaitCount
+	// ForKey: segments under a key the device does not hold (F-187).
+	ForKey WaitCount
+	// RetiredKey: segments under a retired key, not merged (the slice 4
+	// plan's S4-2).
+	RetiredKey WaitCount
+	// Withheld: tags whose highest sequence number that merged segments'
+	// seen lists name no delivered segment reaches (F-233). Warn-only.
+	Withheld WaitCount
+	// DataMissing: packs and segments that kept heads name and that are
+	// missing or short (5.7).
+	DataMissing WaitCount
+}
+
+// WaitCount is one kind of waiting (5.8): how many, the oldest first-seen
+// time, and how many were first seen at least Limits.Grace ago.
+type WaitCount struct {
+	Count int
+	// Oldest is the oldest first-seen time, zero when Count is 0.
+	Oldest    time.Time
+	PastGrace int
+}
+
+// SetAsideFact is one set-aside key file (5.8, 7.7 step 3).
+type SetAsideFact struct {
+	// KeyFile is its object id, or for a file not delivered the object id
+	// its name claims.
+	KeyFile wire.ObjectID
+	// Date is when it was set aside.
+	Date time.Time
+}
+
+// OverflowFacts counts what is past the engine's budgets (the slice 4
+// plan's 5.7, S4-10 and S4-11).
+type OverflowFacts struct {
+	// Timers counts first-seen clocks of unknown names kept without a time,
+	// past their share of timers (S4-10).
+	Timers int
+	// KeyFiles counts the files of keys/ past the cap of the key-file
+	// pass's table, read again at each full listing (S4-11).
+	KeyFiles int
+	// Segments counts the delivered segments that cannot merge past the cap
+	// of their table, read again at each full listing (S4-11).
+	Segments int
+	// SeenTags counts the tags dropped from seen/tags past its budget.
+	SeenTags int
+}
+
+// StateWriteFailure is a failure to read or write local state that stopped
+// an operation before it acted (6.3, M2R-55): when it happened, and its
+// class. It names no file.
+type StateWriteFailure struct {
+	Time  time.Time
+	Class StateFailureClass
+}
+
+// StateFailureClass says what kind of local state access failed (M2R-55)
+// [judgement: the condition names a class and gives none].
+type StateFailureClass uint8
+
+const (
+	// StateReadFailed: a state file could not be read now. That is not
+	// damage: the engine tries again (6.1).
+	StateReadFailed StateFailureClass = iota + 1
+	// StateWriteFailed: a save failed, as on a full disk (6.3).
+	StateWriteFailed
+	// StateOverCap: a save was refused for a value over a cap of its file
+	// kind (state.ErrOverCap), which the engine's budgets should prevent.
+	StateOverCap
+)
+
+// Status returns the facts of the session (5.8). It never takes the gate
+// (4.2, 5.1).
+func (v *Vault) Status() Status {
+	// No fact is gathered yet: each part of the session adds the facts it
+	// learns, as the slice 4 plan's section 7 builds it.
+	return Status{}
+}

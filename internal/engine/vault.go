@@ -1,0 +1,156 @@
+// Copyright 2026 DiMarco Technology Solutions Inc
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+package engine
+
+import (
+	"errors"
+	"io"
+	"time"
+
+	"github.com/alexdimarco/cloudcrypt/internal/seal"
+	"github.com/alexdimarco/cloudcrypt/internal/state"
+)
+
+// Options configure a vault session (design 5.1).
+type Options struct {
+	// StateRoot is the folder that holds this device's state, required:
+	// M4 passes one that plainout's placement guard approved, and tests a
+	// temporary folder, so no test reaches real app data (6.1, M2-D49).
+	StateRoot string
+	// Floor is the lowest password-hashing cost accepted:
+	// seal.ProductionFloor() outside tests (design D2).
+	Floor seal.Floor
+	// Source draws every random value: seal.SystemSource() outside tests.
+	Source *seal.Source
+	// Clock is the engine's only source of time (design 9).
+	Clock Clock
+	// Label is this device's label (F-107), which Commit writes.
+	Label string
+	// Chunking are the chunker's sizes, which Commit uses:
+	// DefaultChunkParams() outside tests.
+	Chunking ChunkParams
+	// Limits are the engine's times: DefaultLimits() outside tests.
+	Limits Limits
+}
+
+// Limits holds the engine's times (design 5.1).
+type Limits struct {
+	// Floor is the batching floor: one segment sealed at most every Floor
+	// (F-231; 4.6).
+	Floor time.Duration
+	// FullListing is how often every shard of log/ and packs/ is listed
+	// again, as at Open (5.4).
+	FullListing time.Duration
+	// Grace is how long the engine waits before Status reports a file not
+	// delivered, a segment waiting for its key, a withheld tag or missing
+	// data, before a seen segment present but not delivered makes planning
+	// report-only, and before a key file listed but not delivered counts as
+	// missing (F-188, F-222, F-223, F-233; 5.4, 5.6, 5.7, 7.1).
+	Grace time.Duration
+	// OrphanHold is the least time an orphan root waits, from its first
+	// sight, before it is released; its release also waits for a full
+	// listing (5.3.1).
+	OrphanHold time.Duration
+}
+
+// DefaultLimits returns the design's times: a floor of 5 seconds, a full
+// listing every 10 minutes, a grace of 24 hours and an orphan hold of
+// 1 hour (5.1).
+func DefaultLimits() Limits {
+	return Limits{
+		Floor:       5 * time.Second,
+		FullListing: 10 * time.Minute,
+		Grace:       24 * time.Hour,
+		OrphanHold:  time.Hour,
+	}
+}
+
+// Clock gives the engine the time and its timers, so tests and the
+// simulator can drive both with a fake clock (5.1, 4.6).
+type Clock interface {
+	// Now returns the wall time, with a monotonic reading outside tests.
+	Now() time.Time
+	// After returns a channel that receives once d has passed on this
+	// clock.
+	After(d time.Duration) <-chan time.Time
+}
+
+// The errors of a vault session (design 5.1, 7.7; the slice 4 plan's 2.2).
+var (
+	// ErrStaleKey: the unlocker opens only a superseded key's key files, or
+	// a saved key opens none (5.2 step 4, F-213, M2-D68).
+	ErrStaleKey = errors.New("engine: this saved key or old password does not open the vault's current key; unlock with the newest password")
+	// ErrNotEmpty: Create found a file in keys/ that a reader would
+	// consider (F-084).
+	ErrNotEmpty = errors.New("engine: keys/ already holds key files; join this vault instead")
+	// ErrReadBack: Create was called before two different groups of the
+	// recovery key were confirmed (M2-D59).
+	ErrReadBack = errors.New("engine: confirm two groups of the recovery key before the vault is made")
+	// ErrLayout: an entry stands in the place of keys/, packs/ or log/
+	// (F-198, M2R-31).
+	ErrLayout = errors.New("engine: the vault folder's keys/, packs/ or log/ is not an exact, real folder")
+	// ErrOtherBuild: every key file is of another build, and the device
+	// authenticated none of the vault before; its text is F-164's message.
+	ErrOtherBuild = errors.New("This vault was made by a different CloudCrypt build. Update CloudCrypt or make a new vault.")
+	// ErrFreshUnlock: AcceptFolder was given a saved key; it needs the
+	// password or the recovery key (7.7).
+	ErrFreshUnlock = errors.New("engine: accepting the folder needs the password or the recovery key, not a saved key")
+	// ErrPlanChanged: AcceptFolder found the folder no longer as its plan
+	// showed it (7.7).
+	ErrPlanChanged = errors.New("engine: the vault folder changed since the plan to accept it was made; plan again")
+	// ErrOtherVault: the folder holds a different vault, so it cannot be
+	// accepted (M2R-26).
+	ErrOtherVault = errors.New("engine: the vault folder holds a different vault")
+	// ErrWriteBack: AcceptFolder could not write a current key's key file
+	// back to keys/; nothing else changed (7.7 step 2, M2R-6).
+	ErrWriteBack = errors.New("engine: a current key's key file could not be written back to keys/")
+	// ErrSetAsideFull: AcceptFolder would pass the budget of set-aside key
+	// files; nothing changed (the slice 4 plan's Rule E).
+	ErrSetAsideFull = errors.New("engine: more unreadable key files than the set-aside list can hold")
+	// ErrClosed: a call after Close.
+	ErrClosed = errors.New("engine: the vault session is closed")
+)
+
+// Vault is one open session of a vault folder (design 5.1).
+type Vault struct{}
+
+// stateDir is what the engine calls of the state folder of one vault (the
+// slice 4 plan's 2.5): a *state.Dir, or in tests a wrapper that fails the
+// n-th write or a chosen call. The history file's logs that CreateLog and
+// OpenLog give are reached only through treeStore.
+type stateDir interface {
+	LoadManifest() ([]string, error)
+	LoadAnchors() (*state.Anchors, error)
+	SaveAnchors(a *state.Anchors) error
+	LoadKeyFiles() (*state.KeyFiles, error)
+	SaveKeyFiles(k *state.KeyFiles) error
+	LoadSeenShard(b byte) (*state.SeenShard, error)
+	SaveSeenShard(b byte, s *state.SeenShard) error
+	LoadSeenTags() (*state.SeenTags, error)
+	SaveSeenTags(s *state.SeenTags) error
+	LoadOwnChain() (*state.OwnChain, error)
+	SaveOwnChain(c *state.OwnChain) error
+	LoadOwnTag(tag [16]byte, n uint32) (*state.OwnShard, error)
+	LoadRefused() (*state.Refused, error)
+	LoadTimers() (*state.Timers, error)
+	SaveTimers(t *state.Timers) error
+	LoadAccepted() (*state.Accepted, error)
+	SaveAccepted(a *state.Accepted) error
+	LoadFacts(id [16]byte) (*state.Facts, error)
+	SaveFacts(id [16]byte, f *state.Facts) error
+	FactsIDs(fn func(id [16]byte, own bool) error) error
+	RemoveFacts(id [16]byte) error
+	LoadCache(read func(io.Reader) error) error
+	SaveCache(write func(io.Writer) error) error
+	CreateLog(name string, gen [16]byte) (*state.Log, error)
+	OpenLog(name string, gen [16]byte, n int64) (*state.Log, error)
+	RemoveLogs(name string, keep [16]byte) error
+	RebuildManifest() error
+	Close() error
+}
+
+var _ stateDir = (*state.Dir)(nil)

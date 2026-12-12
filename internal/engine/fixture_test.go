@@ -1,0 +1,622 @@
+// Copyright 2026 DiMarco Technology Solutions Inc
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+package engine
+
+// The fixtures of the engine's tests (the slice 4 plan's 2.1): a vault
+// folder through store.Folder, key files at the test floor, a fake clock,
+// a store that records its calls and fails chosen ones, and a state folder
+// that fails the n-th write or a chosen call.
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/alexdimarco/cloudcrypt/internal/format"
+	"github.com/alexdimarco/cloudcrypt/internal/seal"
+	"github.com/alexdimarco/cloudcrypt/internal/state"
+	"github.com/alexdimarco/cloudcrypt/internal/store"
+	"github.com/alexdimarco/cloudcrypt/internal/wire"
+)
+
+// testArgon and testFloor are the Argon2id numbers of every test key file
+// and the floor they meet: the test floor of the vectors, 64 KiB, 1 pass
+// and 1 lane (F-150), so a password key takes milliseconds. Production code
+// never uses them (design D2).
+var (
+	testArgon = seal.ArgonParams{MemoryKiB: 64, Passes: 1, Lanes: 1}
+	testFloor = seal.TestOnlyFloor(64, 1)
+)
+
+// errInjected is the error the fixtures fail a call with.
+var errInjected = errors.New("engine test: an injected failure")
+
+// newVaultFolder returns the store of a new, empty vault folder in a
+// temporary folder, which the test removes when it ends.
+func newVaultFolder(tb testing.TB) *store.Folder {
+	tb.Helper()
+	f, err := store.OpenFolder(tb.TempDir())
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return f
+}
+
+// testVault is a vault whose ids and keys are drawn from the deterministic
+// source of a test vector name (F-151), so the bytes and names of its key
+// files are the same on every run.
+type testVault struct {
+	tb  testing.TB
+	src *seal.Source
+	// ID is the vault id.
+	ID [16]byte
+	// Recovery is the recovery key that each key file's new recovery slot
+	// wraps.
+	Recovery seal.Key
+}
+
+// testKey is one vault key of a testVault: its key id, key generation and
+// bytes.
+type testKey struct {
+	ID  [16]byte
+	Gen uint32
+	Key seal.Key
+}
+
+// newTestVault returns a vault drawn from seal.TestOnlySource of name.
+func newTestVault(tb testing.TB, name string) *testVault {
+	tb.Helper()
+	v := &testVault{tb: tb, src: seal.TestOnlySource("engine " + name)}
+	var err error
+	if v.ID, err = v.src.ID(); err != nil {
+		tb.Fatal(err)
+	}
+	if v.Recovery, err = v.src.Key(); err != nil {
+		tb.Fatal(err)
+	}
+	return v
+}
+
+// newKey draws a new vault key of key generation gen.
+func (v *testVault) newKey(gen uint32) testKey {
+	v.tb.Helper()
+	id, err := v.src.ID()
+	if err != nil {
+		v.tb.Fatal(err)
+	}
+	k, err := v.src.Key()
+	if err != nil {
+		v.tb.Fatal(err)
+	}
+	return testKey{ID: id, Gen: gen, Key: k}
+}
+
+// keyFile encodes a key file of key k with fileGen and password, at the
+// test floor, with a new recovery slot wrapping v.Recovery. Each edit may
+// change the spec before it is encoded: add history entries or cutoff
+// blocks, set other Argon2id numbers, or copy a recovery slot
+// (RecoveryFrom, which needs RecoveryKey set to nil).
+func (v *testVault) keyFile(k testKey, fileGen uint64, password string, edits ...func(*format.KeyFileSpec)) []byte {
+	v.tb.Helper()
+	vk, rk := k.Key, v.Recovery
+	spec := &format.KeyFileSpec{
+		VaultID: v.ID, KeyID: k.ID, KeyGen: k.Gen, FileGen: fileGen, Argon: testArgon,
+		VaultKey: &vk, Password: []byte(password), RecoveryKey: &rk,
+	}
+	for _, edit := range edits {
+		edit(spec)
+	}
+	b, err := format.EncodeKeyFile(v.src, testFloor, spec)
+	if err != nil {
+		v.tb.Fatalf("EncodeKeyFile: %v", err)
+	}
+	return b
+}
+
+// recoveryKey returns the vault's recovery key as an unlocker reads it from
+// its typed form (F-138, F-139).
+func (v *testVault) recoveryKey() *format.RecoveryKey {
+	v.tb.Helper()
+	rk, err := format.ParseRecoveryKey(format.FormatRecoveryKey(&v.Recovery, v.ID))
+	if err != nil {
+		v.tb.Fatal(err)
+	}
+	return rk
+}
+
+// putKeyFile writes key file b, of fileGen, into s at its correct name
+// (F-015) through PutNew, and returns the name, relative to keys/.
+func putKeyFile(tb testing.TB, s store.Store, fileGen uint64, b []byte) string {
+	tb.Helper()
+	name := strings.TrimPrefix(format.KeyFilePath(fileGen, wire.ObjectIDOf(b)), "keys/")
+	if err := s.PutNew(tb.Context(), store.KindKey, name, bytes.NewReader(b)); err != nil {
+		tb.Fatalf("PutNew %s: %v", name, err)
+	}
+	return name
+}
+
+// fakeEpoch is the time every fakeClock starts at, so that what a test
+// records is the same on every run.
+var fakeEpoch = time.Date(2026, time.December, 1, 0, 0, 0, 0, time.UTC)
+
+// fakeClock is a Clock that moves only when the test moves it (design 9,
+// "injectable clock"). It is safe for concurrent use.
+type fakeClock struct {
+	mu     sync.Mutex
+	now    time.Time
+	timers []fakeTimer
+}
+
+// fakeTimer is one channel After returned, and when it fires.
+type fakeTimer struct {
+	at time.Time
+	ch chan time.Time
+}
+
+func newFakeClock() *fakeClock { return &fakeClock{now: fakeEpoch} }
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+// After returns a channel that receives the clock's time once Advance or
+// Set has brought it to d past now; for d of 0 or less, at once.
+func (c *fakeClock) After(d time.Duration) <-chan time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ch := make(chan time.Time, 1)
+	if d <= 0 {
+		ch <- c.now
+		return ch
+	}
+	c.timers = append(c.timers, fakeTimer{at: c.now.Add(d), ch: ch})
+	return ch
+}
+
+// Advance moves the clock forward by d and fires the timers that are due.
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.setLocked(c.now.Add(d))
+}
+
+// Set moves the clock to t, forward or back, as a clock that goes back does
+// (6.4), and fires the timers due at t.
+func (c *fakeClock) Set(t time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.setLocked(t)
+}
+
+func (c *fakeClock) setLocked(t time.Time) {
+	c.now = t
+	kept := c.timers[:0]
+	for _, tm := range c.timers {
+		if tm.at.After(t) {
+			kept = append(kept, tm)
+			continue
+		}
+		tm.ch <- t
+	}
+	clear(c.timers[len(kept):])
+	c.timers = kept
+}
+
+// Waiting returns how many timers have not fired yet, so a test can wait
+// until the engine waits on the clock before it moves it.
+func (c *fakeClock) Waiting() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.timers)
+}
+
+// storeCall is one call a recordingStore saw.
+type storeCall struct {
+	// Method is "List", "Get", "GetRange", "PutNew", or for a
+	// recordingFolder also "CheckLayout", "ShardTimes" or "ListEach".
+	Method string
+	// Kind is the kind the call names; 0 for CheckLayout.
+	Kind store.Kind
+	// Name is the shard for List and ListEach, and the file's name for
+	// Get, GetRange and PutNew.
+	Name string
+	// Off and N are GetRange's range.
+	Off, N int64
+}
+
+// recordingStore wraps a store.Store for tests: it records every call in
+// order, and fails each call for which the function failCalls set returns
+// an error, with that error and before the call reaches the wrapped store,
+// so a failed PutNew writes nothing. It has none of the optional interfaces
+// of the store it wraps, as a store without them would be;
+// recordingFolder adds them. It is safe for concurrent use.
+type recordingStore struct {
+	inner store.Store
+	mu    sync.Mutex
+	calls []storeCall
+	fail  func(storeCall) error
+}
+
+var _ store.Store = (*recordingStore)(nil)
+
+func newRecordingStore(s store.Store) *recordingStore { return &recordingStore{inner: s} }
+
+// failCalls sets the function that chooses the calls to fail; nil fails
+// none.
+func (r *recordingStore) failCalls(fail func(storeCall) error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.fail = fail
+}
+
+// record records c and returns the error its call fails with, if any.
+func (r *recordingStore) record(c storeCall) error {
+	r.mu.Lock()
+	r.calls = append(r.calls, c)
+	fail := r.fail
+	r.mu.Unlock()
+	if fail == nil {
+		return nil
+	}
+	return fail(c)
+}
+
+// Calls returns the calls recorded so far, in order.
+func (r *recordingStore) Calls() []storeCall {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]storeCall(nil), r.calls...)
+}
+
+// Count returns how many recorded calls are of method on kind.
+func (r *recordingStore) Count(method string, kind store.Kind) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for _, c := range r.calls {
+		if c.Method == method && c.Kind == kind {
+			n++
+		}
+	}
+	return n
+}
+
+func (r *recordingStore) List(ctx context.Context, kind store.Kind, shard string) ([]store.Item, error) {
+	if err := r.record(storeCall{Method: "List", Kind: kind, Name: shard}); err != nil {
+		return nil, err
+	}
+	return r.inner.List(ctx, kind, shard)
+}
+
+func (r *recordingStore) Get(ctx context.Context, kind store.Kind, name string) (io.ReadCloser, error) {
+	if err := r.record(storeCall{Method: "Get", Kind: kind, Name: name}); err != nil {
+		return nil, err
+	}
+	return r.inner.Get(ctx, kind, name)
+}
+
+func (r *recordingStore) GetRange(ctx context.Context, kind store.Kind, name string, off, n int64) (io.ReadCloser, error) {
+	if err := r.record(storeCall{Method: "GetRange", Kind: kind, Name: name, Off: off, N: n}); err != nil {
+		return nil, err
+	}
+	return r.inner.GetRange(ctx, kind, name, off, n)
+}
+
+func (r *recordingStore) PutNew(ctx context.Context, kind store.Kind, name string, rd io.Reader) error {
+	if err := r.record(storeCall{Method: "PutNew", Kind: kind, Name: name}); err != nil {
+		return err
+	}
+	return r.inner.PutNew(ctx, kind, name, rd)
+}
+
+// recordingFolder is a recordingStore over a *store.Folder that also has
+// the Folder's optional interfaces, each call recorded and failed as the
+// others are.
+type recordingFolder struct {
+	*recordingStore
+	folder *store.Folder
+}
+
+var _ interface {
+	store.Store
+	store.LayoutChecker
+	store.ShardTimer
+	store.BatchLister
+} = (*recordingFolder)(nil)
+
+func newRecordingFolder(f *store.Folder) *recordingFolder {
+	return &recordingFolder{recordingStore: newRecordingStore(f), folder: f}
+}
+
+func (r *recordingFolder) CheckLayout(ctx context.Context) error {
+	if err := r.record(storeCall{Method: "CheckLayout"}); err != nil {
+		return err
+	}
+	return r.folder.CheckLayout(ctx)
+}
+
+func (r *recordingFolder) ShardTimes(ctx context.Context, kind store.Kind) (map[string]time.Time, error) {
+	if err := r.record(storeCall{Method: "ShardTimes", Kind: kind}); err != nil {
+		return nil, err
+	}
+	return r.folder.ShardTimes(ctx, kind)
+}
+
+func (r *recordingFolder) ListEach(ctx context.Context, kind store.Kind, shard string, fn func([]store.Item) error) error {
+	if err := r.record(storeCall{Method: "ListEach", Kind: kind, Name: shard}); err != nil {
+		return err
+	}
+	return r.folder.ListEach(ctx, kind, shard, fn)
+}
+
+// faultDir wraps a stateDir (the slice 4 plan's 2.5) for tests: it records
+// every call in order by its method's name, and fails with errInjected the
+// n-th write that failNthWrite arms, and with its own error each call that
+// the function failCalls sets chooses, before the call reaches the wrapped
+// Dir, so a failed write changes nothing. A write is a call that can change
+// a file of the state folder: each Save, RebuildManifest, RemoveFacts,
+// CreateLog, OpenLog (which cuts the log back) and RemoveLogs. It is safe
+// for concurrent use.
+type faultDir struct {
+	inner     stateDir
+	mu        sync.Mutex
+	calls     []string
+	writes    int // the writes since failNthWrite was last called
+	failWrite int
+	fail      func(call string) error
+}
+
+var _ stateDir = (*faultDir)(nil)
+
+func newFaultDir(inner stateDir) *faultDir { return &faultDir{inner: inner} }
+
+// failNthWrite arms d to fail the n-th write from now on, counting from 1;
+// 0 fails none.
+func (d *faultDir) failNthWrite(n int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.writes, d.failWrite = 0, n
+}
+
+// failCalls sets the function that chooses, by method name, the calls to
+// fail; nil fails none.
+func (d *faultDir) failCalls(fail func(call string) error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.fail = fail
+}
+
+// Calls returns the names of the calls recorded so far, in order.
+func (d *faultDir) Calls() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]string(nil), d.calls...)
+}
+
+// enter records call and returns the error it fails with, if any.
+func (d *faultDir) enter(call string, write bool) error {
+	d.mu.Lock()
+	d.calls = append(d.calls, call)
+	if write {
+		d.writes++
+		if d.writes == d.failWrite {
+			n := d.writes
+			d.mu.Unlock()
+			return fmt.Errorf("%w: state write %d, %s", errInjected, n, call)
+		}
+	}
+	fail := d.fail
+	d.mu.Unlock()
+	if fail == nil {
+		return nil
+	}
+	return fail(call)
+}
+
+func (d *faultDir) LoadManifest() ([]string, error) {
+	if err := d.enter("LoadManifest", false); err != nil {
+		return nil, err
+	}
+	return d.inner.LoadManifest()
+}
+
+func (d *faultDir) LoadAnchors() (*state.Anchors, error) {
+	if err := d.enter("LoadAnchors", false); err != nil {
+		return nil, err
+	}
+	return d.inner.LoadAnchors()
+}
+
+func (d *faultDir) SaveAnchors(a *state.Anchors) error {
+	if err := d.enter("SaveAnchors", true); err != nil {
+		return err
+	}
+	return d.inner.SaveAnchors(a)
+}
+
+func (d *faultDir) LoadKeyFiles() (*state.KeyFiles, error) {
+	if err := d.enter("LoadKeyFiles", false); err != nil {
+		return nil, err
+	}
+	return d.inner.LoadKeyFiles()
+}
+
+func (d *faultDir) SaveKeyFiles(k *state.KeyFiles) error {
+	if err := d.enter("SaveKeyFiles", true); err != nil {
+		return err
+	}
+	return d.inner.SaveKeyFiles(k)
+}
+
+func (d *faultDir) LoadSeenShard(b byte) (*state.SeenShard, error) {
+	if err := d.enter("LoadSeenShard", false); err != nil {
+		return nil, err
+	}
+	return d.inner.LoadSeenShard(b)
+}
+
+func (d *faultDir) SaveSeenShard(b byte, s *state.SeenShard) error {
+	if err := d.enter("SaveSeenShard", true); err != nil {
+		return err
+	}
+	return d.inner.SaveSeenShard(b, s)
+}
+
+func (d *faultDir) LoadSeenTags() (*state.SeenTags, error) {
+	if err := d.enter("LoadSeenTags", false); err != nil {
+		return nil, err
+	}
+	return d.inner.LoadSeenTags()
+}
+
+func (d *faultDir) SaveSeenTags(s *state.SeenTags) error {
+	if err := d.enter("SaveSeenTags", true); err != nil {
+		return err
+	}
+	return d.inner.SaveSeenTags(s)
+}
+
+func (d *faultDir) LoadOwnChain() (*state.OwnChain, error) {
+	if err := d.enter("LoadOwnChain", false); err != nil {
+		return nil, err
+	}
+	return d.inner.LoadOwnChain()
+}
+
+func (d *faultDir) SaveOwnChain(c *state.OwnChain) error {
+	if err := d.enter("SaveOwnChain", true); err != nil {
+		return err
+	}
+	return d.inner.SaveOwnChain(c)
+}
+
+func (d *faultDir) LoadOwnTag(tag [16]byte, n uint32) (*state.OwnShard, error) {
+	if err := d.enter("LoadOwnTag", false); err != nil {
+		return nil, err
+	}
+	return d.inner.LoadOwnTag(tag, n)
+}
+
+func (d *faultDir) LoadRefused() (*state.Refused, error) {
+	if err := d.enter("LoadRefused", false); err != nil {
+		return nil, err
+	}
+	return d.inner.LoadRefused()
+}
+
+func (d *faultDir) LoadTimers() (*state.Timers, error) {
+	if err := d.enter("LoadTimers", false); err != nil {
+		return nil, err
+	}
+	return d.inner.LoadTimers()
+}
+
+func (d *faultDir) SaveTimers(t *state.Timers) error {
+	if err := d.enter("SaveTimers", true); err != nil {
+		return err
+	}
+	return d.inner.SaveTimers(t)
+}
+
+func (d *faultDir) LoadAccepted() (*state.Accepted, error) {
+	if err := d.enter("LoadAccepted", false); err != nil {
+		return nil, err
+	}
+	return d.inner.LoadAccepted()
+}
+
+func (d *faultDir) SaveAccepted(a *state.Accepted) error {
+	if err := d.enter("SaveAccepted", true); err != nil {
+		return err
+	}
+	return d.inner.SaveAccepted(a)
+}
+
+func (d *faultDir) LoadFacts(id [16]byte) (*state.Facts, error) {
+	if err := d.enter("LoadFacts", false); err != nil {
+		return nil, err
+	}
+	return d.inner.LoadFacts(id)
+}
+
+func (d *faultDir) SaveFacts(id [16]byte, f *state.Facts) error {
+	if err := d.enter("SaveFacts", true); err != nil {
+		return err
+	}
+	return d.inner.SaveFacts(id, f)
+}
+
+func (d *faultDir) FactsIDs(fn func(id [16]byte, own bool) error) error {
+	if err := d.enter("FactsIDs", false); err != nil {
+		return err
+	}
+	return d.inner.FactsIDs(fn)
+}
+
+func (d *faultDir) RemoveFacts(id [16]byte) error {
+	if err := d.enter("RemoveFacts", true); err != nil {
+		return err
+	}
+	return d.inner.RemoveFacts(id)
+}
+
+func (d *faultDir) LoadCache(read func(io.Reader) error) error {
+	if err := d.enter("LoadCache", false); err != nil {
+		return err
+	}
+	return d.inner.LoadCache(read)
+}
+
+func (d *faultDir) SaveCache(write func(io.Writer) error) error {
+	if err := d.enter("SaveCache", true); err != nil {
+		return err
+	}
+	return d.inner.SaveCache(write)
+}
+
+func (d *faultDir) CreateLog(name string, gen [16]byte) (*state.Log, error) {
+	if err := d.enter("CreateLog", true); err != nil {
+		return nil, err
+	}
+	return d.inner.CreateLog(name, gen)
+}
+
+func (d *faultDir) OpenLog(name string, gen [16]byte, n int64) (*state.Log, error) {
+	if err := d.enter("OpenLog", true); err != nil {
+		return nil, err
+	}
+	return d.inner.OpenLog(name, gen, n)
+}
+
+func (d *faultDir) RemoveLogs(name string, keep [16]byte) error {
+	if err := d.enter("RemoveLogs", true); err != nil {
+		return err
+	}
+	return d.inner.RemoveLogs(name, keep)
+}
+
+func (d *faultDir) RebuildManifest() error {
+	if err := d.enter("RebuildManifest", true); err != nil {
+		return err
+	}
+	return d.inner.RebuildManifest()
+}
+
+func (d *faultDir) Close() error {
+	if err := d.enter("Close", false); err != nil {
+		return err
+	}
+	return d.inner.Close()
+}

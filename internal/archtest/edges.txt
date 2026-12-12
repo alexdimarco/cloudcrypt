@@ -34,6 +34,10 @@ edges:
 cmd/cloudcrypt -> internal/seal
 cmd/cloudcrypt -> internal/store
 internal/engine -> internal/format
+internal/engine -> internal/tree
+internal/engine -> internal/wire
+internal/engine -> internal/seal
+internal/engine -> internal/state
 internal/store -> internal/format
 internal/store -> internal/names
 internal/store -> internal/seal
