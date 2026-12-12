@@ -49,11 +49,15 @@ var errUnlockOtherVault = errors.New("engine: the unlocker expects another vault
 // retired-refusal-blocks-owner-replacement and
 // retired-replacement-forged-pair-goes-back of the second and third fix
 // rounds of the review of slice 4's part A); the pass then gives back what
-// it proved, authenticated and took from the unlocker. When no untried file
-// opens, the unlocker is also tried, within what is left of F-077's caps,
-// on the files of keys/ of stale keys that the session has authenticated,
-// which it never tries otherwise, so an old password is told it is old
-// there too.
+// it proved, authenticated and took from the unlocker. Whether or not the
+// unlocker is refused, a key file of such a retired key that supersedes a
+// key current before the pass but is no such key replacement is recorded
+// nowhere (keyPass.plan, step 2; the main Claude session's decision on
+// finding old-recovery-key-forged-pair-one-step of the fourth fix round).
+// When no untried file opens, the unlocker is also tried, within what is
+// left of F-077's caps, on the files of keys/ of stale keys that the
+// session has authenticated, which it never tries otherwise, so an old
+// password is told it is old there too.
 //
 // When no file opens, a password or a recovery key gives an error of class
 // wire.Waiting while a file is listed at its correct name but not

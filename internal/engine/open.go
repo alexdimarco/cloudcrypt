@@ -104,12 +104,16 @@ func (u *Unlocker) check() error {
 //     file whose password slot F-076 refused is recorded only once a
 //     recovery key authenticated it (F-083). A key this device records as
 //     retired, with no key file of it recorded, becomes current only through
-//     a key replacement. When every key whose key files u opened itself, not
-//     through a history block, is stale, and no key file of them that u
-//     opened is a key replacement the pass records whose listing of a
-//     current key gives the key that opens a key file of that key this
-//     device records, Open gives ErrStaleKey and saves nothing (F-213, as
-//     draft 7 amends its last sentence; M2-D68; keyPass.refused).
+//     a key replacement that u opened itself whose listing of a current key
+//     gives the key that opens a key file of that key this device records;
+//     a key file of it that supersedes a current key otherwise is recorded
+//     nowhere, also when u opens a key file of a key that is not stale too,
+//     and so are its other key files until such a replacement makes it
+//     current (keyPass.plan, steps 2 and 4). When every key whose key files
+//     u opened itself, not through a history block, is stale, and no key
+//     file of them that u opened is such a key replacement, Open gives
+//     ErrStaleKey and saves nothing (F-213, as draft 7 amends its last
+//     sentence; M2-D68; keyPass.refused).
 //
 // The tree's cache, a full listing of log/ and packs/, and the merge (the
 // plan's 3.1 steps 7 to 9) come with later parts of slice 4; until then the

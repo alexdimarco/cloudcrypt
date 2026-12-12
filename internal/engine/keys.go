@@ -952,13 +952,21 @@ func (p *keyPass) undo() {
 // back to the old key for good, so the listing's key is checked against the
 // key files this device recorded, not against every key file with that id
 // (the main Claude session's decision on finding
-// retired-replacement-forged-pair-goes-back of the third fix round). A
-// superseded key never passes, since its key files supersede nothing
-// (F-213). Only the keys of the key files the unlocker opens itself count,
-// not keys that their history blocks give: otherwise a holder of a retired
-// key could list a key it made, beside that key's own key file, and the old
-// password would open the vault on the retired key again, its holder's
-// fileGen raising the marks.
+// retired-replacement-forged-pair-goes-back of the third fix round).
+// Whether or not the pass refuses the unlocker, a key file of such a
+// retired key that supersedes a current key but is no such replacement is
+// recorded nowhere (keyPass.plan, step 2): until the main Claude session's
+// decision on finding old-recovery-key-forged-pair-one-step of the fourth
+// fix round it was recorded as a replacement, so an unlocker that also
+// opened a key file of a key that is not stale, as an old recovery key opens
+// a planted key file bearing the current key's id whose recovery slot wraps
+// it, took the device back to the old key in one step. A superseded key
+// never passes, since its key files supersede nothing (F-213). Only the
+// keys of the key files the unlocker opens itself count, not keys that
+// their history blocks give: otherwise a holder of a retired key could list
+// a key it made, beside that key's own key file, and the old password would
+// open the vault on the retired key again, its holder's fileGen raising the
+// marks.
 func (p *keyPass) refused(pl *recordPlan) bool {
 	if len(p.given) == 0 {
 		return false

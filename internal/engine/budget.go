@@ -71,11 +71,13 @@ type recordPlan struct {
 	// stale holds the key files of a key that anchors records as retired,
 	// with no key file of it recorded and no supersession, that are no key
 	// replacement while no replacement this pass records makes their key
-	// current: recorded nowhere, they supersede, retire and prove nothing, and
-	// stop nothing (F-213, as draft 7 amends its last sentence, with the main
-	// Claude session's decision on finding
-	// retired-refusal-blocks-owner-replacement of the second fix round of the
-	// review of slice 4's part A).
+	// current, and those that supersede a key current before the pass but
+	// are not verified replacements (plan, step 2): recorded nowhere, they
+	// supersede, retire and prove nothing, and stop nothing (F-213, as draft
+	// 7 amends its last sentence, with the main Claude session's decisions on
+	// findings retired-refusal-blocks-owner-replacement and
+	// old-recovery-key-forged-pair-one-step of the second and fourth fix
+	// rounds of the review of slice 4's part A).
 	stale map[*passFile]bool
 	// replacedBy holds the keys of the key replacements pl records that
 	// authenticated under a key the person's unlocker gave, and that list a
@@ -101,7 +103,21 @@ type recordPlan struct {
 //     supersedes a key current before the pass (the plan's 4.3), is recorded
 //     first, whatever Rule C's budgets say, checked only against state's caps
 //     (S4-9): the owner's key replacement always ends a flood of the old
-//     key's files, and the stop it causes.
+//     key's files, and the stop it causes. A replacement of a key that
+//     anchors records as retired, with no key file of it recorded and no
+//     supersession, is recorded only when it is verified: it authenticated
+//     under a key the person's unlocker gave, and its listing of a key
+//     current before the pass gives the key under which a key file of that
+//     key this device records authenticated. Any other replacement of such a
+//     key is left stale, as in step 4, whether or not the pass refuses the
+//     unlocker (keyPass.refused): a holder of the old key's recovery key
+//     could otherwise plant a key file bearing the current key's id under a
+//     key of its own, whose recovery slot wraps that recovery key, beside a
+//     key file of the old key that lists that id with that key, and the
+//     recovery key, opening both, would make the old key current in one step
+//     (F-213, as draft 7 amends its last sentence, with the main Claude
+//     session's decision on finding old-recovery-key-forged-pair-one-step of
+//     the fourth fix round of the review of slice 4's part A).
 //  3. Then the supersessions of the files that no new entry records: those
 //     recorded before, then those of step 1, each in the order of
 //     recordOrder [judgement]. A file's supersessions are counted whole or
@@ -127,7 +143,8 @@ type recordPlan struct {
 //     that are not its key, as a holder of the key being replaced lists the
 //     new key's id, still becomes current through the owner's replacement,
 //     and a key file such a listing leaves unreadable, opened by a recovery
-//     key beside a current key's (F-083), does not make its key current.
+//     key beside a current key's (F-083), does not make its key current, nor
+//     does a key file of it that step 2 leaves stale.
 //  5. A file left unrecorded by the budget, a file left stale, and a file
 //     refused supersede nothing (the plan's 4.3, point 3): the superseded
 //     keys are those of the rounds' edges from the other files (cascade). A
@@ -276,7 +293,10 @@ func (p *keyPass) choose() *recordPlan {
 	// before the pass, gives one of those keys, not merely a key under which
 	// some key file bearing its id authenticates (keyPass.refused; finding
 	// retired-replacement-forged-pair-goes-back of the third fix round of the
-	// review of slice 4's part A). Each such file's history is read once.
+	// review of slice 4's part A). Each such file's history is read once. A
+	// replacement of a key that anchors records as retired alone that is not
+	// verified is left stale (plan, step 2; finding
+	// old-recovery-key-forged-pair-one-step of the fourth fix round).
 	opens := map[[16]byte]map[*ringKey]bool{}
 	for _, g := range p.files {
 		if a := g.st.auth; a != nil && a.via != nil && p.recorded[g.sha] && current0[g.keyID] {
@@ -304,6 +324,10 @@ func (p *keyPass) choose() *recordPlan {
 		replaced := map[[16]byte]bool{}
 		t := p.newTally(assumed, pl.edges)
 		for _, f := range replacements {
+			if p.retiredOnly[f.keyID] && !verified[f] {
+				pl.stale[f] = true
+				continue
+			}
 			if !pl.over[f] && t.fitsState(f) {
 				t.add(f)
 				pl.order = append(pl.order, f)
@@ -692,7 +716,8 @@ func (p *keyPass) trimSuperseded(a *state.Anchors, sup map[[16]byte]bool) bool {
 // again within the budget the supersession may have freed [judgement].
 //
 // A file that pl leaves recorded nowhere as a file of a key recorded as
-// retired alone, which no key replacement makes current (plan, step 4), is
+// retired alone, which no key replacement makes current (plan, step 4), or
+// as a replacement of such a key that is not verified (plan, step 2), is
 // remembered so too, and judged again only once its key is recorded as
 // current, by a key replacement in another key file, or as superseded: it
 // stops nothing and is counted in no fact [judgement] (the main Claude
@@ -702,7 +727,14 @@ func (p *keyPass) trimSuperseded(a *state.Anchors, sup map[[16]byte]bool) bool {
 // nothing then either, and the next pass authenticates it again and judges
 // it within the budget: the budget has not judged it, and no budget was
 // lowered (the main Claude session's decision on finding
-// left-retired-file-counted-over-budget of the third fix round).
+// left-retired-file-counted-over-budget of the third fix round). The
+// exception is a replacement left stale in a pass that also records a
+// verified replacement of its key: its key is current when the pass ends,
+// so it is counted past the budget, with StopKeyFilesOverBudget, until a
+// later pass supersedes a key or a new session judges it again
+// [judgement: only a holder of that key can write both, and such a holder
+// can already stop writes through Rule C; reported to the main Claude
+// session as open].
 func (p *keyPass) settle(res *passResult, pl *recordPlan) {
 	recorded := map[[sha256.Size]byte]bool{}
 	keyRecorded := map[[16]byte]bool{}
