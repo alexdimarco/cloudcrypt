@@ -1110,12 +1110,14 @@ func (t *smallTables) freeLen(i int) uint32 {
 // release takes node row r's head rows, with their chunk rows, index
 // entries and move content sources, and its kept placement out of the
 // tables, freeing the rows for reuse, and returns the arena offsets of the
-// names they used, by name, so storing the node again reuses them. With
-// keepSmall false it also drops the node's pending names and waiting
-// discards, which deriving it from all its rows gives again.
+// names they used, by name, so storing the node again reuses them: nil
+// when they used none, as for a new node. With keepSmall false it also
+// drops the node's pending names and waiting discards, which deriving it
+// from all its rows gives again.
 func (s *Snapshot) release(r uint32, keepSmall bool) map[string]uint32 {
 	t := s.small
-	names := make(map[string]uint32, s.nodes.at(r).nheads)
+	var names map[string]uint32 // made at its first name: a new node has none
+	hint := int(s.nodes.at(r).nheads) + 1
 	for h := s.nodes.at(r).head; h != 0; {
 		hr := *s.heads.at(h)
 		s.headIdx.remove(hashBytes(hr.id[:]), h, s.headHash)
@@ -1133,6 +1135,9 @@ func (s *Snapshot) release(r uint32, keepSmall bool) map[string]uint32 {
 			delete(t.moveSrc, h)
 		}
 		if hasPlacement(hr.kind()) {
+			if names == nil {
+				names = make(map[string]uint32, hint)
+			}
 			names[s.names.get(hr.name)] = hr.name
 		}
 		*s.heads.mut(h) = headRow{}
@@ -1140,6 +1145,9 @@ func (s *Snapshot) release(r uint32, keepSmall bool) map[string]uint32 {
 		h = hr.next
 	}
 	if kp, ok := t.kept[r]; ok {
+		if names == nil {
+			names = make(map[string]uint32, hint)
+		}
 		names[s.names.get(kp.name)] = kp.name
 		t.own(ownKept)
 		delete(t.kept, r)

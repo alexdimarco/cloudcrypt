@@ -86,9 +86,12 @@ func (c *boundChecker) keepWorst(cs ...*boundChecker) {
 // fixed amount, decides: FuzzMerge's record sets decoded from random bytes
 // at 1,024 to 8,192 records over one to six nodes, merged in one call into
 // the empty snapshot and in their plan's steps, each step held to the bound
-// of the set merged so far; and a small year of the memory benchmark's
+// of the set merged so far; a small year of the memory benchmark's
 // workload, 9,730 versions over 5,100 nodes, merged in one call and a
-// segment at a time.
+// segment at a time; and three sets made of folders, each merged in one
+// call, where each node's record is small beside what the merge allocates
+// for each node: a chain of 8,192 nested folders, 8,192 empty folders in
+// the root, and 4,096 folders that each hold a file.
 // Break it by: in incPlacer.write, apply the folder index's additions one
 // at a time instead of as one batch, so each copies a page.
 func TestMergeAllocationBound(t *testing.T) {
@@ -140,5 +143,39 @@ func TestMergeAllocationBound(t *testing.T) {
 			s = steps.merge(fmt.Sprintf("the workload's segment %d", i), s, Input{Add: seg})
 		}
 		t.Logf("multiples beyond the fixed amount: one Merge %.1f; largest of a segment's merge %.1f, at %s", one.worst, steps.worst, steps.worstAt)
+	})
+	// Findings investigate/alloc-bound-folder-merges and
+	// tests/tests/alloc-bound-checked-under-the-slack: each of these sets
+	// passed the bound at commit 8b4b230, at 21.5, 19.7 and 16.8 times
+	// the records' size beyond the fixed amount, while the sets above
+	// stayed within it, and the chain of TestPlacementWalksChainsOnce, at
+	// 1,024 folders, is checked where the fixed amount decides. Short names
+	// keep the records small, as a folder's are: "d" and its number, and
+	// "f.txt".
+	t.Run("folders", func(t *testing.T) {
+		chain := costChain(1, 8192, root, 1)
+		var empty, holders []Entry
+		for i := range 8192 {
+			empty = append(empty, in(folderPut(fmt.Sprint("empty folder ", i), costNode(2, i), root, fmt.Sprint("d", i), 1), 1, i))
+		}
+		for i := range 4096 {
+			label := fmt.Sprint("held file ", i)
+			holders = append(holders,
+				in(folderPut(fmt.Sprint("holding folder ", i), costNode(3, i), root, fmt.Sprint("d", i), 1), 1, i),
+				in(filePut(label, costNode(4, i), costNode(3, i), "f.txt", 1, inline(label, 3)), 2, i))
+		}
+		for _, c := range []struct {
+			name    string
+			entries []Entry
+		}{
+			{"a chain of 8,192 nested folders", chain},
+			{"8,192 empty folders in the root", empty},
+			{"4,096 folders that each hold a file", holders},
+		} {
+			one := &boundChecker{t: t}
+			one.add(c.entries)
+			one.merge(fmt.Sprintf("%s, %d records, one Merge", c.name, len(c.entries)), Empty(newMemStore()), Input{Add: c.entries})
+			t.Logf("%s: %.1f times the records' size beyond the fixed amount", c.name, one.worst)
+		}
 	})
 }

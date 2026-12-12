@@ -8,6 +8,7 @@ package tree
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"maps"
 	"slices"
@@ -23,12 +24,14 @@ import (
 // fast path when its new rows need no row outside memory: they derive with
 // its current heads alone, with deriveSeeded, the function the Builder
 // uses. Otherwise it takes the slow path, which reads its chain and derives
-// it from all its rows with deriveNode. Steps 7 to 9 then run again only
-// where those nodes can change them (placeIncremental: the folders the call
-// touches, their ancestors and their collision groups, design 3.5), and
-// Changes compares only the nodes that can differ. For any record set, the
-// result answers every query as the fresh merge of that set does (design
-// 3.5; layout 3.5).
+// it from all its rows, as deriveNode does. Either derives into one
+// derived that the merge reuses for each node (deriveSeededInto), as it
+// reuses one working set. Steps 7 to 9 then run again only where those
+// nodes can change them (placeIncremental: the folders the call touches,
+// their ancestors and their collision groups, design 3.5), and Changes
+// compares only the nodes that can differ. For any record set, the result
+// answers every query as the fresh merge of that set does (design 3.5;
+// layout 3.5).
 
 // forceSlow sends every node down the slow path. Only tests set it, to
 // compare the fast path with the slow path (layout 3.5).
@@ -94,7 +97,7 @@ func Merge(prev *Snapshot, in Input) (*Snapshot, Changes, error) {
 	}
 	m := &merger{
 		prev: prev, s: prev.fork(),
-		removed: make(map[uint32]bool), affected: make(map[uint32]bool), derived: make(map[uint32]bool),
+		removed: make(map[uint32]bool), affected: make(map[uint32]bool),
 	}
 	if err := m.run(&in); err != nil {
 		return nil, Changes{}, err
@@ -128,6 +131,10 @@ type merger struct {
 	// but for a large node's, which it lets go once the node is stored
 	// (workSet.reset).
 	ws workSet
+	// d holds each node's derivation in turn, keeping its memory for the
+	// next but for a large node's, which it lets go once the node is
+	// stored (derived.reset).
+	d derived
 }
 
 // added is one entry of a merge's Add, with its node and segment rows.
@@ -157,7 +164,7 @@ func (m *merger) run(in *Input) error {
 		}
 	}
 
-	var adds []added
+	adds := make([]added, 0, len(in.Add))
 	raised := false
 	for i := range in.Add {
 		e := &in.Add[i]
@@ -182,23 +189,51 @@ func (m *merger) run(in *Input) error {
 		s.small.refused, s.small.refusedBy, s.small.refusedNames = refused, refusedBy, refusedNames
 	}
 
-	byNode := make(map[uint32][]added)
-	for _, a := range adds {
-		byNode[a.node] = append(byNode[a.node], a)
-	}
+	// The nodes to derive again, in node-id order, each with its new
+	// records in their order in in.Add: the runs of adds sorted stably by
+	// node row, and the nodes with none that a removal or a change of
+	// their refused versions touched. A map of a slice per node, which
+	// this replaces, cost about 170 bytes a node in a merge of one record
+	// per node (finding investigate/alloc-bound-folder-merges).
+	slices.SortStableFunc(adds, func(a, b added) int { return cmp.Compare(a.node, b.node) })
+	more := make(map[uint32]bool, len(m.affected))
 	for r := range m.affected {
-		byNode[r] = byNode[r]
+		more[r] = true
 	}
 	// A deleted node out of memory whose refused versions changed comes
 	// back to the node table, to be derived again (layout section 8, cut
 	// 3).
 	for _, r := range s.rowsOf(slices.Collect(maps.Keys(m.refusedChanged))) {
-		byNode[r] = byNode[r]
+		more[r] = true
 	}
-	nodes := slices.Collect(maps.Keys(byNode))
-	slices.SortFunc(nodes, func(a, b uint32) int { return bytes.Compare(s.nodes.at(a).id[:], s.nodes.at(b).id[:]) })
-	for _, r := range nodes {
-		if err := m.node(r, byNode[r]); err != nil {
+	type group struct{ r, lo, hi uint32 } // node row r, with adds[lo:hi]
+	runs := 0
+	for i := range adds {
+		if i == 0 || adds[i].node != adds[i-1].node {
+			runs++
+		}
+	}
+	groups := make([]group, 0, runs+len(more))
+	for lo := 0; lo < len(adds); {
+		hi := lo + 1
+		for hi < len(adds) && adds[hi].node == adds[lo].node {
+			hi++
+		}
+		groups = append(groups, group{adds[lo].node, uint32(lo), uint32(hi)})
+		delete(more, adds[lo].node)
+		lo = hi
+	}
+	for r := range more {
+		groups = append(groups, group{r: r})
+	}
+	slices.SortFunc(groups, func(a, b group) int { return bytes.Compare(s.nodes.at(a.r).id[:], s.nodes.at(b.r).id[:]) })
+	m.derived = make(map[uint32]bool, len(groups))
+	for _, g := range groups {
+		var these []added
+		if g.hi > g.lo {
+			these = adds[g.lo:g.hi:g.hi]
+		}
+		if err := m.node(g.r, these); err != nil {
 			return err
 		}
 	}
@@ -344,7 +379,7 @@ func (m *merger) node(r uint32, adds []added) error {
 		rs.chunks = slices.Grow(rs.chunks, chunks)
 		seeds := s.seedHeads(r, rs)
 		ws.fill()
-		d, err := deriveSeeded(ws, refused, s.segID, seeds)
+		d, err := deriveSeededInto(&m.d, ws, refused, s.segID, seeds)
 		if err != nil {
 			return err
 		}
@@ -356,6 +391,7 @@ func (m *merger) node(r uint32, adds []added) error {
 			m.fast++
 			m.finish(r, rs, k)
 			ws.reset()
+			d.reset()
 			return nil
 		}
 		// The node would stop being live: the slow path derives its kind
@@ -369,7 +405,7 @@ func (m *merger) node(r uint32, adds []added) error {
 	if err := s.readChain(r, ws); err != nil {
 		return err
 	}
-	d, err := deriveNode(ws, refused, s.segID)
+	d, err := deriveSeededInto(&m.d, ws, refused, s.segID, nil)
 	if err != nil {
 		return err
 	}
@@ -384,8 +420,9 @@ func (m *merger) node(r uint32, adds []added) error {
 	s.storeNode(r, d, s.release(r, false), false)
 	m.slow++
 	m.finish(r, rs, k)
-	// A large node's rows go now, not when Merge returns.
+	// A large node's rows and derivation go now, not when Merge returns.
 	ws.reset()
+	d.reset()
 	return nil
 }
 
@@ -691,7 +728,9 @@ func (m *merger) changes() Changes {
 		}
 		return res
 	}
-	cands := make(map[uint32]bool)
+	// The largest of the sets the candidates join is the least they can
+	// be, and in a merge of new nodes about all of them.
+	cands := make(map[uint32]bool, max(len(m.derived), len(m.written), len(released), int(s.nodes.len()-prev.nodes.len())))
 	for _, set := range []map[uint32]bool{m.derived, m.written, released} {
 		for r := range set {
 			cands[r] = true
@@ -717,7 +756,7 @@ func (m *merger) changes() Changes {
 			}
 		}
 	}
-	var out []format.NodeID
+	out := make([]format.NodeID, 0, len(cands))
 	var prevRoots, roots rootMemo
 	for r := range cands {
 		if r <= rowRecovered {

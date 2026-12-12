@@ -199,7 +199,12 @@ func (s *Snapshot) placeIncremental(prev *Snapshot, derived map[uint32]bool) map
 // sortedRows returns the keys of m in ascending order, so that what a pass
 // does never depends on a map's order.
 func sortedRows[V any](m map[uint32]V) []uint32 {
-	return slices.Sorted(maps.Keys(m))
+	out := make([]uint32, 0, len(m))
+	for r := range m {
+		out = append(out, r)
+	}
+	slices.Sort(out)
+	return out
 }
 
 // keptNew reports whether deleted folder r is kept for its children in s:
@@ -233,7 +238,7 @@ func (p *incPlacer) keptFolders() {
 			f = kp.parent
 		}
 	}
-	seeds := make(map[uint32]bool) // parents the new live placements of rows derived again name
+	seeds := make(map[uint32]bool, len(p.d)) // parents the new live placements of rows derived again name
 	from := func(x *Snapshot, r uint32, seen map[uint32]bool, newSeeds bool) {
 		n := x.nodes.at(r)
 		switch {
@@ -551,7 +556,7 @@ func (p *incPlacer) cycles() {
 		sp := p.cur(x)
 		return sp.edge, sp.how == howFolder
 	}
-	old := cycleWalk{edge: oldEdge}
+	old := cycleWalk{edge: oldEdge, hint: len(p.region)}
 	for _, y := range sortedRows(p.region) {
 		if y >= prev.nodes.len() {
 			continue
@@ -562,7 +567,7 @@ func (p *incPlacer) cycles() {
 			}
 		}
 	}
-	cur := cycleWalk{edge: newEdge}
+	cur := cycleWalk{edge: newEdge, hint: len(p.region)}
 	for _, y := range sortedRows(p.region) {
 		if p.region[y].how != howFolder {
 			continue
@@ -603,6 +608,9 @@ type cycleWalk struct {
 	// going on, or walkEnded once that walk ended.
 	at   map[uint32]int32
 	path []uint32
+	// hint is the room at is made with: the region's rows, about as many
+	// as the pass's walks meet.
+	hint int
 }
 
 // walkEnded marks a row met by a walk that has ended.
@@ -613,7 +621,7 @@ const walkEnded = -1
 // row an earlier walk met, any cycle above that row was found then.
 func (w *cycleWalk) from(y uint32) []uint32 {
 	if w.at == nil {
-		w.at = make(map[uint32]int32)
+		w.at = make(map[uint32]int32, w.hint)
 	}
 	w.path = w.path[:0]
 	var cyc []uint32
@@ -754,9 +762,10 @@ func (p *incPlacer) statuses() {
 // hostile/recovered-name-per-stat). It returns the rows it changed.
 func (p *incPlacer) write() map[uint32]bool {
 	prev, s := p.prev, p.s
-	var removes, adds []folderEntry
-	touched := make(map[uint32]bool)
 	rows := sortedRows(p.region)
+	var removes []folderEntry
+	adds := make([]folderEntry, 0, len(rows))
+	touched := make(map[uint32]bool, len(rows))
 	for _, y := range rows {
 		rs := p.region[y]
 		n := s.nodes.at(y)
@@ -824,7 +833,7 @@ func (p *incPlacer) write() map[uint32]bool {
 		}
 	}
 
-	written := make(map[uint32]bool)
+	written := make(map[uint32]bool, len(rows))
 	for _, y := range rows {
 		rs := p.region[y]
 		if n := s.nodes.at(y); n.flags != rs.flags || n.rparent != rs.rparent || n.suffix != rs.suffix {

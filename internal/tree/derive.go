@@ -49,6 +49,10 @@ type derived struct {
 
 	pending         []namedID // ids bases name that no version of the node has
 	waitingDiscards []namedID // targets of discards that no version of the node has
+	// members is step 6's room for the heads' group members, kept, empty
+	// of what they name, so that a merge deriving node after node into one
+	// derived reuses its array (deriveSeededInto).
+	members []groupMember
 	// namesOver says the node has more pending names and waiting discards
 	// than the two lists above hold (noteName).
 	namesOver bool
@@ -196,7 +200,28 @@ type seed struct {
 // seeds names keeps the placement-since its seed gives, and counts as a
 // discard's target when its seed says so. With no seeds it is deriveNode.
 func deriveSeeded(ws *workSet, refused map[format.VersionID][]format.VersionID, segID func(uint32) wire.ObjectID, seeds map[format.VersionID]seed) (*derived, error) {
-	d := &derived{ws: ws, winner: -1, kept: -1}
+	return deriveSeededInto(new(derived), ws, refused, segID, seeds)
+}
+
+// deriveSeededInto is deriveSeeded into d, whose earlier result it
+// replaces: a merge derives node after node into one derived (merger.d),
+// reusing the arrays of its slices and its maps, which nothing keeps once
+// the node is stored, since storeNode and storeNames copy what they keep
+// (finding investigate/alloc-bound-folder-merges). Every field starts as
+// in a new derived: d is set whole, so a field not named below is zero, or
+// -1 for winner and kept, and each slice and map it names is emptied here;
+// step 6 then sets members, slots and reps to the length of heads and
+// writes every entry.
+func deriveSeededInto(d *derived, ws *workSet, refused map[format.VersionID][]format.VersionID, segID func(uint32) wire.ObjectID, seeds map[format.VersionID]seed) (*derived, error) {
+	clear(d.content)
+	clear(d.long)
+	clear(d.seeded)
+	*d = derived{
+		ws: ws, winner: -1, kept: -1,
+		heads: d.heads[:0], reps: d.reps[:0], slots: d.slots[:0], members: d.members[:0],
+		content: d.content, long: d.long, seeded: d.seeded,
+		pending: d.pending[:0], waitingDiscards: d.waitingDiscards[:0],
+	}
 	if ws.len() == 0 {
 		return d, nil
 	}
@@ -226,6 +251,30 @@ func deriveSeeded(ws *workSet, refused map[format.VersionID][]format.VersionID, 
 		return nil, err
 	}
 	return d, nil
+}
+
+// Sizes held counts [judgement]: a group member takes 136 bytes and a
+// pending name or a waiting discard 64, on a 64-bit system.
+const (
+	memberBytes  = 136
+	namedIDBytes = 64
+)
+
+// held estimates the memory d's slices and maps hold, which a merge keeps
+// for its next node.
+func (d *derived) held() int {
+	return (cap(d.heads)+cap(d.reps))*4 + cap(d.slots) + cap(d.members)*memberBytes +
+		(cap(d.pending)+cap(d.waitingDiscards))*namedIDBytes +
+		(len(d.content)+len(d.long)+len(d.seeded))*mapEntryBytes
+}
+
+// reset lets d's memory go once a merge has stored its node, if it holds
+// more than workSetKeep, as workSet.reset lets a large node's rows go;
+// otherwise deriveSeededInto reuses it for the next node.
+func (d *derived) reset() {
+	if d.held() > workSetKeep {
+		*d = derived{}
+	}
 }
 
 // deriving is the working state of one deriveNode call.
@@ -929,7 +978,11 @@ func (dv *deriving) keysOf(src *row, keys *[]chunkKey) []chunkKey {
 // from reading a block for a chunk list (classes), wraps ErrStore.
 func (dv *deriving) step6() error {
 	d, ws := dv.d, dv.ws
-	ms := make([]groupMember, len(d.heads))
+	d.members = slices.Grow(d.members[:0], len(d.heads))[:len(d.heads)]
+	ms := d.members
+	// The members name the heads' chunk lists and names, which a derived
+	// kept for the next node must not keep alive.
+	defer clear(ms)
 	total := 0
 	for _, h := range d.heads {
 		if c := d.contentOf(h); c >= 0 && d.kindOf(h) != format.KindDelete {
@@ -944,10 +997,11 @@ func (dv *deriving) step6() error {
 	if err != nil {
 		return err
 	}
-	d.slots = make([]Slot, len(ms))
+	d.slots = slices.Grow(d.slots[:0], len(ms))[:len(ms)]
+	clear(d.slots)
 	reps := make([]int, len(ms))
 	winner := groupClasses(ms, cls, d.slots, reps)
-	d.reps = make([]int32, len(ms))
+	d.reps = slices.Grow(d.reps[:0], len(ms))[:len(ms)]
 	for i := range d.heads {
 		d.reps[i] = -1
 		if reps[i] >= 0 {
