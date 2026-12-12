@@ -7,6 +7,7 @@
 package engine
 
 import (
+	"slices"
 	"time"
 
 	"github.com/alexdimarco/cloudcrypt/internal/wire"
@@ -207,9 +208,81 @@ const (
 )
 
 // Status returns the facts of the session (5.8). It never takes the gate
-// (4.2, 5.1).
+// (4.2, 5.1): it reads what the last key-file pass published, and counts
+// past Limits.Grace with the clock as it reads now. Each part of the
+// session adds the facts it learns, as the slice 4 plan's section 7 builds
+// it; facts no part fills yet are zero.
 func (v *Vault) Status() Status {
-	// No fact is gathered yet: each part of the session adds the facts it
-	// learns, as the slice 4 plan's section 7 builds it.
-	return Status{}
+	f := v.facts.Load()
+	if f == nil {
+		return Status{}
+	}
+	st := Status{Locked: slices.Clone(f.locked)}
+	if f.older != nil {
+		older := *f.older
+		st.OlderVault = &older
+	}
+	st.NeedsNewer.StateNewer = f.stateNewer
+	st.KeyFileCopiesMissing = f.copiesMissing
+	st.Waiting.NotDelivered = waitCount(f.notDelivered, v.o.Clock.Now(), v.o.Limits.Grace)
+	st.Stops = f.stops()
+	return st
+}
+
+// keyFacts is what the last key-file pass found that Status reports (5.8),
+// and the stops of local state Open found; it is published whole and never
+// changed.
+type keyFacts struct {
+	locked []LockedFact
+	older  *OlderVaultFact
+	// notDelivered holds the first-seen times of the key files listed but
+	// not delivered or not ready (F-018, F-188).
+	notDelivered []time.Time
+	// copiesMissing counts the anchors entries whose keyfiles copy is
+	// missing while their key file is not in keys/ to copy it from (the
+	// slice 4 plan's 3.5).
+	copiesMissing int
+	// stateDamaged and stateNewer: a durable state file loaded damaged in
+	// both copies, a state file of a newer schema (6.1; the slice 4 plan's
+	// S4-7).
+	stateDamaged, stateNewer bool
+}
+
+// stops returns the write stops f holds (4.2), one per reason, in the
+// order of StopReason. Detail names no file (5.8).
+func (f *keyFacts) stops() []WriteStop {
+	var stops []WriteStop
+	for _, r := range []struct {
+		on     bool
+		reason StopReason
+		detail string
+	}{
+		{slices.ContainsFunc(f.locked, func(l LockedFact) bool { return l.Reason == StopLockedNewKey }), StopLockedNewKey, "a key file of the vault that this device cannot read claims a newer key"},
+		{slices.ContainsFunc(f.locked, func(l LockedFact) bool { return l.Reason == StopLockedWeakerSettings }), StopLockedWeakerSettings, "a key file of the vault uses weaker password settings than this build allows"},
+		{slices.ContainsFunc(f.locked, func(l LockedFact) bool { return l.Reason == StopLockedOtherBuild }), StopLockedOtherBuild, "a key file was made by a different CloudCrypt build"},
+		{f.older != nil, StopOlderVault, "an older vault is being served"},
+		{f.stateNewer, StopStateNewer, "a local state file was written by a newer CloudCrypt"},
+		{f.stateDamaged, StopStateDamaged, "both copies of a local state file are damaged"},
+	} {
+		if r.on {
+			stops = append(stops, WriteStop{Reason: r.reason, Detail: r.detail})
+		}
+	}
+	return stops
+}
+
+// waitCount counts first-seen times (5.8): how many, the oldest, and how
+// many are at least grace before now.
+func waitCount(firstSeen []time.Time, now time.Time, grace time.Duration) WaitCount {
+	var w WaitCount
+	for _, t := range firstSeen {
+		w.Count++
+		if w.Oldest.IsZero() || t.Before(w.Oldest) {
+			w.Oldest = t
+		}
+		if now.Sub(t) >= grace {
+			w.PastGrace++
+		}
+	}
+	return w
 }

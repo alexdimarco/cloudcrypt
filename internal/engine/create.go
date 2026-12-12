@@ -136,12 +136,15 @@ func (d *VaultDraft) ConfirmGroup(group int, typed string) bool {
 // device records it as any key file it authenticated, from the header that
 // authenticated under the drawn key (F-079, F-081): its copy in keyfiles,
 // then its entry in anchors (6.2; the slice 4 plan's 3.5). Then Create
-// wipes the draft.
+// wipes the draft and opens the vault's session with Open and the key it
+// drew, as a device whose keychain holds that key would (design 5.1).
 //
-// An error leaves the draft as it was, so the caller may call Create again,
-// or Wipe the draft. An error that says the key file is written leaves the
-// vault in the folder: Open, given the password, opens and records it, and
-// a second Create refuses, since keys/ is no longer empty.
+// An error before the vault is made, and its state recorded, leaves the
+// draft as it was, so the caller may call Create again, or Wipe the draft.
+// An error that says the key file is written leaves the vault in the
+// folder: Open, given the password, opens and records it, and a second
+// Create refuses, since keys/ is no longer empty. An error that says the
+// vault is made, from Open, comes after the draft is wiped.
 func (d *VaultDraft) Create(ctx context.Context, s store.Store, password []byte, argon seal.ArgonParams) (*Vault, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -188,14 +191,38 @@ func (d *VaultDraft) Create(ctx context.Context, s store.Store, password []byte,
 	if err != nil {
 		return nil, fmt.Errorf("engine: opening this device's state for the new vault: %w", err)
 	}
-	defer dir.Close()
+	err = record(ctx, s, dir, b, h, now.UnixNano())
+	// Every save is on disk when it returns, so closing writes nothing; Open
+	// opens the state folder again.
+	dir.Close()
+	if err != nil {
+		return nil, err
+	}
+	// The vault is made: open its session with the key drawn, as a device
+	// whose keychain holds it would (design 5.1, "and opens the vault").
+	// The draft is wiped whatever Open gives, since keys/ is no longer
+	// empty and the draft can make no other vault.
+	key := d.key
+	defer key.Wipe()
+	d.wipeLocked()
+	v, err := Open(ctx, s, Unlocker{VaultKey: &key, KeyID: h.KeyID, VaultID: h.VaultID}, o)
+	if err != nil {
+		return nil, fmt.Errorf("engine: the vault is made, but opening it failed: %w", err)
+	}
+	return v, nil
+}
+
+// record writes the first key file b, whose authenticated header is h,
+// create-only, and records it in dir as a key file the device authenticated
+// at time now: its copy in keyfiles, then its entry in anchors (6.2; the
+// slice 4 plan's 3.5).
+func record(ctx context.Context, s store.Store, dir *state.Dir, b []byte, h format.KeyFileHeader, now int64) error {
 	name := strings.TrimPrefix(format.KeyFilePath(h.FileGen, wire.ObjectIDOf(b)), "keys/")
 	if err := s.PutNew(ctx, store.KindKey, name, bytes.NewReader(b)); err != nil {
-		return nil, fmt.Errorf("engine: writing the first key file: %w", err)
+		return fmt.Errorf("engine: writing the first key file: %w", err)
 	}
-
 	if err := dir.SaveKeyFiles(&state.KeyFiles{Files: [][]byte{b}}); err != nil {
-		return nil, fmt.Errorf("engine: the first key file is written, but recording it in this device's state failed: %w", err)
+		return fmt.Errorf("engine: the first key file is written, but recording it in this device's state failed: %w", err)
 	}
 	// The first key file has no history and no cutoff block (F-065), so its
 	// entry has neither, and it alone sets the marks (F-081).
@@ -205,16 +232,12 @@ func (d *VaultDraft) Create(ctx context.Context, s store.Store, password []byte,
 		MarkKeyGen:  h.KeyGen,
 		Entries: []state.KeyFileEntry{{
 			SHA256: sha256.Sum256(b), FileGen: h.FileGen, KeyID: h.KeyID, KeyGen: h.KeyGen,
-			MinWriter: h.MinWriter, FirstAuthenticated: now.UnixNano(),
+			MinWriter: h.MinWriter, FirstAuthenticated: now,
 		}},
 	}); err != nil {
-		return nil, fmt.Errorf("engine: the first key file is written, but recording it in this device's state failed: %w", err)
+		return fmt.Errorf("engine: the first key file is written, but recording it in this device's state failed: %w", err)
 	}
-	d.wipeLocked()
-	// The session comes with Open (the slice 4 plan's sub-step 4), which
-	// Create is to run here with the key it drew; until then the Vault
-	// holds nothing.
-	return &Vault{}, nil
+	return nil
 }
 
 // errKeyFileFound ends keysEmpty's batch listing at its first batch.

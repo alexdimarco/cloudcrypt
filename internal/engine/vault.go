@@ -11,10 +11,13 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/alexdimarco/cloudcrypt/internal/seal"
 	"github.com/alexdimarco/cloudcrypt/internal/state"
+	"github.com/alexdimarco/cloudcrypt/internal/store"
 )
 
 // Options configure a vault session (design 5.1).
@@ -130,8 +133,53 @@ var (
 	ErrClosed = errors.New("engine: the vault session is closed")
 )
 
-// Vault is one open session of a vault folder (design 5.1).
-type Vault struct{}
+// Vault is one open session of a vault folder (design 5.1). Every method
+// but Snapshot, Read, Content, MatchContent, Status and KeyForKeychain takes
+// its gate, so they run one at a time; those never do (design 4.2, 5.1),
+// and read only what the gate's holder published.
+type Vault struct {
+	o Options
+	s store.Store
+
+	// gate is the session's lock (design 4.2). What follows it is read and
+	// changed only under it.
+	gate    sync.Mutex
+	closed  bool
+	dir     stateDir
+	vaultID [16]byte
+	ring    *keyRing
+	anchors *state.Anchors
+
+	// snap is the newest view, and facts what the last key-file pass found
+	// that Status reports; both are replaced whole, never changed.
+	snap  atomic.Pointer[Snapshot]
+	facts atomic.Pointer[keyFacts]
+}
+
+// Snapshot returns the newest view of the vault (design 5.1). It never
+// blocks and never takes the gate. A view held past Close still answers
+// what it holds in memory.
+func (v *Vault) Snapshot() *Snapshot { return v.snap.Load() }
+
+// Close ends the session: later calls of the methods that take the gate
+// return ErrClosed. It closes this device's state of the vault and wipes
+// the keys the session held (design 5.3, best effort). A second Close does
+// nothing.
+func (v *Vault) Close() error {
+	v.gate.Lock()
+	defer v.gate.Unlock()
+	if v.closed {
+		return nil
+	}
+	v.closed = true
+	if v.ring != nil {
+		v.ring.wipe()
+	}
+	if v.dir == nil {
+		return nil
+	}
+	return v.dir.Close()
+}
 
 // stateDir is what the engine calls of the state folder of one vault (the
 // slice 4 plan's 2.5): a *state.Dir, or in tests a wrapper that fails the

@@ -15,9 +15,7 @@ F-096 M2 Reusing a chunk already in a pack is the commit path of internal/engine
 F-109 M2 Choosing inline chunks or packs for a commit's new chunks is the commit path of internal/engine, M2's; M1's EncodeSegment enforces only F-110's caps, and only the vector helper makes the choice.
 F-114 M2 Reusing an inline chunk of another segment is the commit path with inline small chunks, M2's.
 F-162 M2 What a reader remembers about refused files is local state, M2's (format-spec section 11).
-F-164 M2 The engine's Open refuses the whole vault when it authenticated no key file of it and every key file it considers is of another minor; M2's slice 4 brings TestOpenRefusesOtherBuildVault (M2 design 1.3, 5.2 step 2, 11.3; M2-D66). Moved from M4, since M2 builds the open flow.
 F-165 M2 Stopping writes after a key file of another minor uses the device's anchors and the set-aside of doctor --accept-folder (SC-35), both M2's; the status text is the agent's (M4).
-F-171 M2 The recorded vault id is device-local state beside the vault-folder sentinel (design 6.6), M2's; M1's unlock functions take the key files their caller gives, and doctor only shows each key file's vault id.
 F-185 M2 The acceptance filter for segments under retired keys is M2's (design 12, M2, condition R7-26), with M7's key-file side.
 F-187 M2 Treating a pack or segment as waiting for its key is the engine's reader, M2's; M1's decoders take the key their caller gives.
 F-188 M2 Retrying a file that is not delivered, and the 24 hours before it is reported, need the time a device first saw the file, local state M2 builds.
@@ -33,7 +31,6 @@ F-197 M2 What a writer puts in a seen-list entry comes from its merge state, M2'
 # either: the store's tests cite it.
 F-207 M2 Placement by parent id, Recovered at once, orphan roots, their release by the release set, and each conflict copy's own placement are tested in internal/tree (TestMergeParentCases, TestMergeOrphans). Untested in M2: the engine's orphan clock (M2 design 5.3.1), which releases a root once 1 hour and a full listing have passed, M2's slice 4 (TestOrphanReleasedAfterHourAndFullListing). Untested after it: doctor listing a record placed by its own node or by a file, which is doctor's (M4); by the slice 4 plan's decision Q7 that test cites F-207 only beside doctor's test, so slice 4 relabels this line M4.
 F-212 M2 Reading keys/ before any segment in each refresh, with the hold recorded first, is the engine's acceptance work, M2's slice 6 (TestRefreshKeysFirst).
-F-213 M2 Supersession, current keys and refusing an older key are the engine's key-file processing, M2's slice 4 (TestOpenRefusesOlderKey); the owner accepted the rule's text on 2026-12-09 (the M2 design's question 3).
 F-214 M2 Retired keys are the engine's acceptance work, M2's slice 6 (TestRetirementSparesCurrentKey); the owner accepted the rule's text on 2026-12-09 (the M2 design's question 3).
 F-215 M2 Counting blocks and runs are the engine's acceptance work, M2's slice 6 (TestCountingBlocksFollowNewestKeyFiles); the owner accepted the rule's text on 2026-12-09 (question 3).
 F-216 M2 The walk of a run is the acceptance filter, M2's slice 6 (TestAcceptanceFilterCases); the owner accepted the rule's text on 2026-12-09 (question 3).
