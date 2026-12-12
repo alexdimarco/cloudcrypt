@@ -88,12 +88,17 @@ func (u *Unlocker) check() error {
 //     (F-078), or format.ErrRecoveryKeyOtherVault for a recovery key of
 //     another vault (F-146).
 //  6. The key-file pass authenticates every key file of the vault whose key
-//     u gives, directly or through history blocks, present or stored, and
-//     records each one in this device's state, its copy, then its entry;
-//     finds the superseded keys and the marks, an older vault and the key
-//     files of another build that Lock the vault (design 7.1, 7.2). When
-//     every key file u opened is of a key this device records as
-//     superseded, Open gives ErrStaleKey and saves nothing.
+//     u gives, directly or through the history blocks of key files whose
+//     key is not recorded as superseded, present or stored, and records
+//     each one in this device's state, its copy, then its entry; finds the
+//     superseded keys in rounds from the keys the device trusts (S4-8), the
+//     current and retired keys, the marks, the current key generation, the
+//     key-file half of minWriter and the key KeyForKeychain gives, an older
+//     vault, and the key files that Lock the vault (design 7.1, 7.2). A key
+//     file whose password slot F-076 refused is recorded only once a
+//     recovery key authenticated it (F-083). When every key file u opened
+//     is of a key this device records as superseded, Open gives
+//     ErrStaleKey and saves nothing.
 //
 // The tree's cache, a full listing of log/ and packs/, and the merge (the
 // plan's 3.1 steps 7 to 9) come with later parts of slice 4; until then the
@@ -298,6 +303,7 @@ type opener struct {
 func (op *opener) open() (*Vault, error) {
 	var ss *sessionState
 	var opened *format.OpenedKeyFile
+	var sum [sha256.Size]byte
 	var err error
 	if vault := op.u.VaultID; vault != ([16]byte{}) {
 		if !op.hasVaultFile(vault) {
@@ -316,8 +322,8 @@ func (op *opener) open() (*Vault, error) {
 			ss.close()
 			return nil, err
 		}
-		if opened, err = op.unlockPresent(vault, &tryBudget{}); err != nil {
-			if opened, err = op.unlockStored(ss, err); err != nil {
+		if opened, sum, err = op.unlockPresent(vault, &tryBudget{}); err != nil {
+			if opened, sum, err = op.unlockStored(ss, err); err != nil {
 				if op.u.VaultKey == nil && op.arriving(vault, ss.timers) {
 					err = waiting(errKeyFileArriving)
 				}
@@ -329,7 +335,7 @@ func (op *opener) open() (*Vault, error) {
 		if !op.hasVaultFile([16]byte{}) {
 			return nil, waiting(errNoKeyFile)
 		}
-		if opened, err = op.chooseVault(); err != nil {
+		if opened, sum, err = op.chooseVault(); err != nil {
 			if op.arriving([16]byte{}, nil) {
 				err = waiting(errKeyFileArriving)
 			}
@@ -345,7 +351,7 @@ func (op *opener) open() (*Vault, error) {
 			return nil, err
 		}
 	}
-	v, err := op.start(ss, opened)
+	v, err := op.start(ss, opened, sum)
 	if err != nil {
 		ss.close()
 		return nil, err
@@ -359,11 +365,11 @@ func (op *opener) open() (*Vault, error) {
 // with the highest fileGen first, then by vault id [judgement]; a password
 // within F-077's caps in total over every group, and a recovery key only on
 // the groups whose vault id its fingerprint matches (F-146). The first file
-// that opens chooses the vault (F-171). When none opens, it returns the
-// last refusal, format's one refusal for a password or recovery key that
-// was tried (F-078), or the refusal of a recovery key that belongs to none
-// of the vaults.
-func (op *opener) chooseVault() (*format.OpenedKeyFile, error) {
+// that opens chooses the vault (F-171); its SHA-256 comes with it. When none
+// opens, it returns the last refusal, format's one refusal for a password
+// or recovery key that was tried (F-078), or the refusal of a recovery key
+// that belongs to none of the vaults.
+func (op *opener) chooseVault() (*format.OpenedKeyFile, [sha256.Size]byte, error) {
 	type group struct {
 		id  [16]byte
 		top uint64
@@ -397,16 +403,16 @@ func (op *opener) chooseVault() (*format.OpenedKeyFile, error) {
 		if op.u.RecoveryKey != nil && !op.u.RecoveryKey.BelongsTo(g.id) {
 			continue
 		}
-		o, gerr := op.unlockPresent(g.id, budget)
+		o, sum, gerr := op.unlockPresent(g.id, budget)
 		if gerr == nil {
-			return o, nil
+			return o, sum, nil
 		}
 		if ctxErr := op.ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
+			return nil, [sha256.Size]byte{}, ctxErr
 		}
 		err = gerr
 	}
-	return nil, err
+	return nil, [sha256.Size]byte{}, err
 }
 
 // unlockPresent tries u on the parsed key files of the vault vault in keys/
@@ -414,9 +420,13 @@ func (op *opener) chooseVault() (*format.OpenedKeyFile, error) {
 // (format.UnlockWithPassword); a recovery key on the files whose vault id
 // its fingerprint matches, in F-077's order (format.UnlockWithRecoveryKey,
 // F-146); a saved key on the files of its key id (UnlockWithVaultKey,
-// F-079). Files are read again one at a time, or the password's few at
-// once, so the attempt holds no more of keys/ than it tries.
-func (op *opener) unlockPresent(vault [16]byte, budget *tryBudget) (*format.OpenedKeyFile, error) {
+// F-079). Files are read again one at a time, so the attempt holds no more
+// of keys/ than one file, and tried one at a time, so the engine knows
+// which file opened: the SHA-256 of its bytes comes with it, since the
+// history keys of a file whose password slot the person's password opened
+// rank first among candidates (the slice 4 plan's 4.2).
+func (op *opener) unlockPresent(vault [16]byte, budget *tryBudget) (*format.OpenedKeyFile, [sha256.Size]byte, error) {
+	var none [sha256.Size]byte
 	var idx []int
 	for i := range op.rows {
 		if op.rows[i].class == keyParsed && op.rows[i].hdr.VaultID == vault {
@@ -424,57 +434,54 @@ func (op *opener) unlockPresent(vault [16]byte, budget *tryBudget) (*format.Open
 		}
 	}
 	order := f077Order(op.rows, idx)
+	try := order
+	if op.u.Password != nil {
+		try = budget.pick(op.rows, order)
+	}
+	err := format.ErrRecoveryKeyOtherVault
+	if op.u.Password != nil {
+		_, err = format.UnlockWithPassword(nil, op.u.Password)
+	}
+	for _, i := range try {
+		r := &op.rows[i]
+		switch {
+		case op.u.RecoveryKey != nil && !op.u.RecoveryKey.BelongsTo(r.hdr.VaultID),
+			op.u.VaultKey != nil && r.hdr.KeyID != op.u.KeyID:
+			continue
+		}
+		kf, _, lerr := loadKeyFile(op.ctx, op.s, r, op.o.Floor)
+		if lerr != nil {
+			if ctxErr := op.ctx.Err(); ctxErr != nil {
+				return nil, none, ctxErr
+			}
+			continue
+		}
+		o, uerr := op.unlockOne(kf)
+		if uerr == nil {
+			return o, r.sha, nil
+		}
+		if op.u.RecoveryKey != nil {
+			err = uerr
+		}
+	}
+	if op.u.VaultKey != nil {
+		return nil, none, ErrStaleKey
+	}
+	return nil, none, err
+}
+
+// unlockOne tries u on the one key file kf: a password on its password
+// slot (format.UnlockWithPassword of that file alone, within the caps the
+// caller already applied, F-077), a recovery key on its recovery slot
+// (F-146, F-079), a saved key on its keycheck (F-079).
+func (op *opener) unlockOne(kf *format.KeyFile) (*format.OpenedKeyFile, error) {
 	switch {
 	case op.u.Password != nil:
-		var files []*format.KeyFile
-		for _, i := range budget.pick(op.rows, order) {
-			kf, _, err := loadKeyFile(op.ctx, op.s, &op.rows[i], op.o.Floor)
-			if err != nil {
-				if ctxErr := op.ctx.Err(); ctxErr != nil {
-					return nil, ctxErr
-				}
-				continue
-			}
-			files = append(files, kf)
-		}
-		return format.UnlockWithPassword(files, op.u.Password)
+		return format.UnlockWithPassword([]*format.KeyFile{kf}, op.u.Password)
 	case op.u.RecoveryKey != nil:
-		err := format.ErrRecoveryKeyOtherVault
-		for _, i := range order {
-			if !op.u.RecoveryKey.BelongsTo(op.rows[i].hdr.VaultID) {
-				continue
-			}
-			kf, _, lerr := loadKeyFile(op.ctx, op.s, &op.rows[i], op.o.Floor)
-			if lerr != nil {
-				if ctxErr := op.ctx.Err(); ctxErr != nil {
-					return nil, ctxErr
-				}
-				continue
-			}
-			var o *format.OpenedKeyFile
-			if o, err = format.UnlockWithRecoveryKey([]*format.KeyFile{kf}, op.u.RecoveryKey); err == nil {
-				return o, nil
-			}
-		}
-		return nil, err
-	default:
-		for _, i := range order {
-			if op.rows[i].hdr.KeyID != op.u.KeyID {
-				continue
-			}
-			kf, _, err := loadKeyFile(op.ctx, op.s, &op.rows[i], op.o.Floor)
-			if err != nil {
-				if ctxErr := op.ctx.Err(); ctxErr != nil {
-					return nil, ctxErr
-				}
-				continue
-			}
-			if o, err := kf.UnlockWithVaultKey(op.u.VaultKey); err == nil {
-				return o, nil
-			}
-		}
-		return nil, ErrStaleKey
+		return format.UnlockWithRecoveryKey([]*format.KeyFile{kf}, op.u.RecoveryKey)
 	}
+	return kf.UnlockWithVaultKey(op.u.VaultKey)
 }
 
 // unlockStored tries u, which opened no key file in keys/, on this device's
@@ -484,23 +491,30 @@ func (op *opener) unlockPresent(vault [16]byte, budget *tryBudget) (*format.Open
 // key: the key-file pass then shows an older vault (F-223), or, while that
 // copy's file is listed but not delivered and was first seen less than
 // Limits.Grace ago, counts it as present, so the vault is waiting with
-// writes going on (M2R-33). When no copy opens, it returns presentErr, what
-// keys/ gave, but for a recovery key that a copy's vault id matched and
-// that opened none, which gets format's one refusal (F-078).
-func (op *opener) unlockStored(ss *sessionState, presentErr error) (*format.OpenedKeyFile, error) {
-	readable := map[[32]byte]bool{}
+// writes going on (M2R-33). The copies are tried as keys/ is, in F-077's
+// order and, for a password, within F-077's caps, one at a time, and the
+// SHA-256 of the copy that opened comes with it. When no copy opens, it
+// returns presentErr, what keys/ gave, but for a recovery key that a copy's
+// vault id matched and that opened none, which gets format's one refusal
+// (F-078).
+func (op *opener) unlockStored(ss *sessionState, presentErr error) (*format.OpenedKeyFile, [sha256.Size]byte, error) {
+	var none [sha256.Size]byte
+	readable := map[[sha256.Size]byte]bool{}
 	for i := range op.rows {
 		if op.rows[i].class == keyParsed {
 			readable[op.rows[i].sha] = true
 		}
 	}
 	superseded := setOf(ss.anchors.Superseded)
-	current := map[[32]byte]bool{}
+	current := map[[sha256.Size]byte]bool{}
 	for _, e := range ss.anchors.Entries {
 		if !superseded[e.KeyID] {
 			current[e.SHA256] = true
 		}
 	}
+	// rows describe the copies as keyRows, so F-077's order and caps apply
+	// to them as to keys/.
+	var rows []keyRow
 	var files []*format.KeyFile
 	for _, c := range ss.keyFiles.Files {
 		sum := sha256.Sum256(c)
@@ -511,50 +525,53 @@ func (op *opener) unlockStored(ss *sessionState, presentErr error) (*format.Open
 		if err != nil {
 			continue
 		}
+		rows = append(rows, keyRow{class: keyParsed, sha: sum, hdr: kf.Unverified, pwRefused: kf.PasswordRefused() != nil})
 		files = append(files, kf)
 	}
-	switch {
-	case len(files) == 0:
-		return nil, presentErr
-	case op.u.Password != nil:
-		if o, err := format.UnlockWithPassword(files, op.u.Password); err == nil {
-			return o, nil
+	idx := make([]int, len(rows))
+	for i := range idx {
+		idx[i] = i
+	}
+	order := f077Order(rows, idx)
+	if op.u.Password != nil {
+		order = (&tryBudget{}).pick(rows, order)
+	}
+	err := presentErr
+	for _, i := range order {
+		if op.u.VaultKey != nil && rows[i].hdr.KeyID != op.u.KeyID {
+			continue
 		}
-	case op.u.RecoveryKey != nil:
-		o, err := format.UnlockWithRecoveryKey(files, op.u.RecoveryKey)
-		if err == nil {
-			return o, nil
+		o, uerr := op.unlockOne(files[i])
+		if uerr == nil {
+			return o, rows[i].sha, nil
 		}
-		if !errors.Is(err, format.ErrRecoveryKeyOtherVault) {
-			return nil, err
-		}
-	default:
-		for _, kf := range files {
-			if kf.Unverified.KeyID != op.u.KeyID {
-				continue
-			}
-			if o, err := kf.UnlockWithVaultKey(op.u.VaultKey); err == nil {
-				return o, nil
-			}
+		if op.u.RecoveryKey != nil && !errors.Is(uerr, format.ErrRecoveryKeyOtherVault) {
+			err = uerr
 		}
 	}
-	return nil, presentErr
+	return nil, none, err
 }
 
-// start runs the key-file pass from the key that opened (the slice 4 plan's
-// 3.1 step 6), saves what it recorded, and returns the session. opened is
-// wiped.
-func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile) (*Vault, error) {
-	vault := opened.Header.VaultID
+// start runs the key-file pass from the key that opened the key file of
+// SHA-256 sum (the slice 4 plan's 3.1 step 6), saves what it recorded, and
+// returns the session. opened is wiped. A password that opened the file
+// ranks its history keys first (the plan's 4.2), and a recovery key that
+// opened it lets the device record it even when F-076 refused its password
+// slot (F-083); a recovery key is also tried on the other such files.
+func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha256.Size]byte) (*Vault, error) {
+	vault, keyID := opened.Header.VaultID, opened.Header.KeyID
 	ring := newKeyRing()
-	ring.add(opened.Header.KeyID, &opened.VaultKey, true)
+	ring.prove(keyID, &opened.VaultKey)
 	opened.Wipe()
-	p := &keyPass{
-		ctx: op.ctx, s: op.s, floor: op.o.Floor, now: op.now, grace: op.o.Limits.Grace,
-		vaultID: vault, rows: op.rows, ring: ring,
-		anchors: ss.anchors, copies: ss.keyFiles.Files, firstSeen: ss.firstSeen(),
+	ks := newKeySession(vault, keyID, op.rows, op.now, op.o.Limits.FullListing, ss.keyFiles.Files)
+	switch {
+	case op.u.Password != nil:
+		ks.pwOpened[sum] = true
+	case op.u.RecoveryKey != nil:
+		ks.recOpened[sum] = true
 	}
-	res, err := p.run()
+	v := &Vault{o: *op.o, s: op.s, ss: ss, vaultID: vault, ring: ring, keys: ks, anchors: ss.anchors}
+	res, err := v.runKeys(op.ctx, op.now, ss.keyFiles.Files, op.u.RecoveryKey)
 	if err != nil {
 		ring.wipe()
 		return nil, err
@@ -563,15 +580,14 @@ func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile) (*Vault,
 		ring.wipe()
 		return nil, ErrStaleKey
 	}
-	if err := ss.save(res); err != nil {
+	if err := ss.saveKeys(ks, res); err != nil {
 		ring.wipe()
 		return nil, err
 	}
-	res.facts.stateDamaged = len(ss.damaged) > 0
-	res.facts.stateNewer = len(ss.newer) > 0
-	v := &Vault{o: *op.o, s: op.s, dir: ss.dir, vaultID: vault, ring: ring, anchors: res.anchors}
-	v.facts.Store(&res.facts)
-	v.snap.Store(&Snapshot{Snapshot: tree.Empty(noHistory{}), reportOnly: res.facts.stateDamaged || res.facts.stateNewer})
+	// keyfiles is held only while it is used (the slice 4 plan's 2.5).
+	ss.keyFiles = nil
+	v.publishKeys(res)
+	v.snap.Store(&Snapshot{Snapshot: tree.Empty(noHistory{}), reportOnly: ss.reportOnly()})
 	return v, nil
 }
 
@@ -625,6 +641,28 @@ func openState(root string, vault [16]byte) (*sessionState, error) {
 	return ss, nil
 }
 
+// note notes that the load of the state file name gave err: a file of a
+// newer schema, or a durable one damaged in both copies, is noted, and then
+// S4-7 holds for a durable one; any other error is returned (design 6.3).
+func (ss *sessionState) note(name string, durable bool, err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, state.ErrNewer):
+		ss.newer = append(ss.newer, name)
+	case errors.Is(err, state.ErrDamaged):
+		ss.damaged = append(ss.damaged, name)
+	default:
+		return fmt.Errorf("engine: loading %s of this device's state: %w", name, err)
+	}
+	ss.durableBad = ss.durableBad || durable
+	return nil
+}
+
+// reportOnly reports whether a state file loaded damaged or newer, so every
+// view is report-only (design 6.1, "Versions"; S4-7).
+func (ss *sessionState) reportOnly() bool { return len(ss.damaged) > 0 || len(ss.newer) > 0 }
+
 // loadState loads the state files Open reads (the slice 4 plan's 3.1 step
 // 4): the manifest, anchors, keyfiles, the 256 seen shards, seen/tags,
 // own/chain with the own shard of its latest line, refused, timers and
@@ -636,20 +674,7 @@ func openState(root string, vault [16]byte) (*sessionState, error) {
 // session that use them keep them.
 func loadState(d stateDir) (*sessionState, error) {
 	ss := &sessionState{dir: d}
-	note := func(name string, durable bool, err error) error {
-		switch {
-		case err == nil:
-			return nil
-		case errors.Is(err, state.ErrNewer):
-			ss.newer = append(ss.newer, name)
-		case errors.Is(err, state.ErrDamaged):
-			ss.damaged = append(ss.damaged, name)
-		default:
-			return fmt.Errorf("engine: loading %s of this device's state: %w", name, err)
-		}
-		ss.durableBad = ss.durableBad || durable
-		return nil
-	}
+	note := ss.note
 	_, err := d.LoadManifest()
 	if err := note("the manifest", true, err); err != nil {
 		return nil, err
@@ -709,21 +734,49 @@ func loadState(d stateDir) (*sessionState, error) {
 	return ss, nil
 }
 
-// save saves what a key-file pass recorded, in the order of the slice 4
-// plan's 3.5: the keyfiles copies, then anchors, so a key is never recorded
-// before its copy. While S4-7 holds, no durable file is saved. A failed
-// save stops Open (design 6.3).
-func (ss *sessionState) save(res *passResult) error {
-	if !ss.durableBad {
-		if res.copiesChanged {
-			if err := ss.dir.SaveKeyFiles(&state.KeyFiles{Files: res.copies}); err != nil {
-				return fmt.Errorf("engine: saving keyfiles: %w", err)
+// saveKeys saves what a key-file pass recorded, in the order of the slice
+// 4 plan's 3.5: the new keyfiles copies, then anchors, so a key is never
+// recorded before its copy. keyfiles is loaded for it when the session does
+// not hold it, and a copy that no entry records, left by a crash between
+// the two saves, goes with the save. While S4-7 holds, no durable file is
+// saved, and a keyfiles that loads damaged or newer here starts it. A
+// failed save stops the operation before it acts (design 6.3).
+func (ss *sessionState) saveKeys(ks *keySession, res *passResult) error {
+	if ss.durableBad {
+		return nil
+	}
+	if len(res.newCopies) > 0 {
+		kf := ss.keyFiles
+		if kf == nil {
+			loaded, err := ss.dir.LoadKeyFiles()
+			if err := ss.note("keyfiles", true, err); err != nil {
+				return err
 			}
+			if ss.durableBad {
+				return nil
+			}
+			kf = loaded
 		}
-		if res.anchorsChanged {
-			if err := ss.dir.SaveAnchors(res.anchors); err != nil {
-				return fmt.Errorf("engine: saving anchors: %w", err)
-			}
+		recorded := map[[sha256.Size]byte]bool{}
+		for _, e := range res.anchors.Entries {
+			recorded[e.SHA256] = true
+		}
+		files := slices.DeleteFunc(slices.Clone(kf.Files), func(c []byte) bool { return !recorded[sha256.Sum256(c)] })
+		files = append(files, res.newCopies...)
+		if err := ss.dir.SaveKeyFiles(&state.KeyFiles{Files: files}); err != nil {
+			return fmt.Errorf("engine: saving keyfiles: %w", err)
+		}
+		clear(ks.copied)
+		for _, c := range files {
+			ks.copied[sha256.Sum256(c)] = true
+		}
+		if ss.keyFiles != nil {
+			ss.keyFiles = &state.KeyFiles{Files: files}
+		}
+	}
+	if res.anchorsChanged {
+		if err := ss.dir.SaveAnchors(res.anchors); err != nil {
+			return fmt.Errorf("engine: saving anchors: %w", err)
 		}
 	}
 	return nil

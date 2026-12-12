@@ -27,6 +27,12 @@ const (
 	buildLevel   = 1
 )
 
+// BuildLevel is this build's level (F-026). A device whose level is below
+// the effective minWriter reads the vault but writes nothing to it (F-189),
+// so the engine compares the minWriter of the key files it authenticated
+// with it (M2 design 4.10).
+const BuildLevel = buildLevel
+
 // ErrWouldBeRefused means an encoder was asked for a structure that a
 // reader would refuse, or that breaks a cap. It refuses before it seals
 // anything (F-177).

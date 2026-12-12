@@ -9,7 +9,6 @@
 # implements but no test checks is a gap to close, not a line here.
 
 # Device-local state, the reader's merge and the commit path (M2).
-F-081 M2 The recorded fileGen and key generation are device-local state, the anchors M2 builds in internal/state (design 12, M2; Condition 7).
 F-082 M2 The Locked state needs the fileGen F-081 records and the set-aside of doctor --accept-folder (SC-35), both M2's.
 F-096 M2 Reusing a chunk already in a pack is the commit path of internal/engine, M2's; M1's PackBuilder only dedups inside one pack.
 F-109 M2 Choosing inline chunks or packs for a commit's new chunks is the commit path of internal/engine, M2's; M1's EncodeSegment enforces only F-110's caps, and only the vector helper makes the choice.
@@ -38,7 +37,6 @@ F-217 M2 Waiting under a retired key, and its report, are the acceptance filter,
 F-218 M2 Refusal and the refused facts are the acceptance filter, M2's slice 6 (TestRefusedFactsSurviveRemoval, TestReadRefusedVersion); the owner accepted the rule's text on 2026-12-09 (question 3).
 F-219 M2 Judging again, and reversal, are the acceptance filter, M2's slice 6 (TestReversalAfterUnlock, TestReversalAfterSegmentLeft); the owner accepted the rule's text on 2026-12-09 (question 3).
 F-220 M2 The merge hold is M2's slice 6 (TestHoldEnds, TestHoldWhileKeyFileArrives); the owner accepted the rule's text on 2026-12-09 (question 3).
-F-221 M2 The current key generation is the engine's key-file processing, M2's slice 4, whose tests show Locked by a higher key generation.
 # The slice-4 tests named on the lines of F-222 to F-226 add their "Rules:"
 # citation of that rule only in the slice that removes its line, since
 # TestRuleCoverage fails when a rule listed here is cited by a test.

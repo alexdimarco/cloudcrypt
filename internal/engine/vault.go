@@ -7,6 +7,7 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/alexdimarco/cloudcrypt/internal/format"
 	"github.com/alexdimarco/cloudcrypt/internal/seal"
 	"github.com/alexdimarco/cloudcrypt/internal/state"
 	"github.com/alexdimarco/cloudcrypt/internal/store"
@@ -143,17 +145,46 @@ type Vault struct {
 
 	// gate is the session's lock (design 4.2). What follows it is read and
 	// changed only under it.
-	gate    sync.Mutex
-	closed  bool
-	dir     stateDir
+	gate   sync.Mutex
+	closed bool
+	// ss is this device's state of the vault; keys is what the session
+	// keeps about the vault's key files between passes, and anchors the
+	// anchors it keeps, as the last key-file pass left it.
+	ss      *sessionState
 	vaultID [16]byte
 	ring    *keyRing
+	keys    *keySession
 	anchors *state.Anchors
 
-	// snap is the newest view, and facts what the last key-file pass found
-	// that Status reports; both are replaced whole, never changed.
-	snap  atomic.Pointer[Snapshot]
-	facts atomic.Pointer[keyFacts]
+	// snap is the newest view, facts what the last key-file pass found
+	// that Status reports, and keychain the key KeyForKeychain gives; each
+	// is replaced whole, never changed.
+	snap     atomic.Pointer[Snapshot]
+	facts    atomic.Pointer[keyFacts]
+	keychain atomic.Pointer[KeychainItem]
+}
+
+// KeychainItem is the key M4 stores in the keychain after an unlock
+// (design 5.1): the vault id, the key id and the vault key.
+type KeychainItem struct {
+	VaultID, KeyID [16]byte
+	Key            seal.Key
+}
+
+// KeyForKeychain returns the key for M4 to store in the keychain after an
+// unlock (design 5.1): the current key's, and during an unresolved key fork
+// the key of F-085's winner among the current keys' key files this device
+// recorded, the file of the highest fileGen, ties broken by the larger
+// SHA-256 of its bytes, so the key to seal with is the same on every device
+// that holds both files. The item is zero when the session does not hold
+// the winner's key, as when the fork's other key was recorded in an earlier
+// session and this one was opened with the losing key's password
+// [judgement], and after Close. It never takes the gate (design 4.2).
+func (v *Vault) KeyForKeychain() KeychainItem {
+	if it := v.keychain.Load(); it != nil {
+		return *it
+	}
+	return KeychainItem{}
 }
 
 // Snapshot returns the newest view of the vault (design 5.1). It never
@@ -175,10 +206,42 @@ func (v *Vault) Close() error {
 	if v.ring != nil {
 		v.ring.wipe()
 	}
-	if v.dir == nil {
+	// The item a reader may still be copying is not wiped, only dropped.
+	v.keychain.Store(nil)
+	if v.ss == nil {
 		return nil
 	}
-	return v.dir.Close()
+	return v.ss.dir.Close()
+}
+
+// runKeys runs a key-file pass over the rows of keys/ the session last read
+// (the slice 4 plan's 3.1 step 6 and 3.2 step 1): copies are the keyfiles
+// copies when the caller loaded them, at Open, and rk the recovery key the
+// person typed for this call, if any (F-083).
+func (v *Vault) runKeys(ctx context.Context, now time.Time, copies [][]byte, rk *format.RecoveryKey) (*passResult, error) {
+	p := &keyPass{
+		ctx: ctx, s: v.s, floor: v.o.Floor, now: now, grace: v.o.Limits.Grace,
+		ks: v.keys, ring: v.ring, anchors: v.anchors, copies: copies,
+		firstSeen: v.ss.firstSeen(), rk: rk, noCopies: v.ss.durableBad,
+	}
+	return p.run()
+}
+
+// publishKeys makes what a saved key-file pass decided the session's: the
+// anchors it keeps, the facts Status reports, with the stops of local
+// state, and the key KeyForKeychain gives.
+func (v *Vault) publishKeys(res *passResult) {
+	v.anchors = res.anchors
+	f := res.facts
+	f.stateDamaged, f.stateNewer = len(v.ss.damaged) > 0, len(v.ss.newer) > 0
+	v.facts.Store(&f)
+	var item *KeychainItem
+	if res.hasWinner {
+		if k := v.ring.provenKey(res.winner); k != nil {
+			item = &KeychainItem{VaultID: v.vaultID, KeyID: res.winner, Key: k.key}
+		}
+	}
+	v.keychain.Store(item)
 }
 
 // stateDir is what the engine calls of the state folder of one vault (the

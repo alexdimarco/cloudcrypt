@@ -13,6 +13,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"io/fs"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -81,41 +82,59 @@ func (r *keyRow) id() wire.ObjectID { return wire.ObjectID(r.sha[:wire.ObjectIDS
 // not delivered, or not ready (F-018; design 5.4).
 func (r *keyRow) arriving() bool { return r.class == keyNotDelivered || r.class == keyNotReady }
 
-// readKeys lists keys/ and reads each file a reader considers (F-016,
-// F-017, F-236) once, at most its cap and one byte (F-007, F-086), and
-// classes it (F-161): a row of facts per file and none of its bytes, so a
-// keys/ that someone filled costs time, not memory (the slice 4 plan's 2.3,
-// R5 and R8). Through a store.BatchLister it never holds the listing whole
-// (the plan's 2.6, decision Q21). A file that leaves keys/ between the
-// listing and its read is not a row. The rows come in name order.
-func readKeys(ctx context.Context, s store.Store, floor seal.Floor) ([]keyRow, error) {
-	var rows []keyRow
-	read := func(items []store.Item) error {
+// misnamedRefusal reports whether the file was refused while its name does
+// not fit F-015: a reader never remembers such a refusal by the file's
+// name (F-162).
+func (r *keyRow) misnamedRefusal() bool {
+	return !r.fits && (r.class == keyRefused || r.class == keyOtherBuild)
+}
+
+// listKeys hands fn each file of keys/ that a reader considers (F-016,
+// F-017, F-236). Through a store.BatchLister it never holds the listing
+// whole (the slice 4 plan's 2.6, decision Q21).
+func listKeys(ctx context.Context, s store.Store, fn func(store.Item)) error {
+	each := func(items []store.Item) error {
 		for _, it := range items {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if row, ok := readKeyRow(ctx, s, it, floor); ok {
-				rows = append(rows, row)
-			}
+			fn(it)
 		}
 		return nil
 	}
 	if bl, ok := s.(store.BatchLister); ok {
-		if err := bl.ListEach(ctx, store.KindKey, "", read); err != nil {
-			return nil, err
-		}
-	} else {
-		items, err := s.List(ctx, store.KindKey, "")
-		if err != nil {
-			return nil, err
-		}
-		if err := read(items); err != nil {
-			return nil, err
-		}
+		return bl.ListEach(ctx, store.KindKey, "", each)
 	}
-	slices.SortFunc(rows, func(a, b keyRow) int { return strings.Compare(a.name, b.name) })
+	items, err := s.List(ctx, store.KindKey, "")
+	if err != nil {
+		return err
+	}
+	return each(items)
+}
+
+// readKeys lists keys/ and reads each file a reader considers once, at
+// most its cap and one byte (F-007, F-086), and classes it (F-161): a row
+// of facts per file and none of its bytes, so a keys/ that someone filled
+// costs time, not memory (the slice 4 plan's 2.3, R5 and R8). A file that
+// leaves keys/ between the listing and its read is not a row. The rows come
+// in name order.
+func readKeys(ctx context.Context, s store.Store, floor seal.Floor) ([]keyRow, error) {
+	var rows []keyRow
+	err := listKeys(ctx, s, func(it store.Item) {
+		if row, ok := readKeyRow(ctx, s, it, floor); ok {
+			rows = append(rows, row)
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	sortRows(rows)
 	return rows, nil
+}
+
+// sortRows puts rows in name order.
+func sortRows(rows []keyRow) {
+	slices.SortFunc(rows, func(a, b keyRow) int { return strings.Compare(a.name, b.name) })
 }
 
 // readKeyRow reads the file it and classes it in the order of F-161: the
@@ -241,296 +260,653 @@ func (b *tryBudget) pick(rows []keyRow, order []int) []int {
 	return picked
 }
 
+// maxCandidates is the most unproven candidate keys the ring keeps for one
+// key id (the slice 4 plan's 4.2 and Rule E) [judgement].
+const maxCandidates = 8
+
 // keyRing holds the vault keys of one session, in memory only (design 6.4,
-// 7.2): for each key id, each distinct key known for it, in the order first
-// known. A key is proven once a key file of its id authenticated under it
-// on this device; the others are candidates from history blocks (design
-// 7.2, M2-D42). Close wipes it (design 5.3, best effort).
+// 7.2): for each key id, each distinct key known for it. A key is proven
+// once a key file of its id authenticated under it on this device: the key
+// the unlocker opened, or a candidate checked so. The other keys are
+// candidates from the history blocks of key files whose key is not
+// superseded, at most maxCandidates for an id (M2-D42; the slice 4 plan's
+// 4.2 and Rule E). A proven key is never dropped and is tried first. Close
+// wipes the ring (design 5.3, best effort).
 type keyRing struct {
-	keys map[[16]byte][]ringKey
+	// keys holds each id's keys, in the order they are tried: the proven
+	// ones, then the candidates as the last pass ranked them.
+	keys map[[16]byte][]*ringKey
+	seq  uint64
+	// dropped counts the candidates the cap dropped in this session.
+	dropped int
 }
 
 // ringKey is one key of a keyRing.
 type ringKey struct {
 	key    seal.Key
 	proven bool
+	// dropped: the key left the ring, and is wiped; a history entry that
+	// still names it gives no key and no edge.
+	dropped bool
+	// seq orders the keys in the order first recorded.
+	seq uint64
 }
 
-func newKeyRing() *keyRing { return &keyRing{keys: map[[16]byte][]ringKey{}} }
+func newKeyRing() *keyRing { return &keyRing{keys: map[[16]byte][]*ringKey{}} }
 
-// add adds k for id, and returns its index among id's keys and whether it
-// was new. A key known already is found by constant-time comparison
-// (F-192), and made proven when proven is set.
-func (r *keyRing) add(id [16]byte, k *seal.Key, proven bool) (int, bool) {
-	ks := r.keys[id]
-	for i := range ks {
-		if seal.Equal(ks[i].key[:], k[:]) {
-			ks[i].proven = ks[i].proven || proven
-			return i, false
+// add returns the ring's key for id that equals k, compared in constant
+// time (F-192), adding k as a new candidate when the ring holds none.
+func (r *keyRing) add(id [16]byte, k *seal.Key) *ringKey {
+	for _, rk := range r.keys[id] {
+		if seal.Equal(rk.key[:], k[:]) {
+			return rk
 		}
 	}
-	r.keys[id] = append(ks, ringKey{key: *k, proven: proven})
-	return len(ks), true
+	r.seq++
+	rk := &ringKey{key: *k, seq: r.seq}
+	r.keys[id] = append(r.keys[id], rk)
+	return rk
+}
+
+// prove adds k for id and makes it proven: a key file of id authenticated
+// under it on this device (design 7.2).
+func (r *keyRing) prove(id [16]byte, k *seal.Key) *ringKey {
+	rk := r.add(id, k)
+	rk.proven = true
+	return rk
+}
+
+// provenKey returns the first proven key the ring holds for id, or nil.
+func (r *keyRing) provenKey(id [16]byte) *ringKey {
+	for _, k := range r.keys[id] {
+		if k.proven {
+			return k
+		}
+	}
+	return nil
+}
+
+// held returns the keys the ring holds for id: the proven ones and the
+// unproven candidates, each in the order it tries them.
+func (r *keyRing) held(id [16]byte) (proven, candidates []seal.Key) {
+	for _, k := range r.keys[id] {
+		if k.proven {
+			proven = append(proven, k.key)
+		} else {
+			candidates = append(candidates, k.key)
+		}
+	}
+	return proven, candidates
+}
+
+// discard wipes k, which the caller takes out of the ring, and marks it
+// dropped.
+func (r *keyRing) discard(k *ringKey) {
+	k.key.Wipe()
+	k.dropped = true
 }
 
 // wipe overwrites every key and empties the ring.
 func (r *keyRing) wipe() {
 	for id, ks := range r.keys {
-		for i := range ks {
-			ks[i].key.Wipe()
+		for _, k := range ks {
+			r.discard(k)
 		}
 		delete(r.keys, id)
 	}
 }
 
-// passFile is one key file that a key-file pass may authenticate: a parsed
-// file of keys/ of the vault, or a stored copy of a current key's file that
-// is not in keys/ (design 7.2: history keys come from current keys' files
-// "present or remembered").
-type passFile struct {
-	row   int    // the index of its keyRow, or -1 for a stored copy
-	copy  []byte // a stored copy's bytes
-	keyID [16]byte
-	// tried counts the keys of its id that were tried on it, in the ring's
-	// order.
-	tried int
-	auth  *authFile
+// retryFirst is the first wait before a key file listed but not delivered,
+// or not ready, at an unchanged size and time is read again; each wait
+// doubles, up to Limits.FullListing (design 5.4's back-off) [judgement].
+const retryFirst = time.Minute
+
+// retryAt is when a key file still arriving is read again, and the wait
+// that gave that time.
+type retryAt struct {
+	next time.Time
+	wait time.Duration
 }
 
-// authFile is what a key-file pass keeps of a file that authenticated: the
-// entry anchors would record, from the authenticated header only (F-081),
-// and where each of its history keys is in the ring.
+// keySession is what one vault session keeps about the key files of its
+// vault from one key-file pass to the next (the slice 4 plan's 2.3 and 3.2
+// step 1): the rows of the last reading of keys/, what each file's bytes
+// gave, by SHA-256, and when each file still arriving is read again. It is
+// read and changed only under the gate.
+type keySession struct {
+	vaultID [16]byte
+	// unlocked is the key id that the unlocker opened at Open: the trusted
+	// key while this device's state records no current key (S4-8).
+	unlocked [16]byte
+	// rows are the rows of the last reading of keys/, in name order.
+	rows []keyRow
+	// files holds, by SHA-256, each key file of the vault that a pass of
+	// this session considered: present, or a stored copy, or authenticated
+	// before and since gone from keys/.
+	files map[[sha256.Size]byte]*fileState
+	// pwOpened holds the key files whose password slot the person's
+	// password opened in this session, whose history keys rank first among
+	// candidates (the slice 4 plan's 4.2); recOpened the key files whose
+	// recovery slot the recovery key opened, which a device records even
+	// when F-076 refused their password slot (F-083).
+	pwOpened, recOpened map[[sha256.Size]byte]bool
+	// copied holds the SHA-256 of each copy keyfiles holds, as last loaded
+	// or saved.
+	copied map[[sha256.Size]byte]bool
+	// retry holds, by name in keys/, when each file listed but not
+	// delivered, or not ready, is read again (design 5.4), in memory only
+	// (the slice 4 plan's 2.3).
+	retry map[string]retryAt
+	// lastFull is when keys/ was last read with its refused misnamed files
+	// (F-162): at Open, then at each Limits.FullListing.
+	lastFull time.Time
+}
+
+// fileState is what a session knows of one key file's bytes: the facts
+// taken when it authenticated, or the keys that failed on it.
+type fileState struct {
+	auth  *authFile
+	tried map[*ringKey]bool
+}
+
+// authFile is what a session keeps of a key file that authenticated: the
+// entry anchors records, from the authenticated header only (F-081), and
+// the ring's key for each of its history entries.
 type authFile struct {
 	entry   state.KeyFileEntry
 	history []histRef
-	present bool // a file of keys/, not a stored copy
-	// bytes are a present file's bytes, kept only while keyfiles holds no
-	// copy of them.
+	// bytes are a present file's bytes, kept until its pass ends, for the
+	// copy keyfiles may lack.
 	bytes []byte
 }
 
-// histRef is one history entry of an authenticated file: the key id it
-// lists, and the index of the key it gives among the ring's keys of that
-// id.
+// histRef is one history entry of an authenticated key file: the key id it
+// lists, and the ring's key equal to the one it gives.
 type histRef struct {
-	id  [16]byte
-	idx int
+	id [16]byte
+	k  *ringKey
+}
+
+// newKeySession returns the session of a vault opened with the key keyID,
+// whose keys/ Open read as rows at now, while keyfiles holds copies.
+func newKeySession(vault, keyID [16]byte, rows []keyRow, now time.Time, fullEvery time.Duration, copies [][]byte) *keySession {
+	ks := &keySession{
+		vaultID: vault, unlocked: keyID, rows: rows, lastFull: now,
+		files:    map[[sha256.Size]byte]*fileState{},
+		pwOpened: map[[sha256.Size]byte]bool{}, recOpened: map[[sha256.Size]byte]bool{},
+		copied: map[[sha256.Size]byte]bool{}, retry: map[string]retryAt{},
+	}
+	for _, c := range copies {
+		ks.copied[sha256.Sum256(c)] = true
+	}
+	read := map[string]bool{}
+	for i := range rows {
+		read[rows[i].name] = true
+	}
+	ks.noteRetries(read, nil, now, fullEvery)
+	return ks
+}
+
+// file returns the session's state of the key file of SHA-256 sum.
+func (ks *keySession) file(sum [sha256.Size]byte) *fileState {
+	st := ks.files[sum]
+	if st == nil {
+		st = &fileState{}
+		ks.files[sum] = st
+	}
+	return st
+}
+
+// reread reads keys/ again for a refresh (design 5.3 step 1 and 5.4; the
+// slice 4 plan's 3.2 step 1). keys/ is listed in full. A file is read again
+// when its name is new or its size or modification time changed; when it
+// was not delivered, or not ready, and its wait has run out, so a file
+// whose first read failed at an unchanged size and time, as an online-only
+// placeholder filled in later [recall], is still read (F-188); and, at each
+// Limits.FullListing, when it was refused while its name does not fit
+// F-015, whatever its size and time, since a refusal is never remembered by
+// name (F-162). Every other row is kept as it was.
+func (ks *keySession) reread(ctx context.Context, s store.Store, floor seal.Floor, now time.Time, fullEvery time.Duration) ([]keyRow, error) {
+	full := !now.Before(ks.lastFull.Add(fullEvery))
+	prev := map[string]*keyRow{}
+	for i := range ks.rows {
+		prev[ks.rows[i].name] = &ks.rows[i]
+	}
+	var rows []keyRow
+	read, again := map[string]bool{}, map[string]bool{}
+	err := listKeys(ctx, s, func(it store.Item) {
+		p := prev[it.Name]
+		same := p != nil && p.size == it.Size && p.modTime.Equal(it.ModTime)
+		if same && !ks.due(p, now, full) {
+			rows = append(rows, *p)
+			return
+		}
+		if row, ok := readKeyRow(ctx, s, it, floor); ok {
+			rows = append(rows, row)
+			read[it.Name], again[it.Name] = true, same
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	sortRows(rows)
+	ks.rows = rows
+	ks.noteRetries(read, again, now, fullEvery)
+	if full {
+		ks.lastFull = now
+	}
+	return rows, nil
+}
+
+// due reports whether the row p, listed again at its size and time, is to
+// be read again now.
+func (ks *keySession) due(p *keyRow, now time.Time, full bool) bool {
+	switch {
+	case p.arriving():
+		r, ok := ks.retry[p.name]
+		return !ok || !now.Before(r.next)
+	case p.misnamedRefusal():
+		return full
+	}
+	return false
+}
+
+// noteRetries sets when each row still arriving is read again (design 5.4):
+// a file read now waits retryFirst, or twice its last wait when it was read
+// again at the same size and time, never more than fullEvery; a row kept
+// keeps its time.
+func (ks *keySession) noteRetries(read, again map[string]bool, now time.Time, fullEvery time.Duration) {
+	next := map[string]retryAt{}
+	for i := range ks.rows {
+		r := &ks.rows[i]
+		if !r.arriving() {
+			continue
+		}
+		old, had := ks.retry[r.name]
+		switch {
+		case !read[r.name]:
+			next[r.name] = old
+		case had && again[r.name]:
+			w := min(2*old.wait, fullEvery)
+			next[r.name] = retryAt{next: now.Add(w), wait: w}
+		default:
+			w := min(retryFirst, fullEvery)
+			next[r.name] = retryAt{next: now.Add(w), wait: w}
+		}
+	}
+	ks.retry = next
+}
+
+// authenticated reports whether the key file of SHA-256 sum authenticated
+// in this session.
+func (ks *keySession) authenticated(sum [sha256.Size]byte) bool {
+	st := ks.files[sum]
+	return st != nil && st.auth != nil
+}
+
+// prune forgets the key files that never authenticated and that keys/ no
+// longer holds.
+func (ks *keySession) prune() {
+	listed := map[[sha256.Size]byte]bool{}
+	for i := range ks.rows {
+		listed[ks.rows[i].sha] = true
+	}
+	for sum, st := range ks.files {
+		if st.auth == nil && !listed[sum] {
+			delete(ks.files, sum)
+		}
+	}
+}
+
+// passFile is one key file that a key-file pass may authenticate, or that
+// authenticated: a parsed file of keys/ of the vault; a stored copy of a
+// current key's file that keys/ does not hold, whose history keys survive
+// only in it (design 7.2, 5.2 step 4; the slice 4 plan's 5.2); or a file
+// the session authenticated before that has left keys/.
+type passFile struct {
+	row   int    // the index of its keyRow, or -1
+	copy  []byte // a stored copy's bytes
+	sha   [sha256.Size]byte
+	keyID [16]byte
+	// pwRefused: F-076 refused its password slot (F-083).
+	pwRefused bool
+	st        *fileState
 }
 
 // keyPass is one pass over the key files of a vault (design 7.1 and 7.2;
-// the slice 4 plan's section 4): it authenticates every file whose key the
-// ring holds, records an entry and a copy for each, and finds the
-// superseded keys, the marks, an older vault and the key files that Lock
-// the vault, with the first-seen times of the key files not delivered.
-// Slice 4's later sub-steps add Locked by a new key, the key-file half of
-// minWriter, retirements and the budget of anchors and keyfiles.
+// the slice 4 plan's section 4): it authenticates every key file it can
+// with the keys the ring holds and the history keys those files give, finds
+// the superseded keys in rounds (S4-8), records an entry and a copy for
+// each file that authenticated, and decides the current keys, the
+// retirements, the marks, the current key generation, the key-file half of
+// minWriter, the fork's winner, an older vault and the key files that Lock
+// the vault. Section 5's budget of anchors and keyfiles comes later in
+// slice 4.
 type keyPass struct {
-	ctx     context.Context
-	s       store.Store
-	floor   seal.Floor
-	now     time.Time
-	grace   time.Duration
-	vaultID [16]byte
-	rows    []keyRow
-	ring    *keyRing
-	// anchors and copies are this device's state as loaded; firstSeen
-	// holds, by name relative to the vault folder, the first-seen time of
-	// each key file listed but not delivered or not ready (keyFileTimers).
-	anchors   *state.Anchors
-	copies    [][]byte
+	ctx   context.Context
+	s     store.Store
+	floor seal.Floor
+	now   time.Time
+	grace time.Duration
+	ks    *keySession
+	ring  *keyRing
+	// anchors is this device's anchors as the session keeps it; copies are
+	// the keyfiles copies when the caller loaded them (Open), else nil.
+	anchors *state.Anchors
+	copies  [][]byte
+	// firstSeen holds, by name relative to the vault folder, the first-seen
+	// time of each key file listed but not delivered or not ready.
 	firstSeen map[string]int64
+	// rk is the recovery key the person typed for this call, if any, tried
+	// on the key files whose password slot F-076 refused (F-083).
+	rk *format.RecoveryKey
+	// noCopies: no durable file is saved while S4-7 holds, so no copy is
+	// gathered for keyfiles.
+	noCopies bool
 
-	files []*passFile
-	byID  map[[16]byte][]*passFile
+	files    []*passFile
+	recorded map[[sha256.Size]byte]bool
+	sup0     map[[16]byte]bool
+	trusted  map[[16]byte]bool
+	recTried map[[sha256.Size]byte]bool
 }
 
 // passResult is what a key-file pass decided.
 type passResult struct {
-	// anchors is anchors with the files that authenticated recorded and the
-	// superseded keys added; anchorsChanged says it differs from the one
-	// loaded.
+	// anchors is anchors with the files that authenticated recorded, and
+	// the superseded and retired keys and the marks brought up to date;
+	// anchorsChanged says it differs from the one the pass began with.
 	anchors        *state.Anchors
 	anchorsChanged bool
-	// copies are the keyfiles copies after the pass; copiesChanged says a
-	// copy was added or dropped.
-	copies        [][]byte
-	copiesChanged bool
-	// opened lists the key ids of the files that authenticated, present or
-	// stored copies; superseded is the set of superseded key ids after the
-	// pass.
+	// newCopies are the bytes of the key files of keys/ that anchors
+	// records and keyfiles holds no copy of (design 6.2; the slice 4 plan's
+	// 3.5).
+	newCopies [][]byte
+	// opened lists the key ids of the files that authenticated; superseded
+	// and current are the superseded and the current keys after the pass
+	// (F-213).
 	opened     map[[16]byte]bool
 	superseded map[[16]byte]bool
-	facts      keyFacts
+	current    map[[16]byte]bool
+	// curKeyGen is the current key generation (F-221).
+	curKeyGen uint32
+	// winner is the key id of F-085's winner among the recorded key files
+	// of the current keys, when hasWinner.
+	winner    [16]byte
+	hasWinner bool
+	facts     keyFacts
 }
 
 // run runs the pass.
 func (p *keyPass) run() (*passResult, error) {
-	p.gather()
+	p.prepare()
 	if err := p.authenticate(); err != nil {
 		return nil, err
 	}
 	res := &passResult{opened: map[[16]byte]bool{}}
 	for _, f := range p.files {
-		if f.auth != nil {
-			res.opened[f.auth.entry.KeyID] = true
+		if f.st.auth != nil {
+			res.opened[f.keyID] = true
 		}
 	}
-	res.superseded = p.supersession()
-	p.record(res)
+	res.superseded = p.rounds()
+	p.trim(res.superseded)
+	if err := p.record(res); err != nil {
+		return nil, err
+	}
+	p.decide(res)
 	p.olderVault(res)
 	p.locked(res)
-	for i := range p.rows {
-		if r := &p.rows[i]; r.arriving() {
+	for i := range p.ks.rows {
+		if r := &p.ks.rows[i]; r.arriving() {
 			res.facts.notDelivered = append(res.facts.notDelivered, time.Unix(0, p.firstSeen["keys/"+r.name]))
 		}
 	}
+	p.ks.prune()
 	return res, nil
 }
 
-// locked lists what Locks the vault (design 7.1): in this pass, each key
-// file of keys/ of another build (F-027, F-030) that is not set aside,
-// whatever its vault, since its vault id cannot be read (F-165). A session
-// exists only once the device authenticated a key file of the vault, as
-// F-165 asks. Each object counts once (F-021).
-func (p *keyPass) locked(res *passResult) {
-	seen := map[[sha256.Size]byte]bool{}
-	for _, s := range res.anchors.SetAside {
-		seen[s.SHA256] = true
-	}
-	for i := range p.rows {
-		r := &p.rows[i]
-		if r.class != keyOtherBuild || seen[r.sha] {
-			continue
+// prepare reads what the pass starts from: the recorded key files, the
+// recorded superseded keys and the trusted keys, the current keys this
+// device's state records, or, when it records none, the key the unlocker
+// opened (S4-8); then it gathers the files.
+func (p *keyPass) prepare() {
+	p.recorded = map[[sha256.Size]byte]bool{}
+	p.sup0 = setOf(p.anchors.Superseded)
+	p.trusted = map[[16]byte]bool{}
+	for _, e := range p.anchors.Entries {
+		p.recorded[e.SHA256] = true
+		if !p.sup0[e.KeyID] {
+			p.trusted[e.KeyID] = true
 		}
-		seen[r.sha] = true
-		res.facts.locked = append(res.facts.locked, LockedFact{Reason: StopLockedOtherBuild, KeyFile: r.id()})
 	}
+	if len(p.trusted) == 0 {
+		p.trusted[p.ks.unlocked] = true
+	}
+	p.recTried = map[[sha256.Size]byte]bool{}
+	p.gather()
 }
 
-// gather lists the files the pass may authenticate: the parsed files of
-// keys/ of the vault (F-171), by unverified header, and the stored copies of
-// current keys' files, by recorded entry, whose bytes no file of keys/ holds.
+// gather lists the files of the pass: the parsed files of keys/ of the
+// vault, by unverified header (F-171); the files the session authenticated
+// before that keys/ no longer holds, which anchors records; and, when the
+// caller loaded keyfiles, the stored copies of the current keys' files,
+// by recorded entry, whose bytes no file of keys/ holds.
 func (p *keyPass) gather() {
-	p.byID = map[[16]byte][]*passFile{}
-	present := map[[sha256.Size]byte]bool{}
-	for i := range p.rows {
-		r := &p.rows[i]
-		if r.class != keyParsed || r.hdr.VaultID != p.vaultID || present[r.sha] {
+	seen := map[[sha256.Size]byte]bool{}
+	add := func(f *passFile) {
+		seen[f.sha] = true
+		p.files = append(p.files, f)
+	}
+	for i := range p.ks.rows {
+		r := &p.ks.rows[i]
+		if r.class != keyParsed || r.hdr.VaultID != p.ks.vaultID || seen[r.sha] {
 			continue
 		}
-		present[r.sha] = true
-		f := &passFile{row: i, keyID: r.hdr.KeyID}
-		p.files = append(p.files, f)
-		p.byID[f.keyID] = append(p.byID[f.keyID], f)
+		add(&passFile{row: i, sha: r.sha, keyID: r.hdr.KeyID, pwRefused: r.pwRefused, st: p.ks.file(r.sha)})
 	}
-	superseded := setOf(p.anchors.Superseded)
+	var gone []*passFile
+	for sum, st := range p.ks.files {
+		if st.auth != nil && !seen[sum] {
+			gone = append(gone, &passFile{row: -1, sha: sum, keyID: st.auth.entry.KeyID, st: st})
+		}
+	}
+	slices.SortFunc(gone, func(a, b *passFile) int { return bytes.Compare(a.sha[:], b.sha[:]) })
+	for _, f := range gone {
+		add(f)
+	}
 	current := map[[sha256.Size]byte][16]byte{}
 	for _, e := range p.anchors.Entries {
-		if !superseded[e.KeyID] {
+		if !p.sup0[e.KeyID] {
 			current[e.SHA256] = e.KeyID
 		}
 	}
 	for _, c := range p.copies {
 		sum := sha256.Sum256(c)
 		id, ok := current[sum]
-		if !ok || present[sum] {
+		if !ok || seen[sum] {
 			continue
 		}
-		f := &passFile{row: -1, copy: c, keyID: id}
-		p.files = append(p.files, f)
-		p.byID[id] = append(p.byID[id], f)
+		add(&passFile{row: -1, copy: c, sha: sum, keyID: id, st: p.ks.file(sum)})
 	}
 }
 
-// authenticate authenticates every gathered file whose key id the ring
-// holds a key for, with UnlockWithVaultKey (F-073, F-079, F-080), each key
-// of the id in the ring's order; a key under which a file authenticates
-// becomes proven, and the file's history keys join the ring as candidates,
-// whose ids are then tried too, until no file authenticates under a new
-// key (design 7.2). A file that leaves keys/ or changes meanwhile stays
-// unauthenticated.
+// authenticate authenticates every gathered file it can, with
+// UnlockWithVaultKey (F-073, F-079, F-080), until no file authenticates
+// under a key not tried on it yet: each file of a key id with the keys the
+// ring holds for it, proven ones first. The candidates are the history keys
+// of the authenticated files whose key this device's state does not record
+// as superseded (design 7.2; F-213 keeps a superseded key so for good), so
+// a key that only a superseded key's file gives never authenticates
+// anything. A key under which a file authenticates becomes proven. A file
+// whose password slot F-076 refused is authenticated only once it is
+// recorded, after the recovery key authenticated it (F-083), or with the
+// recovery key the person typed for this call. A file that leaves keys/ or
+// changes meanwhile stays unauthenticated in this pass.
 func (p *keyPass) authenticate() error {
-	queue := make([][16]byte, 0, len(p.ring.keys))
-	for id := range p.ring.keys {
-		queue = append(queue, id)
-	}
-	slices.SortFunc(queue, func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) })
-	for len(queue) > 0 {
-		id := queue[0]
-		queue = queue[1:]
-		for _, f := range p.byID[id] {
-			added, err := p.tryFile(f)
+	for {
+		valid, pw := p.candidates(p.sup0)
+		progress := false
+		for _, f := range p.files {
+			if f.st.auth != nil {
+				continue
+			}
+			ok, err := p.tryFile(f, valid, pw)
 			if err != nil {
 				return err
 			}
-			queue = append(queue, added...)
+			progress = progress || ok
+		}
+		if !progress {
+			return nil
 		}
 	}
-	return nil
 }
 
-// tryFile tries on f the keys of its id that it was not tried with yet, and
-// returns the key ids that gained a key in the ring when it authenticated.
-func (p *keyPass) tryFile(f *passFile) ([][16]byte, error) {
-	keys := p.ring.keys[f.keyID]
-	if f.auth != nil || f.tried >= len(keys) {
-		return nil, nil
-	}
-	var kf *format.KeyFile
-	var b []byte
-	var err error
-	if f.row < 0 {
-		b = f.copy
-		kf, err = format.ParseKeyFile(b, p.floor)
-	} else {
-		kf, b, err = loadKeyFile(p.ctx, p.s, &p.rows[f.row], p.floor)
-	}
-	if err != nil {
-		if ctxErr := p.ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
+// candidates returns the keys a pass may try (design 7.2; the slice 4
+// plan's 4.2): every proven key, and each history key of an authenticated
+// file whose key sup does not hold; pw marks those a file gives whose
+// password slot the person's password opened.
+func (p *keyPass) candidates(sup map[[16]byte]bool) (valid, pw map[*ringKey]bool) {
+	valid, pw = map[*ringKey]bool{}, map[*ringKey]bool{}
+	for _, keys := range p.ring.keys {
+		for _, k := range keys {
+			if k.proven {
+				valid[k] = true
+			}
 		}
-		f.tried = len(keys)
-		return nil, nil
 	}
-	for ; f.tried < len(keys); f.tried++ {
-		o, err := kf.UnlockWithVaultKey(&keys[f.tried].key)
-		if err != nil {
+	for _, f := range p.files {
+		a := f.st.auth
+		if a == nil || sup[f.keyID] {
 			continue
 		}
-		keys[f.tried].proven = true
-		f.tried++
-		return p.take(f, o, b), nil
+		for _, h := range a.history {
+			if h.k.dropped {
+				continue
+			}
+			valid[h.k] = true
+			if p.ks.pwOpened[f.sha] {
+				pw[h.k] = true
+			}
+		}
 	}
-	return nil, nil
+	return valid, pw
 }
 
-// take keeps what f's authenticated file o gives: its entry from the
-// authenticated header (F-081), and its history keys, which join the ring
-// as candidates. It wipes o, and returns the key ids that gained a key.
-func (p *keyPass) take(f *passFile, o *format.OpenedKeyFile, b []byte) [][16]byte {
+// tryFile tries on f the keys of its id that valid holds and that were not
+// tried on it yet, proven ones first, and reports whether it authenticated.
+func (p *keyPass) tryFile(f *passFile, valid, pw map[*ringKey]bool) (bool, error) {
+	if f.pwRefused && !p.recorded[f.sha] && !p.ks.recOpened[f.sha] {
+		return p.tryRecovery(f)
+	}
+	var keys []*ringKey
+	for _, k := range p.ring.keys[f.keyID] {
+		if valid[k] && !f.st.tried[k] {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return false, nil
+	}
+	slices.SortStableFunc(keys, func(a, b *ringKey) int { return rankKeys(a, b, pw) })
+	kf, b, err := p.load(f)
+	if err != nil {
+		return false, p.ctx.Err()
+	}
+	for _, k := range keys {
+		o, err := kf.UnlockWithVaultKey(&k.key)
+		if err != nil {
+			if f.st.tried == nil {
+				f.st.tried = map[*ringKey]bool{}
+			}
+			f.st.tried[k] = true
+			continue
+		}
+		k.proven = true
+		p.take(f, o, b)
+		return true, nil
+	}
+	return false, nil
+}
+
+// rankKeys orders two keys of one id as a pass tries them and the ring
+// keeps them: proven keys first; then candidates a file gives whose
+// password slot the person's password opened, since only the person's
+// password opens those slots; then the rest, in the order first recorded
+// (the slice 4 plan's 4.2) [judgement].
+func rankKeys(a, b *ringKey, pw map[*ringKey]bool) int {
+	if a.proven != b.proven {
+		if a.proven {
+			return -1
+		}
+		return 1
+	}
+	if pw[a] != pw[b] {
+		if pw[a] {
+			return -1
+		}
+		return 1
+	}
+	return cmp.Compare(a.seq, b.seq)
+}
+
+// tryRecovery tries the recovery key the person typed for this call on f,
+// a key file whose password slot F-076 refused and that this device has not
+// recorded: once the recovery key authenticates it, F-081 applies to it
+// like any other (F-083; design 7.1). Its key is then proven.
+func (p *keyPass) tryRecovery(f *passFile) (bool, error) {
+	if p.rk == nil || p.recTried[f.sha] {
+		return false, nil
+	}
+	p.recTried[f.sha] = true
+	kf, b, err := p.load(f)
+	if err != nil {
+		return false, p.ctx.Err()
+	}
+	o, err := kf.UnlockRecovery(p.rk)
+	if err != nil {
+		return false, nil
+	}
+	p.ks.recOpened[f.sha] = true
+	p.ring.prove(o.Header.KeyID, &o.VaultKey)
+	p.take(f, o, b)
+	return true, nil
+}
+
+// load reads and parses f: a file of keys/ read again, or a stored copy.
+func (p *keyPass) load(f *passFile) (*format.KeyFile, []byte, error) {
+	switch {
+	case f.row >= 0:
+		return loadKeyFile(p.ctx, p.s, &p.ks.rows[f.row], p.floor)
+	case f.copy != nil:
+		kf, err := format.ParseKeyFile(f.copy, p.floor)
+		return kf, f.copy, err
+	}
+	return nil, nil, fs.ErrNotExist
+}
+
+// take keeps what f's authenticated file o gives: its entry, from the
+// authenticated header only (F-081), and its history keys, which join the
+// ring as candidates. It wipes o.
+func (p *keyPass) take(f *passFile, o *format.OpenedKeyFile, b []byte) {
 	defer o.Wipe()
 	h := o.Header
-	a := &authFile{present: f.row >= 0, entry: state.KeyFileEntry{
-		SHA256: sha256.Sum256(b), FileGen: h.FileGen, KeyID: h.KeyID, KeyGen: h.KeyGen, MinWriter: h.MinWriter,
+	a := &authFile{entry: state.KeyFileEntry{
+		SHA256: f.sha, FileGen: h.FileGen, KeyID: h.KeyID, KeyGen: h.KeyGen, MinWriter: h.MinWriter,
 	}}
-	var added [][16]byte
 	for i := range o.History {
 		he := &o.History[i]
-		idx, isNew := p.ring.add(he.KeyID, &he.Key, false)
-		if isNew {
-			added = append(added, he.KeyID)
-		}
 		a.entry.History = append(a.entry.History, he.KeyID)
-		a.history = append(a.history, histRef{id: he.KeyID, idx: idx})
+		a.history = append(a.history, histRef{id: he.KeyID, k: p.ring.add(he.KeyID, &he.Key)})
 	}
 	for _, c := range o.Cutoffs {
 		a.entry.Cutoffs = append(a.entry.Cutoffs, cutoffReading(c))
 	}
-	if a.present {
+	if f.row >= 0 {
 		a.bytes = b
 	}
-	f.auth = a
-	return added
+	f.st.auth = a
 }
 
 // cutoffReading is the reading of one cutoff block that anchors records,
@@ -544,90 +920,183 @@ func cutoffReading(c format.Cutoff) state.Cutoff {
 	return r
 }
 
-// supersession returns the superseded key ids: those anchors records, which
-// the device never drops (F-213), and each key id Y that an authenticated
-// file of a key not recorded as superseded lists in its history block with
-// a key under which a key file of Y authenticated on this device (F-167,
-// F-213; design 7.2).
-func (p *keyPass) supersession() map[[16]byte]bool {
-	sup := setOf(p.anchors.Superseded)
-	recorded := setOf(p.anchors.Superseded)
+// rounds returns the superseded keys (F-167, F-213; design 7.2), in rounds
+// from the keys the device trusts (the slice 4 plan's S4-8, decision Q18).
+// An edge X -> Y is an authenticated key file of key X that lists Y in its
+// history block with a key under which a key file of Y authenticated on
+// this device, or with a key equal to the one the device holds for Y from
+// such a file: the ring's key for that entry is proven. Supersession starts
+// from the keys this device's state records as superseded, which it never
+// drops, and in each round every edge whose source key is not superseded at
+// the start of the round supersedes its target, except an edge into a
+// trusted key T from a key that T's own files reach through edges, which
+// never counts. The rounds stop when one adds nothing. So key files that
+// list each other, in a pair or a ring, cannot supersede the key the device
+// trusts, and the other keys among them are superseded by it, while a real
+// key replacement, whose new key no file of the old key can list with its
+// real key, still supersedes the old key.
+func (p *keyPass) rounds() map[[16]byte]bool {
+	type edge struct{ from, to [16]byte }
+	var edges []edge
+	next := map[[16]byte][][16]byte{}
 	for _, f := range p.files {
-		if f.auth == nil || recorded[f.auth.entry.KeyID] {
+		a := f.st.auth
+		if a == nil {
 			continue
 		}
-		for _, h := range f.auth.history {
-			if p.ring.keys[h.id][h.idx].proven {
-				sup[h.id] = true
+		for _, h := range a.history {
+			if h.k.proven {
+				edges = append(edges, edge{f.keyID, h.id})
+				next[f.keyID] = append(next[f.keyID], h.id)
 			}
 		}
 	}
-	return sup
+	reach := map[[16]byte]map[[16]byte]bool{}
+	for t := range p.trusted {
+		seen := map[[16]byte]bool{}
+		queue := slices.Clone(next[t])
+		for len(queue) > 0 {
+			id := queue[0]
+			queue = queue[1:]
+			if !seen[id] {
+				seen[id] = true
+				queue = append(queue, next[id]...)
+			}
+		}
+		reach[t] = seen
+	}
+	sup := maps.Clone(p.sup0)
+	for {
+		var add [][16]byte
+		for _, e := range edges {
+			if sup[e.from] || sup[e.to] || (p.trusted[e.to] && reach[e.to][e.from]) {
+				continue
+			}
+			add = append(add, e.to)
+		}
+		if len(add) == 0 {
+			return sup
+		}
+		for _, id := range add {
+			sup[id] = true
+		}
+	}
 }
 
-// record records in anchors an entry for each file of keys/ that
-// authenticated and that anchors does not hold yet, and in keyfiles a copy
-// of each one keyfiles lacks (F-081; design 6.2), which also repairs an
-// entry whose copy is missing while its file is present (the slice 4 plan's
-// 3.5), and computes the marks over the entries whose key is not superseded
-// and whose file was not accepted as gone, or is back (design 7.1).
-func (p *keyPass) record(res *passResult) {
-	a := cloneAnchors(p.anchors)
-	if a.VaultID == ([16]byte{}) {
-		a.VaultID = p.vaultID
-	}
-	recorded := map[[sha256.Size]byte]int{}
-	for i, e := range a.Entries {
-		recorded[e.SHA256] = i
-	}
-	copied := map[[sha256.Size]byte]bool{}
-	for _, c := range p.copies {
-		copied[sha256.Sum256(c)] = true
-	}
-	copies := slices.Clone(p.copies)
-	present := map[[sha256.Size]byte]bool{}
-	for _, f := range p.files {
-		if f.auth == nil || !f.auth.present {
+// trim brings the ring to what the pass decided (the slice 4 plan's 4.2
+// and Rule E): for each key id, the proven keys, and at most maxCandidates
+// candidates among the history keys of the authenticated files whose key
+// is not superseded, ranked by rankKeys. It runs after every candidate was
+// tried on the key files of its id, so one that opens is proven and kept
+// whatever the cap says, and eight wrong candidates recorded first cannot
+// push out the true one. The candidates past the cap are counted, and they
+// and the history keys of superseded keys' files are wiped and leave the
+// ring for the rest of the session. That a candidate is first tried on a
+// segment of its id waiting for its key comes with the segments, later in
+// slice 4.
+func (p *keyPass) trim(sup map[[16]byte]bool) {
+	valid, pw := p.candidates(sup)
+	for id, keys := range p.ring.keys {
+		var kept []*ringKey
+		for _, k := range keys {
+			if !k.proven && !valid[k] {
+				p.ring.discard(k)
+				continue
+			}
+			kept = append(kept, k)
+		}
+		slices.SortStableFunc(kept, func(a, b *ringKey) int { return rankKeys(a, b, pw) })
+		out := kept[:0]
+		cands := 0
+		for _, k := range kept {
+			if !k.proven {
+				if cands == maxCandidates {
+					p.ring.discard(k)
+					p.ring.dropped++
+					continue
+				}
+				cands++
+			}
+			out = append(out, k)
+		}
+		if len(out) == 0 {
+			delete(p.ring.keys, id)
 			continue
 		}
-		e := f.auth.entry
-		present[e.SHA256] = true
-		if _, ok := recorded[e.SHA256]; !ok {
-			e.FirstAuthenticated = p.now.UnixNano()
-			recorded[e.SHA256] = len(a.Entries)
-			a.Entries = append(a.Entries, e)
-			res.anchorsChanged = true
-		}
-		if !copied[e.SHA256] {
-			copied[e.SHA256] = true
-			copies = append(copies, f.auth.bytes)
-			res.copiesChanged = true
-		}
-		f.auth.bytes = nil
+		p.ring.keys[id] = out
 	}
-	// A copy that no entry records is left by a crash between the save of
-	// keyfiles and that of anchors (the slice 4 plan's 3.5); it goes with
-	// the next save of keyfiles.
-	if res.copiesChanged {
-		copies = slices.DeleteFunc(copies, func(c []byte) bool {
-			_, ok := recorded[sha256.Sum256(c)]
-			return !ok
-		})
+}
+
+// record records in anchors an entry for each file of the pass that
+// authenticated and that anchors does not hold yet (F-081; design 6.2),
+// gathers the bytes of each file of keys/ that anchors records and
+// keyfiles lacks, which also repairs an entry whose copy is missing while
+// its file is present (the slice 4 plan's 3.5), and records the superseded
+// keys (F-213), the retired keys (F-214) and the marks (design 7.1).
+func (p *keyPass) record(res *passResult) error {
+	a := cloneAnchors(p.anchors)
+	if a.VaultID == ([16]byte{}) {
+		a.VaultID = p.ks.vaultID
 	}
-	// An entry whose copy is missing, from damage or a crash of an earlier
-	// build, got one above when its file is present; one whose file is gone
-	// is counted (the slice 4 plan's 3.1 step 6 and 3.5).
+	recorded := map[[sha256.Size]byte]bool{}
 	for _, e := range a.Entries {
-		if !copied[e.SHA256] {
-			res.facts.copiesMissing++
-		}
+		recorded[e.SHA256] = true
 	}
+	for _, f := range p.files {
+		au := f.st.auth
+		if au == nil || recorded[au.entry.SHA256] {
+			continue
+		}
+		e := au.entry
+		e.FirstAuthenticated = p.now.UnixNano()
+		a.Entries = append(a.Entries, e)
+		recorded[e.SHA256] = true
+		res.anchorsChanged = true
+	}
+	if err := p.gatherCopies(res, recorded); err != nil {
+		return err
+	}
+
+	var added [][16]byte
 	for id := range res.superseded {
-		if !slices.Contains(a.Superseded, id) {
-			a.Superseded = append(a.Superseded, id)
-			res.anchorsChanged = true
+		if !p.sup0[id] {
+			added = append(added, id)
 		}
 	}
+	slices.SortFunc(added, func(x, y [16]byte) int { return bytes.Compare(x[:], y[:]) })
+	if len(added) > 0 {
+		a.Superseded = append(a.Superseded, added...)
+		res.anchorsChanged = true
+	}
+
+	// The current keys are the keys of the recorded files that are not
+	// superseded (F-213); a device records retirements only from their
+	// files, and never retires a current key (F-214; design 7.2).
+	res.current = map[[16]byte]bool{}
+	for _, e := range a.Entries {
+		if !res.superseded[e.KeyID] {
+			res.current[e.KeyID] = true
+		}
+	}
+	retired := setOf(a.Retired)
+	for _, e := range a.Entries {
+		if !res.current[e.KeyID] {
+			continue
+		}
+		ids := slices.Clone(e.History)
+		for _, c := range e.Cutoffs {
+			ids = append(ids, c.Retired...)
+		}
+		for _, id := range ids {
+			if !res.current[id] && !retired[id] {
+				retired[id] = true
+				a.Retired = append(a.Retired, id)
+				res.anchorsChanged = true
+			}
+		}
+	}
+
+	present := p.presentSHAs()
 	var fileGen uint64
 	var keyGen uint32
 	for _, e := range a.Entries {
@@ -640,7 +1109,85 @@ func (p *keyPass) record(res *passResult) {
 		a.MarkFileGen, a.MarkKeyGen = fileGen, keyGen
 		res.anchorsChanged = true
 	}
-	res.anchors, res.copies = a, copies
+	res.anchors = a
+	return nil
+}
+
+// gatherCopies gathers in res.newCopies the bytes of each parsed file of
+// keys/ that anchors records, by SHA-256, and keyfiles holds no copy of,
+// read again when the pass kept none, and counts the entries whose copy is
+// missing while their file is not in keys/ (the slice 4 plan's 3.5). It
+// gathers nothing while no durable file may be saved (S4-7).
+func (p *keyPass) gatherCopies(res *passResult, recorded map[[sha256.Size]byte]bool) error {
+	queued := map[[sha256.Size]byte]bool{}
+	for _, f := range p.files {
+		var b []byte
+		if au := f.st.auth; au != nil {
+			b, au.bytes = au.bytes, nil
+		}
+		if p.noCopies || f.row < 0 || !recorded[f.sha] || p.ks.copied[f.sha] || queued[f.sha] {
+			continue
+		}
+		if b == nil {
+			var err error
+			if _, b, err = loadKeyFile(p.ctx, p.s, &p.ks.rows[f.row], p.floor); err != nil {
+				if ctxErr := p.ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
+				continue
+			}
+		}
+		queued[f.sha] = true
+		res.newCopies = append(res.newCopies, b)
+	}
+	present := p.presentSHAs()
+	for sum := range recorded {
+		if !p.ks.copied[sum] && !queued[sum] && !present[sum] {
+			res.facts.copiesMissing++
+		}
+	}
+	return nil
+}
+
+// presentSHAs returns the SHA-256 of each parsed key file of keys/.
+func (p *keyPass) presentSHAs() map[[sha256.Size]byte]bool {
+	m := map[[sha256.Size]byte]bool{}
+	for i := range p.ks.rows {
+		if r := &p.ks.rows[i]; r.class == keyParsed {
+			m[r.sha] = true
+		}
+	}
+	return m
+}
+
+// decide computes, over the recorded key files of the current keys,
+// present or remembered: the current key generation, the smallest key
+// generation among them, so that an extra key file of the current key that
+// claims a huge key generation cannot hide a real newer key (F-221; design
+// 7.1, M2-D23); the key-file half of the effective minWriter, the highest
+// minWriter among them (F-189; design 4.10, 7.1), which a superseded key's
+// files never raise (F-167); and the winner of a key fork, the file of the
+// highest fileGen, ties broken by the larger SHA-256 of its bytes, which
+// format.KeyForkWinner compares for two opened files (F-085), so that every
+// device that holds both files derives the same key to seal with.
+func (p *keyPass) decide(res *passResult) {
+	var win *state.KeyFileEntry
+	for i := range res.anchors.Entries {
+		e := &res.anchors.Entries[i]
+		if !res.current[e.KeyID] {
+			continue
+		}
+		if win == nil || e.KeyGen < res.curKeyGen {
+			res.curKeyGen = e.KeyGen
+		}
+		res.facts.minWriter = max(res.facts.minWriter, e.MinWriter)
+		if win == nil || e.FileGen > win.FileGen || (e.FileGen == win.FileGen && bytes.Compare(e.SHA256[:], win.SHA256[:]) > 0) {
+			win = e
+		}
+	}
+	if win != nil {
+		res.winner, res.hasWinner = win.KeyID, true
+	}
 }
 
 // keyFileTimers returns t with a first-seen time for each key file of rows
@@ -679,51 +1226,51 @@ func keyFileTimers(rows []keyRow, t *state.Timers, now time.Time) (*state.Timers
 }
 
 // olderVault decides whether an older vault is being served (F-223; design
-// 7.1): while the highest fileGen or key generation among the
-// authenticated key files of keys/ whose key is not superseded is below the
-// recorded mark, or none such is there while an entry sets the marks. A
+// 7.1): while the highest fileGen or key generation among the recorded key
+// files of keys/ whose key is not superseded is below the recorded mark,
+// or none such is there while an entry sets the marks. A file of keys/
+// counts by its recorded numbers, so a recorded file the session cannot
+// authenticate now, as a fork's other key's, still counts as present. A
 // recorded key file of such a key that is listed at its name but not
 // delivered, or not ready, counts as present, with its entry's numbers,
 // until Limits.Grace has passed since the device first saw it so, and as
 // missing after that (M2-D64, M2R-33) [judgement: only a file whose name
-// claims a recorded entry's object id counts so, since an unrecorded
-// name's numbers are unverified; this is what keeps junk at the newest key
-// file's name from hiding a rollback beyond the grace]. It also says
-// whether the newest recorded key file of a current key counts as missing,
-// so that accepting the folder would write it back (design 5.8, 7.7 step
-// 2; M2R-6).
+// claims a recorded entry's object id counts so, since an unrecorded name's
+// numbers are unverified; this is what keeps junk at the newest key file's
+// name from hiding a rollback beyond the grace]. It also says whether the
+// newest recorded key file of a current key counts as missing, so that
+// accepting the folder would write it back (design 5.8, 7.7 step 2; M2R-6).
 func (p *keyPass) olderVault(res *passResult) {
 	a := res.anchors
 	type gens struct {
 		fileGen uint64
 		keyGen  uint32
 	}
-	var folder []gens
-	presentSHA := map[[sha256.Size]byte]bool{}
-	for _, f := range p.files {
-		if f.auth == nil || !f.auth.present || res.superseded[f.auth.entry.KeyID] {
-			continue
-		}
-		presentSHA[f.auth.entry.SHA256] = true
-		folder = append(folder, gens{f.auth.entry.FileGen, f.auth.entry.KeyGen})
-	}
+	bySHA := map[[sha256.Size]byte]*state.KeyFileEntry{}
 	byID := map[wire.ObjectID]*state.KeyFileEntry{}
 	for i := range a.Entries {
+		bySHA[a.Entries[i].SHA256] = &a.Entries[i]
 		byID[a.Entries[i].ObjectID()] = &a.Entries[i]
 	}
-	for i := range p.rows {
-		r := &p.rows[i]
-		if !r.arriving() || !r.fits {
+	var folder []gens
+	presentSHA := map[[sha256.Size]byte]bool{}
+	for i := range p.ks.rows {
+		r := &p.ks.rows[i]
+		var e *state.KeyFileEntry
+		switch {
+		case r.class == keyParsed:
+			e = bySHA[r.sha]
+		case r.arriving() && r.fits:
+			e = byID[r.nameID]
+			if e != nil && (e.AcceptedGone || p.now.Sub(time.Unix(0, p.firstSeen["keys/"+r.name])) >= p.grace) {
+				e = nil
+			}
+		}
+		if e == nil || res.superseded[e.KeyID] {
 			continue
 		}
-		e := byID[r.nameID]
-		if e == nil || res.superseded[e.KeyID] || e.AcceptedGone {
-			continue
-		}
-		if p.now.Sub(time.Unix(0, p.firstSeen["keys/"+r.name])) < p.grace {
-			presentSHA[e.SHA256] = true
-			folder = append(folder, gens{e.FileGen, e.KeyGen})
-		}
+		presentSHA[e.SHA256] = true
+		folder = append(folder, gens{e.FileGen, e.KeyGen})
 	}
 	marked := false
 	newest := map[[16]byte]*state.KeyFileEntry{}
@@ -757,6 +1304,48 @@ func (p *keyPass) olderVault(res *passResult) {
 		}
 	}
 	res.facts.older = older
+}
+
+// locked lists what Locks the vault (design 7.1), each object once (F-021)
+// and none set aside (F-225): each key file of keys/ of another build
+// (F-027, F-030), whatever its vault, since its vault id cannot be read
+// (F-165); and each parsed key file of the vault by its unverified header
+// (F-171) that the device did not authenticate and does not record, whose
+// unverified fileGen is above the recorded mark (F-082) or whose
+// unverified key generation is above the current key generation (F-224,
+// without the hold), with the weaker-settings reason when F-076 refused its
+// password slot (F-191). A session exists only once the device
+// authenticated a key file of the vault, as F-165 asks.
+func (p *keyPass) locked(res *passResult) {
+	skip := map[[sha256.Size]byte]bool{}
+	for _, s := range res.anchors.SetAside {
+		skip[s.SHA256] = true
+	}
+	recorded := map[[sha256.Size]byte]bool{}
+	for _, e := range res.anchors.Entries {
+		recorded[e.SHA256] = true
+	}
+	for i := range p.ks.rows {
+		r := &p.ks.rows[i]
+		if skip[r.sha] {
+			continue
+		}
+		var reason StopReason
+		switch {
+		case r.class == keyOtherBuild:
+			reason = StopLockedOtherBuild
+		case r.class == keyParsed && r.hdr.VaultID == p.ks.vaultID && !recorded[r.sha] && !p.ks.authenticated(r.sha) &&
+			(r.hdr.FileGen > res.anchors.MarkFileGen || r.hdr.KeyGen > res.curKeyGen):
+			reason = StopLockedNewKey
+			if r.pwRefused {
+				reason = StopLockedWeakerSettings
+			}
+		default:
+			continue
+		}
+		skip[r.sha] = true
+		res.facts.locked = append(res.facts.locked, LockedFact{Reason: reason, KeyFile: r.id()})
+	}
 }
 
 // setOf returns the ids as a set.

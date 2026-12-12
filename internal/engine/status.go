@@ -10,6 +10,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/alexdimarco/cloudcrypt/internal/format"
 	"github.com/alexdimarco/cloudcrypt/internal/wire"
 )
 
@@ -223,6 +224,9 @@ func (v *Vault) Status() Status {
 		st.OlderVault = &older
 	}
 	st.NeedsNewer.StateNewer = f.stateNewer
+	if f.minWriterAbove() {
+		st.NeedsNewer.MinWriter = f.minWriter
+	}
 	st.KeyFileCopiesMissing = f.copiesMissing
 	st.Waiting.NotDelivered = waitCount(f.notDelivered, v.o.Clock.Now(), v.o.Limits.Grace)
 	st.Stops = f.stops()
@@ -246,7 +250,15 @@ type keyFacts struct {
 	// both copies, a state file of a newer schema (6.1; the slice 4 plan's
 	// S4-7).
 	stateDamaged, stateNewer bool
+	// minWriter is the key-file half of the effective minWriter (F-189,
+	// 4.10).
+	minWriter uint16
 }
+
+// minWriterAbove reports whether the key-file half of the effective
+// minWriter is above this build's level, so this device writes nothing to
+// the vault (F-189).
+func (f *keyFacts) minWriterAbove() bool { return f.minWriter > format.BuildLevel }
 
 // stops returns the write stops f holds (4.2), one per reason, in the
 // order of StopReason. Detail names no file (5.8).
@@ -261,6 +273,7 @@ func (f *keyFacts) stops() []WriteStop {
 		{slices.ContainsFunc(f.locked, func(l LockedFact) bool { return l.Reason == StopLockedWeakerSettings }), StopLockedWeakerSettings, "a key file of the vault uses weaker password settings than this build allows"},
 		{slices.ContainsFunc(f.locked, func(l LockedFact) bool { return l.Reason == StopLockedOtherBuild }), StopLockedOtherBuild, "a key file was made by a different CloudCrypt build"},
 		{f.older != nil, StopOlderVault, "an older vault is being served"},
+		{f.minWriterAbove(), StopNeedsNewerWriter, "a key file of the vault needs a newer CloudCrypt to write"},
 		{f.stateNewer, StopStateNewer, "a local state file was written by a newer CloudCrypt"},
 		{f.stateDamaged, StopStateDamaged, "both copies of a local state file are damaged"},
 	} {
