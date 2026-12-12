@@ -7,7 +7,10 @@
 package engine
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -34,20 +37,23 @@ import (
 // A file of log/ that is new, or whose size or time changed, is read whole
 // and identified (format.IdentifySegment): under a name that fits F-014 its
 // bytes must hash to that name, or it is not delivered (F-018); under any
-// other name it is read by content (F-019). A delivered file whose header
-// format.ParseSegment refuses is refused; the classification of the
-// segments delivered, and what refuses them past their header, comes with
-// sub-step 7 of the plan. The listing keeps what a later listing needs to
-// tell a file it read before from one that changed: by object id, the size
-// and time of each file read under its own name; by name, the
-// identifications of misnamed files (timers.Misnamed), the misnamed files
-// refused since the last full listing, and the files not delivered or not
-// ready, with their first-seen times (timers.NotDelivered) and their next
-// tries. A refusal of a misnamed file is remembered only by its object id
-// past a full listing (F-162): each such file is read again at each full
-// listing, whatever its size and time. packs/ is listed by name and size
-// only (design 5.4.1), for the presence check of the plan's 3.2 step 8,
-// which comes with sub-step 8.
+// other name it is read by content (F-019). A delivered file is then
+// classified (classify; design 5.5): refused by its header or its body,
+// of another build, waiting for its key, not authentic, held for a newer
+// format, under a retired key, or admitted, when the refresh merges it
+// (merge). The listing keeps what a later listing needs to tell a file it
+// read before from one that changed: the seen set's row of each segment
+// merged, with its size and time; by object id, the size, time and class
+// of each other file read under its own name; by name, the identifications
+// of misnamed files (timers.Misnamed) with their classes, the misnamed
+// files refused since the last full listing, and the files not delivered
+// or not ready, with their first-seen times (timers.NotDelivered) and their
+// next tries. A refusal of a misnamed file is remembered only by its object
+// id past a full listing (F-162): each such file is read again at each full
+// listing, whatever its size and time. A file whose class rests on the keys
+// held is read again once they change (M2-D52). packs/ is listed by name
+// and size only (design 5.4.1), for the presence check of the plan's 3.2
+// step 8, which comes with sub-step 8.
 
 // listedKinds are the kinds a listing walks, in its order.
 var listedKinds = [...]store.Kind{store.KindSegment, store.KindPack}
@@ -67,11 +73,11 @@ func sigOf(it store.Item) fileSig { return fileSig{size: it.Size, mtime: it.ModT
 // last listing that listed its file, so a listing drops the entries of the
 // files that the shards it listed no longer hold.
 //
-// Until sub-step 7 of the plan merges segments into the seen set, named
-// holds an entry for every segment file read under its own name, so it
-// grows with log/ [judgement: about 70 bytes a segment]; the seen set and
-// the capped table of segments that cannot merge (the plan's segClass,
-// S4-11) take its place then.
+// The segments merged are the seen set's (seenSet), not named's, so named
+// holds the files of log/ that cannot merge: refused, of another build,
+// waiting for a key, not authentic, held or under a retired key. A writer
+// of the folder with no key decides how many those are; the cap of the
+// plan's S4-11 on them comes later in sub-step 7.
 type listSession struct {
 	// shardTimes holds, for each kind, the time the store gave each shard
 	// folder when it was last listed (store.ShardTimer).
@@ -83,8 +89,8 @@ type listSession struct {
 	epoch uint64
 	// named holds, by object id and in a map for each first byte, so for
 	// each shard folder of a correct name, each file of log/ read under its
-	// own name (F-014) whose bytes hash to it: its size and time as listed,
-	// and whether its header was refused.
+	// own name (F-014) whose bytes hash to it and that is not the seen set's
+	// row read under that name: its size and time as listed, and its class.
 	named [256]map[wire.ObjectID]*namedFile
 	// arriving holds, by name relative to the vault folder, each file of
 	// log/ that was not delivered (F-018) or not ready (design 5.4, "Read
@@ -101,16 +107,29 @@ type listSession struct {
 	misRefused map[string]*misRefusal
 	// refused holds the object ids of the misnamed files refused, with the
 	// epoch of the listing that last found one: a file whose bytes hash to
-	// one is not decoded again (F-162). It is cut at each full listing to
-	// the ids that listing found.
-	refused map[wire.ObjectID]uint64
+	// one is not decoded again, unless its refusal rests on the keys held
+	// and they changed since (F-162). It is cut at each full listing to the
+	// ids that listing found.
+	refused map[wire.ObjectID]*idRefusal
+	// keys is the keys epoch: it counts the changes of the keys the
+	// session holds and of which of them are current, as keyDigest
+	// fingerprints them, so a file whose class rests on them is read again
+	// once they change (the plan's 2.3, segClass; M2-D52).
+	keys      uint64
+	keyDigest [sha256.Size]byte
 }
 
-// namedFile is a file of log/ read under its own name.
+// namedFile is a file of log/ read under its own name that is not in the
+// seen set, or whose seen row was read under another name: its class
+// (design 5.5), the key id that class rests on, and the keys epoch it was
+// classified at (listSession.keys), since a class that rests on the keys
+// held is read again once they change (segClass.keyBound).
 type namedFile struct {
-	sig     fileSig
-	refused bool
-	epoch   uint64
+	sig   fileSig
+	class segClass
+	key   [16]byte
+	keys  uint64
+	epoch uint64
 }
 
 // arrival is a file of log/ not delivered or not ready.
@@ -127,18 +146,36 @@ type arrival struct {
 }
 
 // misnamedFile is the identification of a misnamed file of log/: its size
-// and time as listed when it was read, and its object id.
+// and time as listed when it was read, its object id, and, once this
+// session classified it, its class, the key id that rests on and the keys
+// epoch it was classified at; an identification timers gave back after a
+// restart has no class yet (segUnclassified).
 type misnamedFile struct {
 	sig   fileSig
 	id    wire.ObjectID
+	class segClass
+	key   [16]byte
+	keys  uint64
 	epoch uint64
 }
 
 // misRefusal is a misnamed file of log/ refused since the last full
-// listing.
+// listing, with the class of its refusal and the keys epoch it was refused
+// at.
 type misRefusal struct {
 	sig   fileSig
+	class segClass
+	keys  uint64
 	epoch uint64
+}
+
+// idRefusal is what a listing keeps of a refused object id (F-162): the
+// epoch of the listing that last found a file of it, the class of the
+// refusal and the keys epoch it was refused at.
+type idRefusal struct {
+	epoch uint64
+	class segClass
+	keys  uint64
 }
 
 // newListSession returns the listing state of a session whose timers, as
@@ -150,7 +187,7 @@ func newListSession(t *state.Timers) *listSession {
 		arriving:   map[string]*arrival{},
 		misnamed:   map[string]*misnamedFile{},
 		misRefused: map[string]*misRefusal{},
-		refused:    map[wire.ObjectID]uint64{},
+		refused:    map[wire.ObjectID]*idRefusal{},
 	}
 	for _, m := range t.Misnamed {
 		if strings.HasPrefix(m.Name, "log/") {
@@ -187,54 +224,128 @@ type listFacts struct {
 	// notDelivered holds the first-seen times of the files of log/ listed
 	// but not delivered or not ready (F-018, F-188).
 	notDelivered []time.Time
+	// newerFiles counts the files of log/ refused by F-028 or F-030, a
+	// warn-only line (design 5.5 step 1, M2-D51), and held the segments
+	// held for an unknown must-understand item (F-036) under a key current
+	// now, which are admitted and so stop writes (StopNewerFormat).
+	newerFiles, held int
 }
 
 // listFolder lists log/ and packs/ and identifies the files of log/ that
 // are new, changed, or due to be read again (the slice 4 plan's 3.2 steps 2
 // and 3): every shard at Open (atOpen) and at each full listing, otherwise
 // the shards whose time changed and those that hold a file whose next try
-// has come. It then saves timers, when what it holds of log/ changed and
-// it is not of a newer schema (design 6.1; S4-7 leaves timers written), and
-// publishes what Status reports. A store error, or a failed save of timers,
-// stops it before it publishes anything (design 6.3); what it read is kept,
-// and the next listing saves it.
+// has come or whose class rests on keys that changed. A store error stops
+// it (design 6.3); what it read is kept, and the next listing saves it.
 //
 // A listing is full at Open, once Limits.FullListing has passed since the
 // last full one, and when the clock has gone back behind it, so a clock
 // that went back does not put off the next full listing (design 6.4).
-func (v *Vault) listFolder(ctx context.Context, now time.Time, atOpen bool) error {
+//
+// Each delivered file of log/ it reads is classified (classify; design 5.5;
+// the plan's 3.2 step 4), and the segments to merge are returned: those
+// admitted under a current key, each with its facts file written (M2R-9),
+// and the rows of the seen set whose records the tree does not hold that it
+// read. A failed write of a facts file stops it as a store error does.
+// What the listing keeps in timers is saved, and what Status reports
+// published, after the merge (saveListing; the plan's 3.2 step 9 and
+// 3.5).
+func (v *Vault) listFolder(ctx context.Context, now time.Time, atOpen bool) (map[wire.ObjectID]*pendingSeg, error) {
 	ls := v.list
 	full := atOpen || now.Before(ls.lastFull) || !now.Before(ls.lastFull.Add(v.o.Limits.FullListing))
 	ls.epoch++
-	l := &lister{ctx: ctx, s: v.s, ls: ls, now: now, full: full, fullEvery: v.o.Limits.FullListing, seen: v.ss.firstSeenOf("log/")}
+	current := v.currentKeys()
+	ls.noteKeys(v.ring, current)
+	l := &lister{
+		ctx: ctx, s: v.s, ls: ls, now: now, full: full, fullEvery: v.o.Limits.FullListing, seen: v.ss.firstSeenOf("log/"),
+		ring: v.ring, current: current, set: v.seen, ss: v.ss, pending: map[wire.ObjectID]*pendingSeg{},
+	}
 	l.due = ls.dueShards(now)
 	for _, kind := range listedKinds {
 		if err := l.list(kind); err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				return ctxErr
+				return nil, ctxErr
 			}
-			return fmt.Errorf("engine: listing %v/: %w", kind, err)
+			return nil, fmt.Errorf("engine: listing %v/: %w", kind, err)
 		}
 	}
 	if full {
 		ls.lastFull = now
-		maps.DeleteFunc(ls.refused, func(_ wire.ObjectID, epoch uint64) bool { return epoch != ls.epoch })
+		maps.DeleteFunc(ls.refused, func(_ wire.ObjectID, r *idRefusal) bool { return r.epoch != ls.epoch })
 	}
-	t, changed := ls.timers(v.ss.timers)
+	return l.pending, nil
+}
+
+// saveListing saves timers, when what the listing holds of log/ changed
+// and timers is not of a newer schema (design 6.1; S4-7 leaves timers
+// written), and then publishes what Status reports of the listing, so that
+// the facts Status reports change only once state holds what they rest on
+// (design 6.3). A failed save of timers stops the refresh, and the next
+// listing saves them.
+func (v *Vault) saveListing() error {
+	t, changed := v.list.timers(v.ss.timers)
 	if changed && !v.ss.timersNewer {
 		if err := v.ss.dir.SaveTimers(t); err != nil {
 			return fmt.Errorf("engine: saving timers: %w", err)
 		}
 	}
 	v.ss.timers = t
-	v.lfacts.Store(ls.facts())
+	v.lfacts.Store(v.list.facts(v.currentKeys()))
 	return nil
 }
 
+// currentKeys returns the session's current keys: the key ids of the key
+// files its anchors records whose key is not superseded (F-213; design
+// 7.2).
+func (v *Vault) currentKeys() map[[16]byte]bool {
+	sup := setOf(v.anchors.Superseded)
+	cur := map[[16]byte]bool{}
+	for _, e := range v.anchors.Entries {
+		if !sup[e.KeyID] {
+			cur[e.KeyID] = true
+		}
+	}
+	return cur
+}
+
+// noteKeys moves the keys epoch on when the keys ring holds, or which of
+// them are current, changed since the last listing: each key's place in the
+// order it was first recorded, whether it is proven, and the current key
+// ids, which is what a segment's class rests on (design 5.5 steps 2 to 5).
+func (ls *listSession) noteKeys(ring *keyRing, current map[[16]byte]bool) {
+	h := sha256.New()
+	var buf [8]byte
+	for _, id := range slices.SortedFunc(maps.Keys(ring.keys), func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) }) {
+		h.Write(id[:])
+		for _, k := range ring.keys[id] {
+			binary.BigEndian.PutUint64(buf[:], k.seq)
+			h.Write(buf[:])
+			if k.proven {
+				h.Write([]byte{1})
+			} else {
+				h.Write([]byte{0})
+			}
+		}
+	}
+	h.Write([]byte("current"))
+	for _, id := range slices.SortedFunc(maps.Keys(current), func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) }) {
+		h.Write(id[:])
+	}
+	var d [sha256.Size]byte
+	h.Sum(d[:0])
+	if ls.keys == 0 || d != ls.keyDigest {
+		ls.keys++
+		ls.keyDigest = d
+	}
+}
+
 // dueShards returns, by name, the shards of log/ that hold a file not
-// delivered or not ready whose next try has come at now. A first-seen time
-// ahead of now, and a next try more than its wait ahead of now, are first
-// set back to now: the clock went back (design 6.4).
+// delivered or not ready whose next try has come at now, and those that
+// hold a file whose class rests on the keys held, classified before they
+// last changed (the plan's 2.3, segClass: read again "when the keys held
+// change"). A first-seen time ahead of now, and a next try more than its
+// wait ahead of now, are first set back to now: the clock went back
+// (design 6.4).
 func (ls *listSession) dueShards(now time.Time) map[string]bool {
 	due := map[string]bool{}
 	for rel, a := range ls.arriving {
@@ -245,6 +356,25 @@ func (ls *listSession) dueShards(now time.Time) map[string]bool {
 			a.next = now
 		}
 		if !now.Before(a.next) {
+			due[shardOf(rel)] = true
+		}
+	}
+	stale := func(c segClass, keys uint64) bool { return c.keyBound() && keys != ls.keys }
+	for b := range ls.named {
+		for _, n := range ls.named[b] {
+			if stale(n.class, n.keys) {
+				due[shardNames[b]] = true
+				break
+			}
+		}
+	}
+	for rel, m := range ls.misnamed {
+		if stale(m.class, m.keys) {
+			due[shardOf(rel)] = true
+		}
+	}
+	for rel, r := range ls.misRefused {
+		if stale(r.class, r.keys) {
 			due[shardOf(rel)] = true
 		}
 	}
@@ -277,12 +407,37 @@ func (ls *listSession) timers(t *state.Timers) (*state.Timers, bool) {
 	return &out, true
 }
 
-// facts returns what Status reports of the listing.
-func (ls *listSession) facts() *listFacts {
+// facts returns what Status reports of the listing, with current the keys
+// current now: the files refused by F-028 or F-030, one count per file, and
+// the segments held under F-036 under a current key, one count per object
+// id however many copies hold it (F-021).
+func (ls *listSession) facts(current map[[16]byte]bool) *listFacts {
 	f := &listFacts{}
 	for _, a := range ls.arriving {
 		f.notDelivered = append(f.notDelivered, time.Unix(0, a.firstSeen))
 	}
+	held := map[wire.ObjectID]bool{}
+	for b := range ls.named {
+		for id, n := range ls.named[b] {
+			switch {
+			case n.class == segNewer:
+				f.newerFiles++
+			case n.class == segHeld && current[n.key]:
+				held[id] = true
+			}
+		}
+	}
+	for _, m := range ls.misnamed {
+		if m.class == segHeld && current[m.key] {
+			held[m.id] = true
+		}
+	}
+	for _, r := range ls.misRefused {
+		if r.class == segNewer {
+			f.newerFiles++
+		}
+	}
+	f.held = len(held)
 	return f
 }
 
@@ -310,6 +465,16 @@ type lister struct {
 	// come, and seen the first-seen times timers holds for files of log/.
 	due  map[string]bool
 	seen map[string]int64
+	// ring and current are the keys the session holds and the current
+	// ones, set the seen set, and ss this device's state of the vault, for
+	// classification (design 5.5). pending holds the segments to merge,
+	// and kept about the bytes of the records they keep.
+	ring    *keyRing
+	current map[[16]byte]bool
+	set     *seenSet
+	ss      *sessionState
+	pending map[wire.ObjectID]*pendingSeg
+	kept    int
 }
 
 // list lists the shard folders of kind that this listing lists, one at a
@@ -400,9 +565,11 @@ func (l *lister) pack(store.Item) error { return nil }
 
 // segment handles a file of log/ as a listing finds it: one it read before
 // at the same size and time is not read again, but for a file not
-// delivered or not ready whose next try has come, and a misnamed file
-// refused before the listing is full (F-162). Any other is read and
-// identified.
+// delivered or not ready whose next try has come, a misnamed file refused
+// before the listing is full (F-162), and a file whose class rests on the
+// keys held when they changed since (settled). A file of the seen set's
+// row, at the name and the size and time the row recorded, is not read
+// again either. Any other is read, identified and classified.
 func (l *lister) segment(it store.Item) error {
 	rel := "log/" + it.Name
 	sig := sigOf(it)
@@ -416,9 +583,12 @@ func (l *lister) segment(it store.Item) error {
 		return l.read(it, rel, sig, id, fits)
 	}
 	if fits {
+		if r := l.set.row(id); r != nil && r.flags&rowMisnamed == 0 && r.matches(sig) {
+			return nil
+		}
 		if n := l.ls.namedOf(id); n != nil {
 			n.epoch = cur
-			if n.sig == sig {
+			if n.sig == sig && l.settled(id, n.class, n.keys) {
 				return nil
 			}
 		}
@@ -426,17 +596,37 @@ func (l *lister) segment(it store.Item) error {
 	}
 	if m := l.ls.misnamed[rel]; m != nil {
 		m.epoch = cur
-		if m.sig == sig {
+		if m.sig == sig && l.settled(m.id, m.class, m.keys) {
 			return nil
 		}
 	}
 	if r := l.ls.misRefused[rel]; r != nil {
 		r.epoch = cur
-		if r.sig == sig && !l.full {
+		if r.sig == sig && !l.full && !(r.class.keyBound() && r.keys != l.ls.keys) {
 			return nil
 		}
 	}
 	return l.read(it, rel, sig, id, fits)
+}
+
+// settled reports whether a file read before as the object id id and
+// classed c, at the keys epoch keys, need not be read again while its size
+// and time stay the same: its object id is in the seen set, whose rows the
+// merge reads again itself; or its class holds whatever the keys are; or
+// it rests on the keys held, which have not changed since (the plan's 2.3).
+// A file admitted but not yet in the seen set, as while a durable state
+// file is damaged (S4-7), and an identification timers gave back after a
+// restart with no class, are read again.
+func (l *lister) settled(id wire.ObjectID, c segClass, keys uint64) bool {
+	switch {
+	case l.set.row(id) != nil:
+		return true
+	case c == segUnclassified || c == segAdmitted || c == segMerged:
+		return false
+	case c.keyBound():
+		return keys == l.ls.keys
+	}
+	return true
 }
 
 // read reads the file of log/ it, of name rel and change signal sig, and
@@ -444,11 +634,14 @@ func (l *lister) segment(it store.Item) error {
 // is the object id its name claims when the name fits F-014 (fits). A file
 // gone since the listing is forgotten; one the store cannot read now is not
 // ready, as one not delivered is (design 5.4, "Read errors"), never
-// refused; one past the segment cap, or whose header format.ParseSegment
-// refuses, is refused. A misnamed file is read by content, its object id
-// the hash of its bytes (F-019), and a file whose object id is one of a
-// file refused, or delivered under its own name, is not decoded again
-// (F-021, F-162).
+// refused; one past the segment cap is refused. A misnamed file is read by
+// content, its object id the hash of its bytes (F-019). A delivered file is
+// then classified (classify): a refusal is remembered as refuse says, and
+// any other class with the file's size and time, by object id for a file
+// under its own name and by name for a misnamed one (design 5.4), but for a
+// segment admitted now, which its row in the seen set records once the
+// refresh saved it, and a file of the seen set's row read under the row's
+// name, whose new size and time the row takes.
 func (l *lister) read(it store.Item, rel string, sig fileSig, claimed wire.ObjectID, fits bool) error {
 	if err := l.ctx.Err(); err != nil {
 		return err
@@ -462,7 +655,7 @@ func (l *lister) read(it store.Item, rel string, sig fileSig, claimed wire.Objec
 		l.ls.forget(rel, claimed, fits)
 		return nil
 	case wire.ClassOf(err) == wire.TooLarge:
-		l.refuse(rel, sig, claimed, fits, nil)
+		l.refuse(rel, sig, claimed, fits, nil, segRefused)
 		return nil
 	default:
 		l.arrive(rel, sig, claimed, fits)
@@ -474,40 +667,126 @@ func (l *lister) read(it store.Item, rel string, sig fileSig, claimed wire.Objec
 		l.arrive(rel, sig, claimed, fits)
 		return nil
 	case err != nil:
-		l.refuse(rel, sig, claimed, fits, nil)
+		l.refuse(rel, sig, claimed, fits, nil, segRefused)
 		return nil
 	}
 	delete(l.ls.arriving, rel)
-	if !l.decodes(id, b) {
-		l.refuse(rel, sig, id, fits, &id)
+	c, key, err := l.classify(id, rel, sig, b)
+	if err != nil {
+		return err
+	}
+	if c.refusal() {
+		l.refuse(rel, sig, id, fits, &id, c)
 		return nil
 	}
 	cur := l.ls.epoch
 	if fits {
-		l.ls.setNamed(id, &namedFile{sig: sig, epoch: cur})
+		r := l.set.row(id)
+		switch {
+		case r != nil && l.set.name(r) == rel:
+			r.size, r.mtime = uint32(min(sig.size, 1<<32-1)), mtimeCheck(sig.mtime)
+			delete(l.ls.named[id[0]], id)
+		case c == segAdmitted:
+			delete(l.ls.named[id[0]], id)
+		default:
+			l.ls.setNamed(id, &namedFile{sig: sig, class: c, key: key, keys: l.ls.keys, epoch: cur})
+		}
 		return nil
 	}
 	delete(l.ls.misRefused, rel)
-	l.ls.misnamed[rel] = &misnamedFile{sig: sig, id: id, epoch: cur}
+	l.ls.misnamed[rel] = &misnamedFile{sig: sig, id: id, class: c, key: key, keys: l.ls.keys, epoch: cur}
 	return nil
 }
 
-// decodes reports whether the delivered segment b, of object id id, is not
-// refused by its header (F-161 step 3; format.ParseSegment). The bytes of
-// an object id are the object's (F-012), so a file whose object id is one
-// of a file delivered under its own name answers as that file did, and one
-// of a misnamed file refused is refused again, without decoding (F-021,
-// F-162).
-func (l *lister) decodes(id wire.ObjectID, b []byte) bool {
-	if n := l.ls.namedOf(id); n != nil {
-		return !n.refused
+// keepBudget bounds the bytes of records that the segments a listing
+// admits keep for the merge, which then reads the others again (the plan's
+// 3.3) [judgement: a refresh of a few segments reads each once, and a large
+// arrival holds about one step's records at a time].
+const keepBudget = 1 << 20
+
+// classify classes the delivered segment b, read under rel with the change
+// signal sig, whose bytes have the object id id (design 5.5; the plan's 3.2
+// step 4), and returns its class with the key id it rests on:
+//   - a segment of the seen set is merged already, or is merged now if the
+//     tree does not hold its records, whatever its key is now (S4-2); a
+//     copy of a segment admitted in this listing, or classified before
+//     under its own name, answers as it did, and so does one of an object
+//     id refused before, but for a class that rests on the keys held when
+//     they changed since, so a segment is decrypted once however many
+//     copies hold it (F-021, F-162); a refusal under its own name is not
+//     taken, since a file there past the cap was refused before its bytes
+//     were hashed, and a header is read again at little cost;
+//   - its header refused: of another minor or for a newer reader, segNewer
+//     (F-028, F-030; warn-only, M2-D51), otherwise segRefused (F-161);
+//   - under a key id the device does not hold, segNoKey (F-187); under one
+//     whose keys do not authenticate it, segNotAuthentic (M2-D52); refused
+//     past its seal, segRefused (F-116); holding an unknown must-understand
+//     item, segHeld (F-036);
+//   - opened under a key that is not current, a retired one, segRetired
+//     (S4-2);
+//   - opened under a current key, segAdmitted: its facts file is written
+//     (M2R-9), and it joins the segments to merge, with its seen row and
+//     its records while they fit keepBudget; while a durable state file is
+//     damaged or newer (S4-7), nothing new is merged and no facts file is
+//     written.
+//
+// A failed write of a facts file is its only error.
+func (l *lister) classify(id wire.ObjectID, rel string, sig fileSig, b []byte) (segClass, [16]byte, error) {
+	if r := l.set.row(id); r != nil {
+		key := l.set.keyID(r)
+		if r.flags&(rowUnmerged|rowGone) == rowUnmerged && l.pending[id] == nil {
+			if h, _, err := format.ParseSegment(b); err == nil && h.KeyID == key {
+				if seg, c := openSegment(l.ring, key, b); c == segAdmitted {
+					p := &pendingSeg{id: id, rel: rel, key: key}
+					l.keep(p, seg, len(b))
+					l.pending[id] = p
+				}
+			}
+		}
+		return segMerged, key, nil
 	}
-	if _, ok := l.ls.refused[id]; ok {
-		l.ls.refused[id] = l.ls.epoch
-		return false
+	if p := l.pending[id]; p != nil {
+		return segAdmitted, p.key, nil
 	}
-	_, _, err := format.ParseSegment(b)
-	return err == nil
+	if n := l.ls.namedOf(id); n != nil && n.class != segRefused && n.class != segAdmitted && n.class != segMerged && !(n.class.keyBound() && n.keys != l.ls.keys) {
+		return n.class, n.key, nil
+	}
+	if r := l.ls.refused[id]; r != nil && !(r.class.keyBound() && r.keys != l.ls.keys) {
+		r.epoch = l.ls.epoch
+		return r.class, [16]byte{}, nil
+	}
+	h, _, err := format.ParseSegment(b)
+	if err != nil {
+		return headerClass(err), [16]byte{}, nil
+	}
+	seg, c := openSegment(l.ring, h.KeyID, b)
+	switch {
+	case c != segAdmitted:
+		return c, h.KeyID, nil
+	case !l.current[h.KeyID]:
+		return segRetired, h.KeyID, nil
+	case l.ss.durableBad:
+		return segAdmitted, h.KeyID, nil
+	}
+	if err := l.ss.saveFacts(id, factsOf(seg)); err != nil {
+		return 0, h.KeyID, err
+	}
+	p := &pendingSeg{id: id, rel: rel, key: h.KeyID, fresh: true, entry: seenEntryOf(b, seg, rel, sig.mtime), named: slices.Clone(seg.Seen)}
+	l.keep(p, seg, len(b))
+	l.pending[id] = p
+	return segAdmitted, h.KeyID, nil
+}
+
+// keep gives p the records of its segment seg, of size bytes, for the
+// merge, while what the pending segments keep stays within keepBudget, a
+// segment's records being taken at about twice its size until they are
+// copied [judgement]; past it, the merge reads the segment again.
+func (l *lister) keep(p *pendingSeg, seg *format.Segment, size int) {
+	if l.kept+2*size > keepBudget {
+		return
+	}
+	p.ents = entriesOf(p.id, seg)
+	l.kept += entriesSize(p.ents)
 }
 
 // arrive records that the file rel is not delivered or not ready (design
@@ -538,21 +817,22 @@ func (l *lister) arrive(rel string, sig fileSig, claimed wire.ObjectID, fits boo
 	}
 }
 
-// refuse records that the file rel is refused: under its own name by its
-// object id with its size and time, misnamed by its name only until the
-// next full listing, and by the object id of its bytes, when known (id),
-// past it (F-162).
-func (l *lister) refuse(rel string, sig fileSig, claimed wire.ObjectID, fits bool, id *wire.ObjectID) {
-	cur := l.ls.epoch
+// refuse records that the file rel is refused, of class c: under its own
+// name by its object id with its size and time, misnamed by its name only
+// until the next full listing, and by the object id of its bytes, when
+// known (id), past it (F-162). A refusal that rests on the keys held
+// (segNotAuthentic) is read again once they change (M2-D52).
+func (l *lister) refuse(rel string, sig fileSig, claimed wire.ObjectID, fits bool, id *wire.ObjectID, c segClass) {
+	cur, keys := l.ls.epoch, l.ls.keys
 	delete(l.ls.arriving, rel)
 	if fits {
-		l.ls.setNamed(claimed, &namedFile{sig: sig, refused: true, epoch: cur})
+		l.ls.setNamed(claimed, &namedFile{sig: sig, class: c, keys: keys, epoch: cur})
 		return
 	}
 	delete(l.ls.misnamed, rel)
-	l.ls.misRefused[rel] = &misRefusal{sig: sig, epoch: cur}
+	l.ls.misRefused[rel] = &misRefusal{sig: sig, class: c, keys: keys, epoch: cur}
 	if id != nil {
-		l.ls.refused[*id] = cur
+		l.ls.refused[*id] = &idRefusal{epoch: cur, class: c, keys: keys}
 	}
 }
 

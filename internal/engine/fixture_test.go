@@ -14,6 +14,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -817,4 +818,61 @@ func (d *faultDir) Close() error {
 		return err
 	}
 	return d.inner.Close()
+}
+
+// folderPut returns a put of a folder node of its own, {tag, n} under the
+// root, written at written (F-128): each such record is a version of its
+// node (F-199).
+func folderPut(tag, n byte, written int64) format.Record {
+	return format.Record{
+		Kind: format.KindPut, NodeID: format.NodeID{tag, n}, Name: fmt.Sprintf("folder %d-%d", tag, n),
+		NodeKind: format.NodeFolder, Modified: written, Written: written,
+	}
+}
+
+// segmentOf returns a segment of the vault sealed under k (F-099) that
+// holds recs, by the device of tag {tag, 0, ...} at sequence number seq,
+// whose previous-segment hash is prev (F-103, F-104). Its salt comes from
+// the vault's deterministic source.
+func (v *testVault) segmentOf(k testKey, tag byte, seq uint64, prev [32]byte, recs ...format.Record) []byte {
+	v.tb.Helper()
+	s := &format.Segment{DeviceTag: [16]byte{tag}, Seq: seq, Prev: prev, Time: int64(seq), Label: "engine test"}
+	b, err := format.EncodeSegment(v.src, &k.Key, k.ID, s, recs)
+	if err != nil {
+		v.tb.Fatalf("EncodeSegment: %v", err)
+	}
+	return b
+}
+
+// held returns the segment b, sealed under k, with an intent record after
+// its records, sealed again: a kind that format 0 reserves, with the
+// must-understand bit set (F-123), so that format.OpenSegmentChain holds the
+// segment (F-036) though its body is otherwise whole, which
+// format.EncodeSegment refuses to write (F-177). It seals as F-099 and F-048
+// say: the 42-byte header as it was, and the body, whose records run to its
+// end (F-115), under the log key of the header's salt (offset 26), with the
+// associated data cc0/ad/segment and the SHA-256 of the header.
+func (v *testVault) held(k testKey, b []byte) []byte {
+	v.tb.Helper()
+	header := b[:format.ObjectHeaderSize]
+	lk, err := seal.FileKey(&k.Key, header[26:42], seal.PurposeLog)
+	if err != nil {
+		v.tb.Fatal(err)
+	}
+	defer lk.Wipe()
+	sum := sha256.Sum256(header)
+	ad := append([]byte("cc0/ad/segment"), sum[:]...)
+	body, err := seal.Open(&lk, b[format.ObjectHeaderSize:], ad)
+	if err != nil {
+		v.tb.Fatalf("opening the segment to hold: %v", err)
+	}
+	sealed, err := seal.Seal(v.src, &lk, append(body, 0x86, 0x00), ad)
+	if err != nil {
+		v.tb.Fatal(err)
+	}
+	out := append(bytes.Clone(header), sealed...)
+	if s, held, err := format.OpenSegmentChain(out, &k.Key); err != nil || !held || s == nil {
+		v.tb.Fatalf("the fixture's segment is not held: %v, held %v, %v", s, held, err)
+	}
+	return out
 }

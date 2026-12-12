@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alexdimarco/cloudcrypt/internal/format"
 	"github.com/alexdimarco/cloudcrypt/internal/state"
 	"github.com/alexdimarco/cloudcrypt/internal/store"
 	"github.com/alexdimarco/cloudcrypt/internal/wire"
@@ -573,9 +574,13 @@ func TestReadErrorIsNotReady(t *testing.T) {
 // store.ShardTimer gives at each listing, so every folder that F-017 makes a
 // shard folder is listed, and a file in a shard folder named AB, which no
 // correct name has, is read by content and identified (F-019;
-// timers.Misnamed), as is a conflict copy new in a shard of log/; neither is
-// read again while its name, size and time stay the same, also after a
-// restart (design 5.4). Open lists every shard of both; a refresh lists
+// timers.Misnamed), as is a conflict copy new in a shard of log/; the
+// listing does not read either again while its name, size and time stay
+// the same, also after a restart (design 5.4). Open with no cache of the
+// tree reads each segment of the seen set once more to rebuild the tree
+// (design 5.2 step 6 and 5.4.1; the plan's 3.1 step 7 and 3.4), so after a
+// restart each has been read twice, and the rebuilt tree holds both. Open
+// lists every shard of both; a refresh lists
 // only the shards whose time changed; every Limits.FullListing, and after
 // the clock went back, every shard again. A store that lists in batches
 // (store.BatchLister) is asked with ListEach, one that does not with List.
@@ -700,13 +705,22 @@ func TestListingOneShardAtATime(t *testing.T) {
 			want("after the clock went back", segShards, packShards)
 
 			// The misnamed files' identifications are kept by name, size and
-			// time, across a restart too, so neither is read again.
+			// time, across a restart too, so the listing does not read
+			// either again. The second Open, with no cache of the tree,
+			// reads each once to rebuild the tree, which then holds the
+			// folder each segment puts (testVault.segment).
 			v.Close()
 			v = mustOpen(t, s, lv.u, o)
 			want("at a second Open", segShards, packShards)
-			for _, name := range []string{oddName, lateName} {
-				if got := gets(s.Calls(), store.KindSegment, name); got != 1 {
-					t.Errorf("after three full listings and a restart, log/%s was read %d times, want 1", name, got)
+			for _, c := range []struct {
+				name string
+				tag  byte
+			}{{oddName, 3}, {lateName, 4}} {
+				if got := gets(s.Calls(), store.KindSegment, c.name); got != 2 {
+					t.Errorf("after three full listings and a restart, log/%s was read %d times, want 2: once by the first Open's listing, once by the second Open's rebuild of the tree", c.name, got)
+				}
+				if _, ok := v.Snapshot().Node(format.NodeID{c.tag, 1}); !ok {
+					t.Errorf("after a restart, the rebuilt tree does not hold the folder that log/%s puts", c.name)
 				}
 			}
 		})

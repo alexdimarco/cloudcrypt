@@ -27,15 +27,6 @@ type Snapshot struct {
 // folder ends it (design 6.1, "Versions"; the slice 4 plan's S4-7).
 func (s *Snapshot) ReportOnly() bool { return s.reportOnly }
 
-// errNoHistory: a session that merged nothing has no history file to read.
+// errNoHistory: a session that appended nothing has no history file, so
+// no block to read (sessionStore).
 var errNoHistory = errors.New("engine: the session has no history file yet")
-
-// noHistory is the tree.Store of a view that holds no record, as Open
-// publishes it until the tree is loaded or merged (the slice 4 plan's 3.4).
-// Every read and append fails, which the tree wraps as tree.ErrStore; a
-// view of no record reads nothing.
-type noHistory struct{}
-
-func (noHistory) Read(tree.Ref) ([]byte, error)           { return nil, errNoHistory }
-func (noHistory) Append([][]byte) ([]tree.Ref, error)     { return nil, errNoHistory }
-func (noHistory) Scan(func(tree.Ref, []byte) error) error { return nil }

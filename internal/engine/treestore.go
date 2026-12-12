@@ -7,6 +7,10 @@
 package engine
 
 import (
+	"fmt"
+	"sync/atomic"
+
+	"github.com/alexdimarco/cloudcrypt/internal/seal"
 	"github.com/alexdimarco/cloudcrypt/internal/state"
 	"github.com/alexdimarco/cloudcrypt/internal/tree"
 )
@@ -60,4 +64,73 @@ func (s *treeStore) Scan(fn func(r tree.Ref, block []byte) error) error {
 	return s.log.Scan(func(off int64, block []byte) error {
 		return fn(tree.Ref{Off: off, Len: uint32(len(block))}, block)
 	})
+}
+
+// sessionStore is the tree.Store of a session's trees (the slice 4 plan's
+// 2.4): a treeStore over a new generation of the history file, which it
+// makes at the first Append, the generation drawn from Options.Source
+// (layout 2.1). Until then no block exists, so a read finds none and a scan
+// gives none, and a session that appends nothing, with no segment merged
+// and no spill, writes no history file at all [judgement: a vault whose
+// seen set is empty has no history to keep, and its Open then writes
+// nothing to this device's state, as the reading of S4-7 by
+// TestOpenKeepsDamagedAndNewerState asks]. Read and Scan are safe for
+// concurrent use with Append, which only the gate's holder calls: a Merge,
+// a Spill or a Builder.
+type sessionStore struct {
+	dir stateDir
+	src *seal.Source
+	// gen is the generation made, once ts is set; it is read and written
+	// under the gate.
+	gen [16]byte
+	ts  atomic.Pointer[treeStore]
+}
+
+func (s *sessionStore) Read(r tree.Ref) ([]byte, error) {
+	if ts := s.ts.Load(); ts != nil {
+		return ts.Read(r)
+	}
+	return nil, errNoHistory
+}
+
+func (s *sessionStore) Append(blocks [][]byte) ([]tree.Ref, error) {
+	ts := s.ts.Load()
+	if ts == nil {
+		gen, err := s.src.ID()
+		if err != nil {
+			return nil, fmt.Errorf("engine: drawing the history file's generation: %w", err)
+		}
+		log, err := s.dir.CreateLog(historyFile, gen)
+		if err != nil {
+			return nil, err
+		}
+		ts = &treeStore{log: log}
+		s.gen = gen
+		s.ts.Store(ts)
+	}
+	return ts.Append(blocks)
+}
+
+func (s *sessionStore) Scan(fn func(r tree.Ref, block []byte) error) error {
+	if ts := s.ts.Load(); ts != nil {
+		return ts.Scan(fn)
+	}
+	return nil
+}
+
+// made reports the generation of the history file the store made, and
+// whether it made one.
+func (s *sessionStore) made() ([16]byte, bool) { return s.gen, s.ts.Load() != nil }
+
+// close closes the history file, if the store made one: a view held past
+// it fails its history reads with state.ErrClosed, which the tree wraps as
+// tree.ErrStore (layout 4). A nil store closes nothing.
+func (s *sessionStore) close() error {
+	if s == nil {
+		return nil
+	}
+	if ts := s.ts.Load(); ts != nil {
+		return ts.log.Close()
+	}
+	return nil
 }

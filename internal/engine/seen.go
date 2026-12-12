@@ -1,0 +1,393 @@
+// Copyright 2026 DiMarco Technology Solutions Inc
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+package engine
+
+import (
+	"cmp"
+	"fmt"
+	"hash/maphash"
+	"maps"
+	"slices"
+
+	"github.com/alexdimarco/cloudcrypt/internal/format"
+	"github.com/alexdimarco/cloudcrypt/internal/state"
+	"github.com/alexdimarco/cloudcrypt/internal/tree"
+	"github.com/alexdimarco/cloudcrypt/internal/wire"
+)
+
+// The seen set in memory (design 5.6 and 6.2; the slice 4 plan's 2.3, as
+// the main Claude session's decision D2 of 2026-12-10 cuts it): one row per
+// segment this device merged, of 40 bytes and no Go pointer, in 256 shards
+// by the first byte of the object id, as the seen/xx files are, each shard
+// with an index of open addressing that costs about 8 bytes a row. A row
+// keeps the object id, the first 16 bytes of the SHA-256 (F-012), and not
+// the rest of the SHA-256 or the previous-segment hash, which stay in the
+// seen/xx files: what reads them (the acceptance walk of slice 6, the fork
+// rule of slice 5) reads the shard file. Names read under a name other than
+// the segment's correct one are kept apart (names), as are the tags and
+// key ids, each once (LR-16).
+
+// seenRow is one segment of the seen set: 16 + 8 + 4 + 4 + 2 + 2 + 4 = 40
+// bytes.
+type seenRow struct {
+	id  wire.ObjectID
+	seq uint64
+	// size is the file's size; a segment is at most 16 MiB and 42 bytes
+	// (F-117).
+	size uint32
+	// tag is the row's device tag, as an index into seenSet.tags.
+	tag uint32
+	// key is the row's key id, as an index into seenSet.keys, or keyFar
+	// for a key id past them, which seenSet.far holds.
+	key   uint16
+	flags uint16
+	// mtime is a 32-bit hash of the file's modification time
+	// (mtimeCheck), so two different times match with a chance of about
+	// 2^-32 whatever the file system's resolution (S4-6, decision Q5).
+	mtime uint32
+}
+
+// The flags of a seenRow.
+const (
+	// rowMisnamed: the segment was read under a name other than its correct
+	// one (F-019), which seenSet.names holds.
+	rowMisnamed uint16 = 1 << iota
+	// rowGone: accepting the folder dropped the segment; its row keeps its
+	// chain fields for walks and never counts for the sentinel (M2R-8).
+	rowGone
+	// rowUnmerged: the segment is in the seen set but its records are not
+	// in the tree: a rebuild could not read it, or a refresh saved its row
+	// and stopped before its step (layout LR-2 and LR-10; the plan's 3.3).
+	// The next refresh merges it once it can read it.
+	rowUnmerged
+)
+
+// keyFar is the key number of a row whose key id is past the 65,535 that
+// seenSet.keys numbers; seenSet.far holds it, so a full table never fails
+// the merge (LR-12's rule, applied to the engine's own tables, the plan's
+// 2.3) [judgement: no real vault has that many keys].
+const keyFar = 1<<16 - 1
+
+// mtimeCheck returns the 32-bit check of a modification time in
+// nanoseconds since the Unix epoch: the low half of a 64-bit mix of all its
+// bits (the finalizer of MurmurHash3), so times that differ in any bit
+// differ in the check but for a chance of about 2^-32 (S4-6) [judgement: no
+// seed is needed, since a writer of the folder can keep a file's size and
+// time while changing its bytes anyway, design 5.6's residual].
+func mtimeCheck(ns int64) uint32 {
+	x := uint64(ns)
+	x ^= x >> 33
+	x *= 0xff51afd7ed558ccd
+	x ^= x >> 33
+	x *= 0xc4ceb9fe1a85ec53
+	x ^= x >> 33
+	return uint32(x)
+}
+
+// matches reports whether a file listed with sig is the one the row
+// recorded, by its size and modification time (design 5.4's change
+// signal).
+func (r *seenRow) matches(sig fileSig) bool {
+	return int64(r.size) == sig.size && r.mtime == mtimeCheck(sig.mtime)
+}
+
+// seenShard is the rows of one first byte of the object id, with their
+// index: slots of open addressing, each 0 or a row's index plus 1, at most
+// half of them used.
+type seenShard struct {
+	rows []seenRow
+	idx  []uint32
+}
+
+// seenSeed seeds the index's hash, so that object ids chosen to share a
+// probe sequence in one process do not in another.
+var seenSeed = maphash.MakeSeed()
+
+// slot returns the first slot that id probes in an index of n slots, n a
+// power of two.
+func slot(id wire.ObjectID, n int) int { return int(maphash.Bytes(seenSeed, id[:]) & uint64(n-1)) }
+
+// find returns the index of the row of id, or -1.
+func (sh *seenShard) find(id wire.ObjectID) int {
+	n := len(sh.idx)
+	if n == 0 {
+		return -1
+	}
+	for i := slot(id, n); ; i = (i + 1) & (n - 1) {
+		s := sh.idx[i]
+		if s == 0 {
+			return -1
+		}
+		if sh.rows[s-1].id == id {
+			return int(s - 1)
+		}
+	}
+}
+
+// insert adds r, whose id the shard does not hold, and returns its index.
+func (sh *seenShard) insert(r seenRow) int {
+	sh.rows = append(sh.rows, r)
+	if 2*len(sh.rows) > len(sh.idx) {
+		sh.reindex(max(16, 4*len(sh.rows)))
+		return len(sh.rows) - 1
+	}
+	sh.place(len(sh.rows) - 1)
+	return len(sh.rows) - 1
+}
+
+// reindex builds the index again with n slots, n a power of two.
+func (sh *seenShard) reindex(n int) {
+	size := 16
+	for size < n {
+		size *= 2
+	}
+	sh.idx = make([]uint32, size)
+	for i := range sh.rows {
+		sh.place(i)
+	}
+}
+
+// place puts row i in the index.
+func (sh *seenShard) place(i int) {
+	n := len(sh.idx)
+	for j := slot(sh.rows[i].id, n); ; j = (j + 1) & (n - 1) {
+		if sh.idx[j] == 0 {
+			sh.idx[j] = uint32(i + 1)
+			return
+		}
+	}
+}
+
+// seenSet is the seen set of a session in memory. It is read and changed
+// only under the gate.
+type seenSet struct {
+	shards [256]seenShard
+	// tags and keys hold each device tag and key id the rows name, once,
+	// numbered by their place; far holds the key ids of the rows past
+	// keyFar.
+	tags  [][16]byte
+	tagAt map[[16]byte]uint32
+	keys  [][16]byte
+	keyAt map[[16]byte]uint16
+	far   map[wire.ObjectID][16]byte
+	// names holds the name, relative to the vault folder, of each row read
+	// under a name other than its correct one (F-019; LR-16's exceptions).
+	names map[wire.ObjectID]string
+}
+
+func newSeenSet() *seenSet {
+	return &seenSet{
+		tagAt: map[[16]byte]uint32{},
+		keyAt: map[[16]byte]uint16{},
+		far:   map[wire.ObjectID][16]byte{},
+		names: map[wire.ObjectID]string{},
+	}
+}
+
+// row returns the row of id, or nil. The pointer is valid until the next
+// add to the set.
+func (s *seenSet) row(id wire.ObjectID) *seenRow {
+	sh := &s.shards[id[0]]
+	if i := sh.find(id); i >= 0 {
+		return &sh.rows[i]
+	}
+	return nil
+}
+
+// add adds the row of the seen entry e, with flags, and returns it, valid
+// until the next add; a row the set holds for e's object id is kept as it
+// is and returned. A size past 32 bits, which no segment has (F-117), is
+// kept as the largest.
+func (s *seenSet) add(e *state.SeenEntry, flags uint16) *seenRow {
+	id := wire.ObjectID(e.ObjectID())
+	if r := s.row(id); r != nil {
+		return r
+	}
+	r := seenRow{id: id, seq: e.Seq, size: uint32(min(e.Size, 1<<32-1)), mtime: mtimeCheck(e.ModTime), flags: flags}
+	if e.Name != format.SegmentPath(id) {
+		r.flags |= rowMisnamed
+		s.names[id] = e.Name
+	}
+	if e.Gone {
+		r.flags |= rowGone
+	}
+	t, ok := s.tagAt[e.Tag]
+	if !ok {
+		t = uint32(len(s.tags))
+		s.tags = append(s.tags, e.Tag)
+		s.tagAt[e.Tag] = t
+	}
+	r.tag = t
+	k, ok := s.keyAt[e.KeyID]
+	switch {
+	case ok:
+	case len(s.keys) < keyFar:
+		k = uint16(len(s.keys))
+		s.keys = append(s.keys, e.KeyID)
+		s.keyAt[e.KeyID] = k
+	default:
+		k = keyFar
+		s.far[id] = e.KeyID
+	}
+	r.key = k
+	sh := &s.shards[id[0]]
+	return &sh.rows[sh.insert(r)]
+}
+
+// keyID returns the key id of r.
+func (s *seenSet) keyID(r *seenRow) [16]byte {
+	if r.key == keyFar {
+		return s.far[r.id]
+	}
+	return s.keys[r.key]
+}
+
+// tag returns the device tag of r.
+func (s *seenSet) tag(r *seenRow) [16]byte { return s.tags[r.tag] }
+
+// name returns the name, relative to the vault folder, that r was read
+// under.
+func (s *seenSet) name(r *seenRow) string {
+	if r.flags&rowMisnamed != 0 {
+		return s.names[r.id]
+	}
+	return format.SegmentPath(r.id)
+}
+
+// each calls fn with each row, shard by shard.
+func (s *seenSet) each(fn func(r *seenRow)) {
+	for b := range s.shards {
+		for i := range s.shards[b].rows {
+			fn(&s.shards[b].rows[i])
+		}
+	}
+}
+
+// pendingSeg is a segment a refresh merges: one admitted now, whose row the
+// refresh adds to the seen set before its first published step (fresh), or
+// a row of the seen set whose records are not in the tree yet. ents holds
+// its records copied out for the tree, or is nil when the merge reads the
+// segment again (the plan's 3.3).
+type pendingSeg struct {
+	id  wire.ObjectID
+	rel string
+	key [16]byte
+	// fresh: the segment is not in the seen set yet; entry is its row as
+	// seen/xx keeps it, and named the sequence numbers its seen list names
+	// (F-108), for seen/tags.
+	fresh bool
+	entry state.SeenEntry
+	named []format.SeenEntry
+	ents  []tree.Entry
+}
+
+// saveSeen saves the rows of the fresh segments of add in their seen/xx
+// files, one shard file at a time, each loaded, added to and saved, then
+// seen/tags (the plan's 3.3 and 3.5; design 6.3), and only then adds them
+// to the seen set in memory, unmerged until the merge holds them. A shard
+// whose load gives state.ErrDamaged or state.ErrNewer starts S4-7: no more
+// is saved, and stopped reports it, so that nothing new is merged; the
+// shards saved before it hold rows the tree does not, which the next
+// Open's rebuild merges. A failed load or save stops the refresh before it
+// publishes anything (design 6.3). A crash between two saves leaves the
+// same, or shards that name segments seen/tags does not count yet, which
+// the repair at Open of the plan's 3.5, still to come, puts right.
+func (v *Vault) saveSeen(add []*pendingSeg) (stopped bool, err error) {
+	byShard := map[byte][]*pendingSeg{}
+	for _, p := range add {
+		byShard[p.id[0]] = append(byShard[p.id[0]], p)
+	}
+	for _, b := range slices.Sorted(maps.Keys(byShard)) {
+		name := fmt.Sprintf("seen/%02x", b)
+		sh, err := v.ss.dir.LoadSeenShard(b)
+		if err := v.ss.note(name, true, err); err != nil {
+			return false, err
+		}
+		if v.ss.durableBad {
+			return true, nil
+		}
+		if sh == nil {
+			sh = &state.SeenShard{}
+		}
+		out := &state.SeenShard{Entries: slices.Clone(sh.Entries)}
+		have := map[[16]byte]bool{}
+		for _, e := range out.Entries {
+			have[e.ObjectID()] = true
+		}
+		for _, p := range byShard[b] {
+			if !have[p.id] {
+				out.Entries = append(out.Entries, p.entry)
+			}
+		}
+		if err := v.ss.dir.SaveSeenShard(b, out); err != nil {
+			return false, fmt.Errorf("engine: saving %s: %w", name, err)
+		}
+	}
+	tags := seenTagsWith(v.ss.seenTags, add)
+	if err := v.ss.dir.SaveSeenTags(tags); err != nil {
+		return false, fmt.Errorf("engine: saving seen/tags: %w", err)
+	}
+	v.ss.seenTags = tags
+	for _, p := range add {
+		v.seen.add(&p.entry, rowUnmerged)
+	}
+	return false, nil
+}
+
+// seenTagsWith returns t with the segments of add merged, in the order of
+// add (design 6.2, seen/tags): for each one's tag, the highest sequence
+// number merged and that segment's SHA-256, and for each tag its seen list
+// names, the highest sequence number named (F-108; for withholding, F-233).
+// The tags are kept in the order of their last merge, most recent last, as
+// seen/tags keeps them (the slice 3 review's fitness/seen-tags-has-no-
+// recency): a tag merged now moves to the end, and a tag only named is
+// added at the end when it is new [judgement]. Its budget of 2^18 tags (the
+// plan's 5.7) is not kept yet.
+func seenTagsWith(t *state.SeenTags, add []*pendingSeg) *state.SeenTags {
+	at := map[[16]byte]int{}
+	tags := slices.Clone(t.Tags)
+	for i := range tags {
+		at[tags[i].Tag] = i
+	}
+	get := func(tag [16]byte) *state.SeenTag {
+		i, ok := at[tag]
+		if !ok {
+			i = len(tags)
+			tags = append(tags, state.SeenTag{Tag: tag})
+			at[tag] = i
+		}
+		return &tags[i]
+	}
+	// merged holds the place each tag merged now takes, in the order of its
+	// last merge.
+	merged := map[[16]byte]int{}
+	for i, p := range add {
+		st := get(p.entry.Tag)
+		if p.entry.Seq > st.HighestSeq {
+			st.HighestSeq, st.HighestHash = p.entry.Seq, p.entry.SHA256
+		}
+		for _, n := range p.named {
+			nt := get(n.Tag)
+			nt.HighestNamed = max(nt.HighestNamed, n.Seq)
+		}
+		merged[p.entry.Tag] = i
+	}
+	slices.SortStableFunc(tags, func(a, b state.SeenTag) int {
+		pa, oka := merged[a.Tag]
+		pb, okb := merged[b.Tag]
+		switch {
+		case oka && okb:
+			return cmp.Compare(pa, pb)
+		case oka:
+			return 1
+		case okb:
+			return -1
+		}
+		return 0
+	})
+	return &state.SeenTags{Tags: tags}
+}

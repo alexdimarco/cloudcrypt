@@ -44,18 +44,22 @@ type Options struct {
 	// Limits are the engine's times: DefaultLimits() outside tests.
 	Limits Limits
 
-	// budget, openDir and countPass are seams for the engine's own tests,
-	// unexported so that no caller sets them (the slice 4 plan's 2.1 and
-	// 2.2). budget lowers the budgets of key files of the plan's section 5,
-	// so a test reaches them with a few files; nil gives defaultKeyBudget,
-	// the plan's numbers. openDir opens this device's state folder of a
-	// vault in place of state.Open, so a test can wrap it (faultDir, the
-	// plan's 2.5); nil gives state.Open. countPass, when set, is given what
-	// each key-file pass counted as it ends, so a test can bound what a pass
-	// does and holds with counts rather than with times or heap figures.
+	// budget, openDir, countPass and published are seams for the engine's
+	// own tests, unexported so that no caller sets them (the slice 4 plan's
+	// 2.1 and 2.2). budget lowers the budgets of key files of the plan's
+	// section 5, so a test reaches them with a few files; nil gives
+	// defaultKeyBudget, the plan's numbers. openDir opens this device's
+	// state folder of a vault in place of state.Open, so a test can wrap it
+	// (faultDir, the plan's 2.5); nil gives state.Open. countPass, when set,
+	// is given what each key-file pass counted as it ends, so a test can
+	// bound what a pass does and holds with counts rather than with times or
+	// heap figures. published, when set, is given each view the session
+	// publishes, under the gate, as it publishes it, so a test sees every
+	// step of a merge (the plan's 3.3) [judgement: the seam].
 	budget    *keyBudget
 	openDir   func(root string, vault [16]byte) (stateDir, error)
 	countPass func(passCounts)
+	published func(*Snapshot)
 }
 
 // keyBudget returns the budgets of key files this session keeps to.
@@ -182,6 +186,20 @@ type Vault struct {
 	// list is what the session keeps about log/ and packs/ from one
 	// listing to the next.
 	list *listSession
+	// seen is the seen set (design 5.6; the plan's 2.3), tree the newest
+	// tree merged, which the view published last holds, and hist the
+	// history file the session's trees read (the plan's 2.4).
+	seen *seenSet
+	tree *tree.Snapshot
+	hist *sessionStore
+	// staleLogs counts the old generations of the history file that Open
+	// could not remove (layout 4); it is set before Open returns.
+	staleLogs int
+	// life ends when Close begins, so that a refresh stops between two
+	// published steps of a merge rather than make Close wait for the rest
+	// (the plan's 2.3 and 3.3).
+	life context.Context
+	end  context.CancelFunc
 
 	// snap is the newest view, facts what the last key-file pass found
 	// that Status reports, lfacts what the last listing of log/ and packs/
@@ -191,6 +209,9 @@ type Vault struct {
 	facts    atomic.Pointer[keyFacts]
 	lfacts   atomic.Pointer[listFacts]
 	keychain atomic.Pointer[KeychainItem]
+	// layout is set while the last refresh found an entry standing in the
+	// place of keys/, packs/ or log/ (StopLayout; F-198).
+	layout atomic.Bool
 }
 
 // KeychainItem is the key M4 stores in the keychain after an unlock
@@ -234,6 +255,9 @@ func (v *Vault) Snapshot() *Snapshot { return v.snap.Load() }
 // the keys the session held (design 5.3, best effort). A second Close does
 // nothing.
 func (v *Vault) Close() error {
+	if v.end != nil {
+		v.end()
+	}
 	v.gate.Lock()
 	defer v.gate.Unlock()
 	if v.closed {
@@ -248,7 +272,10 @@ func (v *Vault) Close() error {
 	if v.ss == nil {
 		return nil
 	}
-	return v.ss.dir.Close()
+	// A view held past Close answers what it holds in memory, and its
+	// history reads fail (layout 4).
+	herr := v.hist.close()
+	return errors.Join(herr, v.ss.dir.Close())
 }
 
 // runKeys runs a key-file pass over the rows of keys/ the session last read
@@ -307,7 +334,11 @@ func (v *Vault) viewReportOnly() bool { return v.ss.reportOnly() }
 // publishView publishes the view of the tree t, report-only as
 // viewReportOnly says now.
 func (v *Vault) publishView(t *tree.Snapshot) {
-	v.snap.Store(&Snapshot{Snapshot: t, reportOnly: v.viewReportOnly()})
+	s := &Snapshot{Snapshot: t, reportOnly: v.viewReportOnly()}
+	v.snap.Store(s)
+	if v.o.published != nil {
+		v.o.published(s)
+	}
 }
 
 // stateDir is what the engine calls of the state folder of one vault (the

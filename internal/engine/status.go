@@ -7,6 +7,7 @@
 package engine
 
 import (
+	"cmp"
 	"slices"
 	"time"
 
@@ -229,12 +230,22 @@ func (v *Vault) Status() Status {
 	}
 	st.KeyFileCopiesMissing = f.copiesMissing
 	st.SupersededKeyFiles, st.KeyFilesOverBudget = f.supersededFiles, f.overBudget
+	st.StaleStoreFiles = v.staleLogs
 	notDelivered := f.notDelivered
-	if lf := v.lfacts.Load(); lf != nil {
+	lf := v.lfacts.Load()
+	if lf != nil {
 		notDelivered = slices.Concat(notDelivered, lf.notDelivered)
+		st.NewerFiles, st.NeedsNewer.NewerFormat = lf.newerFiles, lf.held
 	}
 	st.Waiting.NotDelivered = waitCount(notDelivered, v.o.Clock.Now(), v.o.Limits.Grace)
 	st.Stops = f.stops()
+	if lf != nil && lf.held > 0 {
+		st.Stops = append(st.Stops, WriteStop{Reason: StopNewerFormat, Detail: "an admitted segment holds a change from a newer CloudCrypt"})
+	}
+	if v.layout.Load() {
+		st.Stops = append(st.Stops, WriteStop{Reason: StopLayout, Detail: "an entry stands in the place of the vault folder's keys/, packs/ or log/"})
+	}
+	slices.SortStableFunc(st.Stops, func(a, b WriteStop) int { return cmp.Compare(a.Reason, b.Reason) })
 	return st
 }
 

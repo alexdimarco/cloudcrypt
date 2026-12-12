@@ -21,7 +21,6 @@ import (
 	"github.com/alexdimarco/cloudcrypt/internal/seal"
 	"github.com/alexdimarco/cloudcrypt/internal/state"
 	"github.com/alexdimarco/cloudcrypt/internal/store"
-	"github.com/alexdimarco/cloudcrypt/internal/tree"
 	"github.com/alexdimarco/cloudcrypt/internal/wire"
 )
 
@@ -113,14 +112,17 @@ func (u *Unlocker) check() error {
 //     file of them that u opened is such a key replacement, Open gives
 //     ErrStaleKey and saves nothing (F-213, as draft 7 amends its last
 //     sentence; M2-D68; keyPass.refused).
-//  7. A full listing of log/ and packs/, one shard folder at a time, which
-//     reads and identifies each file of log/ (listFolder; the plan's 3.1
-//     step 9 as far as its 3.2 steps 2 and 3).
+//  7. The tree of the seen set is rebuilt, each segment of it read again
+//     (rebuild; the plan's 3.1 step 7 and 3.4); loading the tree's cache
+//     instead comes with sub-step 9 of the plan.
+//  8. A full listing of log/ and packs/, one shard folder at a time, which
+//     reads, identifies and classifies each file of log/, and merges the
+//     segments admitted under a current key, saved in the seen set first
+//     (refreshFolder; the plan's 3.1 step 9 as far as its 3.2 steps 2 to 7
+//     and 9). The sentinel and the presence check of its step 8 come with
+//     sub-step 8.
 //
-// The tree's cache, the classification of segments and the merge (the
-// plan's 3.1 steps 7 to 9 and 3.2 steps 4 to 9) come with later parts of
-// slice 4; until then the session's view holds no record. Status lists the
-// stops that hold.
+// Open publishes one view, at its end. Status lists the stops that hold.
 func Open(ctx context.Context, s store.Store, u Unlocker, o Options) (*Vault, error) {
 	if err := o.check(); err != nil {
 		return nil, err
@@ -730,15 +732,34 @@ func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha
 	}
 	// keyfiles is held only while it is used (the slice 4 plan's 2.5).
 	ss.keyFiles = nil
-	// A full listing of log/ and packs/ (the plan's 3.1 step 9).
+	// The tree of the seen set, rebuilt with no cache (the plan's 3.1 step
+	// 7); then a full listing of log/ and packs/, which classifies what it
+	// reads by the keys this pass found current, and merges what it admits
+	// (its step 9). Open publishes once, at its end.
+	v.anchors = res.anchors
+	v.seen = ss.seen
+	v.hist = &sessionStore{dir: ss.dir, src: op.o.Source}
+	v.life, v.end = context.WithCancel(context.Background())
 	v.list = newListSession(ss.timers)
-	if err := v.listFolder(op.ctx, op.now, true); err != nil {
-		ring.wipe()
+	if err := v.rebuild(op.ctx); err != nil {
+		v.abandon()
 		return nil, err
 	}
-	v.publishView(tree.Empty(noHistory{}))
+	if _, err := v.refreshFolder(op.ctx, op.now, true); err != nil {
+		v.abandon()
+		return nil, err
+	}
+	v.publishView(v.tree)
 	v.publishKeys(res)
 	return v, nil
+}
+
+// abandon lets go of what start made of a session that does not open: its
+// keys are wiped and its history file closed. The caller closes its state.
+func (v *Vault) abandon() {
+	v.ring.wipe()
+	v.end()
+	v.hist.close()
 }
 
 // staleKeys returns a test of the keys that a, this device's anchors, says
@@ -783,6 +804,12 @@ type sessionState struct {
 	// session's decision on finding damaged-anchors-old-key-keychain of the
 	// third fix round of the review of slice 4's part A).
 	anchorsLost bool
+	// seen is the seen set as the 256 seen/xx files loaded, each row
+	// unmerged until the tree holds its records, and seenTags seen/tags as
+	// loaded, then as last saved (the plan's 2.3 and 2.5). A shard that
+	// loaded damaged or newer gives no row.
+	seen     *seenSet
+	seenTags *state.SeenTags
 }
 
 // openState opens this device's state of the vault vault under o.StateRoot,
@@ -833,9 +860,10 @@ func (ss *sessionState) reportOnly() bool { return len(ss.damaged) > 0 || len(ss
 // accepted. A file of a newer schema, or a durable one damaged in both
 // copies, is noted, and Open goes on read-only and report-only (design 6.1,
 // M2R-25, S4-7); any other error, such as a copy that cannot be read now,
-// stops Open (design 6.3). The seen set, own, refused and accepted are
-// loaded so that a damaged one stops the vault now; the parts of the
-// session that use them keep them.
+// stops Open (design 6.3). Own, refused and accepted are loaded so that a
+// damaged one stops the vault now; the parts of the session that use them
+// keep them. The seen set is kept as rows of the seenSet, one shard file
+// held at a time, and seen/tags as loaded.
 func loadState(d stateDir) (*sessionState, error) {
 	ss := &sessionState{dir: d}
 	note := ss.note
@@ -858,15 +886,24 @@ func loadState(d stateDir) (*sessionState, error) {
 	if ss.keyFiles == nil {
 		ss.keyFiles = &state.KeyFiles{}
 	}
+	ss.seen = newSeenSet()
 	for b := 0; b < 256; b++ {
-		_, err := d.LoadSeenShard(byte(b))
+		sh, err := d.LoadSeenShard(byte(b))
 		if err := note(fmt.Sprintf("seen/%02x", b), true, err); err != nil {
 			return nil, err
 		}
+		if sh != nil {
+			for i := range sh.Entries {
+				ss.seen.add(&sh.Entries[i], rowUnmerged)
+			}
+		}
 	}
-	_, err = d.LoadSeenTags()
+	ss.seenTags, err = d.LoadSeenTags()
 	if err := note("seen/tags", true, err); err != nil {
 		return nil, err
+	}
+	if ss.seenTags == nil {
+		ss.seenTags = &state.SeenTags{}
 	}
 	chain, err := d.LoadOwnChain()
 	if err := note("own/chain", true, err); err != nil {

@@ -7,13 +7,31 @@
 package engine
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"time"
+
+	"github.com/alexdimarco/cloudcrypt/internal/tree"
+	"github.com/alexdimarco/cloudcrypt/internal/wire"
 )
 
 // Refresh reads the vault folder again (design 5.3; the slice 4 plan's
 // 3.2). It takes the gate, writes local state and never the vault folder.
+//
+// Its step 0 asks the store's layout check (the slice 1 note beside design
+// 5.3): while an entry stands in the place of keys/, packs/ or log/, with
+// no real folder of exactly that name there (F-198), Status lists
+// StopLayout and the refresh reads nothing more, so that no folder stood in
+// for is taken as empty: the last key-file pass's results and the key
+// files' timers are kept, no segment not yet in the seen set is merged, and
+// the view does not turn report-only for it. The store's check names the
+// entries only in its error's text, so the engine cannot tell which of the
+// three is stood in for, and reads none of them [judgement]. The next
+// refresh whose check passes ends the stop.
 //
 // Its first step reads keys/ before anything else (F-212, as slice 4 needs
 // it): keys/ is listed in full, each key file that is new or changed is
@@ -25,14 +43,15 @@ import (
 //
 // Its next steps list log/ and packs/ one shard folder at a time, every
 // shard each Limits.FullListing and otherwise the shards whose time changed
-// and those that hold a file of log/ whose next try has come, and read and
-// identify the files of log/ that are new or changed, or not delivered or
-// not ready and due again (listFolder; the plan's 3.2 steps 2 and 3; F-018,
-// F-019, F-162, F-188). The classification of segments and the merge, the
-// plan's 3.2 steps 4 to 9, come later in slice 4; until then the view
-// changes only when the save of the first step loaded keyfiles and found it
-// damaged or newer, which makes the view report-only (S4-7). changed says
-// whether the view changed, also when a later step then gives an error.
+// and those that hold a file of log/ whose next try has come or whose class
+// rests on keys that changed, read and identify the files of log/ that are
+// new or changed, and classify each delivered one (listFolder; the plan's
+// 3.2 steps 2 to 4; design 5.5). The segments admitted under a current key
+// are then saved, their facts files first, then their rows in the seen set
+// and seen/tags, and merged in steps, each published (merge; the plan's
+// 3.2 steps 6, 7 and 9 and its 3.3). The sentinel and the presence check
+// of the plan's step 8 come with sub-step 8. changed says whether the view
+// changed, also when a later step then gives an error.
 func (v *Vault) Refresh(ctx context.Context) (changed bool, err error) {
 	v.gate.Lock()
 	defer v.gate.Unlock()
@@ -43,10 +62,32 @@ func (v *Vault) Refresh(ctx context.Context) (changed bool, err error) {
 		return false, err
 	}
 	now := v.o.Clock.Now()
+	if broken, err := v.layoutBroken(ctx); err != nil || broken {
+		return false, err
+	}
 	if changed, err = v.refreshKeys(ctx, now); err != nil {
 		return changed, err
 	}
-	return changed, v.listFolder(ctx, now, false)
+	published, err := v.refreshFolder(ctx, now, false)
+	return changed || published, err
+}
+
+// layoutBroken is Refresh's step 0 (the slice 4 plan's 3.2 step 0): it
+// asks the store's layout check, when the store has one, and reports
+// whether an entry stands in the place of keys/, packs/ or log/ (F-198,
+// M2R-31), which sets StopLayout until a check passes again. Any other
+// error of the check stops the refresh.
+func (v *Vault) layoutBroken(ctx context.Context) (bool, error) {
+	err := checkLayout(ctx, v.s)
+	switch {
+	case err == nil:
+		v.layout.Store(false)
+		return false, nil
+	case errors.Is(err, ErrLayout):
+		v.layout.Store(true)
+		return true, nil
+	}
+	return false, err
 }
 
 // refreshKeys is Refresh's first step, keys/ first (the slice 4 plan's 3.2
@@ -73,4 +114,186 @@ func (v *Vault) refreshKeys(ctx context.Context, now time.Time) (bool, error) {
 		return false, err
 	}
 	return v.publishKeys(res), nil
+}
+
+// refreshFolder lists log/ and packs/, classifies what it reads, merges
+// what it admits, and then saves timers (the plan's 3.2 steps 2 to 7 and 9,
+// in the order of its 3.5: the facts files, the seen shards, seen/tags,
+// the published steps, timers). It reports whether it published a view; at
+// Open (atOpen) it publishes none, Open publishing once at its end (the
+// plan's 3.1 step 9).
+func (v *Vault) refreshFolder(ctx context.Context, now time.Time, atOpen bool) (bool, error) {
+	pend, err := v.listFolder(ctx, now, atOpen)
+	if err != nil {
+		return false, err
+	}
+	published, err := v.merge(ctx, pend, atOpen)
+	if err != nil {
+		return published, err
+	}
+	return published, v.saveListing()
+}
+
+// stepRecords is the most records a published step of a merge holds, but
+// for a step of one segment that holds more (layout L-12 and LR-2).
+const stepRecords = 16
+
+// merge merges the segments of pend, and the rows of the seen set whose
+// records the tree does not hold, in steps (the slice 4 plan's 3.3; layout
+// L-12 and LR-2):
+//
+//  1. The rows of the segments admitted now are saved in the seen set, in
+//     their seen/xx files and then seen/tags, before the first step is
+//     published, their facts files having been written as each was admitted
+//     (saveSeen; M2R-9; design 6.3 and 5.3 step 9), so a planner never acts
+//     on a view that state does not remember. A failed save stops the
+//     refresh before it publishes anything. A save that finds a durable
+//     state file damaged or newer starts S4-7: nothing new is merged, and
+//     the view turns report-only.
+//  2. The segments are merged in ascending order of object id, the rows the
+//     listing did not read being read again by the names they were read
+//     under. A step is the next segments up to stepRecords records, and
+//     always at least one whole segment, so a published step ends only at a
+//     segment boundary and every view holds each segment's records all or
+//     none (LR-2; F-116): a segment of more records, as an import, is a
+//     step of its own (LR-2's residual). A segment that cannot be read or
+//     opened now stays in the seen set, unmerged, and the next refresh
+//     merges it once it can (LR-10).
+//  3. Each step is published, as a view of its own, but at Open, which
+//     publishes once at its end. When a step brings the tree's overlay to
+//     tree.OverlayCap, the tree spills it to the history file and the
+//     spilled tree is published too (layout 2.2, LR-4).
+//  4. Between steps, the merge stops once the refresh's context or the
+//     session has ended (Close): the segments not merged stay in the seen
+//     set, and the next refresh, or the next Open's rebuild, merges them
+//     (LR-2).
+//
+// An error of the tree (tree.ErrStore, or tree.ErrEntry, which a decoded
+// record cannot give) stops the merge; what it published stays published,
+// and its segments not merged stay unmerged. The rebuild that tree.ErrStore
+// asks for (layout L-5) comes with sub-step 9 of the plan. It reports
+// whether it published a view.
+func (v *Vault) merge(ctx context.Context, pend map[wire.ObjectID]*pendingSeg, atOpen bool) (published bool, err error) {
+	var fresh []*pendingSeg
+	for _, p := range pend {
+		if p.fresh {
+			fresh = append(fresh, p)
+		}
+	}
+	slices.SortFunc(fresh, func(a, b *pendingSeg) int { return bytes.Compare(a.id[:], b.id[:]) })
+	if len(fresh) > 0 {
+		stopped, err := v.saveSeen(fresh)
+		if err != nil {
+			return false, err
+		}
+		if stopped {
+			for _, p := range fresh {
+				delete(pend, p.id)
+			}
+			published = v.noteStateBad(atOpen)
+		}
+	}
+	v.seen.each(func(r *seenRow) {
+		if r.flags&(rowUnmerged|rowGone) == rowUnmerged && pend[r.id] == nil {
+			pend[r.id] = &pendingSeg{id: r.id, rel: v.seen.name(r), key: v.seen.keyID(r)}
+		}
+	})
+	all := slices.SortedFunc(maps.Values(pend), func(a, b *pendingSeg) int { return bytes.Compare(a.id[:], b.id[:]) })
+
+	cur := v.tree
+	var step []tree.Entry
+	var segs []*pendingSeg
+	flush := func() error {
+		if len(segs) == 0 {
+			return nil
+		}
+		if len(step) > 0 {
+			next, _, err := tree.Merge(cur, tree.Input{Add: step})
+			if err != nil {
+				return fmt.Errorf("engine: merging segments: %w", err)
+			}
+			cur = next
+		}
+		for _, p := range segs {
+			if r := v.seen.row(p.id); r != nil {
+				r.flags &^= rowUnmerged
+			}
+		}
+		v.tree = cur
+		if len(step) > 0 && !atOpen {
+			v.publishView(cur)
+			published = true
+		}
+		step, segs = nil, nil
+		if cur.OverlayBytes() >= tree.OverlayCap {
+			sp, err := cur.Spill()
+			if err != nil {
+				return fmt.Errorf("engine: spilling the tree to the history file: %w", err)
+			}
+			cur = sp
+			v.tree = cur
+			if !atOpen {
+				v.publishView(cur)
+				published = true
+			}
+		}
+		return nil
+	}
+	for _, p := range all {
+		if err := v.ended(ctx); err != nil {
+			return published, err
+		}
+		ents := p.ents
+		p.ents = nil
+		if ents == nil {
+			e, ok, err := v.loadEntries(ctx, p)
+			if err != nil {
+				return published, err
+			}
+			if !ok {
+				continue
+			}
+			ents = e
+		}
+		if len(segs) > 0 && len(step)+len(ents) > stepRecords {
+			if err := flush(); err != nil {
+				return published, err
+			}
+			if err := v.ended(ctx); err != nil {
+				return published, err
+			}
+		}
+		step = append(step, ents...)
+		segs = append(segs, p)
+	}
+	return published, flush()
+}
+
+// ended returns the error that ends a merge between two steps: the end of
+// ctx, or of the session, which Close ends before it takes the gate.
+func (v *Vault) ended(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return v.life.Err()
+}
+
+// noteStateBad makes what a save that found a durable state file damaged
+// or newer started (S4-7) the session's at once: the view turns
+// report-only, published again but at Open, and Status lists the stop
+// (design 6.1, "Versions"). It reports whether it published a view.
+func (v *Vault) noteStateBad(atOpen bool) bool {
+	if f := v.facts.Load(); f != nil {
+		nf := *f
+		nf.stateDamaged, nf.stateNewer = len(v.ss.damaged) > 0, len(v.ss.newer) > 0
+		v.facts.Store(&nf)
+	}
+	if atOpen {
+		return false
+	}
+	if s := v.snap.Load(); s != nil && s.reportOnly != v.viewReportOnly() {
+		v.publishView(s.Snapshot)
+		return true
+	}
+	return false
 }
