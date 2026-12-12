@@ -631,9 +631,11 @@ func TestOpenRefusesOlderKey(t *testing.T) {
 
 // TestOpenRefusesRetiredKey checks that an unlocker that opens only key
 // files of a key this device records as retired, and of which it records no
-// key file, is refused with ErrStaleKey, as one of a superseded key is, so a
-// device never goes back to an older key because someone typed an old
-// password (F-213, as draft 7 amends its last sentence; design 5.2 step 4;
+// key file, is refused with ErrStaleKey, as one of a superseded key is, so
+// that an old password does not take the device back to an older key in the
+// call that takes it (what a later refresh can still do is question Q24 in
+// the slice 4 plan) (F-213, as draft 7 amends its last sentence; design 5.2
+// step 4;
 // M2-D68 with its note of 2026-12-12; finding
 // old-password-retired-key-becomes-current of the review of slice 4's part
 // A). The device joined with K2's password while K1's key file was not in

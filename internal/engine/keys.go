@@ -926,9 +926,13 @@ func (p *keyPass) undo() {
 	}
 }
 
-// refused reports whether the pass refuses the person's unlocker, so a
-// device never goes back to an older key because someone typed an old
-// password (F-213, as draft 7 amends its last sentence; design 5.2 step 4;
+// refused reports whether the pass refuses the person's unlocker, so that
+// an old password does not take the device back to an older key in the
+// call that takes it; a later refresh of a session that an old recovery key
+// opened still can, while binding a key id to its key waits for the owner
+// (question Q24 in the slice 4 plan, finding
+// old-recovery-key-session-goes-back-by-refresh) (F-213, as draft 7 amends
+// its last sentence; design 5.2 step 4;
 // M2-D22, M2-D68): every key the unlocker gave in this call is one this
 // device's state records as superseded, or as retired with no key file of
 // it recorded, and no key file of such a retired key that the unlocker
