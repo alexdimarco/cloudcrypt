@@ -38,6 +38,7 @@ var (
 	_ Store         = (*Folder)(nil)
 	_ ShardTimer    = (*Folder)(nil)
 	_ LayoutChecker = (*Folder)(nil)
+	_ BatchLister   = (*Folder)(nil)
 )
 
 // OpenFolder returns the Store of the vault folder at root, which must
@@ -97,7 +98,7 @@ func (f *Folder) List(ctx context.Context, kind Kind, shard string) ([]Item, err
 	case kindDir == "":
 		return nil, nil
 	case !sharded:
-		return f.listFiles(kindDir, "", items)
+		return f.readFiles(kindDir, "", items)
 	case shard != "":
 		p := filepath.Join(kindDir, shard)
 		isShard, err := isShardDir(p)
@@ -107,20 +108,20 @@ func (f *Folder) List(ctx context.Context, kind Kind, shard string) ([]Item, err
 		if !isShard {
 			return nil, nil
 		}
-		return f.listFiles(p, shard+"/", items)
+		return f.readFiles(p, shard+"/", items)
 	}
 	shards, err := f.readDir(kindDir)
 	if err != nil {
 		return nil, err
 	}
 	for _, e := range shards {
-		if !e.IsDir() || !validPart(e.Name()) {
+		if !isShardEntry(e) {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if items, err = f.listFiles(filepath.Join(kindDir, e.Name()), e.Name()+"/", items); err != nil {
+		if items, err = f.readFiles(filepath.Join(kindDir, e.Name()), e.Name()+"/", items); err != nil {
 			return nil, err
 		}
 	}
@@ -130,14 +131,141 @@ func (f *Folder) List(ctx context.Context, kind Kind, shard string) ([]Item, err
 	return items, nil
 }
 
-// listFiles appends the regular files of dir, keys/ or a shard folder, to
-// items, each named prefix followed by the file's name. It skips the names
-// that macOS or Windows writes into folders (F-236).
-func (f *Folder) listFiles(dir, prefix string, items []Item) ([]Item, error) {
+// listBatch is how many entries ListEach reads from a folder at once, and so
+// the most items it hands over at once [judgement: the slice 4 plan, section
+// 2.6].
+const listBatch = 1024
+
+// ListEach is List in batches (BatchLister). It reads each folder listBatch
+// (1,024) entries at a time, in the order the system gives them, and hands
+// fn the files a reader considers among each read, when there are any, so
+// it never holds more of a folder's listing than one read. It finds the
+// kind's folder and the shard folders as List does, and decides with List's
+// own code which files and shard folders a reader considers (listFiles,
+// isShardEntry). It opens each folder it reads only as a folder
+// (openFolderToList), so a named pipe swapped in for one after it looked
+// fails at once (F-195); a folder swapped for a link between its look and
+// its read is read through once, as List reads it, a stated residual (M2
+// design 13.1).
+func (f *Folder) ListEach(ctx context.Context, kind Kind, shard string, fn func([]Item) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	dir, sharded, ok := kind.folder()
+	if !ok {
+		return fmt.Errorf("store: list %v: %w", kind, ErrBadName)
+	}
+	if shard != "" && (!sharded || !validPart(shard)) {
+		return fmt.Errorf("store: list %v shard %q: %w", kind, shard, ErrBadName)
+	}
+	kindDir, err := f.kindDir(dir)
+	if err != nil {
+		return fmt.Errorf("store: list %v: %w", kind, err)
+	}
+	var batch []Item
+	switch {
+	case kindDir == "":
+		return nil
+	case !sharded:
+		return f.eachFile(ctx, kindDir, "", &batch, fn)
+	case shard != "":
+		p := filepath.Join(kindDir, shard)
+		isShard, err := isShardDir(p)
+		if err != nil {
+			return fmt.Errorf("store: list %v shard %s: %w", kind, shard, err)
+		}
+		if !isShard {
+			return nil
+		}
+		return f.eachFile(ctx, p, shard+"/", &batch, fn)
+	}
+	return f.eachEntry(ctx, kindDir, func(shards []os.DirEntry) error {
+		for _, e := range shards {
+			if !isShardEntry(e) {
+				continue
+			}
+			if err := f.eachFile(ctx, filepath.Join(kindDir, e.Name()), e.Name()+"/", &batch, fn); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// eachFile reads the folder dir, keys/ or a shard folder, listBatch entries
+// at a time (eachEntry), and hands fn the files a reader considers among
+// each read (listFiles), each named prefix followed by the file's name,
+// when there are any. batch holds them, and is reused from one read to the
+// next.
+func (f *Folder) eachFile(ctx context.Context, dir, prefix string, batch *[]Item, fn func([]Item) error) error {
+	return f.eachEntry(ctx, dir, func(entries []os.DirEntry) error {
+		items, err := listFiles(entries, prefix, (*batch)[:0])
+		if err != nil || len(items) == 0 {
+			return err
+		}
+		*batch = items
+		return fn(items)
+	})
+}
+
+// openFolderToList opens a folder below the vault folder for ListEach,
+// which reads it a batch at a time. It opens only a folder (dirFlags), as
+// os.ReadDir does for List, so a named pipe swapped in for the folder after
+// ListEach looked at it fails at once instead of waiting (F-195). Tests wrap
+// it to make that swap.
+var openFolderToList = func(dir string) (*os.File, error) {
+	return os.OpenFile(dir, os.O_RDONLY|dirFlags, 0)
+}
+
+// eachEntry reads the folder dir below the vault folder listBatch entries
+// at a time, in the order the system gives them, and calls fn with each
+// read, checking ctx before each. fn's error, or ctx's, is returned as it
+// is. A folder that does not exist reads as empty, as long as the vault
+// folder itself is still there (rootGone).
+func (f *Folder) eachEntry(ctx context.Context, dir string, fn func([]os.DirEntry) error) error {
+	d, err := openFolderToList(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return f.rootGone()
+	}
+	if err != nil {
+		return fmt.Errorf("store: list: %w", err)
+	}
+	defer d.Close()
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		entries, err := d.ReadDir(listBatch)
+		if len(entries) > 0 {
+			if err := fn(entries); err != nil {
+				return err
+			}
+		}
+		switch {
+		case errors.Is(err, io.EOF), err == nil && len(entries) == 0:
+			return nil
+		case err != nil:
+			return fmt.Errorf("store: list: %w", err)
+		}
+	}
+}
+
+// readFiles reads the folder dir, keys/ or a shard folder, whole, and
+// appends its files to items (listFiles).
+func (f *Folder) readFiles(dir, prefix string, items []Item) ([]Item, error) {
 	entries, err := f.readDir(dir)
 	if err != nil {
 		return nil, err
 	}
+	return listFiles(entries, prefix, items)
+}
+
+// listFiles appends to items the regular files among entries, the entries
+// of keys/ or of a shard folder, each named prefix followed by the file's
+// name. It skips the names that macOS or Windows writes into folders
+// (F-236). List and ListEach both decide with it which files a reader
+// considers.
+func listFiles(entries []os.DirEntry, prefix string, items []Item) ([]Item, error) {
 	for _, e := range entries {
 		if !e.Type().IsRegular() || !validPart(e.Name()) || systemName(e.Name()) {
 			continue
@@ -153,6 +281,11 @@ func (f *Folder) listFiles(dir, prefix string, items []Item) ([]Item, error) {
 	}
 	return items, nil
 }
+
+// isShardEntry reports whether e, an entry of packs/ or log/, is a shard
+// folder a reader considers: a folder, not a link, whose name does not
+// begin with "." (F-017). List and ListEach both decide with it.
+func isShardEntry(e os.DirEntry) bool { return e.IsDir() && validPart(e.Name()) }
 
 // ShardTimes returns the modification time of each shard folder of packs/ or
 // log/ that a reader considers (F-017), keyed by its name, with one Lstat of
@@ -368,15 +501,22 @@ var readFolder = os.ReadDir
 func (f *Folder) readDir(dir string) ([]os.DirEntry, error) {
 	entries, err := readFolder(dir)
 	if errors.Is(err, fs.ErrNotExist) {
-		if _, rootErr := os.Stat(f.root); rootErr != nil {
-			return nil, fmt.Errorf("store: vault folder: %w", rootErr)
-		}
-		return nil, nil
+		return nil, f.rootGone()
 	}
 	if err != nil {
 		return nil, fmt.Errorf("store: list: %w", err)
 	}
 	return entries, nil
+}
+
+// rootGone returns nil while the vault folder is there, and otherwise an
+// error that says it is gone: a folder below the vault folder that does not
+// exist reads as empty only while the vault folder itself is there.
+func (f *Folder) rootGone() error {
+	if _, err := os.Stat(f.root); err != nil {
+		return fmt.Errorf("store: vault folder: %w", err)
+	}
+	return nil
 }
 
 // Get opens a regular file of the vault folder for reading. A missing file

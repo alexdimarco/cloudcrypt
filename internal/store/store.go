@@ -86,7 +86,7 @@ func (k Kind) folder() (dir string, sharded, ok bool) {
 	return "", false, false
 }
 
-// Item is one file that List found.
+// Item is one file that List or ListEach found.
 type Item struct {
 	Name    string    // relative to the kind's folder, as Store's names are
 	Size    int64     // in bytes, when listed
@@ -102,6 +102,42 @@ type ShardTimer interface {
 	// its name. A kind folder that does not exist yet has no shard. KindKey
 	// has no shard folders and gives ErrBadName.
 	ShardTimes(ctx context.Context, kind Kind) (map[string]time.Time, error)
+}
+
+// BatchLister is an optional interface of a Store that hands a listing over
+// in batches, so that its caller never holds the whole listing of a folder:
+// a keys/ that someone filled with very many files then costs the caller
+// time, not memory (the slice 4 plan, section 2.6 and residual R8). Folder
+// implements it.
+type BatchLister interface {
+	// ListEach calls fn with the files that List would return for kind and
+	// shard, a batch at a time: the same files, found by the same rules
+	// (F-016, F-017, F-236), each with its size and modification time. A
+	// folder that does not exist yet hands over nothing. A caller may rely
+	// on what follows, and on nothing more.
+	//
+	// Each batch holds at least one item and at most the store's batch
+	// size, 1,024 for Folder. fn is called with one batch at a time, never
+	// concurrently, and the slice is valid only until fn returns: ListEach
+	// may reuse it for the next batch, so fn copies the items it keeps.
+	//
+	// The items come in no promised order: in the order the store reads
+	// them, which need not be name order and may differ from one listing
+	// to the next. A caller that needs an order sorts what it keeps.
+	//
+	// A kind or shard that List refuses gives ErrBadName before fn is
+	// called. ctx is checked before each batch is read, and when it has
+	// ended ListEach returns ctx.Err() as it is. An error from fn stops the
+	// listing at once, and ListEach returns that error as it is. Any other
+	// error is the store's, as List's errors are. After any error, the
+	// batches already handed over are only part of the listing: a file
+	// missing from them may still be in the folder.
+	//
+	// A folder that changes while it is read, as while List reads it, gives
+	// a listing of no single moment: a file added, removed or renamed
+	// meanwhile may be handed over or not, and a name removed and made
+	// again may be handed over twice.
+	ListEach(ctx context.Context, kind Kind, shard string, fn func([]Item) error) error
 }
 
 // Errors the store returns. Callers test them with errors.Is.

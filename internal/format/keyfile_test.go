@@ -630,6 +630,79 @@ func TestKeyFileCutoffRemovalRefused(t *testing.T) {
 	}
 }
 
+// TestCutoffBodyHash checks the hash by which a device records a cutoff
+// block in its anchors and compares blocks across key files (M2 design 6.2
+// and 7.2; M2-D25). In a key file with three cutoff blocks, each opened
+// block's BodyHash is the SHA-256 of that block's body as the file stores
+// it, and the hashes ascend strictly in the order the blocks are stored and
+// opened (F-169). A later key file that copies the blocks byte for byte
+// gives each the same hash, and a block a caller builds, which has no
+// stored body, reports none.
+// Rules: F-169.
+// Break it by: in Cutoff.BodyHash, return the hash of the block's plaintext
+// instead of its stored body.
+func TestCutoffBodyHash(t *testing.T) {
+	r := newKFTestReplaced(t)
+	spec := r.cur.spec(1)
+	spec.History = []HistoryEntry{{KeyID: r.old.keyID, KeyGen: r.old.keyGen, Key: r.old.vk}}
+	var built []Cutoff
+	for i := range 3 {
+		run := r.run
+		run.NewestSeq += uint64(i)
+		built = append(built, Cutoff{SealingKeyID: r.cur.keyID, Retired: [][16]byte{r.old.keyID}, Runs: []CutoffRun{run}})
+	}
+	spec.Cutoffs = built
+	b := kfTestEncode(t, spec)
+	o, err := kfTestParse(t, b).UnlockWithVaultKey(&r.cur.vk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, blocks := kfTestSplit(t, b)
+	var stored [][]byte
+	for _, bl := range blocks {
+		if bl.typ == kfBlockCutoff {
+			stored = append(stored, bl.body)
+		}
+	}
+	if len(stored) != 3 || len(o.Cutoffs) != 3 {
+		t.Fatalf("%d stored and %d opened cutoff blocks, want 3 of each", len(stored), len(o.Cutoffs))
+	}
+	var sums [][sha256.Size]byte
+	for i, c := range o.Cutoffs {
+		sum, ok := c.BodyHash()
+		if want := sha256.Sum256(stored[i]); !ok || sum != want {
+			t.Errorf("block %d: BodyHash %x, %v; want the SHA-256 of its stored body, %x, true", i, sum, ok, want)
+		}
+		if i > 0 && bytes.Compare(sums[i-1][:], sum[:]) >= 0 {
+			t.Errorf("block %d: its hash does not follow the hash of the block before it (F-169)", i)
+		}
+		sums = append(sums, sum)
+	}
+
+	changed := *r.cur
+	changed.password = []byte("third password")
+	next := changed.spec(2)
+	next.History, next.Cutoffs = o.History, o.Cutoffs
+	copied, err := kfTestParse(t, kfTestEncode(t, next)).UnlockWithVaultKey(&r.cur.vk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(copied.Cutoffs) != len(sums) {
+		t.Fatalf("%d cutoff blocks in the copy, want %d", len(copied.Cutoffs), len(sums))
+	}
+	for i, c := range copied.Cutoffs {
+		if sum, ok := c.BodyHash(); !ok || sum != sums[i] {
+			t.Errorf("copied block %d: BodyHash %x, %v; want the original's, %x, true", i, sum, ok, sums[i])
+		}
+	}
+
+	for i, c := range built {
+		if sum, ok := c.BodyHash(); ok || sum != [sha256.Size]byte{} {
+			t.Errorf("caller-built block %d: BodyHash %x, %v; want a zero hash and false", i, sum, ok)
+		}
+	}
+}
+
 // TestKeyFileCountCaps checks the counts of F-064 and F-068 at their caps:
 // 1,024 history entries, 1,024 retired ids and 16,384 runs are read, and one
 // more of each is refused by the decoder and by the encoder.

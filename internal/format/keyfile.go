@@ -154,6 +154,18 @@ type Cutoff struct {
 	body []byte
 }
 
+// BodyHash returns the SHA-256 of the block's exact stored body, by which a
+// device records the block in its anchors and compares blocks across key
+// files (M2 design 6.2 and 7.2), and true. A key file stores its blocks in
+// ascending order of this hash (F-169). A Cutoff a caller builds has no
+// stored body, so it returns a zero hash and false.
+func (c Cutoff) BodyHash() (sum [sha256.Size]byte, ok bool) {
+	if c.body == nil {
+		return sum, false
+	}
+	return sha256.Sum256(c.body), true
+}
+
 // KeyFile is a key file that has been parsed and range-checked but not
 // authenticated (F-074 steps 1 to 3). No key has been derived from it.
 type KeyFile struct {
