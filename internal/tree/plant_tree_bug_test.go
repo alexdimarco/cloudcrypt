@@ -19,7 +19,12 @@ package tree
 // 1 to 26 seconds, where it found one in 7 of 10 before the seeds of
 // fuzzMergeNearPlant were added (finding
 // tests/fuzz-plant-signals-not-reliable) [measured on 2026-12-11 on an
-// Apple M4 Max]; a hosted runner, whose cores are slower [judgement], may
-// find one less often. No other build sets the switch, so plain runs and
-// CI never plant it.
+// Apple M4 Max]. Run so again at commit 2c727ee, where checkEntry refuses
+// the base lists the record decoder refuses and the fuzz input's decoder
+// gives a move or a delete with no base an id no record has (commit
+// e9082d2), it found one in 8 of 10 runs, at 1 to 29 seconds [measured on
+// 2026-12-12 on that Mac, under a load average of 4 to 11 from other
+// work]. A hosted runner, whose cores are slower [judgement], may find one
+// less often. No other build sets the switch, so plain runs and CI never
+// plant it.
 func init() { plantTreeBug = true }

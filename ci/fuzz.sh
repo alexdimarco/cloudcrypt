@@ -41,7 +41,12 @@
 # so a cache only the round trip's unplanted Decode refused no longer
 # counts: such runs found it in 8 of 10 and 9 of 10 (measured on 2026-12-11
 # and 2026-12-12 on that Mac, under a load average of 20 to 29 from other
-# work). CI runs both planted builds' seeds, not their fuzzing.
+# work). At commit 2c727ee such runs found the bugs planted in
+# FuzzCacheDecode, FuzzMergeAfterDecode and FuzzMerge in 9 of 10, 10 of 10
+# and 8 of 10 runs, at 2 to 29, 1 to 27 and 1 to 29 seconds, 5 of the 27
+# finds after 25 seconds (measured on 2026-12-12 on that Mac, under a load
+# average of 4 to 11 from other work). CI runs both planted builds' seeds,
+# not their fuzzing.
 #
 # A malformed line, a target that does not exist and an empty list all fail,
 # because "go test -fuzz" with a name that matches no fuzz target passes.

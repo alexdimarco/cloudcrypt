@@ -605,7 +605,10 @@ func (r *madRun) finish(t *testing.T) {
 // seconds, and, with wantPlacedAsFull also left out of the target, the
 // incremental placement's panic on a cycle that the rendered parents hid
 // within 144 to 147 seconds [measured once each on 2026-12-11 on an Apple
-// M4 Max; the fuzzer reports every 3 seconds]. Its signal (M2 design
+// M4 Max; the fuzzer reports every 3 seconds]. With the 48 seeds it has
+// had since commit 663e59e, it found the first of these, with the break
+// below, in 1.1 seconds [measured once at commit 2c727ee on 2026-12-12 on
+// that Mac]. Its signal (M2 design
 // 11.5): a build with the tag cloudcrypt_plant_cache_bug plants in Decode
 // the bug it plants for FuzzCacheDecode (plantCacheBug, set by
 // fuzz_plant_test.go), which the fuzzer found in 9 of 10 runs of 30
@@ -613,10 +616,14 @@ func (r *madRun) finish(t *testing.T) {
 // -fuzzminimizetime=1s, at 1 to 11 seconds, each time right after Decode:
 // in 7 Stat missed a node that shows, in 2 Stat panicked on a folder entry
 // out of range [measured on 2026-12-12 on an Apple M4 Max, under a load
-// average of 20 to 29 from other work]. With its first 21 seeds, and the
-// plant a copy of Decode, it found it in 5 of 5 runs of 30 seconds within
-// 3 to 18 seconds [measured on 2026-12-11]. A hosted runner, whose cores
-// are slower [judgement], may find it later.
+// average of 20 to 29 from other work]. At commit 2c727ee it found it in
+// 10 of 10 such runs, at 1 to 27 seconds, 9 of them within 5 seconds, each
+// time Stat missing a node that shows, right after Decode [measured on
+// 2026-12-12 on that Mac, under a load average of 4 to 11 from other
+// work]. With its first 21 seeds, and the plant a copy of Decode, it found
+// it in 5 of 5 runs of 30 seconds within 3 to 18 seconds [measured on
+// 2026-12-11]. A hosted runner, whose cores are slower [judgement], may
+// find it later.
 // Break it by: in checker.folders, skip the comparison of an entry's hash
 // with its node's name's (finding hostile/cache-folder-hash-unchecked).
 func FuzzMergeAfterDecode(f *testing.F) {

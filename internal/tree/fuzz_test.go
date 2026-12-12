@@ -279,13 +279,15 @@ func fuzzCacheSeeds(tb testing.TB) [][2][]byte {
 // deadline exceeded" and no failing input]. Each of the 8 was such a
 // panic: the round trip's Decode is the planted one too, so a cache that
 // the check refuses only for an entry's hash or order decodes again, and
-// no query panics on it [judgement, from the code]. When the plant was a
-// copy of Decode, and the round trip's Decode kept the check, the fuzzer
-// found the bug in 10 of 10 such runs, at 1 to 23 seconds, and in 7 of 10
-// before the first 24 seeds were added (finding
-// tests/fuzz-plant-signals-not-reliable) [measured on 2026-12-11 on an
-// Apple M4 Max]. A hosted runner, whose cores are slower [judgement], may
-// find it less often.
+// no query panics on it [judgement, from the code]. At commit 2c727ee it
+// found such a cache in 9 of 10 such runs, at 2 to 29 seconds, each time
+// List panicking on it [measured on 2026-12-12 on that Mac, under a load
+// average of 4 to 11 from other work]. When the plant was a copy of
+// Decode, and the round trip's Decode kept the check, the fuzzer found the
+// bug in 10 of 10 such runs, at 1 to 23 seconds, and in 7 of 10 before the
+// first 24 seeds were added (finding tests/fuzz-plant-signals-not-reliable)
+// [measured on 2026-12-11 on an Apple M4 Max]. A hosted runner, whose cores
+// are slower [judgement], may find it less often.
 func FuzzCacheDecode(f *testing.F) {
 	for _, seed := range fuzzCacheSeeds(f) {
 		f.Add(seed[0], seed[1])
