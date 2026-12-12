@@ -733,6 +733,15 @@ func TestMemoryMeasureCountsTheProcess(t *testing.T) {
 // Merge has returned, and with the seen set's arithmetic set so that a
 // peak 4 MiB above that point is over the limit, the run's check must fail
 // on the phase.
+// The file held 100,000 versions until commit 935eb3e grew it to 260,000,
+// after the working form of LR-17 shrank the slow path's memory: with
+// 100,000 the phase's peak stands only 6.3 to 6.8 MiB above the process's
+// memory once Merge has returned, under the bar of 8 MiB, which did not
+// change. With 260,000 the bar still tells a working hook from a broken
+// one: the peak stands 15.8 to 16.4 MiB above it with the hook in place,
+// 0.36 MiB with the slow path's call moved after its working set is let
+// go, and the phase has no sample with peakHook left nil [measured on
+// 2026-12-12 at commit d77e245, Apple M4 Max, without the race detector].
 // Break it by: in peakRecorder.hookTree, leave peakHook nil.
 func TestMemoryPeakHookIsChecked(t *testing.T) {
 	// The file's versions go to the Builder a part at a time, so that the
