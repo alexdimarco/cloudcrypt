@@ -51,9 +51,13 @@ import (
 // next tries. A refusal of a misnamed file is remembered only by its object
 // id past a full listing (F-162): each such file is read again at each full
 // listing, whatever its size and time. A file whose class rests on the keys
-// held is read again once they change (M2-D52). packs/ is listed by name
-// and size only (design 5.4.1), for the presence check of the plan's 3.2
-// step 8, which comes with sub-step 8.
+// held is read again once they change (M2-D52). What the listing keeps of
+// files that cannot merge, and of misnamed files, is kept within the budget
+// of the plan's S4-11 (caps.go): a file past it keeps no row, is counted in
+// Status.Overflow, and is read again at each listing of its shard folder,
+// so at each full listing, and once the keys held change when its class
+// rests on them. packs/ is listed by name and size only (design 5.4.1), for
+// the presence check of the plan's 3.2 step 8, which comes with sub-step 8.
 
 // listedKinds are the kinds a listing walks, in its order.
 var listedKinds = [...]store.Kind{store.KindSegment, store.KindPack}
@@ -76,8 +80,10 @@ func sigOf(it store.Item) fileSig { return fileSig{size: it.Size, mtime: it.ModT
 // The segments merged are the seen set's (seenSet), not named's, so named
 // holds the files of log/ that cannot merge: refused, of another build,
 // waiting for a key, not authentic, held or under a retired key. A writer
-// of the folder with no key decides how many those are; the cap of the
-// plan's S4-11 on them comes later in sub-step 7.
+// of the folder with no key decides how many those are, so named, misnamed
+// and misRefused are kept within the budget of the plan's S4-11 (capBytes;
+// caps.go): a file past it keeps no row and is counted, by shard folder, in
+// over.
 type listSession struct {
 	// shardTimes holds, for each kind, the time the store gave each shard
 	// folder when it was last listed (store.ShardTimer).
@@ -117,6 +123,12 @@ type listSession struct {
 	// once they change (the plan's 2.3, segClass; M2-D52).
 	keys      uint64
 	keyDigest [sha256.Size]byte
+	// bytes is what the rows of named, misnamed and misRefused cost, as
+	// namedRowCost and nameRowCost count them, kept within capBytes
+	// (S4-11); over holds, by shard folder of log/, what the last listing
+	// of each counted past it.
+	bytes, capBytes int
+	over            map[string]*shardOver
 }
 
 // namedFile is a file of log/ read under its own name that is not in the
@@ -179,19 +191,22 @@ type idRefusal struct {
 }
 
 // newListSession returns the listing state of a session whose timers, as
-// loaded, hold t: the identifications of misnamed files survive a restart,
-// so an unchanged copy is not read again (design 5.4).
-func newListSession(t *state.Timers) *listSession {
+// loaded, hold t, with capBytes the budget of its rows of files that cannot
+// merge (S4-11): the identifications of misnamed files survive a restart,
+// within the budget, so an unchanged copy is not read again (design 5.4).
+func newListSession(t *state.Timers, capBytes int) *listSession {
 	ls := &listSession{
 		shardTimes: map[store.Kind]map[string]time.Time{},
 		arriving:   map[string]*arrival{},
 		misnamed:   map[string]*misnamedFile{},
 		misRefused: map[string]*misRefusal{},
 		refused:    map[wire.ObjectID]*idRefusal{},
+		capBytes:   capBytes,
+		over:       map[string]*shardOver{},
 	}
 	for _, m := range t.Misnamed {
 		if strings.HasPrefix(m.Name, "log/") {
-			ls.misnamed[m.Name] = &misnamedFile{sig: fileSig{size: int64(m.Size), mtime: m.ModTime}, id: m.ObjectID}
+			ls.putMisnamed(m.Name, &misnamedFile{sig: fileSig{size: int64(m.Size), mtime: m.ModTime}, id: m.ObjectID})
 		}
 	}
 	return ls
@@ -229,6 +244,10 @@ type listFacts struct {
 	// held for an unknown must-understand item (F-036) under a key current
 	// now, which are admitted and so stop writes (StopNewerFormat).
 	newerFiles, held int
+	// overSegments counts the files of log/ past the budget of S4-11, kept
+	// in no row: segments that cannot merge, and misnamed copies of others
+	// (Status.Overflow.Segments).
+	overSegments int
 }
 
 // listFolder lists log/ and packs/ and identifies the files of log/ that
@@ -248,7 +267,8 @@ type listFacts struct {
 // and the rows of the seen set whose records the tree does not hold that it
 // read. A failed write of a facts file stops it as a store error does.
 // What the listing keeps in timers is saved, and what Status reports
-// published, after the merge (saveListing; the plan's 3.2 step 9 and
+// published, once the seen set is saved and before the merge publishes its
+// first step (saveListing; design 5.3 step 9; the plan's 3.2 step 9 and
 // 3.5).
 func (v *Vault) listFolder(ctx context.Context, now time.Time, atOpen bool) (map[wire.ObjectID]*pendingSeg, error) {
 	ls := v.list
@@ -280,13 +300,14 @@ func (v *Vault) listFolder(ctx context.Context, now time.Time, atOpen bool) (map
 // and timers is not of a newer schema (design 6.1; S4-7 leaves timers
 // written), and then publishes what Status reports of the listing, so that
 // the facts Status reports change only once state holds what they rest on
-// (design 6.3). A failed save of timers stops the refresh, and the next
-// listing saves them.
+// (design 6.3). It runs before the merge publishes anything (design 5.3
+// step 9), so a failed save of timers stops the refresh before it publishes
+// a view; the next listing saves them.
 func (v *Vault) saveListing() error {
 	t, changed := v.list.timers(v.ss.timers)
 	if changed && !v.ss.timersNewer {
 		if err := v.ss.dir.SaveTimers(t); err != nil {
-			return fmt.Errorf("engine: saving timers: %w", err)
+			return failed(fmt.Errorf("engine: saving timers: %w", err), false)
 		}
 	}
 	v.ss.timers = t
@@ -378,6 +399,14 @@ func (ls *listSession) dueShards(now time.Time) map[string]bool {
 			due[shardOf(rel)] = true
 		}
 	}
+	// A shard folder that holds files past the budget of S4-11 whose class
+	// rests on the keys held is listed again, and those files read, once the
+	// keys change, as a row's would be (caps.go).
+	for shard, o := range ls.over {
+		if o.keyBound && o.keys != ls.keys {
+			due[shard] = true
+		}
+	}
 	return due
 }
 
@@ -410,7 +439,9 @@ func (ls *listSession) timers(t *state.Timers) (*state.Timers, bool) {
 // facts returns what Status reports of the listing, with current the keys
 // current now: the files refused by F-028 or F-030, one count per file, and
 // the segments held under F-036 under a current key, one count per object
-// id however many copies hold it (F-021).
+// id however many copies hold it (F-021), but past the budget of S4-11,
+// where each file counts, its object id being kept nowhere [judgement]; and
+// the files counted past that budget.
 func (ls *listSession) facts(current map[[16]byte]bool) *listFacts {
 	f := &listFacts{}
 	for _, a := range ls.arriving {
@@ -438,6 +469,11 @@ func (ls *listSession) facts(current map[[16]byte]bool) *listFacts {
 		}
 	}
 	f.held = len(held)
+	for _, o := range ls.over {
+		f.overSegments += o.files
+		f.newerFiles += o.newer
+		f.held += o.held
+	}
 	return f
 }
 
@@ -475,6 +511,9 @@ type lister struct {
 	ss      *sessionState
 	pending map[wire.ObjectID]*pendingSeg
 	kept    int
+	// shard is the shard folder of log/ being listed, "" for every shard at
+	// once, whose files past the budget of S4-11 count in ls.over[shard].
+	shard string
 }
 
 // list lists the shard folders of kind that this listing lists, one at a
@@ -513,6 +552,13 @@ func (l *lister) list(kind store.Kind) error {
 		listed[shard] = true
 	}
 	l.ls.shardTimes[kind] = times
+	if kind == store.KindSegment {
+		for shard := range l.ls.over {
+			if _, ok := times[shard]; !ok {
+				delete(l.ls.over, shard)
+			}
+		}
+	}
 	if l.full {
 		// Every shard folder there is was listed, so an entry the listing
 		// did not list is of a file gone, also in a shard folder that went
@@ -538,6 +584,11 @@ func (l *lister) listShard(kind store.Kind, shard string) error {
 	handle := l.segment
 	if kind == store.KindPack {
 		handle = l.pack
+	} else {
+		// What the last listing of this shard folder counted past the
+		// budget of S4-11 is counted again from its files.
+		l.shard = shard
+		delete(l.ls.over, shard)
 	}
 	each := func(items []store.Item) error {
 		for _, it := range items {
@@ -685,16 +736,18 @@ func (l *lister) read(it store.Item, rel string, sig fileSig, claimed wire.Objec
 		switch {
 		case r != nil && l.set.name(r) == rel:
 			r.size, r.mtime = uint32(min(sig.size, 1<<32-1)), mtimeCheck(sig.mtime)
-			delete(l.ls.named[id[0]], id)
+			l.ls.dropNamed(id)
 		case c == segAdmitted:
-			delete(l.ls.named[id[0]], id)
-		default:
-			l.ls.setNamed(id, &namedFile{sig: sig, class: c, key: key, keys: l.ls.keys, epoch: cur})
+			l.ls.dropNamed(id)
+		case !l.ls.putNamed(id, &namedFile{sig: sig, class: c, key: key, keys: l.ls.keys, epoch: cur}):
+			l.overflow(c, key)
 		}
 		return nil
 	}
-	delete(l.ls.misRefused, rel)
-	l.ls.misnamed[rel] = &misnamedFile{sig: sig, id: id, class: c, key: key, keys: l.ls.keys, epoch: cur}
+	l.ls.dropMisRefused(rel)
+	if !l.ls.putMisnamed(rel, &misnamedFile{sig: sig, id: id, class: c, key: key, keys: l.ls.keys, epoch: cur}) {
+		l.overflow(c, key)
+	}
 	return nil
 }
 
@@ -810,10 +863,10 @@ func (l *lister) arrive(rel string, sig fileSig, claimed wire.ObjectID, fits boo
 	}
 	w = min(w, l.fullEvery)
 	a.sig, a.wait, a.next, a.epoch = sig, w, l.now.Add(w), l.ls.epoch
-	delete(l.ls.misnamed, rel)
-	delete(l.ls.misRefused, rel)
+	l.ls.dropMisnamed(rel)
+	l.ls.dropMisRefused(rel)
 	if fits {
-		delete(l.ls.named[claimed[0]], claimed)
+		l.ls.dropNamed(claimed)
 	}
 }
 
@@ -821,16 +874,22 @@ func (l *lister) arrive(rel string, sig fileSig, claimed wire.ObjectID, fits boo
 // name by its object id with its size and time, misnamed by its name only
 // until the next full listing, and by the object id of its bytes, when
 // known (id), past it (F-162). A refusal that rests on the keys held
-// (segNotAuthentic) is read again once they change (M2-D52).
+// (segNotAuthentic) is read again once they change (M2-D52). Past the
+// budget of S4-11 it is kept nowhere, and counted (overflow).
 func (l *lister) refuse(rel string, sig fileSig, claimed wire.ObjectID, fits bool, id *wire.ObjectID, c segClass) {
 	cur, keys := l.ls.epoch, l.ls.keys
 	delete(l.ls.arriving, rel)
 	if fits {
-		l.ls.setNamed(claimed, &namedFile{sig: sig, class: c, keys: keys, epoch: cur})
+		if !l.ls.putNamed(claimed, &namedFile{sig: sig, class: c, keys: keys, epoch: cur}) {
+			l.overflow(c, [16]byte{})
+		}
 		return
 	}
-	delete(l.ls.misnamed, rel)
-	l.ls.misRefused[rel] = &misRefusal{sig: sig, class: c, keys: keys, epoch: cur}
+	l.ls.dropMisnamed(rel)
+	if !l.ls.putMisRefused(rel, &misRefusal{sig: sig, class: c, keys: keys, epoch: cur}) {
+		l.overflow(c, [16]byte{})
+		return
+	}
 	if id != nil {
 		l.ls.refused[*id] = &idRefusal{epoch: cur, class: c, keys: keys}
 	}
@@ -839,10 +898,10 @@ func (l *lister) refuse(rel string, sig fileSig, claimed wire.ObjectID, fits boo
 // forget drops what the listing keeps of the file rel, gone from log/.
 func (ls *listSession) forget(rel string, claimed wire.ObjectID, fits bool) {
 	delete(ls.arriving, rel)
-	delete(ls.misnamed, rel)
-	delete(ls.misRefused, rel)
+	ls.dropMisnamed(rel)
+	ls.dropMisRefused(rel)
 	if fits {
-		delete(ls.named[claimed[0]], claimed)
+		ls.dropNamed(claimed)
 	}
 }
 
@@ -857,11 +916,23 @@ func (l *lister) sweep(kind store.Kind, listed map[string]bool) {
 		return epoch != cur && (listed == nil || listed[shardOf(rel)])
 	}
 	maps.DeleteFunc(l.ls.arriving, func(rel string, a *arrival) bool { return gone(rel, a.epoch) })
-	maps.DeleteFunc(l.ls.misnamed, func(rel string, m *misnamedFile) bool { return gone(rel, m.epoch) })
-	maps.DeleteFunc(l.ls.misRefused, func(rel string, r *misRefusal) bool { return gone(rel, r.epoch) })
+	for rel, m := range l.ls.misnamed {
+		if gone(rel, m.epoch) {
+			l.ls.dropMisnamed(rel)
+		}
+	}
+	for rel, r := range l.ls.misRefused {
+		if gone(rel, r.epoch) {
+			l.ls.dropMisRefused(rel)
+		}
+	}
 	for b, named := range l.ls.named {
 		if listed == nil || listed[shardNames[b]] {
-			maps.DeleteFunc(named, func(_ wire.ObjectID, n *namedFile) bool { return n.epoch != cur })
+			for id, n := range named {
+				if n.epoch != cur {
+					l.ls.dropNamed(id)
+				}
+			}
 		}
 	}
 }

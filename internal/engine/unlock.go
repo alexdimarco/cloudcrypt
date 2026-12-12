@@ -22,7 +22,9 @@ var errUnlockOtherVault = errors.New("engine: the unlocker expects another vault
 // Unlock tries u on the key files of keys/ that this session has not
 // authenticated yet, set-aside ones included, highest fileGen first and, for
 // a password, within F-077's caps (design 7.7, "Unlock"; the slice 4 plan's
-// 4.7). keys/ is read again first, as a refresh reads it. When a file opens,
+// 4.7). keys/ is read again first, as a refresh reads it, within the cap of
+// the plan's S4-11 (keySession.reread): a file past it keeps no row, so an
+// Unlock does not try it. When a file opens,
 // its key becomes one the session holds, and the key-file pass runs as at a
 // refresh: it authenticates the files that key reaches, records them within
 // the budget of the plan's 5.4, and saves the keyfiles copies, then anchors
@@ -70,8 +72,10 @@ var errUnlockOtherVault = errors.New("engine: the unlocker expects another vault
 // gives format.ErrUnlock, and a saved key ErrStaleKey, as at Open (design
 // 5.2 step 4). A recovery key of another vault gives
 // format.ErrRecoveryKeyOtherVault (F-146). Unlock never writes to the vault
-// folder.
-func (v *Vault) Unlock(ctx context.Context, u Unlocker) error {
+// folder. A failed access to this device's state stops it before it acts,
+// and Status gives its time and class as LastStateWriteFailure (design 6.3;
+// M2R-55).
+func (v *Vault) Unlock(ctx context.Context, u Unlocker) (err error) {
 	if err := u.check(); err != nil {
 		return err
 	}
@@ -80,6 +84,7 @@ func (v *Vault) Unlock(ctx context.Context, u Unlocker) error {
 	if v.closed {
 		return ErrClosed
 	}
+	defer func() { v.noteFailure(err) }()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -90,7 +95,7 @@ func (v *Vault) Unlock(ctx context.Context, u Unlocker) error {
 		return format.ErrRecoveryKeyOtherVault
 	}
 	now := v.o.Clock.Now()
-	rows, err := v.keys.reread(ctx, v.s, v.o.Floor, now, v.o.Limits.FullListing)
+	rows, err := v.keys.reread(ctx, v.s, v.o.Floor, now, v.o.Limits.FullListing, v.keyKeeper())
 	if err != nil {
 		return fmt.Errorf("engine: reading keys/: %w", err)
 	}

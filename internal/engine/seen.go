@@ -7,7 +7,9 @@
 package engine
 
 import (
+	"bytes"
 	"cmp"
+	"context"
 	"fmt"
 	"hash/maphash"
 	"maps"
@@ -295,7 +297,9 @@ type pendingSeg struct {
 // Open's rebuild merges. A failed load or save stops the refresh before it
 // publishes anything (design 6.3). A crash between two saves leaves the
 // same, or shards that name segments seen/tags does not count yet, which
-// the repair at Open of the plan's 3.5, still to come, puts right.
+// the repair at Open of the plan's 3.5 puts right (repairSeenTags); the
+// facts files of the segments whose rows were not saved are removed at Open
+// (cleanFacts).
 func (v *Vault) saveSeen(add []*pendingSeg) (stopped bool, err error) {
 	byShard := map[byte][]*pendingSeg{}
 	for _, p := range add {
@@ -324,18 +328,165 @@ func (v *Vault) saveSeen(add []*pendingSeg) (stopped bool, err error) {
 			}
 		}
 		if err := v.ss.dir.SaveSeenShard(b, out); err != nil {
-			return false, fmt.Errorf("engine: saving %s: %w", name, err)
+			return false, failed(fmt.Errorf("engine: saving %s: %w", name, err), false)
 		}
 	}
 	tags := seenTagsWith(v.ss.seenTags, add)
 	if err := v.ss.dir.SaveSeenTags(tags); err != nil {
-		return false, fmt.Errorf("engine: saving seen/tags: %w", err)
+		return false, failed(fmt.Errorf("engine: saving seen/tags: %w", err), false)
 	}
 	v.ss.seenTags = tags
 	for _, p := range add {
 		v.seen.add(&p.entry, rowUnmerged)
 	}
 	return false, nil
+}
+
+// seenEntries returns the entries of the seen/xx files for the rows of the
+// object ids ids, by object id, each shard file loaded once: the one
+// accessor through which the rows' full SHA-256 and previous-segment hash,
+// which a row in memory does not keep, are read (the main Claude session's
+// decision D2; the plan's 2.3), as the acceptance walk of slice 6 and the
+// fork rule of slice 5 will read them. A shard file that loads damaged or
+// newer gives none, and starts S4-7 (sessionState.note); a load that fails
+// otherwise is returned, a read that failed for now (design 6.3).
+func (ss *sessionState) seenEntries(ids []wire.ObjectID) (map[wire.ObjectID]state.SeenEntry, error) {
+	byShard := map[byte]map[wire.ObjectID]bool{}
+	for _, id := range ids {
+		if byShard[id[0]] == nil {
+			byShard[id[0]] = map[wire.ObjectID]bool{}
+		}
+		byShard[id[0]][id] = true
+	}
+	out := map[wire.ObjectID]state.SeenEntry{}
+	for _, b := range slices.Sorted(maps.Keys(byShard)) {
+		sh, err := ss.dir.LoadSeenShard(b)
+		if err := ss.note(fmt.Sprintf("seen/%02x", b), true, err); err != nil {
+			return nil, err
+		}
+		if sh == nil {
+			continue
+		}
+		for _, e := range sh.Entries {
+			if id := wire.ObjectID(e.ObjectID()); byShard[b][id] {
+				out[id] = e
+			}
+		}
+	}
+	return out, nil
+}
+
+// repairSeenTags is the second repair of the plan's 3.5 at Open (its 3.1
+// step 6): seen/tags is saved after the seen/xx files it goes with, so a
+// crash between them leaves rows of the seen set whose sequence number is
+// above the highest one seen/tags records for their tag, never the other
+// way; so may an earlier build's crash, or damage. For each such row, its
+// SHA-256 is read from its seen/xx file (seenEntries) and its segment read
+// again by the name it was read under (loadSegment), for its seen list
+// (F-108), and seen/tags is saved with them, as the refresh that merged them
+// would have saved it (seenTagsWith): each tag's highest merged sequence
+// number and its SHA-256, and the highest sequence number of each tag its
+// seen list names, so withholding (F-233) and slice 5's seen list (F-197)
+// read current numbers. The row alone gives its tag's highest merged
+// number and its SHA-256, so seen/tags goes with the seen/xx files whether
+// or not the segment can be read; a segment that cannot be read or opened
+// now, as one that left the folder, gives no seen list, and the numbers it
+// names are not counted [judgement: a row counts as above only past its
+// tag's highest number, so no later Open reads it again; a later segment of
+// the same tag names, as F-197 builds it, at least as much, and only
+// withholding reads them, warn-only]. Nothing is repaired while S4-7 holds,
+// when no durable file is saved (the plan's 2.5). A failed save of
+// seen/tags, or a load of a seen/xx file that fails for now, stops Open
+// before it acts (design 6.3).
+func (v *Vault) repairSeenTags(ctx context.Context) error {
+	if v.ss.durableBad {
+		return nil
+	}
+	top := map[[16]byte]uint64{}
+	for _, t := range v.ss.seenTags.Tags {
+		top[t.Tag] = t.HighestSeq
+	}
+	var above []wire.ObjectID
+	v.seen.each(func(r *seenRow) {
+		if r.flags&rowGone == 0 && r.seq > top[v.seen.tag(r)] {
+			above = append(above, r.id)
+		}
+	})
+	if len(above) == 0 {
+		return nil
+	}
+	slices.SortFunc(above, func(a, b wire.ObjectID) int { return bytes.Compare(a[:], b[:]) })
+	entries, err := v.ss.seenEntries(above)
+	if err != nil || v.ss.durableBad {
+		return err
+	}
+	var add []*pendingSeg
+	for _, id := range above {
+		e, ok := entries[id]
+		if !ok {
+			continue
+		}
+		p := &pendingSeg{id: id, rel: e.Name, key: e.KeyID, fresh: true, entry: e}
+		seg, ok, err := v.loadSegment(ctx, p)
+		if err != nil {
+			return err
+		}
+		if ok {
+			p.named = slices.Clone(seg.Seen)
+		}
+		add = append(add, p)
+	}
+	if len(add) == 0 {
+		return nil
+	}
+	tags := seenTagsWith(v.ss.seenTags, add)
+	if err := v.ss.dir.SaveSeenTags(tags); err != nil {
+		return failed(fmt.Errorf("engine: saving seen/tags: %w", err), false)
+	}
+	v.ss.seenTags = tags
+	return nil
+}
+
+// cleanFacts removes the facts files of the segments that no entry of the
+// seen set names, gone ones included, and that are not own (the plan's 3.1
+// step 8; M2R-9, M2R-12): a refresh writes a segment's facts file before its
+// row joins the seen set, so a refresh stopped between the two, as by a
+// failed save or a crash, leaves a facts file that no row names, which the
+// segment's next admission writes again if it is still in the folder. Own
+// facts files wait for slice 5's rule of a fresh tag [judgement, the plan's
+// 2.5]. Nothing is removed while S4-7 holds, when the seen set as loaded
+// lacks the rows of a shard file that loaded damaged or newer, whose
+// segments' facts accepting the folder reads (the plan's 4.8 step 5). A
+// listing of the facts files or a removal that fails now leaves the files
+// for the next Open, and stops nothing [judgement: a facts file no row names
+// changes no decision]; only the context's end is an error.
+func (v *Vault) cleanFacts(ctx context.Context) error {
+	if v.ss.durableBad {
+		return nil
+	}
+	var drop []wire.ObjectID
+	err := v.ss.dir.FactsIDs(func(id [16]byte, own bool) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !own && v.seen.row(wire.ObjectID(id)) == nil {
+			drop = append(drop, wire.ObjectID(id))
+		}
+		return nil
+	})
+	if cerr := ctx.Err(); cerr != nil {
+		return cerr
+	}
+	if err != nil {
+		return nil
+	}
+	for _, id := range drop {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		_ = v.ss.dir.RemoveFacts(id)
+	}
+	return nil
 }
 
 // seenTagsWith returns t with the segments of add merged, in the order of

@@ -63,7 +63,12 @@ func (u *Unlocker) check() error {
 //     that name there, gives ErrLayout naming it (F-198).
 //  2. keys/ is listed, and each file read once, at most its cap and one
 //     byte, and classed: not delivered, not ready, of another build,
-//     refused, or parsed, its header unverified (F-007, F-018, F-161).
+//     refused, or parsed, its header unverified (F-007, F-018, F-161). The
+//     rows are kept within the cap of the plan's S4-11 (keyKeeper), a key
+//     file that parses, of the vault u expects, first; when this reading
+//     passed the cap, keys/ is read again once this device's state of the
+//     vault is open, so the rows of the key files it records are kept
+//     first.
 //  3. When every key file is of another build and this device's state of
 //     the vault u expects records no key file it authenticated, Open
 //     refuses with ErrOtherBuild, F-164's message, and makes no state
@@ -112,9 +117,17 @@ func (u *Unlocker) check() error {
 //     file of them that u opened is such a key replacement, Open gives
 //     ErrStaleKey and saves nothing (F-213, as draft 7 amends its last
 //     sentence; M2-D68; keyPass.refused).
+//     The pass also repairs what a crash between a keyfiles copy and its
+//     anchors entry leaves (the plan's 3.5): a recorded key file present
+//     whose copy is missing is copied again, and a copy of no entry dropped;
+//     and seen/tags is brought up to rows of the seen set above it, as a
+//     crash between the seen/xx files and seen/tags leaves them
+//     (repairSeenTags).
 //  7. The tree of the seen set is rebuilt, each segment of it read again
 //     (rebuild; the plan's 3.1 step 7 and 3.4); loading the tree's cache
-//     instead comes with sub-step 9 of the plan.
+//     instead comes with sub-step 9 of the plan. The facts files that no
+//     row of the seen set names, and that are not own, are removed
+//     (cleanFacts; the plan's 3.1 step 8).
 //  8. A full listing of log/ and packs/, one shard folder at a time, which
 //     reads, identifies and classifies each file of log/, and merges the
 //     segments admitted under a current key, saved in the seen set first
@@ -136,11 +149,14 @@ func Open(ctx context.Context, s store.Store, u Unlocker, o Options) (*Vault, er
 	if err := checkLayout(ctx, s); err != nil {
 		return nil, err
 	}
-	rows, err := readKeys(ctx, s, o.Floor)
+	// Before this device's state of the vault is open, the cap of S4-11
+	// cannot keep the rows of the key files it records first; open reads
+	// keys/ again once it is, if this reading passed the cap.
+	rows, over, err := readKeys(ctx, s, o.Floor, newKeyKeeper(o.tableCaps().keyRows, nil, u.VaultID, nil, nil))
 	if err != nil {
 		return nil, fmt.Errorf("engine: reading keys/: %w", err)
 	}
-	op := &opener{ctx: ctx, s: s, u: &u, o: &o, now: o.Clock.Now(), rows: rows}
+	op := &opener{ctx: ctx, s: s, u: &u, o: &o, now: o.Clock.Now(), rows: rows, over: over}
 	if err := op.otherBuild(); err != nil {
 		return nil, err
 	}
@@ -177,7 +193,7 @@ func checkLayout(ctx context.Context, s store.Store) error {
 // (F-165; M2-D66). State is read with state.OpenReadOnly, so a refusal makes
 // no state folder (the slice 4 plan's 2.5).
 func (op *opener) otherBuild() error {
-	if len(op.rows) == 0 {
+	if len(op.rows) == 0 || op.over.notOther {
 		return nil
 	}
 	for i := range op.rows {
@@ -223,7 +239,10 @@ var errKeyFileArriving = errors.New("engine: a newer key file is still arriving;
 func waiting(reason error) error { return &wire.Error{Class: wire.Waiting, Offset: -1, Err: reason} }
 
 // hasVaultFile reports whether keys/ holds a delivered key file that
-// parsed, of the vault vault, or of any vault for the zero id.
+// parsed, of the vault vault, or of any vault for the zero id. Past the cap
+// of S4-11 it need not look: a key file that parses, of the vault Open
+// expects or of any vault when joining, ranks first, so one keeps a row
+// whenever one is there (keyKeeper).
 func (op *opener) hasVaultFile(vault [16]byte) bool {
 	for i := range op.rows {
 		if r := &op.rows[i]; r.class == keyParsed && (vault == [16]byte{} || r.hdr.VaultID == vault) {
@@ -346,8 +365,31 @@ type opener struct {
 	o    *Options
 	now  time.Time
 	rows []keyRow
+	// over is what the reading of keys/ counted past the cap of S4-11.
+	over keyOverflow
 	// recorded caches records.
 	recorded *bool
+}
+
+// reread reads keys/ again once this device's state of the vault is open,
+// as ss, when the first reading passed the cap of S4-11 without the rows of
+// the key files this device records, so that they are kept first
+// (keyKeeper), with the file of SHA-256 pin, the one an unlocker opened,
+// when it is set.
+func (op *opener) reread(ss *sessionState, vault [16]byte, pin *[sha256.Size]byte) error {
+	if op.over.files == 0 {
+		return nil
+	}
+	keep := newKeyKeeper(op.o.tableCaps().keyRows, recordedOf(ss.anchors), vault, setAsideOf(ss.anchors), nil)
+	if pin != nil {
+		keep.pinned[*pin] = true
+	}
+	rows, over, err := readKeys(op.ctx, op.s, op.o.Floor, keep)
+	if err != nil {
+		return fmt.Errorf("engine: reading keys/: %w", err)
+	}
+	op.rows, op.over = rows, over
+	return nil
 }
 
 // open chooses the vault, authenticates u, loads state and runs the
@@ -368,6 +410,10 @@ func (op *opener) open() (*Vault, error) {
 			}
 		}
 		if ss, err = openState(op.o, vault); err != nil {
+			return nil, err
+		}
+		if err := op.reread(ss, vault, nil); err != nil {
+			ss.close()
 			return nil, err
 		}
 		if err := ss.noteKeyFiles(op.rows, op.now); err != nil {
@@ -393,6 +439,11 @@ func (op *opener) open() (*Vault, error) {
 		}
 		if ss, err = openState(op.o, opened.Header.VaultID); err != nil {
 			opened.Wipe()
+			return nil, err
+		}
+		if err := op.reread(ss, opened.Header.VaultID, &sum); err != nil {
+			opened.Wipe()
+			ss.close()
 			return nil, err
 		}
 		if err := ss.noteKeyFiles(op.rows, op.now); err != nil {
@@ -713,7 +764,7 @@ func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha
 	ring := newKeyRing()
 	ring.root(keyID, &opened.VaultKey)
 	opened.Wipe()
-	ks := newKeySession(vault, keyID, op.rows, op.now, op.o.Limits.FullListing, ss.keyFiles.Files)
+	ks := newKeySession(vault, keyID, op.rows, op.over, op.now, op.o.Limits.FullListing, ss.keyFiles.Files)
 	switch {
 	case op.u.Password != nil:
 		ks.pwOpened[sum] = true
@@ -732,16 +783,26 @@ func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha
 	}
 	// keyfiles is held only while it is used (the slice 4 plan's 2.5).
 	ss.keyFiles = nil
-	// The tree of the seen set, rebuilt with no cache (the plan's 3.1 step
-	// 7); then a full listing of log/ and packs/, which classifies what it
-	// reads by the keys this pass found current, and merges what it admits
-	// (its step 9). Open publishes once, at its end.
+	// The repair of seen/tags of the plan's 3.5 (its 3.1 step 6; the repair
+	// of a keyfiles copy and its anchors entry is the key-file pass's);
+	// the tree of the seen set, rebuilt with no cache (step 7); the clean-up
+	// of facts files (step 8); then a full listing of log/ and packs/, which
+	// classifies what it reads by the keys this pass found current, and
+	// merges what it admits (step 9). Open publishes once, at its end.
 	v.anchors = res.anchors
 	v.seen = ss.seen
 	v.hist = &sessionStore{dir: ss.dir, src: op.o.Source}
 	v.life, v.end = context.WithCancel(context.Background())
-	v.list = newListSession(ss.timers)
+	v.list = newListSession(ss.timers, op.o.tableCaps().segBytes)
+	if err := v.repairSeenTags(op.ctx); err != nil {
+		v.abandon()
+		return nil, err
+	}
 	if err := v.rebuild(op.ctx); err != nil {
+		v.abandon()
+		return nil, err
+	}
+	if err := v.cleanFacts(op.ctx); err != nil {
 		v.abandon()
 		return nil, err
 	}
@@ -834,7 +895,8 @@ func openState(o *Options, vault [16]byte) (*sessionState, error) {
 
 // note notes that the load of the state file name gave err: a file of a
 // newer schema, or a durable one damaged in both copies, is noted, and then
-// S4-7 holds for a durable one; any other error is returned (design 6.3).
+// S4-7 holds for a durable one; any other error is returned, as a read that
+// failed for now (design 6.3; M2R-55).
 func (ss *sessionState) note(name string, durable bool, err error) error {
 	switch {
 	case err == nil:
@@ -844,7 +906,7 @@ func (ss *sessionState) note(name string, durable bool, err error) error {
 	case errors.Is(err, state.ErrDamaged):
 		ss.damaged = append(ss.damaged, name)
 	default:
-		return fmt.Errorf("engine: loading %s of this device's state: %w", name, err)
+		return failed(fmt.Errorf("engine: loading %s of this device's state: %w", name, err), true)
 	}
 	ss.durableBad = ss.durableBad || durable
 	return nil
@@ -997,7 +1059,7 @@ func (ss *sessionState) saveAnchors(res *passResult) error {
 		return nil
 	}
 	if err := ss.dir.SaveAnchors(res.anchors); err != nil {
-		return fmt.Errorf("engine: saving anchors: %w", err)
+		return failed(fmt.Errorf("engine: saving anchors: %w", err), false)
 	}
 	return nil
 }
@@ -1006,7 +1068,7 @@ func (ss *sessionState) saveAnchors(res *passResult) error {
 // knows keyfiles holds.
 func (ss *sessionState) saveKeyFiles(ks *keySession, files [][]byte) error {
 	if err := ss.dir.SaveKeyFiles(&state.KeyFiles{Files: files}); err != nil {
-		return fmt.Errorf("engine: saving keyfiles: %w", err)
+		return failed(fmt.Errorf("engine: saving keyfiles: %w", err), false)
 	}
 	ks.noteCopies(files)
 	if ss.keyFiles != nil {
@@ -1029,7 +1091,7 @@ func (ss *sessionState) noteKeyFiles(rows []keyRow, now time.Time) error {
 		return nil
 	}
 	if err := ss.dir.SaveTimers(t); err != nil {
-		return fmt.Errorf("engine: saving timers: %w", err)
+		return failed(fmt.Errorf("engine: saving timers: %w", err), false)
 	}
 	return nil
 }

@@ -44,9 +44,9 @@ type Options struct {
 	// Limits are the engine's times: DefaultLimits() outside tests.
 	Limits Limits
 
-	// budget, openDir, countPass and published are seams for the engine's
-	// own tests, unexported so that no caller sets them (the slice 4 plan's
-	// 2.1 and 2.2). budget lowers the budgets of key files of the plan's
+	// budget, openDir, countPass, published and caps are seams for the
+	// engine's own tests, unexported so that no caller sets them (the slice 4
+	// plan's 2.1 and 2.2). budget lowers the budgets of key files of the plan's
 	// section 5, so a test reaches them with a few files; nil gives
 	// defaultKeyBudget, the plan's numbers. openDir opens this device's
 	// state folder of a vault in place of state.Open, so a test can wrap it
@@ -60,6 +60,10 @@ type Options struct {
 	openDir   func(root string, vault [16]byte) (stateDir, error)
 	countPass func(passCounts)
 	published func(*Snapshot)
+	// caps lowers the caps of the plan's S4-11 on the engine's tables of
+	// files of keys/ and of segments that cannot merge (its 5.7), so a test
+	// reaches them with a few files; nil gives defaultTableCaps.
+	caps *tableCaps
 }
 
 // keyBudget returns the budgets of key files this session keeps to.
@@ -212,6 +216,9 @@ type Vault struct {
 	// layout is set while the last refresh found an entry standing in the
 	// place of keys/, packs/ or log/ (StopLayout; F-198).
 	layout atomic.Bool
+	// failure is the session's last failed access to its state that
+	// stopped a refresh or an unlock (Status.LastStateWriteFailure, M2R-55).
+	failure atomic.Pointer[StateWriteFailure]
 }
 
 // KeychainItem is the key M4 stores in the keychain after an unlock

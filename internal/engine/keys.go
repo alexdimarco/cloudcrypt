@@ -145,21 +145,21 @@ func listKeys(ctx context.Context, s store.Store, fn func(store.Item)) error {
 // readKeys lists keys/ and reads each file a reader considers once, at
 // most its cap and one byte (F-007, F-086), and classes it (F-161): a row
 // of facts per file and none of its bytes, so a keys/ that someone filled
-// costs time, not memory (the slice 4 plan's 2.3, R5 and R8). A file that
-// leaves keys/ between the listing and its read is not a row. The rows come
-// in name order.
-func readKeys(ctx context.Context, s store.Store, floor seal.Floor) ([]keyRow, error) {
-	var rows []keyRow
+// costs time, not memory (the slice 4 plan's 2.3, R5 and R8), and at most
+// the rows keep keeps within the cap of S4-11, the others counted (caps.go).
+// A file that leaves keys/ between the listing and its read is not a row.
+// The rows come in name order.
+func readKeys(ctx context.Context, s store.Store, floor seal.Floor, keep *keyKeeper) ([]keyRow, keyOverflow, error) {
 	err := listKeys(ctx, s, func(it store.Item) {
 		if row, ok := readKeyRow(ctx, s, it, floor); ok {
-			rows = append(rows, row)
+			keep.keep(row)
 		}
 	})
 	if err != nil {
-		return nil, err
+		return nil, keyOverflow{}, err
 	}
-	sortRows(rows)
-	return rows, nil
+	rows, over := keep.done()
+	return rows, over, nil
 }
 
 // sortRows puts rows in name order.
@@ -467,6 +467,10 @@ type keySession struct {
 	// lastFull is when keys/ was last read with its refused misnamed files
 	// (F-162): at Open, then at each Limits.FullListing.
 	lastFull time.Time
+	// over is what the last reading of keys/ counted past the cap of the
+	// plan's S4-11, and kept of those files for the decisions that read
+	// them (caps.go).
+	over keyOverflow
 }
 
 // fileState is what a session knows of one key file's bytes: the facts
@@ -524,10 +528,11 @@ type histRef struct {
 }
 
 // newKeySession returns the session of a vault opened with the key keyID,
-// whose keys/ Open read as rows at now, while keyfiles holds copies.
-func newKeySession(vault, keyID [16]byte, rows []keyRow, now time.Time, fullEvery time.Duration, copies [][]byte) *keySession {
+// whose keys/ Open read as rows at now, past the cap of S4-11 as over,
+// while keyfiles holds copies.
+func newKeySession(vault, keyID [16]byte, rows []keyRow, over keyOverflow, now time.Time, fullEvery time.Duration, copies [][]byte) *keySession {
 	ks := &keySession{
-		vaultID: vault, unlocked: keyID, rows: rows, lastFull: now,
+		vaultID: vault, unlocked: keyID, rows: rows, over: over, lastFull: now,
 		files:    map[[sha256.Size]byte]*fileState{},
 		pwOpened: map[[sha256.Size]byte]bool{}, recOpened: map[[sha256.Size]byte]bool{},
 		copies: map[[sha256.Size]byte]int64{}, retry: map[string]retryAt{},
@@ -568,31 +573,72 @@ func (ks *keySession) file(sum [sha256.Size]byte) *fileState {
 // Limits.FullListing, when it was refused while its name does not fit
 // F-015, whatever its size and time, since a refusal is never remembered by
 // name (F-162). Every other row is kept as it was.
-func (ks *keySession) reread(ctx context.Context, s store.Store, floor seal.Floor, now time.Time, fullEvery time.Duration) ([]keyRow, error) {
+//
+// The rows are kept within the cap of the plan's S4-11 by keep (caps.go): a
+// file past it is counted, not kept, and read again at each
+// Limits.FullListing. Between them, the files no row of the last reading
+// keeps are only fingerprinted (sigPrint) while keys/ is listed: when the
+// fingerprint and the count are those the last reading left past the cap,
+// they are the same files, unchanged, and are counted as that reading
+// counted them, those that Locked the vault still Locking it; otherwise
+// keys/ is listed again and each of them is read, as a file new or changed
+// may be among them [judgement: the plan's "read again only at each full
+// listing" for files past the cap, while a file that arrives is still read
+// at once]. The keys held changing does not read them again, as the plan's
+// S4-11 asks of the files that cannot merge: a file of keys/ is tried,
+// authenticated or Locks only from a row, and the cap gives rows by rank,
+// not by the keys held [judgement].
+func (ks *keySession) reread(ctx context.Context, s store.Store, floor seal.Floor, now time.Time, fullEvery time.Duration, keep *keyKeeper) ([]keyRow, error) {
 	full := !now.Before(ks.lastFull.Add(fullEvery))
 	prev := map[string]*keyRow{}
 	for i := range ks.rows {
 		prev[ks.rows[i].name] = &ks.rows[i]
 	}
-	var rows []keyRow
+	// unrowed: the last reading left files past the cap, which this reading
+	// may leave unread.
+	unrowed := !full && ks.over.files > 0
+	var files int
+	var print uint64
 	read, again := map[string]bool{}, map[string]bool{}
-	err := listKeys(ctx, s, func(it store.Item) {
-		p := prev[it.Name]
-		same := p != nil && p.size == it.Size && p.modTime.Equal(it.ModTime)
-		if same && !ks.due(p, now, full) {
-			rows = append(rows, *p)
-			return
-		}
+	readRow := func(it store.Item, same bool) {
 		if row, ok := readKeyRow(ctx, s, it, floor); ok {
-			rows = append(rows, row)
+			keep.keep(row)
 			read[it.Name], again[it.Name] = true, same
 		}
+	}
+	err := listKeys(ctx, s, func(it store.Item) {
+		p := prev[it.Name]
+		switch {
+		case p == nil && unrowed:
+			files++
+			print ^= sigPrint(it.Name, it.Size, it.ModTime.UnixNano())
+		case p == nil:
+			readRow(it, false)
+		default:
+			same := p.size == it.Size && p.modTime.Equal(it.ModTime)
+			if same && !ks.due(p, now, full) {
+				keep.keep(*p)
+				return
+			}
+			readRow(it, same)
+		}
 	})
+	if err == nil && unrowed && (files != ks.over.files || print != ks.over.print) {
+		err = listKeys(ctx, s, func(it store.Item) {
+			if prev[it.Name] == nil {
+				readRow(it, false)
+			}
+		})
+		unrowed = false
+	}
 	if err != nil {
 		return nil, err
 	}
-	sortRows(rows)
-	ks.rows = rows
+	rows, over := keep.done()
+	if unrowed {
+		over.stick(ks.over)
+	}
+	ks.rows, ks.over = rows, over
 	ks.noteRetries(read, again, now, fullEvery)
 	if full {
 		ks.lastFull = now
@@ -897,6 +943,7 @@ func (p *keyPass) run() (res *passResult, err error) {
 			res.facts.notDelivered = append(res.facts.notDelivered, time.Unix(0, p.firstSeen["keys/"+r.name]))
 		}
 	}
+	res.facts.overKeyFiles = p.ks.over.files
 	p.settle(res, pl)
 	p.ks.prune()
 	return res, nil
@@ -1822,7 +1869,10 @@ func (p *keyPass) olderVault(res *passResult) {
 // unverified key generation is above the current key generation (F-224,
 // without the hold), with the weaker-settings reason when F-076 refused its
 // password slot (F-191). A session exists only once the device
-// authenticated a key file of the vault, as F-165 asks.
+// authenticated a key file of the vault, as F-165 asks. The key files past
+// the cap of the plan's S4-11, which keep no row, Lock it through what the
+// reading kept of them (keyOverflow): at most one fact for another build,
+// and two for each reason of a new key.
 func (p *keyPass) locked(res *passResult) {
 	skip := map[[sha256.Size]byte]bool{}
 	for _, s := range res.anchors.SetAside {
@@ -1852,6 +1902,27 @@ func (p *keyPass) locked(res *passResult) {
 		}
 		skip[r.sha] = true
 		res.facts.locked = append(res.facts.locked, LockedFact{Reason: reason, KeyFile: r.id()})
+	}
+	// The files of keys/ past the cap of the plan's S4-11 keep no row, and
+	// still Lock the vault, by the files of each kind the reading kept of
+	// them (keyOverflow; caps.go).
+	o := &p.ks.over
+	fold := func(f *foldedKey, reason StopReason) {
+		if f == nil || skip[f.sha] || recorded[f.sha] || p.ks.authenticated(f.sha) {
+			return
+		}
+		skip[f.sha] = true
+		res.facts.locked = append(res.facts.locked, LockedFact{Reason: reason, KeyFile: f.id()})
+	}
+	fold(o.other, StopLockedOtherBuild)
+	for i, reason := range []StopReason{StopLockedNewKey, StopLockedWeakerSettings} {
+		c := &o.newKey[i]
+		if c.byFileGen != nil && c.byFileGen.fileGen > res.anchors.MarkFileGen {
+			fold(c.byFileGen, reason)
+		}
+		if c.byKeyGen != nil && c.byKeyGen.keyGen > res.curKeyGen {
+			fold(c.byKeyGen, reason)
+		}
 	}
 }
 

@@ -172,13 +172,24 @@ var errSegmentChanged = errors.New("engine: a segment changed since it was read"
 
 // loadEntries reads the segment of p again and copies its records out, for
 // a merge that kept none (the plan's 3.3), or for a row of the seen set
-// whose records the tree does not hold (LR-10). Its bytes must have the
-// object id p names (F-012), and it must open under a key the ring holds for
-// p.key, as merged before; a seen segment is merged whatever its key is now
-// (S4-2). It reports false, with no error, when the segment cannot be read
-// or opened now; the row then stays unmerged. Only the context's end is an
-// error.
+// whose records the tree does not hold (LR-10), as loadSegment reads it. It
+// reports false, with no error, when the segment cannot be read or opened
+// now; the row then stays unmerged. Only the context's end is an error.
 func (v *Vault) loadEntries(ctx context.Context, p *pendingSeg) (ents []tree.Entry, ok bool, err error) {
+	seg, ok, err := v.loadSegment(ctx, p)
+	if !ok || err != nil {
+		return nil, false, err
+	}
+	return entriesOf(p.id, seg), true, nil
+}
+
+// loadSegment reads the segment of p again, by the name it was read under,
+// and opens it: its bytes must have the object id p names (F-012), its
+// header must name p.key, and it must open under a key the ring holds for
+// it, as when it merged; a segment of the seen set is read whatever its key
+// is now (S4-2). It reports false, with no error, when the segment cannot
+// be read or opened now. Only the context's end is an error.
+func (v *Vault) loadSegment(ctx context.Context, p *pendingSeg) (*format.Segment, bool, error) {
 	b, rerr := readSegment(ctx, v.s, trimLog(p.rel))
 	if rerr != nil {
 		if cerr := ctx.Err(); cerr != nil {
@@ -197,7 +208,7 @@ func (v *Vault) loadEntries(ctx context.Context, p *pendingSeg) (ents []tree.Ent
 	if class != segAdmitted {
 		return nil, false, nil
 	}
-	return entriesOf(p.id, seg), true, nil
+	return seg, true, nil
 }
 
 // trimLog returns rel, a name of log/ relative to the vault folder, as the
@@ -220,7 +231,7 @@ func (ss *sessionState) saveFacts(id wire.ObjectID, f *state.Facts) error {
 	if err == nil || errors.Is(err, state.ErrFactsDiffer) {
 		return nil
 	}
-	return fmt.Errorf("engine: saving the facts of a segment: %w", err)
+	return failed(fmt.Errorf("engine: saving the facts of a segment: %w", err), false)
 }
 
 // wipeKeys wipes the copies of keys a caller took from the ring (design

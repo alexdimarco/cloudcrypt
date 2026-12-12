@@ -8,10 +8,12 @@ package engine
 
 import (
 	"cmp"
+	"errors"
 	"slices"
 	"time"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
+	"github.com/alexdimarco/cloudcrypt/internal/state"
 	"github.com/alexdimarco/cloudcrypt/internal/wire"
 )
 
@@ -177,10 +179,13 @@ type OverflowFacts struct {
 	// past their share of timers (S4-10).
 	Timers int
 	// KeyFiles counts the files of keys/ past the cap of the key-file
-	// pass's table, read again at each full listing (S4-11).
+	// pass's table, read again at each full listing (S4-11); between full
+	// listings, also when the files past it change.
 	KeyFiles int
 	// Segments counts the delivered segments that cannot merge past the cap
-	// of their table, read again at each full listing (S4-11).
+	// of their table, and misnamed copies of other segments past it, read
+	// again at each listing of their shard folder, so at each full listing,
+	// and when the keys held change (S4-11).
 	Segments int
 	// SeenTags counts the tags dropped from seen/tags past its budget.
 	SeenTags int
@@ -209,6 +214,44 @@ const (
 	StateOverCap
 )
 
+// stateFailure is a failed access to this device's state, which stops the
+// operation that made it before it acts (design 6.3), with its class, so
+// that the session can give it as Status.LastStateWriteFailure (M2R-55).
+// Its text is the error's, which it wraps.
+type stateFailure struct {
+	class StateFailureClass
+	err   error
+}
+
+func (e *stateFailure) Error() string { return e.err.Error() }
+func (e *stateFailure) Unwrap() error { return e.err }
+
+// failed returns err, a failed access to this device's state, as a
+// stateFailure of its class: a value over a cap of its file kind
+// (state.ErrOverCap), whatever the call; otherwise a read that failed for
+// now when read is set, and a write that failed when it is not.
+func failed(err error, read bool) error {
+	c := StateWriteFailed
+	switch {
+	case errors.Is(err, state.ErrOverCap):
+		c = StateOverCap
+	case read:
+		c = StateReadFailed
+	}
+	return &stateFailure{class: c, err: err}
+}
+
+// noteFailure records err, when it is a failed access to this device's
+// state (stateFailure), as the session's last one, at the time the clock
+// gives now (M2R-55). Refresh and Unlock call it as they return; a failure
+// at Open ends Open, so no session reports it.
+func (v *Vault) noteFailure(err error) {
+	var f *stateFailure
+	if errors.As(err, &f) {
+		v.failure.Store(&StateWriteFailure{Time: v.o.Clock.Now(), Class: f.class})
+	}
+}
+
 // Status returns the facts of the session (5.8). It never takes the gate
 // (4.2, 5.1): it reads what the last key-file pass and the last listing of
 // log/ and packs/ published, and counts past Limits.Grace with the clock as
@@ -230,12 +273,18 @@ func (v *Vault) Status() Status {
 	}
 	st.KeyFileCopiesMissing = f.copiesMissing
 	st.SupersededKeyFiles, st.KeyFilesOverBudget = f.supersededFiles, f.overBudget
+	st.Overflow.KeyFiles = f.overKeyFiles
 	st.StaleStoreFiles = v.staleLogs
+	if fail := v.failure.Load(); fail != nil {
+		last := *fail
+		st.LastStateWriteFailure = &last
+	}
 	notDelivered := f.notDelivered
 	lf := v.lfacts.Load()
 	if lf != nil {
 		notDelivered = slices.Concat(notDelivered, lf.notDelivered)
 		st.NewerFiles, st.NeedsNewer.NewerFormat = lf.newerFiles, lf.held
+		st.Overflow.Segments = lf.overSegments
 	}
 	st.Waiting.NotDelivered = waitCount(notDelivered, v.o.Clock.Now(), v.o.Limits.Grace)
 	st.Stops = f.stops()
@@ -274,6 +323,9 @@ type keyFacts struct {
 	// of a key not superseded that are recorded nowhere, past the budget (the
 	// slice 4 plan's Rules A and C).
 	supersededFiles, overBudget int
+	// overKeyFiles counts the files of keys/ past the cap of the plan's
+	// S4-11, which keep no row (caps.go).
+	overKeyFiles int
 }
 
 // minWriterAbove reports whether the key-file half of the effective

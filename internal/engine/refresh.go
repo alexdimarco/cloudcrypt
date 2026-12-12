@@ -48,16 +48,24 @@ import (
 // new or changed, and classify each delivered one (listFolder; the plan's
 // 3.2 steps 2 to 4; design 5.5). The segments admitted under a current key
 // are then saved, their facts files first, then their rows in the seen set
-// and seen/tags, and merged in steps, each published (merge; the plan's
-// 3.2 steps 6, 7 and 9 and its 3.3). The sentinel and the presence check
-// of the plan's step 8 come with sub-step 8. changed says whether the view
-// changed, also when a later step then gives an error.
+// and seen/tags, then timers, and only then merged in steps, each published
+// (merge; design 5.3 step 9; the plan's 3.2 steps 6, 7 and 9, its 3.3 and
+// its 3.5). The sentinel and the presence check of the plan's step 8 come
+// with sub-step 8. changed says whether the view changed, also when a later
+// step then gives an error.
+//
+// A failed access to this device's state stops the refresh before it acts,
+// so nothing new is published, and Status gives its time and class as
+// LastStateWriteFailure (design 6.3; M2R-55); only a failed read or write of
+// the history file by a merge or a spill comes after published steps, each
+// of which state already remembers.
 func (v *Vault) Refresh(ctx context.Context) (changed bool, err error) {
 	v.gate.Lock()
 	defer v.gate.Unlock()
 	if v.closed {
 		return false, ErrClosed
 	}
+	defer func() { v.noteFailure(err) }()
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -98,7 +106,7 @@ func (v *Vault) layoutBroken(ctx context.Context) (bool, error) {
 // authenticated, as one that ends with an error does (keyPass.undo). It
 // reports whether it published a view (publishKeys).
 func (v *Vault) refreshKeys(ctx context.Context, now time.Time) (bool, error) {
-	rows, err := v.keys.reread(ctx, v.s, v.o.Floor, now, v.o.Limits.FullListing)
+	rows, err := v.keys.reread(ctx, v.s, v.o.Floor, now, v.o.Limits.FullListing, v.keyKeeper())
 	if err != nil {
 		return false, fmt.Errorf("engine: reading keys/: %w", err)
 	}
@@ -116,41 +124,70 @@ func (v *Vault) refreshKeys(ctx context.Context, now time.Time) (bool, error) {
 	return v.publishKeys(res), nil
 }
 
-// refreshFolder lists log/ and packs/, classifies what it reads, merges
-// what it admits, and then saves timers (the plan's 3.2 steps 2 to 7 and 9,
-// in the order of its 3.5: the facts files, the seen shards, seen/tags,
-// the published steps, timers). It reports whether it published a view; at
-// Open (atOpen) it publishes none, Open publishing once at its end (the
-// plan's 3.1 step 9).
+// refreshFolder lists log/ and packs/, classifies what it reads, saves what
+// it admits and timers, and then merges what it admits (the plan's 3.2
+// steps 2 to 7 and 9), in the order of design 5.3 step 9 and the plan's
+// 3.5: the facts files, as each segment is admitted; the seen shards, then
+// seen/tags (saveFresh); timers (saveListing); and only then the merge's
+// published steps, so that a failed save stops the refresh before it
+// publishes anything (design 6.3), and a planner never acts on a view that
+// state does not remember. It reports whether it published a view; at Open
+// (atOpen) it publishes none, Open publishing once at its end (the plan's
+// 3.1 step 9).
 func (v *Vault) refreshFolder(ctx context.Context, now time.Time, atOpen bool) (bool, error) {
 	pend, err := v.listFolder(ctx, now, atOpen)
 	if err != nil {
 		return false, err
 	}
-	published, err := v.merge(ctx, pend, atOpen)
+	published, err := v.saveFresh(pend, atOpen)
 	if err != nil {
 		return published, err
 	}
-	return published, v.saveListing()
+	if err := v.saveListing(); err != nil {
+		return published, err
+	}
+	merged, err := v.merge(ctx, pend, atOpen)
+	return published || merged, err
+}
+
+// saveFresh saves in the seen set the rows of the segments of pend admitted
+// now (fresh), in their seen/xx files and then seen/tags, their facts files
+// having been written as each was admitted (saveSeen; M2R-9; design 6.3 and
+// 5.3 step 9). A failed save stops the refresh before it publishes anything.
+// A save that finds a durable state file damaged or newer starts S4-7:
+// nothing new is merged, the segments admitted now leave pend, and the view
+// turns report-only, published again but at Open (noteStateBad), which it
+// reports.
+func (v *Vault) saveFresh(pend map[wire.ObjectID]*pendingSeg, atOpen bool) (published bool, err error) {
+	var fresh []*pendingSeg
+	for _, p := range pend {
+		if p.fresh {
+			fresh = append(fresh, p)
+		}
+	}
+	if len(fresh) == 0 {
+		return false, nil
+	}
+	slices.SortFunc(fresh, func(a, b *pendingSeg) int { return bytes.Compare(a.id[:], b.id[:]) })
+	stopped, err := v.saveSeen(fresh)
+	if err != nil || !stopped {
+		return false, err
+	}
+	for _, p := range fresh {
+		delete(pend, p.id)
+	}
+	return v.noteStateBad(atOpen), nil
 }
 
 // stepRecords is the most records a published step of a merge holds, but
 // for a step of one segment that holds more (layout L-12 and LR-2).
 const stepRecords = 16
 
-// merge merges the segments of pend, and the rows of the seen set whose
-// records the tree does not hold, in steps (the slice 4 plan's 3.3; layout
-// L-12 and LR-2):
+// merge merges the segments of pend, whose rows saveFresh saved in the seen
+// set, and the rows of the seen set whose records the tree does not hold,
+// in steps (the slice 4 plan's 3.3; layout L-12 and LR-2):
 //
-//  1. The rows of the segments admitted now are saved in the seen set, in
-//     their seen/xx files and then seen/tags, before the first step is
-//     published, their facts files having been written as each was admitted
-//     (saveSeen; M2R-9; design 6.3 and 5.3 step 9), so a planner never acts
-//     on a view that state does not remember. A failed save stops the
-//     refresh before it publishes anything. A save that finds a durable
-//     state file damaged or newer starts S4-7: nothing new is merged, and
-//     the view turns report-only.
-//  2. The segments are merged in ascending order of object id, the rows the
+//  1. The segments are merged in ascending order of object id, the rows the
 //     listing did not read being read again by the names they were read
 //     under. A step is the next segments up to stepRecords records, and
 //     always at least one whole segment, so a published step ends only at a
@@ -159,40 +196,22 @@ const stepRecords = 16
 //     step of its own (LR-2's residual). A segment that cannot be read or
 //     opened now stays in the seen set, unmerged, and the next refresh
 //     merges it once it can (LR-10).
-//  3. Each step is published, as a view of its own, but at Open, which
+//  2. Each step is published, as a view of its own, but at Open, which
 //     publishes once at its end. When a step brings the tree's overlay to
 //     tree.OverlayCap, the tree spills it to the history file and the
 //     spilled tree is published too (layout 2.2, LR-4).
-//  4. Between steps, the merge stops once the refresh's context or the
+//  3. Between steps, the merge stops once the refresh's context or the
 //     session has ended (Close): the segments not merged stay in the seen
 //     set, and the next refresh, or the next Open's rebuild, merges them
 //     (LR-2).
 //
 // An error of the tree (tree.ErrStore, or tree.ErrEntry, which a decoded
 // record cannot give) stops the merge; what it published stays published,
-// and its segments not merged stay unmerged. The rebuild that tree.ErrStore
-// asks for (layout L-5) comes with sub-step 9 of the plan. It reports
-// whether it published a view.
+// and its segments not merged stay unmerged. A tree.ErrStore is a failed
+// read of the history file, by a merge, or a failed write, by a spill
+// (M2R-55). The rebuild that tree.ErrStore asks for (layout L-5) comes with
+// sub-step 9 of the plan. It reports whether it published a view.
 func (v *Vault) merge(ctx context.Context, pend map[wire.ObjectID]*pendingSeg, atOpen bool) (published bool, err error) {
-	var fresh []*pendingSeg
-	for _, p := range pend {
-		if p.fresh {
-			fresh = append(fresh, p)
-		}
-	}
-	slices.SortFunc(fresh, func(a, b *pendingSeg) int { return bytes.Compare(a.id[:], b.id[:]) })
-	if len(fresh) > 0 {
-		stopped, err := v.saveSeen(fresh)
-		if err != nil {
-			return false, err
-		}
-		if stopped {
-			for _, p := range fresh {
-				delete(pend, p.id)
-			}
-			published = v.noteStateBad(atOpen)
-		}
-	}
 	v.seen.each(func(r *seenRow) {
 		if r.flags&(rowUnmerged|rowGone) == rowUnmerged && pend[r.id] == nil {
 			pend[r.id] = &pendingSeg{id: r.id, rel: v.seen.name(r), key: v.seen.keyID(r)}
@@ -210,7 +229,7 @@ func (v *Vault) merge(ctx context.Context, pend map[wire.ObjectID]*pendingSeg, a
 		if len(step) > 0 {
 			next, _, err := tree.Merge(cur, tree.Input{Add: step})
 			if err != nil {
-				return fmt.Errorf("engine: merging segments: %w", err)
+				return historyFailure(fmt.Errorf("engine: merging segments: %w", err), true)
 			}
 			cur = next
 		}
@@ -228,7 +247,7 @@ func (v *Vault) merge(ctx context.Context, pend map[wire.ObjectID]*pendingSeg, a
 		if cur.OverlayBytes() >= tree.OverlayCap {
 			sp, err := cur.Spill()
 			if err != nil {
-				return fmt.Errorf("engine: spilling the tree to the history file: %w", err)
+				return historyFailure(fmt.Errorf("engine: spilling the tree to the history file: %w", err), false)
 			}
 			cur = sp
 			v.tree = cur
@@ -267,6 +286,17 @@ func (v *Vault) merge(ctx context.Context, pend map[wire.ObjectID]*pendingSeg, a
 		segs = append(segs, p)
 	}
 	return published, flush()
+}
+
+// historyFailure returns err, an error of a merge or a spill, as a failed
+// access to this device's state when the tree could not read or write the
+// history file (tree.ErrStore), a read when read is set (failed); any other
+// error is returned as it is.
+func historyFailure(err error, read bool) error {
+	if errors.Is(err, tree.ErrStore) {
+		return failed(err, read)
+	}
+	return err
 }
 
 // ended returns the error that ends a merge between two steps: the end of

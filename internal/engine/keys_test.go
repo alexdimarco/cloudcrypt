@@ -849,7 +849,7 @@ func TestKeyRowKeepsOnlyWhatDecisionsRead(t *testing.T) {
 	}
 	f := newVaultFolder(t)
 	plantFile(t, f.Root(), format.KeyFilePath(7, wire.ObjectIDOf(junk)), junk)
-	rows, err := readKeys(t.Context(), f, testFloor)
+	rows, _, err := readKeys(t.Context(), f, testFloor, newKeyKeeper(defaultTableCaps().keyRows, nil, [16]byte{}, nil, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
