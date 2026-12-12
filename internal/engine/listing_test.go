@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -942,6 +943,330 @@ func TestUnlistableShardFolderNotReady(t *testing.T) {
 			t.Errorf("once zz can be listed, timers still holds a first-seen time for %s", name)
 		}
 	}
+}
+
+// keptFolders returns, sorted, the names of the shard folders of kind whose
+// time v keeps: those of a shard folder's name (F-013, F-014), two
+// lower-case hexadecimal digits, and the others.
+func keptFolders(v *Vault, kind store.Kind) (shards, others []string) {
+	for name := range v.list.shardTimes[kind] {
+		if len(name) == 2 && strings.Trim(name, "0123456789abcdef") == "" {
+			shards = append(shards, name)
+		} else {
+			others = append(others, name)
+		}
+	}
+	slices.Sort(shards)
+	slices.Sort(others)
+	return shards, others
+}
+
+// TestShardFoldersBounded checks the budget on what a session keeps of the
+// shard folders of log/ and packs/ between listings, as the main Claude
+// session decided on finding shard-folder-flood-unbounded of the review of
+// slice 4's part B1, which the owner will confirm, with the budget lowered
+// through Options to 3 folders' worth (folderCost) for each kind. Any folder
+// directly inside log/ or packs/ is a shard folder (F-017), so a writer of
+// the folder with no key can make any number of them: here 10 empty folders
+// in each of log/ and packs/ whose names are no shard folder's name (F-013,
+// F-014), and in log/ the folder "zz other", which sorts after them, holding
+// a segment of the vault under a name that does not fit (F-019).
+//   - Open lists every folder, and the segment in "zz other" merges. The
+//     session keeps the time of the shard folder of a correct name, whatever
+//     the budget, and of the 3 others of each kind that come first in name
+//     order; Status.Overflow.ShardFolders counts the 15 others.
+//   - A refresh before the next full listing lists the folders kept whose
+//     time changed and none of the others, whose times changed too, so a
+//     segment copied into "zz other" does not merge; the full listing lists
+//     every folder again, still a shard folder whose files are read by
+//     content, and merges it.
+//   - Once the 3 folders of log/ kept within the budget have gone, the next
+//     refresh keeps the next 3 in name order, and lists them.
+//
+// Rules: F-017, F-019.
+// Break it by: keep the time of every shard folder the store gives.
+func TestShardFoldersBounded(t *testing.T) {
+	lv := newListingVault(t, "shard folders")
+	o, clock := testOptions(t, "shard folders")
+	const planted, kept = 10, 3
+	name := func(i int) string { return fmt.Sprintf("planted %02d", i) }
+	names := func(from, to int) []string {
+		var out []string
+		for i := from; i < to; i++ {
+			out = append(out, name(i))
+		}
+		return out
+	}
+	o.caps = &tableCaps{keyRows: 4096, segBytes: 2 << 20, folderBytes: kept * folderCost(name(0))}
+	f := newVaultFolder(t)
+	root := f.Root()
+	putKeyFile(t, f, 0, lv.kf0)
+	real := lv.tv.segment(lv.k1, 1)
+	plantFile(t, root, "log/"+segName(real), real)
+	realShard := wire.ObjectIDOf(real).Shard()
+	for _, kind := range []string{"log", "packs"} {
+		for i := range planted {
+			plantFolder(t, root, kind+"/"+name(i))
+		}
+	}
+	const other = "zz other"
+	inOther := func(b []byte) string { return other + "/" + wire.ObjectIDOf(b).String() + ".ccj" }
+	first, second := lv.tv.segment(lv.k1, 2), lv.tv.segment(lv.k1, 3)
+	plantFile(t, root, "log/"+inOther(first), first)
+	s := newRecordingFolder(f)
+	v := mustOpen(t, s, lv.u, o)
+	defer func() { v.Close() }()
+
+	check := func(when string, logKept []string, past int) {
+		t.Helper()
+		for _, c := range []struct {
+			kind   store.Kind
+			shards []string
+			others []string
+		}{{store.KindSegment, []string{realShard}, logKept}, {store.KindPack, nil, names(0, kept)}} {
+			shards, others := keptFolders(v, c.kind)
+			if !slices.Equal(shards, c.shards) || !slices.Equal(others, c.others) {
+				t.Errorf("%s, the session keeps the times of the shard folders %q and of the other folders %q of %v/; want %q and %q", when, shards, others, c.kind, c.shards, c.others)
+			}
+		}
+		if n := v.Status().Overflow.ShardFolders; n != past {
+			t.Errorf("%s, Status.Overflow counts %d shard folders, want %d", when, n, past)
+		}
+	}
+	shows := func(tag byte) bool {
+		_, ok := v.Snapshot().Node(format.NodeID{tag, 1})
+		return ok
+	}
+	check("after Open", names(0, kept), 15)
+	if !shows(1) || !shows(2) {
+		t.Fatal("Open, which lists every folder, did not merge both segments")
+	}
+
+	before := len(s.Calls())
+	for i := range planted {
+		for _, kind := range []string{"log", "packs"} {
+			setModTime(t, root, kind+"/"+name(i), fakeEpoch.Add(time.Duration(i+1)*time.Second))
+		}
+	}
+	setModTime(t, root, "log/"+realShard, fakeEpoch.Add(time.Hour))
+	plantFile(t, root, "log/"+inOther(second), second)
+	setModTime(t, root, "log/"+other, fakeEpoch.Add(time.Hour))
+	clock.Advance(time.Minute)
+	mustRefresh(t, v)
+	calls := s.Calls()[before:]
+	wantLog := append([]string{realShard}, names(0, kept)...)
+	if got := shardsListed(calls, store.KindSegment); !slices.Equal(got, wantLog) {
+		t.Errorf("a refresh before the full listing listed %q of log/, want %q: the folders kept whose time changed", got, wantLog)
+	}
+	if got := shardsListed(calls, store.KindPack); !slices.Equal(got, names(0, kept)) {
+		t.Errorf("a refresh before the full listing listed %q of packs/, want %q", got, names(0, kept))
+	}
+	if shows(3) {
+		t.Error("a segment new in a folder past the budget merged before the full listing")
+	}
+	check("after a refresh", names(0, kept), 15)
+
+	before = len(s.Calls())
+	clock.Set(fakeEpoch.Add(o.Limits.FullListing))
+	mustRefresh(t, v)
+	calls = s.Calls()[before:]
+	allLog := append(append([]string{realShard}, names(0, planted)...), other)
+	if got := shardsListed(calls, store.KindSegment); !slices.Equal(got, allLog) {
+		t.Errorf("the full listing listed %q of log/, want every folder %q", got, allLog)
+	}
+	if !shows(3) {
+		t.Error("the full listing did not merge the segment new in a folder past the budget")
+	}
+	check("after the full listing", names(0, kept), 15)
+
+	for i := range kept {
+		if err := os.Remove(filepath.Join(root, "log", name(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before = len(s.Calls())
+	clock.Advance(time.Minute)
+	mustRefresh(t, v)
+	if got := shardsListed(s.Calls()[before:], store.KindSegment); !slices.Equal(got, names(kept, 2*kept)) {
+		t.Errorf("once the folders kept have gone, the refresh listed %q of log/, want the next ones in name order %q", got, names(kept, 2*kept))
+	}
+	check("once the folders kept have gone", names(kept, 2*kept), 12)
+}
+
+// longShard and longPrefix make the long names of longPathStore: 200 and
+// 140 characters of 3 bytes of UTF-8 each.
+var (
+	longShard  = strings.Repeat("一", 200)
+	longPrefix = strings.Repeat("二", 140)
+)
+
+// longPathStore is a store over a vault folder that presents the shard
+// folder zz of log/ under the name longShard, and each file name in it after
+// longPrefix, as a file system whose names may hold 255 characters of up to 3
+// bytes of UTF-8 each lists them [recall: the review of slice 4's part B1
+// made such a folder name on macOS]: the name of each such file relative to
+// the vault folder is then longer than the 1,024 bytes that this device's
+// state keeps of a name (state.MaxName). Each Get of a file of zz whose short
+// name offline holds fails with errOffline, as an online-only file's does.
+type longPathStore struct {
+	*store.Folder
+	offline map[string]bool
+}
+
+// long returns the name, relative to log/, under which s presents the file
+// name of log/, and short the name it stands for.
+func (s *longPathStore) long(name string) string {
+	if rest, ok := strings.CutPrefix(name, "zz/"); ok {
+		return longShard + "/" + longPrefix + rest
+	}
+	return name
+}
+
+func (s *longPathStore) short(name string) string {
+	if rest, ok := strings.CutPrefix(name, longShard+"/"+longPrefix); ok {
+		return "zz/" + rest
+	}
+	return name
+}
+
+func (s *longPathStore) shard(kind store.Kind, shard string) string {
+	if kind == store.KindSegment && shard == longShard {
+		return "zz"
+	}
+	return shard
+}
+
+func (s *longPathStore) List(ctx context.Context, kind store.Kind, shard string) ([]store.Item, error) {
+	items, err := s.Folder.List(ctx, kind, s.shard(kind, shard))
+	for i := range items {
+		if kind == store.KindSegment {
+			items[i].Name = s.long(items[i].Name)
+		}
+	}
+	return items, err
+}
+
+func (s *longPathStore) ListEach(ctx context.Context, kind store.Kind, shard string, fn func([]store.Item) error) error {
+	return s.Folder.ListEach(ctx, kind, s.shard(kind, shard), func(items []store.Item) error {
+		for i := range items {
+			if kind == store.KindSegment {
+				items[i].Name = s.long(items[i].Name)
+			}
+		}
+		return fn(items)
+	})
+}
+
+func (s *longPathStore) ShardTimes(ctx context.Context, kind store.Kind) (map[string]time.Time, error) {
+	m, err := s.Folder.ShardTimes(ctx, kind)
+	if t, ok := m["zz"]; ok && kind == store.KindSegment {
+		delete(m, "zz")
+		m[longShard] = t
+	}
+	return m, err
+}
+
+func (s *longPathStore) Get(ctx context.Context, kind store.Kind, name string) (io.ReadCloser, error) {
+	if kind == store.KindSegment {
+		name = s.short(name)
+		if s.offline[name] {
+			return nil, errOffline
+		}
+	}
+	return s.Folder.Get(ctx, kind, name)
+}
+
+// TestLongMisnamedPath checks a file of log/ whose name relative to the
+// vault folder is longer than the 1,024 bytes this device's state keeps of a
+// name (state.MaxName), as finding long-misnamed-path-over-state-name-cap of
+// the review of slice 4's part B1 asked, through a store that presents the
+// shard folder zz of log/ and each file in it under such names
+// (longPathStore). Such a file is misnamed, so read by content and used
+// exactly as if correctly named (F-019), and no such name goes into timers
+// or a seen/xx file, where one would make each save fail, at every refresh
+// and every Open:
+//   - into zz come a copy of a segment merged under its own name, the only
+//     file of a second segment, and a file of a third that cannot be read
+//     now (not ready, design 5.4); two refreshes, and the Open after a
+//     restart, succeed, and timers holds no name past the cap;
+//   - the second segment merges, and its row in the seen set records the
+//     segment's correct name (F-014), where no file is, so the restart's
+//     Open, whose rebuild cannot read it there, merges it from its copy
+//     (F-021) by its listing;
+//   - no row by name can keep any of the three files, so each is counted
+//     past the budget of S4-11 (Status.Overflow.Segments), as a file the
+//     budget cannot keep is, and read again at the next full listing, which
+//     merges the third once it can be read.
+//
+// Rules: F-019, F-021.
+// Break it by: keep a misnamed file's identification in timers whatever
+// the length of its name.
+func TestLongMisnamedPath(t *testing.T) {
+	lv := newListingVault(t, "long path")
+	o, clock := testOptions(t, "long path")
+	f := newVaultFolder(t)
+	root := f.Root()
+	putKeyFile(t, f, 0, lv.kf0)
+	merged, only, later := lv.tv.segment(lv.k1, 1), lv.tv.segment(lv.k1, 2), lv.tv.segment(lv.k1, 3)
+	plantFile(t, root, "log/"+segName(merged), merged)
+	s := &longPathStore{Folder: f, offline: map[string]bool{}}
+	if n := len("log/" + s.long("zz/c.ccj")); n <= state.MaxName {
+		t.Fatalf("the test's long names are %d bytes, not past state's cap of %d", n, state.MaxName)
+	}
+	v := mustOpen(t, s, lv.u, o)
+	defer func() { v.Close() }()
+	shows := func(when string, tags ...byte) {
+		t.Helper()
+		for _, tag := range tags {
+			if _, ok := v.Snapshot().Node(format.NodeID{tag, 1}); !ok {
+				t.Errorf("%s, the view lacks the folder of segment %d", when, tag)
+			}
+		}
+	}
+
+	plantFile(t, root, "log/zz/a.ccj", merged)
+	plantFile(t, root, "log/zz/b.ccj", only)
+	plantFile(t, root, "log/zz/c.ccj", later)
+	s.offline["zz/c.ccj"] = true
+	for i := range 2 {
+		clock.Advance(time.Minute)
+		if _, err := v.Refresh(t.Context()); err != nil {
+			t.Fatalf("refresh %d, with three files at names past state's cap: %v", i+1, err)
+		}
+	}
+	shows("after the refreshes", 1, 2)
+	if _, ok := v.Snapshot().Node(format.NodeID{3, 1}); ok {
+		t.Error("the view shows the folder of a segment whose only file cannot be read")
+	}
+	if n := v.Status().Overflow.Segments; n != 3 {
+		t.Errorf("Status.Overflow counts %d segments, want the 3 files whose names no row can keep", n)
+	}
+	tm := loadTimers(t, o.StateRoot, lv.tv.ID)
+	for _, nd := range tm.NotDelivered {
+		if len(nd.Name) > state.MaxName {
+			t.Errorf("timers holds a first-seen time for a name of %d bytes", len(nd.Name))
+		}
+	}
+	for _, m := range tm.Misnamed {
+		if len(m.Name) > state.MaxName {
+			t.Errorf("timers identifies a file under a name of %d bytes", len(m.Name))
+		}
+	}
+	id := wire.ObjectIDOf(only)
+	if e, ok := recordedEntry(t, o.StateRoot, lv.tv.ID, id); !ok || e.Name != format.SegmentPath(id) {
+		t.Errorf("the row of the segment whose only file has a long name records %d bytes of name (%v), want its correct name %q", len(e.Name), ok, format.SegmentPath(id))
+	}
+
+	if err := v.Close(); err != nil {
+		t.Fatal(err)
+	}
+	v = mustOpen(t, s, lv.u, o)
+	shows("after a restart", 1, 2)
+
+	delete(s.offline, "zz/c.ccj")
+	clock.Advance(o.Limits.FullListing)
+	mustRefresh(t, v)
+	shows("once the third file can be read, after the full listing", 1, 2, 3)
 }
 
 // TestCloseEndsListing checks that Close does not wait for a refresh's

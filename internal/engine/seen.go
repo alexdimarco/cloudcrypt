@@ -25,7 +25,9 @@ import (
 // the main Claude session's decision D2 of 2026-12-10 cuts it): one row per
 // segment this device merged, of 40 bytes and no Go pointer, in 256 shards
 // by the first byte of the object id, as the seen/xx files are, each shard
-// with an index of open addressing that costs about 8 bytes a row. A row
+// with an index of open addressing that costs 8 to 16 bytes a row, and whose
+// rows and index Open sizes from its seen/xx file (finding
+// seen-set-bytes-above-d2 of the review of slice 4's part B1). A row
 // keeps the object id, the first 16 bytes of the SHA-256 (F-012), and not
 // the rest of the SHA-256 or the previous-segment hash, which stay in the
 // seen/xx files: what reads them (the acceptance walk of slice 6, the fork
@@ -105,11 +107,17 @@ func (r *seenRow) matches(sig fileSig) bool {
 
 // seenShard is the rows of one first byte of the object id, with their
 // index: slots of open addressing, each 0 or a row's index plus 1, at most
-// half of them used.
+// half of them used and, from 8 rows up, at least a quarter, so the index
+// costs 8 to 16 bytes a row (finding seen-set-bytes-above-d2 of the review
+// of slice 4's part B1, against decision D2's 8 bytes a row).
 type seenShard struct {
 	rows []seenRow
 	idx  []uint32
 }
+
+// minSlots is the size of the smallest index, which a shard of up to 8
+// rows holds.
+const minSlots = 16
 
 // seenSeed seeds the index's hash, so that object ids chosen to share a
 // probe sequence in one process do not in another.
@@ -137,26 +145,53 @@ func (sh *seenShard) find(id wire.ObjectID) int {
 }
 
 // insert adds r, whose id the shard does not hold, and returns its index.
+// Full rows grow by an eighth and 16 rows, not by append's quarter or
+// double, so that the first rows a refresh adds after Open, which sized them
+// exactly, leave little room unused [judgement: each row is copied about
+// eight times as a shard grows, against the decryption of its segment].
+// An index that would be more than half used is built again at the
+// smallest power of two of slots that is at least twice the rows, so from
+// 8 rows up it holds 2 to 4 slots a row.
 func (sh *seenShard) insert(r seenRow) int {
+	if len(sh.rows) == cap(sh.rows) {
+		grown := make([]seenRow, len(sh.rows), len(sh.rows)+len(sh.rows)/8+16)
+		copy(grown, sh.rows)
+		sh.rows = grown
+	}
 	sh.rows = append(sh.rows, r)
 	if 2*len(sh.rows) > len(sh.idx) {
-		sh.reindex(max(16, 4*len(sh.rows)))
+		sh.reindex(2 * len(sh.rows))
 		return len(sh.rows) - 1
 	}
 	sh.place(len(sh.rows) - 1)
 	return len(sh.rows) - 1
 }
 
-// reindex builds the index again with n slots, n a power of two.
+// reserve makes room for n rows in an empty shard, as Open does from the
+// number of entries its seen/xx file holds: the rows with no spare
+// capacity, and an index of the smallest power of two of slots that is at
+// least twice them.
+func (sh *seenShard) reserve(n int) {
+	sh.rows = make([]seenRow, 0, n)
+	sh.idx = make([]uint32, slotsFor(2*n))
+}
+
+// reindex builds the index again with at least n slots.
 func (sh *seenShard) reindex(n int) {
-	size := 16
-	for size < n {
-		size *= 2
-	}
-	sh.idx = make([]uint32, size)
+	sh.idx = make([]uint32, slotsFor(n))
 	for i := range sh.rows {
 		sh.place(i)
 	}
+}
+
+// slotsFor returns the size of an index of at least n slots: the smallest
+// power of two at or above n, and at least minSlots.
+func slotsFor(n int) int {
+	size := minSlots
+	for size < n {
+		size *= 2
+	}
+	return size
 }
 
 // place puts row i in the index.
@@ -213,6 +248,10 @@ func (s *seenSet) row(id wire.ObjectID) *seenRow {
 // index returns the place of the row of id among the rows of its shard,
 // id[0], or -1. A place holds until the next add to the set.
 func (s *seenSet) index(id wire.ObjectID) int { return s.shards[id[0]].find(id) }
+
+// reserve makes room in the empty shard b for the n rows of its seen/xx
+// file, which Open then adds (seenShard.reserve).
+func (s *seenSet) reserve(b byte, n int) { s.shards[b].reserve(n) }
 
 // add adds the row of the seen entry e, with flags, and returns it, valid
 // until the next add; a row the set holds for e's object id is kept as it

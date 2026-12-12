@@ -20,15 +20,23 @@ import (
 // engine's per-file tables whose size a writer of the vault folder with no
 // key decides: the rows of a reading of keys/ (keyRow), and what a listing
 // of log/ keeps of the files that cannot merge (listSession's named,
-// misnamed and misRefused, the plan's segClass). Past a cap a file is
-// counted in Status.Overflow, not kept. Its class still counts where a
+// misnamed and misRefused, the plan's segClass, with the object ids by which
+// the refusals of misnamed files are remembered, refused). Past a cap a file
+// is counted in Status.Overflow, not kept. Its class still counts where a
 // decision reads it: a key file of keys/ still Locks the vault (keyOverflow;
 // design 7.1), and a segment still counts among the files of another build
 // or the segments held for a newer format (shardOver). And it is read again
 // at each full listing, and when the keys held change: for keys/ at each
 // Unlock, and for log/ once the keys held or current change, as a file whose
-// row rests on them is. So such a writer costs this device time, not
-// memory.
+// row rests on them is. Between full listings it is read again only once the
+// files that no row keeps have changed, in keys/ or in its shard folder of
+// log/, which their count and a fingerprint of their names, sizes and times
+// tell (sigPrint): a file added to, removed from or changed in that folder
+// that keeps no row, as a new segment does until it is read (findings
+// pastcap-log-files-reread-per-shard-listing and
+// past-cap-files-reread-every-shard-listing of the review of slice 4's part
+// B1, the main Claude session's decision, which the owner will confirm). So
+// such a writer costs this device time, not memory.
 //
 // The caps are sized by what their rows cost in memory [judgement for both
 // numbers, against the margin that decision Q3's limit leaves, which the
@@ -45,7 +53,26 @@ import (
 //     collections, in a scratch test not kept], so the rows of log/ are kept
 //     within a budget of bytes rather than a count: a row by object id counts
 //     namedRowCost, and a row by name nameRowCost, more than each measured.
-//     2 MiB holds 16,384 rows by object id, or about 2,700 to 6,800 by name.
+//     Since a refusal's row keeps the object id that the table of refused
+//     ids holds while it names it, and rows are counted by shard folder
+//     (rowsIn), a row by name costs up to 284, 539 and 795 bytes with those
+//     names, each in a shard folder of its own [measured the same way, in the
+//     fix round of the review of slice 4's part B1], so nameRowCost counts
+//     320 bytes and nine eighths of the name, the eighth for the rounding of
+//     a long name's allocation [judgement]. 2 MiB holds 16,384 rows by
+//     object id, or about 2,300 to 5,400 by name with names of 515 to 60
+//     bytes.
+//
+// The same writer can make any number of folders in log/ and packs/, each a
+// shard folder (F-017), whose times a session keeps between listings so as
+// to list only those whose time changed (design 5.4). It keeps the times of
+// the folders whose names are shard names (F-013, F-014), at most 256 of
+// each kind, and of the others within a budget of bytes for each kind
+// (tableCaps.folderBytes, folderCost); the folders past it keep nothing,
+// are listed only at full listings, and are counted in
+// Status.Overflow.ShardFolders (the main Claude session's decision on
+// finding shard-folder-flood-unbounded of the review of slice 4's part B1,
+// which the owner will confirm).
 
 // tableCaps holds the caps of S4-11.
 type tableCaps struct {
@@ -56,10 +83,35 @@ type tableCaps struct {
 	// segBytes bounds what the rows a listing keeps of files of log/ that
 	// cannot merge cost, as namedRowCost and nameRowCost count them.
 	segBytes int
+	// folderBytes bounds, for each of log/ and packs/, what the shard
+	// folders whose names are not shard names cost that a session keeps
+	// between listings, as folderCost counts them.
+	folderBytes int
 }
 
+// folderCost is what a shard folder of the name name, not a shard name,
+// counts toward tableCaps.folderBytes: more than what the session keeps of
+// it between listings at most, its name, its time or, while it cannot be
+// listed, its first-seen time and next try under its name in timers'
+// form, and, of log/, what a listing counted past the budget of segBytes
+// in it, its count of rows and its mark to be listed again [measured once,
+// darwin/arm64, Go 1.26.0, the live heap after two collections, in a
+// scratch test not kept: besides the name's own bytes, 223 bytes with its
+// time and 303, 351, 575 and 1,183 bytes while it cannot be listed, with
+// names of 10, 51, 255 and 765 bytes]. With the default budget, 128 KiB for
+// each of log/ and packs/, that is about 210 to 250 folders of each kind
+// with names of 51 to 10 bytes [judgement: a real vault has a few such
+// folders, as a sync client's renamed copy of a shard folder]. Measured the
+// same way, with 20,000 empty folders of 51-byte names planted in each of
+// log/ and packs/, a session kept 143.1 bytes for each before this budget,
+// 5.7 MB in all, and 62,304 bytes for all of them with the default budget,
+// 214 kept of each kind.
+func folderCost(name string) int { return 512 + 2*len(name) }
+
 // defaultTableCaps returns the caps outside tests.
-func defaultTableCaps() tableCaps { return tableCaps{keyRows: 4096, segBytes: 2 << 20} }
+func defaultTableCaps() tableCaps {
+	return tableCaps{keyRows: 4096, segBytes: 2 << 20, folderBytes: 128 << 10}
+}
 
 // tableCaps returns the caps this session keeps to.
 func (o *Options) tableCaps() tableCaps {
@@ -74,7 +126,7 @@ func (o *Options) tableCaps() tableCaps {
 // counts, the name of a misnamed file with its object id when refused.
 const namedRowCost = 128
 
-func nameRowCost(rel string) int { return 256 + len(rel) }
+func nameRowCost(rel string) int { return 320 + len(rel) + len(rel)/8 }
 
 // recordedKeys is what a reading of keys/ needs of this device's anchors:
 // the SHA-256 of each key file it records, and the fileGen it records for
@@ -373,16 +425,33 @@ func boolIndex(b bool) int {
 }
 
 // shardOver is what a listing of one shard folder of log/ counted past the
-// budget of S4-11 (tableCaps.segBytes): the files, those of another build
-// (F-028, F-030) and those held for a newer format under a current key
-// (F-036), which count toward Status as a row's do, but by file, not by
-// object id; and whether any rests on the keys held (segClass.keyBound),
-// with the keys epoch they were classed at, so the shard is listed again
-// once those change.
+// budget of S4-11 (tableCaps.segBytes), or, for the shard folders past the
+// budget of folders, what the last full listing counted in all of them
+// (listSession.overFar): the files, those of another build (F-028, F-030)
+// and those held for a newer format under a current key (F-036), which
+// count toward Status as a row's do, but by file, not by object id; whether
+// any rests on the keys held (segClass.keyBound), with the keys epoch they
+// were classed at, so the shard is listed again once those change; and the
+// fingerprint of the files (sigPrint), which the next listing of the shard
+// folder compares with the files it finds no row of, so that it reads them
+// again only once they have changed (lister.survey).
 type shardOver struct {
 	files, newer, held int
 	keyBound           bool
 	keys               uint64
+	print              uint64
+}
+
+// add counts in o what p counted too: the files past the budget that a
+// listing left unread, found as p counted them (lister.listShard).
+func (o *shardOver) add(p *shardOver) {
+	o.files += p.files
+	o.newer += p.newer
+	o.held += p.held
+	if p.keyBound {
+		o.keyBound, o.keys = true, p.keys
+	}
+	o.print ^= p.print
 }
 
 // rows returns how many rows the listing keeps of files of log/ that are
@@ -395,6 +464,16 @@ func (ls *listSession) rows() int {
 	return n
 }
 
+// noteRow counts a row of the budget in the shard folder shard of log/,
+// d being 1 for a row kept and -1 for a row dropped (listSession.rowsIn).
+func (ls *listSession) noteRow(shard string, d int) {
+	if n := ls.rowsIn[shard] + d; n > 0 {
+		ls.rowsIn[shard] = n
+	} else {
+		delete(ls.rowsIn, shard)
+	}
+}
+
 // putNamed sets the row of the file of log/ read under the name of id, and
 // reports false, setting nothing, when a new row would pass the budget.
 func (ls *listSession) putNamed(id wire.ObjectID, n *namedFile) bool {
@@ -403,6 +482,7 @@ func (ls *listSession) putNamed(id wire.ObjectID, n *namedFile) bool {
 			return false
 		}
 		ls.bytes += namedRowCost
+		ls.noteRow(shardNames[id[0]], 1)
 	}
 	ls.setNamed(id, n)
 	return true
@@ -413,17 +493,22 @@ func (ls *listSession) dropNamed(id wire.ObjectID) {
 	if _, ok := ls.named[id[0]][id]; ok {
 		delete(ls.named[id[0]], id)
 		ls.bytes -= namedRowCost
+		ls.noteRow(shardNames[id[0]], -1)
 	}
 }
 
 // putMisnamed sets the identification of the misnamed file rel, and reports
-// false, setting nothing, when a new row would pass the budget.
+// false, setting nothing, when a new row would pass the budget or rel is too
+// long a name for timers, which keeps the identifications (state.MaxName;
+// finding long-misnamed-path-over-state-name-cap of the review of slice 4's
+// part B1).
 func (ls *listSession) putMisnamed(rel string, m *misnamedFile) bool {
 	if ls.misnamed[rel] == nil {
-		if ls.bytes+nameRowCost(rel) > ls.capBytes {
+		if len(rel) > state.MaxName || ls.bytes+nameRowCost(rel) > ls.capBytes {
 			return false
 		}
 		ls.bytes += nameRowCost(rel)
+		ls.noteRow(shardOf(rel), 1)
 	}
 	ls.misnamed[rel] = m
 	return true
@@ -434,49 +519,83 @@ func (ls *listSession) dropMisnamed(rel string) {
 	if ls.misnamed[rel] != nil {
 		delete(ls.misnamed, rel)
 		ls.bytes -= nameRowCost(rel)
+		ls.noteRow(shardOf(rel), -1)
 	}
 }
 
 // putMisRefused sets the refusal of the misnamed file rel, and reports
-// false, setting nothing, when a new row would pass the budget.
+// false, setting nothing, when a new row would pass the budget. The object
+// id of the file's bytes, when the refusal knows it, is kept with it
+// (refer).
 func (ls *listSession) putMisRefused(rel string, r *misRefusal) bool {
-	if ls.misRefused[rel] == nil {
+	old := ls.misRefused[rel]
+	if old == nil {
 		if ls.bytes+nameRowCost(rel) > ls.capBytes {
 			return false
 		}
 		ls.bytes += nameRowCost(rel)
+		ls.noteRow(shardOf(rel), 1)
+	} else {
+		ls.unrefer(old)
 	}
 	ls.misRefused[rel] = r
+	ls.refer(r)
 	return true
 }
 
 // dropMisRefused drops the refusal of the misnamed file rel.
 func (ls *listSession) dropMisRefused(rel string) {
-	if ls.misRefused[rel] != nil {
+	if r := ls.misRefused[rel]; r != nil {
 		delete(ls.misRefused, rel)
 		ls.bytes -= nameRowCost(rel)
+		ls.noteRow(shardOf(rel), -1)
+		ls.unrefer(r)
 	}
 }
 
-// overOf returns what the listing counts past the budget in the shard
-// folder shard of log/, "" for a listing of every shard at once.
-func (ls *listSession) overOf(shard string) *shardOver {
-	o := ls.over[shard]
-	if o == nil {
-		o = &shardOver{}
-		ls.over[shard] = o
+// refer keeps the object id of the bytes that the refusal r was given for,
+// when it knows them, among the ids refused (F-162), with r's class and keys
+// epoch, for as long as a row of misRefused names it, so that the table of
+// ids is within the budget of the rows that name them, each row's cost
+// counting its id (nameRowCost; findings refused-ids-past-s4-11-budget and
+// refused-ids-outside-budget of the review of slice 4's part B1).
+func (ls *listSession) refer(r *misRefusal) {
+	if !r.byID {
+		return
 	}
-	return o
+	e := ls.refused[r.id]
+	if e == nil {
+		e = &idRefusal{}
+		ls.refused[r.id] = e
+	}
+	e.class, e.keys = r.class, r.keys
+	e.rows++
 }
 
-// overflow counts the file rel of log/, of class c resting on the key id
-// key, past the budget of S4-11 in the shard folder being listed: it keeps
-// no row, and is read again at each listing of its shard folder, and so at
-// each full listing, and once the keys held change when its class rests on
-// them.
-func (l *lister) overflow(c segClass, key [16]byte) {
-	o := l.ls.overOf(l.shard)
+// unrefer lets go of the object id that the refusal r named, which goes
+// once no row names it.
+func (ls *listSession) unrefer(r *misRefusal) {
+	if !r.byID {
+		return
+	}
+	if e := ls.refused[r.id]; e != nil {
+		if e.rows--; e.rows <= 0 {
+			delete(ls.refused, r.id)
+		}
+	}
+}
+
+// overflow counts the file rel of log/, of change signal sig and class c
+// resting on the key id key, past the budget of S4-11 in the shard folder
+// being listed, with its name, size and time in the fingerprint of the files
+// counted there: it keeps no row, and is read again at each full listing,
+// once the keys held change when its class rests on them, and between full
+// listings once the files that no row keeps in its shard folder have changed
+// (lister.survey).
+func (l *lister) overflow(c segClass, key [16]byte, rel string, sig fileSig) {
+	o := l.over
 	o.files++
+	o.print ^= sigPrint(rel, sig.size, sig.mtime)
 	switch {
 	case c == segNewer:
 		o.newer++

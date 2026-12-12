@@ -183,9 +183,11 @@ type OverflowFacts struct {
 	// listings, also when the files past it change.
 	KeyFiles int
 	// Segments counts the delivered segments that cannot merge past the cap
-	// of their table, and misnamed copies of other segments past it, read
-	// again at each listing of their shard folder, so at each full listing,
-	// and when the keys held change (S4-11).
+	// of their table, misnamed copies of other segments past it, and files
+	// whose names are too long for this device's state to keep (S4-11). Each
+	// is read again at each full listing, when the keys held change, and
+	// between full listings only once the files that no row keeps in its
+	// shard folder have changed.
 	Segments int
 	// SeenTags counts the tags this session dropped from seen/tags past its
 	// budget, at Open and at each refresh: tags that seen lists only name
@@ -193,6 +195,13 @@ type OverflowFacts struct {
 	// dropped loses its withholding check (F-233) and its highest merged
 	// sequence number (the slice 4 plan's 5.7).
 	SeenTags int
+	// ShardFolders counts the shard folders of log/ and packs/ whose names
+	// are not those of F-013 and F-014, past the budget of what the session
+	// keeps of such folders between listings, as the last listing found
+	// them: each is listed only at full listings (S4-11; the main Claude
+	// session's decision on finding shard-folder-flood-unbounded of the
+	// review of slice 4's part B1, which the owner will confirm).
+	ShardFolders int
 }
 
 // StateWriteFailure is a failure to read or write local state that stopped
@@ -289,7 +298,7 @@ func (v *Vault) Status() Status {
 	if lf != nil {
 		notDelivered = slices.Concat(notDelivered, lf.notDelivered)
 		st.NewerFiles, st.NeedsNewer.NewerFormat = lf.newerFiles, lf.held
-		st.Overflow.Segments = lf.overSegments
+		st.Overflow.Segments, st.Overflow.ShardFolders = lf.overSegments, lf.overFolders
 	}
 	st.Waiting.NotDelivered = waitCount(notDelivered, v.o.Clock.Now(), v.o.Limits.Grace)
 	st.Stops = f.stops()

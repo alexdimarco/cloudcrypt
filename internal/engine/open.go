@@ -926,7 +926,8 @@ func (ss *sessionState) reportOnly() bool { return len(ss.damaged) > 0 || len(ss
 // stops Open (design 6.3). Own, refused and accepted are loaded so that a
 // damaged one stops the vault now; the parts of the session that use them
 // keep them. The seen set is kept as rows of the seenSet, one shard file
-// held at a time, and seen/tags as loaded.
+// held at a time, each shard's rows and index sized from the entries of its
+// file (seenSet.reserve), and seen/tags as loaded.
 func loadState(d stateDir) (*sessionState, error) {
 	ss := &sessionState{dir: d}
 	note := ss.note
@@ -956,6 +957,7 @@ func loadState(d stateDir) (*sessionState, error) {
 			return nil, err
 		}
 		if sh != nil {
+			ss.seen.reserve(byte(b), len(sh.Entries))
 			for i := range sh.Entries {
 				ss.seen.add(&sh.Entries[i], rowUnmerged)
 			}

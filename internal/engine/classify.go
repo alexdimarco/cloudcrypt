@@ -173,6 +173,22 @@ func seenEntryOf(b []byte, seg *format.Segment, rel string, mtime int64) state.S
 	}
 }
 
+// seenName returns the name that the seen row of the segment of object id
+// id, first read under rel, relative to the vault folder, records: rel, or,
+// when rel is longer than this device's state keeps of a name
+// (state.MaxName), the segment's correct name (F-014), so that no save of
+// its seen/xx file fails (finding long-misnamed-path-over-state-name-cap of
+// the review of slice 4's part B1). A rebuild cannot read the segment
+// there, so the row stays unmerged until a listing reads the file under rel
+// by content and merges it, as it does any copy of an unmerged row (F-019,
+// F-021).
+func seenName(id wire.ObjectID, rel string) string {
+	if len(rel) > state.MaxName {
+		return format.SegmentPath(id)
+	}
+	return rel
+}
+
 // errSegmentChanged: a segment the merge read again no longer hashes to the
 // object id the refresh read it as.
 var errSegmentChanged = errors.New("engine: a segment changed since it was read")

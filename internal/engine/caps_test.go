@@ -13,7 +13,10 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -49,11 +52,19 @@ func readsOf(calls []storeCall, kind store.Kind, names []string) []int {
 //     segments, in Status.Overflow. Their classes still count: the key file
 //     of another build, past the cap, Locks the vault (F-165's Locked state,
 //     whose citation slice 5 adds). The real segment merges.
-//   - A refresh before the next full listing reads none of them again; at
-//     the next full listing (Limits.FullListing) each file past a cap is read
-//     again once, and no file a row keeps. K1's key file, recorded since
-//     Open, keeps its row besides the cap, so the full listing keeps the
-//     file of fileGen 13 within it, and counts 4 files of keys/.
+//   - A refresh before the next full listing reads none of them again, also
+//     once a writer has added a file to each shard folder of log/ that holds
+//     a planted segment and removed it again, which changes each folder's
+//     time, so the refresh lists it: the files that no row keeps in a shard
+//     folder are the ones its last listing counted past the cap, as their
+//     count and a fingerprint of their names, sizes and times tell (findings
+//     pastcap-log-files-reread-per-shard-listing and
+//     past-cap-files-reread-every-shard-listing of the review of slice 4's
+//     part B1). At the next full listing (Limits.FullListing) each file past
+//     a cap is read again once, and no file a row keeps. K1's key file,
+//     recorded since Open, keeps its row besides the cap, so the full
+//     listing keeps the file of fileGen 13 within it, and counts 4 files of
+//     keys/.
 //   - K2's key file arrives, so the files of keys/ that no row keeps are no
 //     longer those past the cap before, and Unlock with K2's password,
 //     reading keys/ as a refresh does, reads each of them again; K2's key
@@ -83,9 +94,18 @@ func readsOf(calls []storeCall, kind store.Kind, names []string) []int {
 //     cap (F-082's state, whose citation slice 5 adds);
 //   - with room for one row, the vault's key file of fileGen 0 ranks before
 //     another vault's key file of fileGen 9, so the vault's password opens it
-//     (F-171).
+//     (F-171);
+//   - with room for 4 rows of misnamed files of log/, a writer replaces 4
+//     misnamed junk files, each refused (F-161), with 4 new ones under other
+//     names at each of 12 refreshes, all before the next full listing: each
+//     refresh drops the rows of the files gone from the shard folder before
+//     it reads the new ones, so none is counted past the cap, and the object
+//     ids by which the refusals are remembered (F-162) are only those that
+//     the rows kept name, never more than 4 (findings
+//     refused-ids-past-s4-11-budget and refused-ids-outside-budget of the
+//     review of slice 4's part B1).
 //
-// Rules: F-023, F-028, F-030, F-036, F-164, F-171.
+// Rules: F-023, F-028, F-030, F-036, F-162, F-164, F-171.
 // Break it by: keep a segClass row for every delivered segment that cannot
 // merge.
 func TestPlantedFilesBounded(t *testing.T) {
@@ -169,10 +189,27 @@ func TestPlantedFilesBounded(t *testing.T) {
 
 	segReads := readsOf(s.Calls(), store.KindSegment, segs)
 	keyReads := readsOf(s.Calls(), store.KindKey, keyNames)
+	// A writer adds a file to each shard folder of log/ that holds a planted
+	// segment and removes it again: each folder's time changes, so the
+	// refresh lists each (findings pastcap-log-files-reread-per-shard-listing
+	// and past-cap-files-reread-every-shard-listing).
+	before := len(s.Calls())
+	var plantedShards []string
+	for i, name := range segs {
+		shard, _, _ := strings.Cut(name, "/")
+		setModTime(t, root, "log/"+shard, fakeEpoch.Add(time.Duration(i+1)*time.Second))
+		plantedShards = append(plantedShards, shard)
+	}
 	clock.Advance(time.Minute)
 	mustRefresh(t, v)
+	listedNow := shardsListed(s.Calls()[before:], store.KindSegment)
+	for _, shard := range plantedShards {
+		if !slices.Contains(listedNow, shard) {
+			t.Errorf("the refresh did not list log/%s, whose time changed", shard)
+		}
+	}
 	if got := readsOf(s.Calls(), store.KindSegment, segs); !slices.Equal(got, segReads) {
-		t.Errorf("a refresh before the full listing read planted segments again: %v, then %v", segReads, got)
+		t.Errorf("a refresh before the full listing, whose shard folders of log/ changed time, read planted segments again: %v, then %v", segReads, got)
 	}
 	if got := readsOf(s.Calls(), store.KindKey, keyNames); !slices.Equal(got, keyReads) {
 		t.Errorf("a refresh before the full listing read planted files of keys/ again: %v, then %v", keyReads, got)
@@ -299,5 +336,41 @@ func TestPlantedFilesBounded(t *testing.T) {
 			t.Errorf("Status.Overflow counts %d files of keys/, want the other vault's", st.Overflow.KeyFiles)
 		}
 		v.Close()
+	})
+
+	// Findings refused-ids-past-s4-11-budget and refused-ids-outside-budget
+	// of the review of slice 4's part B1.
+	t.Run("misnamed junk replaced between refreshes", func(t *testing.T) {
+		o, clock := testOptions(t, "planted files replaced")
+		const rows = 4
+		junk := func(r, i int) string { return fmt.Sprintf("log/ab/junk-%04d-%d.ccj", r, i) }
+		o.caps = &tableCaps{keyRows: keyRows, segBytes: rows * nameRowCost(junk(0, 0))}
+		f := newVaultFolder(t)
+		root := f.Root()
+		putKeyFile(t, f, 0, lv.kf0)
+		v := mustOpen(t, f, lv.u, o)
+		defer v.Close()
+		var prev []string
+		for r := range 12 {
+			for _, rel := range prev {
+				if err := os.Remove(filepath.Join(root, filepath.FromSlash(rel))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			prev = prev[:0]
+			for i := range rows {
+				plantFile(t, root, junk(r, i), []byte(fmt.Sprintf("junk %d %d, no segment header", r, i)))
+				prev = append(prev, junk(r, i))
+			}
+			setModTime(t, root, "log/ab", fakeEpoch.Add(time.Duration(r+1)*time.Hour))
+			clock.Advance(5 * time.Second)
+			mustRefresh(t, v)
+			if n := v.Status().Overflow.Segments; n != 0 {
+				t.Errorf("refresh %d: Status.Overflow counts %d segments; want none, the rows of the files gone from log/ab dropped before the new ones are read", r, n)
+			}
+			if n, kept := len(v.list.refused), v.list.rows(); n > kept || kept > rows {
+				t.Errorf("refresh %d: the session keeps %d refused object ids and %d rows; want at most %d rows, and no object id that no row names", r, n, kept, rows)
+			}
+		}
 	})
 }

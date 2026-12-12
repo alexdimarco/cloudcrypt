@@ -9,8 +9,8 @@ package engine
 // The tests of the seen set's rows and the files of their segments (the
 // slice 4 plan's 3.2 to 3.4; design 5.4 and 5.6; layout condition LR-10),
 // from the fix round of the review of slice 4's part B1: a merged segment
-// whose file a sync client renames, and a seen segment whose records the
-// tree does not hold.
+// whose file a sync client renames, a seen segment whose records the tree
+// does not hold, and what the seen set's index costs.
 
 import (
 	"context"
@@ -573,4 +573,97 @@ func TestUnmergedSeenRowWaitsForItsFile(t *testing.T) {
 			t.Error("once Unlock gave K2's key, the next refresh did not merge the seen segment under K2")
 		}
 	})
+}
+
+// TestSeenSetIndexBytes checks what the seen set's index costs in memory, as
+// finding seen-set-bytes-above-d2 of the review of slice 4's part B1 asked
+// against decision D2 of 2026-12-10 (a row of 40 bytes and an index of about
+// 8 bytes a row; the slice 4 plan's 2.3). The index of each shard holds
+// slots of 4 bytes, at most half of them used:
+//   - as rows are added one at a time, over four shards, each shard of 8 or
+//     more rows holds 2 to 4 slots a row in its index, 8 to 16 bytes, at
+//     every size; a shard of fewer has the smallest index, 16 slots. And
+//     each shard's rows hold room for at most an eighth more rows and 16,
+//     where growing by append's rule leaves up to as many rows again;
+//   - Open sizes each shard's rows and index from the number of entries its
+//     seen/xx file holds, so the rows hold no spare capacity, and each index
+//     of 8 or more rows holds 2 to 4 slots a row.
+//
+// Every row is found by its object id, the first 16 bytes of the SHA-256 of
+// its segment's bytes (F-012), and an object id the set does not hold is
+// not found. No rule of the specification covers what the seen set costs in
+// memory, so the test cites F-012, by which the set finds a row, as the
+// closest rule (decision Q7).
+//
+// Rules: F-012.
+// Break it by: rebuild a shard's index at four times its rows.
+func TestSeenSetIndexBytes(t *testing.T) {
+	entry := func(b byte, i int) *state.SeenEntry {
+		e := &state.SeenEntry{Size: 1000, Seq: uint64(i + 1), Tag: [16]byte{1}, KeyID: [16]byte{2}}
+		e.SHA256[0], e.SHA256[1], e.SHA256[2], e.SHA256[3] = b, byte(i>>16), byte(i>>8), byte(i)
+		e.Name = format.SegmentPath(wire.ObjectID(e.ObjectID()))
+		return e
+	}
+	slots := func(when string, b byte, sh *seenShard) {
+		t.Helper()
+		if n := len(sh.rows); n >= 8 && (len(sh.idx) < 2*n || len(sh.idx) > 4*n) {
+			t.Fatalf("%s, shard %02x holds %d rows and %d slots, %.1f bytes a row; want 8 to 16", when, b, n, len(sh.idx), 4*float64(len(sh.idx))/float64(n))
+		}
+		if n := len(sh.rows); cap(sh.rows) > n+n/8+16 {
+			t.Fatalf("%s, shard %02x holds %d rows in room for %d; want room for at most an eighth more and 16", when, b, n, cap(sh.rows))
+		}
+	}
+	found := func(when string, s *seenSet, want map[byte]int) {
+		t.Helper()
+		for b, n := range want {
+			for i := range n {
+				e := entry(b, i)
+				if r := s.row(wire.ObjectID(e.ObjectID())); r == nil || r.seq != e.Seq {
+					t.Fatalf("%s, the row %d of shard %02x is not found by its object id", when, i, b)
+				}
+			}
+			if e := entry(b, n); s.row(wire.ObjectID(e.ObjectID())) != nil {
+				t.Fatalf("%s, shard %02x finds an object id it does not hold", when, b)
+			}
+		}
+	}
+
+	s := newSeenSet()
+	added := map[byte]int{}
+	for i := range 6000 {
+		b := byte(i % 4)
+		s.add(entry(b, added[b]), 0)
+		added[b]++
+		slots("as rows are added", b, &s.shards[b])
+	}
+	found("as rows are added", s, added)
+
+	counts := map[byte]int{0x00: 1, 0x01: 7, 0x10: 100, 0xab: 1000, 0xff: 4097}
+	root := t.TempDir()
+	d, err := state.Open(root, [16]byte{9})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	for b, n := range counts {
+		sh := &state.SeenShard{}
+		for i := range n {
+			sh.Entries = append(sh.Entries, *entry(b, i))
+		}
+		if err := d.SaveSeenShard(b, sh); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ss, err := loadState(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for b, n := range counts {
+		sh := &ss.seen.shards[b]
+		if len(sh.rows) != n || cap(sh.rows) != n {
+			t.Errorf("after Open, shard %02x holds %d rows in room for %d; want %d, with no spare capacity", b, len(sh.rows), cap(sh.rows), n)
+		}
+		slots("after Open", b, sh)
+	}
+	found("after Open", ss.seen, counts)
 }
