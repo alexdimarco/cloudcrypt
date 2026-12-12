@@ -10,14 +10,24 @@ import "github.com/alexdimarco/cloudcrypt/internal/format"
 
 // Test-only access to the merge's internals.
 
-// visitsDuring runs fn with the placement's counting hook set and returns,
-// for each node row that a merge's steps 7 to 9 or its Changes
-// computation read while fn ran, how many times it was read.
+// visitsDuring runs fn with the placement's counting hook set and the node
+// table's log on, and returns, for each node row read while fn ran, how
+// many times it was read: each time the node table's accessors handed it
+// out (nodeReads), and each time code reported a read of it or of one of
+// its head rows, or of an entry of an index of node rows, to the hook
+// (visit).
 func visitsDuring(fn func()) map[uint32]int {
 	seen := make(map[uint32]int)
 	placeVisit = func(r uint32) { seen[r]++ }
-	defer func() { placeVisit = nil }()
+	nodeReads.on, nodeReads.rows = true, nil
+	defer func() {
+		placeVisit = nil
+		nodeReads.on, nodeReads.rows = false, nil
+	}()
 	fn()
+	for _, r := range nodeReads.rows {
+		seen[r]++
+	}
 	return seen
 }
 

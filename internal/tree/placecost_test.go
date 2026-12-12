@@ -26,9 +26,12 @@ import (
 // merge of k records costs about O(k), plus the folders it touches, plus
 // one cycle walk over the folders). Each counts, through the placement's
 // counting hook (visitsDuring), the node rows that a merge or a query
-// reads, at a size n and at 2n: work that grows with n about doubles,
-// while a walk or a scan repeated for each of n rows grows about four
-// times. Each also checks that the result is the fresh merge's.
+// reads, at a size n and at 2n: every row the node table's accessors hand
+// out, every pair of an index of node rows (keyedRows) that a lookup
+// examines, and the rows code reports itself, such as a head row's node.
+// Work that grows with n about doubles, while a walk or a scan repeated
+// for each of n rows grows about four times. Each also checks that the
+// result is the fresh merge's.
 
 // costNode returns node i of a cost test's set tag.
 func costNode(tag byte, i int) format.NodeID {
@@ -273,27 +276,75 @@ var recoveredReaders = map[string]string{
 	"Snapshot.ListRecovered":  "the query that lists Recovered's children, through listRow",
 }
 
-// wantListsReadThroughCounters fails the test unless, in every non-test Go
-// file of the package, only the functions waitsReaders names read a list
-// of waiting rows (a waits field), and only those recoveredReaders names
-// read the rows shown in Recovered, and each of them does. So a scan of
-// either list that any other function makes, for each row or not, keeping
-// the rows it reads or not, fails the test, wherever it is written, and
-// one through incPlacer.prevWaits or prevRecovered adds every row it
-// reads to the node rows the cost tests count (findings
-// tests/tests/statuses-cost-test-blind-to-prefix-scan and
+// uncountedReaders names, for each field or method through which code
+// can read node rows, or the pairs of an index of node rows (keyedRows),
+// without the count seeing the read, the functions that may use it, each
+// with why: raw, the node table's rows unlogged; indexedID, a node row's
+// id unlogged, which only the node index reads; and pairs, an index's
+// pairs, other than through keyedRows.at, which reports each pair it hands
+// out. Every other read of a node row or a pair is counted where it is
+// made (finding round-d/tests/cost-tests-miss-scans-outside-the-two-lists).
+var uncountedReaders = map[string]map[string]string{
+	"raw": {
+		"nodeTable.fork":      "shares the table's pages with a new snapshot",
+		"nodeTable.len":       "reads the number of rows",
+		"nodeTable.at":        "hands out a row for reading, logging it",
+		"nodeTable.mut":       "hands out a row for writing, logging it",
+		"nodeTable.add":       "appends a row",
+		"nodeTable.shrink":    "lets go of the rows past a number, in Finish",
+		"nodeTable.indexedID": "reads a row's id, for the node index",
+	},
+	"indexedID": {
+		"Snapshot.nodeRowOf": "compares the ids of the rows on a probe chain of the node index",
+		"Snapshot.nodeHash":  "hashes a row's id, for the node index",
+	},
+	"pairs": {
+		"keyedRows.add":  "appends a pair",
+		"keyedRows.len":  "reads the number of pairs",
+		"keyedRows.sort": "sorts an index's pairs once it is built, reporting each pair's row",
+		"keyedRows.at":   "hands out a pair, reporting its row",
+	},
+}
+
+// wantListsReadThroughCounters is the cost tests' second line. Their count
+// (visitsDuring) holds every node row the node table's accessors hand out
+// and every pair of an index of node rows (keyedRows) that a lookup
+// examines, so a scan that reads node rows or pairs is counted whatever
+// its form and wherever it is written (finding
+// round-d/tests/cost-tests-miss-scans-outside-the-two-lists, whose
+// keyedRows.of as a filter of every pair, and whose scan of every node
+// row's waiting flag in place of an index's lookup, passed when the count
+// held only the rows code reported). This check fails the test unless, in
+// every non-test Go file of the package, as the files are on disk: only
+// the functions uncountedReaders names read node rows or pairs uncounted,
+// through raw, indexedID or a pairs field; only the functions waitsReaders
+// names read a list of waiting rows (a waits field), and only those
+// recoveredReaders names read the rows shown in Recovered, since a scan of
+// either list need read no node row; and each function named reads what
+// it is named for. So a scan of either list made by any other function
+// fails the test, wherever it is written, and one through
+// incPlacer.prevWaits or prevRecovered adds every row it reads to the
+// count (findings tests/tests/statuses-cost-test-blind-to-prefix-scan and
 // tests/cost-source-check-reads-one-file, whose scan, moved into a
 // Snapshot method of folder.go, passed while the check read placeincr.go
-// alone). It reads the source, without types: a function is named as
-// Type.method, a call matched by the name of the function it calls, a read
-// of Recovered seen where the argument is rowRecovered itself, and a
-// function hands folderSpan its parameter when it passes that parameter to
-// it, or to such a function, as it is. It does not see a scan written
-// inside one of the functions named, a call of one that reads its list
-// once for each row (only prevWaits and prevRecovered count what they
-// read), a read through a copy of the list or a function value, or a
-// folder argument computed otherwise, such as a variable set to
-// rowRecovered or a read of the folder index (folders) by its own search.
+// alone). It parses the package's files from disk, so a change made
+// through go test -overlay is not seen by it, only by the count: apply a
+// change it should see to the files themselves, in a scratch copy. It
+// reads the source without types: a function is named as Type.method, a
+// read seen by the name of the field or method it selects, a call matched
+// by the name of the function it calls, a read of Recovered seen where the
+// argument is rowRecovered itself, and a function hands folderSpan its
+// parameter when it passes that parameter to it, or to such a function,
+// as it is. Neither the count nor this check sees a scan, repeated for each
+// row, that reads no node row and no pair: of the waiting rows or the rows
+// in Recovered inside a function those lists name, or through a named
+// function called for each row; of a copy of node rows or pairs made once;
+// of a list or table that holds node rows' numbers but is not the node
+// table, such as the head rows, the folder index's entries (folders), the
+// nodes with two or more heads (multi), a small table, a map or a copy of
+// a list, when it compares the numbers alone; or of the rows in Recovered
+// found through a folder argument computed otherwise, such as a variable
+// set to rowRecovered.
 func wantListsReadThroughCounters(t *testing.T) {
 	t.Helper()
 	files, err := filepath.Glob("*.go")
@@ -368,10 +419,20 @@ func wantListsReadThroughCounters(t *testing.T) {
 	}
 
 	readsWaits, readsRecovered := make(map[string]bool), make(map[string]bool)
+	readsUncounted := make(map[string]map[string]bool)
 	for _, d := range decls {
 		ast.Inspect(d.node, func(n ast.Node) bool {
 			switch x := n.(type) {
 			case *ast.SelectorExpr:
+				if allowed, ok := uncountedReaders[x.Sel.Name]; ok {
+					if readsUncounted[x.Sel.Name] == nil {
+						readsUncounted[x.Sel.Name] = make(map[string]bool)
+					}
+					readsUncounted[x.Sel.Name][d.name] = true
+					if _, ok := allowed[d.name]; !ok {
+						t.Errorf("%s: %s reads through %s, which only the functions uncountedReaders names for it may, so that the cost tests count every node row and every pair of an index of node rows a scan reads", fset.Position(x.Pos()), d.name, x.Sel.Name)
+					}
+				}
 				if x.Sel.Name != "waits" {
 					break
 				}
@@ -401,6 +462,13 @@ func wantListsReadThroughCounters(t *testing.T) {
 		for name := range list.names {
 			if !list.reads[name] {
 				t.Errorf("%s names %s, which does not read its list: take it out, so that the list names only the readers", list.name, name)
+			}
+		}
+	}
+	for sel, names := range uncountedReaders {
+		for name := range names {
+			if !readsUncounted[sel][name] {
+				t.Errorf("uncountedReaders names %s for %s, which it does not read through: take it out, so that the list names only the readers", name, sel)
 			}
 		}
 	}
@@ -453,29 +521,43 @@ func argName(c *ast.CallExpr, k int) string {
 // TestStatusesReadWaitsOnce checks that when a row's status changes
 // (shown or waiting, F-207), the incremental placement finds the rows that
 // waited in it through an index of the previous snapshot's waiting rows
-// that it builds once in a merge, not by scanning them all for each such
-// row (findings equivalence/waits-multi-scan-quadratic and
+// that it builds once in a merge, not by scanning them, or every node row,
+// for each such row (findings equivalence/waits-multi-scan-quadratic and
 // hostile/placement-scans-waits): n files wait in a folder no record has,
 // then its put arrives; a folder waits under a parent no record has, with
 // n waiting folders in it, then the parent's put arrives; and a chain of n
 // nested folders waits under a parent no record has, then the parent's put
 // arrives. The node rows the last merge of each reads grow about as n
 // does, from n = 512 to 1,024, and each result is the fresh merge's. The
-// count holds every row that a scan of the waiting rows through
-// incPlacer.prevWaits reads, kept or not, since it reports each row it
-// hands out; and the source check, wantListsReadThroughCounters, fails the
-// test when a function of the package's non-test files reads them other
-// than those waitsReaders names, wherever it is written (findings
-// tests/tests/statuses-cost-test-blind-to-prefix-scan, whose scan of the
-// waiting rows read every row, counted only those it kept, and passed, and
-// tests/cost-source-check-reads-one-file, where the same scan in folder.go
-// passed). wantListsReadThroughCounters says what the two do not see.
+// count holds every node row that any code reads through the node table,
+// every pair of the index that a lookup examines, and every row a scan of
+// the waiting rows through incPlacer.prevWaits reads, kept or not, since
+// each is reported as it is handed out; and the source check,
+// wantListsReadThroughCounters, fails the test when a function of the
+// package's non-test files reads the waiting rows other than those
+// waitsReaders names, or node rows or pairs uncounted, wherever it is
+// written (findings tests/tests/statuses-cost-test-blind-to-prefix-scan,
+// whose scan of the waiting rows read every row, counted only those it
+// kept, and passed; tests/cost-source-check-reads-one-file, where the same
+// scan in folder.go passed; and
+// round-d/tests/cost-tests-miss-scans-outside-the-two-lists, whose scan of
+// every node row, and whose index lookup made a filter of every pair,
+// passed while the count held only the rows code reported).
+// wantListsReadThroughCounters says what the two do not see.
 // Break it by: in incPlacer.statuses, put back commit 19c4170's loop in
 // place of the index's lookup: for _, y := range prev.waits { if n :=
 // prev.nodes.at(y); n.flags&nfOrphan == 0 && n.rparent == f { kids =
 // append(kids, y) } }; or put that loop, over s.waits, in a Snapshot
 // method of folder.go and call it there (finding
-// tests/cost-source-check-reads-one-file).
+// tests/cost-source-check-reads-one-file); or, in place of the lookup,
+// scan every node row: for y := uint32(rowRecovered + 1); y <
+// prev.nodes.len(); y++ { if n := prev.nodes.at(y); n.flags&nfWaits != 0
+// && n.flags&nfOrphan == 0 && n.rparent == f { kids = append(kids, y) } };
+// or make keyedRows.of a filter of every pair, through x.at(i) or over
+// x.pairs (finding round-d/tests/cost-tests-miss-scans-outside-the-two-lists).
+// Write the change to the package's files, in a scratch copy, not through
+// go test -overlay: the source check parses the files on disk (finding
+// cuts-memory-tests/tests/source-check-break-lines-need-disk).
 func TestStatusesReadWaitsOnce(t *testing.T) {
 	wantListsReadThroughCounters(t)
 	for _, c := range []struct {
@@ -516,25 +598,28 @@ func TestStatusesReadWaitsOnce(t *testing.T) {
 // finds the rows that waited with a row as their parent, or showed in
 // Recovered with it as their parent, through indexes of the previous
 // snapshot's lists that it builds once in a merge, not by scanning both
-// lists for each row it asks about (findings
-// equivalence/waits-multi-scan-quadratic and hostile/placement-scans-waits):
-// n files wait, each under a folder of its own that no record has, then
-// the n folders' puts arrive in one merge, which places again the
-// children of each node whose kind changed; n files wait, each under a
-// parent of its own that no record has, beside n empty folders, then the
-// n folders are deleted in one merge, which asks for each whether a child
-// keeps it (F-206); and the same with n nodes shown in Recovered, each
-// placed in a file, in place of the waiting files. The node rows the last
-// merge of each reads grow about as n does, from n = 512 to 1,024, and
-// each result is the fresh merge's. The count holds every row that a scan
-// of either list through incPlacer.prevWaits or incPlacer.prevRecovered
-// reads, kept or not, since each reports every row it hands out; and the
-// source check, wantListsReadThroughCounters, fails the test when a
-// function of the package's non-test files reads either list other than
-// those waitsReaders and recoveredReaders name, wherever it is written
-// (findings tests/tests/statuses-cost-test-blind-to-prefix-scan and
-// tests/cost-source-check-reads-one-file). wantListsReadThroughCounters
-// says what the two do not see.
+// lists, or every pair of the indexes, for each row it asks about
+// (findings equivalence/waits-multi-scan-quadratic and
+// hostile/placement-scans-waits): n files wait, each under a folder of its
+// own that no record has, then the n folders' puts arrive in one merge,
+// which places again the children of each node whose kind changed; n files
+// wait, each under a parent of its own that no record has, beside n empty
+// folders, then the n folders are deleted in one merge, which asks for
+// each whether a child keeps it (F-206); and the same with n nodes shown in
+// Recovered, each placed in a file, in place of the waiting files. The
+// node rows the last merge of each reads grow about as n does, from n =
+// 512 to 1,024, and each result is the fresh merge's. The count holds every
+// node row that any code reads through the node table, every pair of the
+// indexes that a lookup examines, and every row that a scan of either list
+// through incPlacer.prevWaits or incPlacer.prevRecovered reads, kept or
+// not, since each is reported as it is handed out; and the source check,
+// wantListsReadThroughCounters, fails the test when a function of the
+// package's non-test files reads either list other than those waitsReaders
+// and recoveredReaders name, or node rows or pairs uncounted, wherever it
+// is written (findings tests/tests/statuses-cost-test-blind-to-prefix-scan,
+// tests/cost-source-check-reads-one-file and
+// round-d/tests/cost-tests-miss-scans-outside-the-two-lists).
+// wantListsReadThroughCounters says what the two do not see.
 // Break it by: in incPlacer.childrenPrev, put back commit 19c4170's loops
 // in place of the indexes' lookups: for _, y := range prev.waits {
 // visit(y); if parentIs(y) && !fn(y) { return } }, and lo, hi =
@@ -543,7 +628,14 @@ func TestStatusesReadWaitsOnce(t *testing.T) {
 // x as its parent; or move the second of those loops, without its visits,
 // into a Snapshot method of folder.go that takes the folder row as a
 // parameter, and call it there with rowRecovered (finding
-// tests/cost-source-check-reads-one-file).
+// tests/cost-source-check-reads-one-file); or make keyedRows.of a filter of
+// every pair, through x.at(i) or over x.pairs; or, in incPlacer.statuses,
+// scan every node row in place of the waiting rows' index, as
+// TestStatusesReadWaitsOnce's line says (finding
+// round-d/tests/cost-tests-miss-scans-outside-the-two-lists). Write the
+// change to the package's files, in a scratch copy, not through go test
+// -overlay: the source check parses the files on disk (finding
+// cuts-memory-tests/tests/source-check-break-lines-need-disk).
 // Rules: F-206.
 func TestChildrenPrevReadsListsOnce(t *testing.T) {
 	wantListsReadThroughCounters(t)

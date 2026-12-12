@@ -125,25 +125,62 @@ type incPlacer struct {
 
 // keyedRows indexes node rows by a key row, such as the parent row their
 // placement names: pairs in ascending order of key, then row, which a
-// lookup finds by binary search.
-type keyedRows []keyedRow
+// lookup finds by binary search. Its pairs are read only by at, which
+// reports each pair's row to the counting hook (visit) as it hands the pair
+// out, and by sort, which reports each pair once, so that the cost tests
+// count every pair a lookup examines, whatever its form, a scan of every
+// pair for each lookup included; the cost tests' source check
+// (wantListsReadThroughCounters) names the functions that read pairs
+// (finding round-d/tests/cost-tests-miss-scans-outside-the-two-lists).
+type keyedRows struct{ pairs []keyedRow }
 
 // keyedRow is one row of a keyedRows and its key.
 type keyedRow struct{ key, row uint32 }
 
-// sort puts x in order.
-func (x keyedRows) sort() {
-	slices.SortFunc(x, func(a, b keyedRow) int { return cmp.Or(cmp.Compare(a.key, b.key), cmp.Compare(a.row, b.row)) })
+// add appends the pair of key and row, which sort then puts in its place.
+func (x *keyedRows) add(key, row uint32) { x.pairs = append(x.pairs, keyedRow{key: key, row: row}) }
+
+// len returns the number of pairs.
+func (x *keyedRows) len() int { return len(x.pairs) }
+
+// sort puts x in order, keeping each pair once when unique is set, and
+// reports each pair's row to the counting hook as it reads it.
+func (x *keyedRows) sort(unique bool) {
+	for _, e := range x.pairs {
+		visit(e.row)
+	}
+	slices.SortFunc(x.pairs, func(a, b keyedRow) int { return cmp.Or(cmp.Compare(a.key, b.key), cmp.Compare(a.row, b.row)) })
+	if unique {
+		x.pairs = slices.Compact(x.pairs)
+	}
 }
 
-// of returns the pairs of x whose key is k, in ascending order of row.
-func (x keyedRows) of(k uint32) keyedRows {
-	lo, _ := slices.BinarySearchFunc(x, k, func(e keyedRow, k uint32) int { return cmp.Compare(e.key, k) })
-	hi := lo
-	for hi < len(x) && x[hi].key == k {
-		hi++
+// at returns pair i, reporting its row to the counting hook.
+func (x *keyedRows) at(i int) keyedRow {
+	e := x.pairs[i]
+	visit(e.row)
+	return e
+}
+
+// of yields the rows of the pairs whose key is k, in ascending order. It
+// examines pairs only through at: those its binary search reads, each
+// pair whose key is k, and the one after them.
+func (x *keyedRows) of(k uint32) iter.Seq[uint32] {
+	return func(yield func(uint32) bool) {
+		lo, hi := 0, x.len()
+		for lo < hi {
+			if m := int(uint(lo+hi) >> 1); x.at(m).key < k {
+				lo = m + 1
+			} else {
+				hi = m
+			}
+		}
+		for i := lo; i < x.len(); i++ {
+			if e := x.at(i); e.key != k || !yield(e.row) {
+				return
+			}
+		}
 	}
-	return x[lo:hi]
 }
 
 // st0 returns node row n's state before step 7: a folder kept for its
@@ -315,8 +352,8 @@ func (p *incPlacer) supported(c uint32) bool {
 	if found {
 		return true
 	}
-	for _, e := range p.nearOf(c) {
-		if p.hasCopyIn(e.row, c) {
+	for y := range p.nearOf(c) {
+		if p.hasCopyIn(y, c) {
 			return true
 		}
 	}
@@ -329,7 +366,7 @@ func (p *incPlacer) supported(c uint32) bool {
 // head of those nodes once in the call, to build near, so that a call that
 // asks about many candidates does not read them for each (findings
 // equivalence/waits-multi-scan-quadratic and hostile/placement-scans-waits).
-func (p *incPlacer) nearOf(c uint32) keyedRows {
+func (p *incPlacer) nearOf(c uint32) iter.Seq[uint32] {
 	if !p.nearIndexed {
 		p.nearIndexed = true
 		s := p.s
@@ -340,12 +377,11 @@ func (p *incPlacer) nearOf(c uint32) keyedRows {
 			for h := s.nodes.at(y).head; h != 0; h = s.heads.at(h).next {
 				visit(y)
 				if hr := s.heads.at(h); hasPlacement(hr.kind()) {
-					p.near = append(p.near, keyedRow{key: hr.parent, row: y})
+					p.near.add(hr.parent, y)
 				}
 			}
 		}
-		p.near.sort()
-		p.near = slices.Compact(p.near)
+		p.near.sort(true)
 	}
 	return p.near.of(c)
 }
@@ -391,16 +427,16 @@ func (p *incPlacer) childrenPrev(x uint32, fn func(y uint32) bool) {
 		}
 	}
 	p.indexWaits()
-	for _, e := range p.waitsPlaced.of(x) {
-		visit(e.row)
-		if !fn(e.row) {
+	for y := range p.waitsPlaced.of(x) {
+		visit(y)
+		if !fn(y) {
 			return
 		}
 	}
 	p.indexRecovered()
-	for _, e := range p.recPlaced.of(x) {
-		visit(e.row)
-		if !fn(e.row) {
+	for y := range p.recPlaced.of(x) {
+		visit(y)
+		if !fn(y) {
 			return
 		}
 	}
@@ -448,14 +484,14 @@ func (p *incPlacer) indexWaits() {
 	prev := p.prev
 	for y := range p.prevWaits() {
 		if pv, ok := prev.placementOf(y); ok {
-			p.waitsPlaced = append(p.waitsPlaced, keyedRow{key: pv.parent, row: y})
+			p.waitsPlaced.add(pv.parent, y)
 		}
 		if n := prev.nodes.at(y); n.flags&nfOrphan == 0 {
-			p.waitsIn = append(p.waitsIn, keyedRow{key: n.rparent, row: y})
+			p.waitsIn.add(n.rparent, y)
 		}
 	}
-	p.waitsPlaced.sort()
-	p.waitsIn.sort()
+	p.waitsPlaced.sort(false)
+	p.waitsIn.sort(false)
 }
 
 // indexRecovered builds recPlaced, reading the rows prev showed in
@@ -468,10 +504,10 @@ func (p *incPlacer) indexRecovered() {
 	prev := p.prev
 	for y := range p.prevRecovered() {
 		if pv, ok := prev.placementOf(y); ok {
-			p.recPlaced = append(p.recPlaced, keyedRow{key: pv.parent, row: y})
+			p.recPlaced.add(pv.parent, y)
 		}
 	}
-	p.recPlaced.sort()
+	p.recPlaced.sort(false)
 }
 
 // join adds node row y to the region, with how steps 7 and 8 place it in
@@ -767,9 +803,7 @@ func (p *incPlacer) statuses() {
 			// equivalence/waits-multi-scan-quadratic and
 			// hostile/placement-scans-waits).
 			p.indexWaits()
-			for _, e := range p.waitsIn.of(f) {
-				kids = append(kids, e.row)
-			}
+			kids = slices.AppendSeq(kids, p.waitsIn.of(f))
 		}
 		for _, y := range kids {
 			visit(y)

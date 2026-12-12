@@ -36,7 +36,7 @@ import (
 type Snapshot struct {
 	st Store
 
-	nodes table[nodeRow]
+	nodes nodeTable
 	hist  table[uint64] // each node's newest block, packed; 0 for none
 	heads table[headRow]
 	// crefs holds, for each head row, the block whose rows hold the row of
@@ -183,6 +183,62 @@ func (n *nodeRow) state() State { return State(n.flags & nfState) }
 func (n *nodeRow) kind() format.NodeKind {
 	return format.NodeKind((n.flags & nfKind) >> nfKindShift)
 }
+
+// nodeTable is the table of node rows. While a test sets nodeReads.on, at
+// and mut log each row they hand out, which the counting hook's helper
+// (visitsDuring) counts with the rows the code reports to placeVisit
+// itself, so that the cost tests count every node row a merge or a query
+// reads, wherever and however the code reads it (finding
+// round-d/tests/cost-tests-miss-scans-outside-the-two-lists). In production
+// nothing sets it, and each call only tests it. Only the node index reads
+// rows unlogged, through indexedID: its probes meet rows that merely share
+// a probe chain, a few for each lookup, which are not reads of the tree.
+// The cost tests' source check (wantListsReadThroughCounters) names the
+// functions that may read raw, the table unlogged, or call indexedID.
+type nodeTable struct{ raw table[nodeRow] }
+
+// nodeReads is the node table's log of the rows its accessors hand out,
+// kept only while a test sets on. A log, not a call of placeVisit, so that
+// at stays as cheap to inline as table.at, which a call would make too
+// costly to inline at all.
+var nodeReads struct {
+	on   bool
+	rows []uint32
+}
+
+// fork returns a table that shares every page of t and owns none.
+func (t *nodeTable) fork() nodeTable { return nodeTable{raw: t.raw.fork()} }
+
+// len returns the number of rows.
+func (t *nodeTable) len() uint32 { return t.raw.len() }
+
+// at returns row i for reading, logging it while nodeReads is on. The
+// caller must not write through it.
+func (t *nodeTable) at(i uint32) *nodeRow {
+	if nodeReads.on {
+		nodeReads.rows = append(nodeReads.rows, i)
+	}
+	return &t.raw.pages[i/pageRows][i%pageRows]
+}
+
+// mut returns row i for writing, as table.mut does, logging it while
+// nodeReads is on.
+func (t *nodeTable) mut(i uint32) *nodeRow {
+	if nodeReads.on {
+		nodeReads.rows = append(nodeReads.rows, i)
+	}
+	return t.raw.mut(i)
+}
+
+// add appends r and returns its row number.
+func (t *nodeTable) add(r nodeRow) uint32 { return t.raw.add(r) }
+
+// shrink keeps the first n rows and lets go of the rest (table.shrink).
+func (t *nodeTable) shrink(n uint32) { t.raw.shrink(n) }
+
+// indexedID returns row i's node id without logging the row: only the
+// node index's hashes and comparisons read it so (nodeRowOf, nodeHash).
+func (t *nodeTable) indexedID(i uint32) *format.NodeID { return &t.raw.at(i).id }
 
 // headRow is one head of a node that is not Deleted, delete and discarded
 // heads included (layout 2.2). 88 bytes, so a page of them is eleven pages
@@ -457,7 +513,7 @@ func Empty(st Store) *Snapshot {
 }
 
 // Index hash functions, by row.
-func (s *Snapshot) nodeHash(r uint32) uint64 { return hashBytes(s.nodes.at(r).id[:]) }
+func (s *Snapshot) nodeHash(r uint32) uint64 { return hashBytes(s.nodes.indexedID(r)[:]) }
 func (s *Snapshot) headHash(r uint32) uint64 { return hashBytes(s.heads.at(r).id[:]) }
 func (s *Snapshot) segHash(r uint32) uint64  { return hashBytes(s.segs.at(r).id[:]) }
 func (s *Snapshot) objHash(r uint32) uint64  { return hashBytes(s.objects.at(r)[:]) }
@@ -639,7 +695,7 @@ func (s *Snapshot) unplace(c uint32, p *[chunkPrefix]byte, ph uint64) {
 // nodeRowOf returns the row of node id.
 func (s *Snapshot) nodeRowOf(id format.NodeID) (uint32, bool) {
 	return s.nodeIdx.find(hashBytes(id[:]), func(r uint32) bool {
-		return r != rowRecovered && s.nodes.at(r).id == id
+		return r != rowRecovered && *s.nodes.indexedID(r) == id
 	})
 }
 

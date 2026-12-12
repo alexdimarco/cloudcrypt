@@ -44,11 +44,15 @@ var suffixLengths = [...]uint8{8, 16, 32}
 
 // placeVisit, when not nil, is called with each node row that a merge's
 // placement (3.3 steps 7 to 9) or its Changes computation reads, once
-// for each time it reads the row or one of its head rows; and with each
-// node row that a query over the rendered tree reads as it walks up to an
-// orphan root (missingOf) or looks a name up in a folder (matches). Only
-// tests set it (export_test.go), to count what a merge or a query visits
-// (placecost_test.go).
+// for each time it reads the row or one of its head rows; with each node
+// row that a query over the rendered tree reads as it walks up to an
+// orphan root (missingOf) or looks a name up in a folder (matches); and
+// with the row of each pair of an index of node rows (keyedRows) that is
+// read. Only tests set it (export_test.go), to count what a merge or a
+// query visits (placecost_test.go), with every row the node table's
+// accessors hand out, which they log apart (nodeReads), so that a read
+// the code does not report is counted too (finding
+// round-d/tests/cost-tests-miss-scans-outside-the-two-lists).
 var placeVisit func(r uint32)
 
 // visit reports node row r to placeVisit.
@@ -502,11 +506,17 @@ func (p *placer) names() []folderEntry {
 // one a lookup in exact mode can find before any suffixed member, is the
 // first of its hash's entries, and Stat of it reads no other member of
 // its group (finding tests/hostile/recovered-name-per-stat-unsuffixed-member).
-// A node's suffix is read from its node row.
+// A node's suffix is read from its node row, and only for two entries of
+// one folder and hash: an entry compared with those of other folders, as
+// the folder index's pages' last entries are, reads no node row of theirs
+// (finding round-d/tests/cost-tests-miss-scans-outside-the-two-lists,
+// whose counting at the node table's accessors showed those reads).
 func (s *Snapshot) folderEntryCompare(a, b folderEntry) int {
+	if c := cmp.Or(cmp.Compare(a.folder, b.folder), cmp.Compare(a.hash, b.hash)); c != 0 {
+		return c
+	}
 	na, nb := s.nodes.at(a.node), s.nodes.at(b.node)
-	return cmp.Or(cmp.Compare(a.folder, b.folder), cmp.Compare(a.hash, b.hash),
-		cmpBool(na.suffix != 0, nb.suffix != 0), bytes.Compare(na.id[:], nb.id[:]))
+	return cmp.Or(cmpBool(na.suffix != 0, nb.suffix != 0), bytes.Compare(na.id[:], nb.id[:]))
 }
 
 // unsuffixedFirst puts, in each run of es with one folder and hash, the

@@ -633,7 +633,7 @@ func snapshotTables(s *Snapshot) []tableBytes {
 		bloomBytes += uint64(cap(pg)) * 8
 	}
 	out := []tableBytes{
-		{"node rows", pages(len(s.nodes.pages), reflect.TypeFor[nodeRow]())},
+		{"node rows", pages(len(s.nodes.raw.pages), reflect.TypeFor[nodeRow]())},
 		{"hist", pages(len(s.hist.pages), reflect.TypeFor[uint64]())},
 		{"head rows", pages(len(s.heads.pages), reflect.TypeFor[headRow]())},
 		{"content blocks", pages(len(s.crefs.pages), reflect.TypeFor[uint64]())},
