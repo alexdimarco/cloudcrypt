@@ -20,6 +20,7 @@ import (
 	"github.com/alexdimarco/cloudcrypt/internal/seal"
 	"github.com/alexdimarco/cloudcrypt/internal/state"
 	"github.com/alexdimarco/cloudcrypt/internal/store"
+	"github.com/alexdimarco/cloudcrypt/internal/tree"
 )
 
 // Options configure a vault session (design 5.1).
@@ -129,8 +130,8 @@ var (
 	// ErrNotEmpty: Create found a file in keys/ that a reader would
 	// consider (F-084).
 	ErrNotEmpty = errors.New("engine: keys/ already holds key files; join this vault instead")
-	// ErrReadBack: Create was called before two different groups of the
-	// recovery key were confirmed (M2-D59).
+	// ErrReadBack: Create was called before two different key groups of the
+	// recovery key, of groups 1 to 13, were confirmed (M2-D59).
 	ErrReadBack = errors.New("engine: confirm two groups of the recovery key before the vault is made")
 	// ErrLayout: an entry stands in the place of keys/, packs/ or log/
 	// (F-198, M2R-31).
@@ -252,8 +253,16 @@ func (v *Vault) runKeys(ctx context.Context, now time.Time, copies [][]byte, rk 
 
 // publishKeys makes what a saved key-file pass decided the session's: the
 // anchors it keeps, the facts Status reports, with the stops of local
-// state, and the key KeyForKeychain gives.
-func (v *Vault) publishKeys(res *passResult) {
+// state, and the key KeyForKeychain gives. The save may have loaded
+// keyfiles and found it damaged or newer (S4-7): the view is then
+// published again, report-only, before Status lists the stop, as at Open
+// (design 6.1, "Versions"; finding fit/in-session-damage-not-report-only of
+// the review of slice 4's part A). It reports whether it published a view.
+func (v *Vault) publishKeys(res *passResult) (published bool) {
+	if s := v.snap.Load(); s != nil && s.reportOnly != v.viewReportOnly() {
+		v.publishView(s.Snapshot)
+		published = true
+	}
 	v.anchors = res.anchors
 	f := res.facts
 	f.stateDamaged, f.stateNewer = len(v.ss.damaged) > 0, len(v.ss.newer) > 0
@@ -265,6 +274,21 @@ func (v *Vault) publishKeys(res *passResult) {
 		}
 	}
 	v.keychain.Store(item)
+	return published
+}
+
+// viewReportOnly reports whether a view the session publishes now is
+// report-only (design 5.6): so far, while a state file of this device
+// loaded damaged in both copies, or of a newer schema, at Open or during
+// the session (design 6.1, "Versions"; S4-7), which only accepting the
+// folder or a newer build ends. Every view takes its report-only from here
+// when it is published.
+func (v *Vault) viewReportOnly() bool { return v.ss.reportOnly() }
+
+// publishView publishes the view of the tree t, report-only as
+// viewReportOnly says now.
+func (v *Vault) publishView(t *tree.Snapshot) {
+	v.snap.Store(&Snapshot{Snapshot: t, reportOnly: v.viewReportOnly()})
 }
 
 // stateDir is what the engine calls of the state folder of one vault (the

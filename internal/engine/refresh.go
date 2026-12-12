@@ -23,7 +23,9 @@ import (
 // what it recorded is saved, keyfiles before anchors, unless a durable
 // state file loaded damaged or newer (S4-7). The listing of log/ and packs/
 // and the merge, the plan's 3.2 steps 2 to 9, come later in slice 4; until
-// then the view does not change, and changed is false.
+// then the view changes only when the save loaded keyfiles and found it
+// damaged or newer, which makes the view report-only (S4-7), and changed
+// says whether it did.
 func (v *Vault) Refresh(ctx context.Context) (changed bool, err error) {
 	v.gate.Lock()
 	defer v.gate.Unlock()
@@ -33,10 +35,7 @@ func (v *Vault) Refresh(ctx context.Context) (changed bool, err error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	if err := v.refreshKeys(ctx, v.o.Clock.Now()); err != nil {
-		return false, err
-	}
-	return false, nil
+	return v.refreshKeys(ctx, v.o.Clock.Now())
 }
 
 // refreshKeys is Refresh's first step, keys/ first (the slice 4 plan's 3.2
@@ -44,23 +43,23 @@ func (v *Vault) Refresh(ctx context.Context) (changed bool, err error) {
 // Open, a failed save stops the refresh before it publishes anything, and
 // the facts Status reports change only once state holds what they rest on
 // (design 6.3). A pass whose save fails takes back what it proved and
-// authenticated, as one that ends with an error does (keyPass.undo).
-func (v *Vault) refreshKeys(ctx context.Context, now time.Time) error {
+// authenticated, as one that ends with an error does (keyPass.undo). It
+// reports whether it published a view (publishKeys).
+func (v *Vault) refreshKeys(ctx context.Context, now time.Time) (bool, error) {
 	rows, err := v.keys.reread(ctx, v.s, v.o.Floor, now, v.o.Limits.FullListing)
 	if err != nil {
-		return fmt.Errorf("engine: reading keys/: %w", err)
+		return false, fmt.Errorf("engine: reading keys/: %w", err)
 	}
 	if err := v.ss.noteKeyFiles(rows, now); err != nil {
-		return err
+		return false, err
 	}
 	res, err := v.runKeys(ctx, now, nil, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := v.ss.saveKeys(v.keys, res); err != nil {
 		res.undo()
-		return err
+		return false, err
 	}
-	v.publishKeys(res)
-	return nil
+	return v.publishKeys(res), nil
 }

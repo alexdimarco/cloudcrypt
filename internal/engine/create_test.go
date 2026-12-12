@@ -25,14 +25,19 @@ import (
 // TestCreateNeedsReadBack checks the read-back that making a vault needs
 // (design 5.1 and 11.6; M2-D59). The recovery key's displayed form has
 // F-142's 15 groups. Create refuses with ErrReadBack, writing nothing to the
-// vault folder or the state root, until two different groups were
-// confirmed: before any, after wrong ones, after one, and after that one
-// again. A wrong group confirms nothing: another group's text, a character
-// changed, missing or added, no text, a character F-143 refuses (U, a line
-// feed, a carriage return), and a group number outside 0 to 14. A right
-// group typed as F-143 lets a person type it, in lower case, with o or O
-// for 0 and l, L, I or i for 1, and with spaces, tabs and dashes, confirms
-// it. With two groups confirmed, Create writes one key file at its name,
+// vault folder or the state root, until two different key groups, of
+// groups 1 to 13, were confirmed: before any, after wrong ones, after
+// groups 0 and 14, after one, and after that one again. A wrong group
+// confirms nothing: another group's text, a character changed, missing or
+// added, no text, a character F-143 refuses (U, a line feed, a carriage
+// return), and a group number outside 0 to 14. Nor do groups 0 and 14 typed
+// as shown, which hold no key character: the version character with the
+// vault id's fingerprint, and the check character alone (the main Claude
+// session's decision on finding fit/readback-accepts-non-key-groups of the
+// review of slice 4's part A). A right key group typed as F-143 lets a
+// person type it, in lower case, with o or O for 0 and l, L, I or i for 1,
+// and with spaces, tabs and dashes, confirms it. With two key groups
+// confirmed, Create writes one key file at its name,
 // which opens with the password and with the recovery key as shown, and
 // records it in the device's state, its copy in keyfiles and its entry in
 // anchors, timed by the session's clock; and it wipes the draft, which then
@@ -127,6 +132,19 @@ func TestCreateNeedsReadBack(t *testing.T) {
 		}
 	}
 	refused("after wrong groups")
+
+	// Groups 0 and 14, typed as shown, confirm nothing: group 0 is the
+	// version character and the vault id's fingerprint, the same for every
+	// recovery key of the vault, and group 14 the check character alone, so
+	// typing them back proves nothing about the key the person wrote down
+	// (finding fit/readback-accepts-non-key-groups of the review of slice
+	// 4's part A, and the main Claude session's decision on it).
+	for _, g := range []int{0, len(groups) - 1} {
+		if d.ConfirmGroup(g, groups[g]) {
+			t.Errorf("ConfirmGroup(%d) confirmed group %q, which holds no key character", g, groups[g])
+		}
+	}
+	refused("after groups 0 and 14 as shown")
 
 	for _, alias := range "lLIi" {
 		typed := typedAs(groups[one], 'o', alias)

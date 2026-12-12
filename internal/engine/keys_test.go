@@ -263,8 +263,14 @@ func TestForeignVaultKeyFilesIgnored(t *testing.T) {
 // Before the fork, with K2a's key file alone, KeyForKeychain gives K2a's
 // key.
 //
+// The engine finds F-085's winner itself, in keyPass.decide, from the
+// entries it recorded, and never calls format.KeyForkWinner, which compares
+// two opened files; the line below names where the comparison is (finding
+// fit/fork-break-line-names-absent-call of the review of slice 4's part A).
+//
 // Rules: F-085.
-// Break it by: choose the winner by key id instead of format.KeyForkWinner.
+// Break it by: in keyPass.decide, choose the winner by key id instead of by
+// fileGen and the SHA-256 of the file's bytes.
 func TestKeyForkCurrentKey(t *testing.T) {
 	tv := newTestVault(t, "key fork")
 	k1 := tv.newKey(0)
@@ -1006,19 +1012,31 @@ func TestOlderVaultUndeliveredKeyFile(t *testing.T) {
 // supersede (F-167):
 //   - K1's holder wrote a K1 key file of fileGen 1000 before the owner
 //     replaced K1 with K2, so this device's mark was 1000 until K2's key
-//     files, of fileGens 1 and 2, superseded K1 and the mark became 2
-//     (design 7.1); then the K2 key file that superseded K1, and every K1
-//     key file, leave keys/, a newer K2 key file staying. Reopened with K2's
-//     password, the device keeps K1 superseded, its marks stay K2's, and no
-//     older vault shows, though no key file of K1 is left to supersede
-//     again;
+//     files superseded K1 and the mark became 2 (design 7.1): the
+//     replacement, of fileGen 1, lists K1, and a password change, of fileGen
+//     2, lists no key. Then the replacement and every K1 key file leave
+//     keys/, the password change staying, and this device's copy of the
+//     replacement is lost too, as a crash of an earlier build could leave
+//     keyfiles (the slice 4 plan's 3.5), its copies of K1's key files
+//     staying (Rule D). No key file present or stored then lists K1, so
+//     only the recorded supersession keeps K1 superseded: reopened with
+//     K2's password, the device keeps K1 superseded, recorded once, its
+//     marks stay K2's, no older vault shows, and Status counts the one copy
+//     missing;
 //   - a K2 key file that lists K1 with a wrong key supersedes nothing: K1
 //     stays a current key beside K2;
 //   - one that lists K1 with a key equal to the key the device holds for K1
 //     from a K1 key file it authenticated itself supersedes K1, though no K1
-//     key file is in keys/ any more. The test makes K1's key one the session
-//     holds as an unlock with K1's keychain key will (the slice 4 plan's
-//     4.7, later in sub-step 5).
+//     key file is in keys/ any more. K1's key is one the session holds once
+//     an Unlock with K1's keychain key (design 7.7, "Unlock") opened K1's
+//     key file, which the wrong key did not.
+//
+// The first case isolates the recorded supersession, and the third proves
+// K1's key through Unlock rather than through the session's key ring
+// (finding fit/supersession-permanent-not-isolated of the review of slice
+// 4's part A): with the replacement's copy, or a K2 key file listing K1,
+// left to the pass, a pass that ignored the recorded supersession found K1
+// superseded again from K1's stored copies.
 //
 // Rules: F-213, F-167.
 // Break it by: ignore anchors.Superseded when computing supersession.
@@ -1037,11 +1055,13 @@ func TestSupersessionIsPermanent(t *testing.T) {
 			t.Fatalf("before the replacement, the mark is %d, want 1000", a.MarkFileGen)
 		}
 		// The owner's device, which never saw K1's key file of fileGen
-		// 1000, wrote K2's key files after its own mark, 0.
-		n2 := putKeyFile(t, f, 1, tv.keyFile(k2, 1, p2, withHistory(k1)))
-		putKeyFile(t, f, 2, tv.keyFile(k2, 2, p2, withHistory(k1)))
+		// 1000, wrote K2's key files after its own mark, 0: the
+		// replacement, then a password change that lists no key.
+		replacement := tv.keyFile(k2, 1, p2, withHistory(k1))
+		n2 := putKeyFile(t, f, 1, replacement)
+		putKeyFile(t, f, 2, tv.keyFile(k2, 2, p2))
 		mustOpen(t, f, Unlocker{Password: []byte(p2), VaultID: tv.ID}, o).Close()
-		if a := loadAnchors(t, o.StateRoot, tv.ID); !slices.Contains(a.Superseded, k1.ID) || a.MarkFileGen != 2 {
+		if a := loadAnchors(t, o.StateRoot, tv.ID); !sameIDs(a.Superseded, [][16]byte{k1.ID}) || a.MarkFileGen != 2 {
 			t.Fatalf("after the replacement, anchors records superseded %x and mark %d; want K1 superseded and mark 2", a.Superseded, a.MarkFileGen)
 		}
 		for _, name := range []string{n1, n1x, n2} {
@@ -1049,13 +1069,17 @@ func TestSupersessionIsPermanent(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		dropKeyFileCopy(t, o.StateRoot, tv.ID, replacement)
 		_, st := openStatus(t, f, Unlocker{Password: []byte(p2), VaultID: tv.ID}, o)
 		a := loadAnchors(t, o.StateRoot, tv.ID)
-		if !slices.Contains(a.Superseded, k1.ID) || a.MarkFileGen != 2 || a.MarkKeyGen != 1 {
-			t.Errorf("anchors records superseded %x and marks %d and %d; want K1 superseded and K2's marks, 2 and 1", a.Superseded, a.MarkFileGen, a.MarkKeyGen)
+		if !sameIDs(a.Superseded, [][16]byte{k1.ID}) || a.MarkFileGen != 2 || a.MarkKeyGen != 1 {
+			t.Errorf("anchors records superseded %x and marks %d and %d; want K1 superseded, once, and K2's marks, 2 and 1", a.Superseded, a.MarkFileGen, a.MarkKeyGen)
 		}
 		if st.OlderVault != nil {
 			t.Errorf("Status shows an older vault (%+v); K1's numbers no longer count", st.OlderVault)
+		}
+		if st.KeyFileCopiesMissing != 1 {
+			t.Errorf("Status counts %d key file copies missing, want 1, the replacement's", st.KeyFileCopiesMissing)
 		}
 	})
 
@@ -1074,10 +1098,9 @@ func TestSupersessionIsPermanent(t *testing.T) {
 			t.Errorf("Status shows Locked %+v and an older vault %+v; want neither", st.Locked, st.OlderVault)
 		}
 
-		v.gate.Lock()
-		v.ring.prove(k1.ID, &k1.Key)
-		v.gate.Unlock()
-		mustRefresh(t, v)
+		if err := v.Unlock(t.Context(), Unlocker{VaultKey: &k1.Key, KeyID: k1.ID, VaultID: tv.ID}); err != nil {
+			t.Fatalf("Unlock with K1's keychain key: %v", err)
+		}
 		if err := os.Remove(filepath.Join(f.Root(), "keys", n1)); err != nil {
 			t.Fatal(err)
 		}
@@ -1087,4 +1110,30 @@ func TestSupersessionIsPermanent(t *testing.T) {
 			t.Errorf("after a K2 key file listing K1 with the key held for it, anchors records %x as superseded; want K1", a.Superseded)
 		}
 	})
+}
+
+// dropKeyFileCopy removes the copy of key file b from keyfiles in this
+// device's state of vault under root, through internal/state, as a crash of
+// an earlier build could leave keyfiles (the slice 4 plan's 3.5).
+func dropKeyFileCopy(tb testing.TB, root string, vault [16]byte, b []byte) {
+	tb.Helper()
+	d, err := state.Open(root, vault)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	k, err := d.LoadKeyFiles()
+	if err != nil {
+		tb.Fatal(err)
+	}
+	n := len(k.Files)
+	k.Files = slices.DeleteFunc(k.Files, func(c []byte) bool { return bytes.Equal(c, b) })
+	if len(k.Files) != n-1 {
+		tb.Fatalf("keyfiles holds %d copies of the key file, want 1", n-len(k.Files))
+	}
+	if err := d.SaveKeyFiles(k); err != nil {
+		tb.Fatal(err)
+	}
+	if err := d.Close(); err != nil {
+		tb.Fatal(err)
+	}
 }

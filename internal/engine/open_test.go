@@ -248,9 +248,13 @@ func hasStop(st Status, reason StopReason) bool {
 // of another build (design 7.1; F-165, whose citation slice 5 adds with
 // Commit's refusal).
 //
+// The plan's table had two cases, so its line said the second fails; here
+// the third does (finding fit/otherbuild-break-names-wrong-case of the
+// review of slice 4's part A).
+//
 // Rules: F-164, F-027.
-// Break it by: return ErrOtherBuild without loading anchors (the second
-// case fails).
+// Break it by: return ErrOtherBuild without loading anchors (the case of a
+// key file authenticated before fails).
 func TestOpenRefusesOtherBuildVault(t *testing.T) {
 	tv := newTestVault(t, "other build")
 	k := tv.newKey(0)
@@ -451,10 +455,15 @@ func keyFileName(b []byte, fileGen uint64) string {
 // the key K1, then the replacement K2, whose key file lists K1 with a key
 // under which K1's key file authenticates, so the device recorded K1 as
 // superseded. The keychain's K1, and the password of K1's key file, which
-// opens nothing of K2, are each refused: with both key files in keys/, and
-// after K2's key file left the folder, since the device keeps K1 superseded
-// for good. Nothing is written to the vault folder or to this device's
-// state. K2's password and keychain key still open the vault.
+// opens nothing of K2, also when joining, are each refused: with both key
+// files in keys/, and after K2's key file left the folder, since the device
+// keeps K1 superseded for good. Joining with K1's password then opens K1's
+// key file, which is still in keys/, so the vault is chosen and this
+// device's state of it, which records K1 as superseded, refuses it (finding
+// fit/older-key-joining-case-skipped of the review of slice 4's part A,
+// which ran the case that a skip had left out). Nothing is written to the
+// vault folder or to this device's state. K2's password and keychain key
+// still open the vault.
 //
 // Rules: F-213, F-167.
 // Break it by: skip the superseded check on the files the unlocker opened.
@@ -478,9 +487,6 @@ func TestOpenRefusesOlderKey(t *testing.T) {
 				{"K1's password", Unlocker{Password: []byte(r.p1), VaultID: r.tv.ID}},
 				{"K1's password, joining", Unlocker{Password: []byte(r.p1)}},
 			} {
-				if gone && u.u.VaultID == ([16]byte{}) {
-					continue // joining finds no state to try a stored copy with; the case with K2's file there shows the refusal
-				}
 				v, err := Open(t.Context(), r.s, u.u, r.o)
 				if err == nil {
 					v.Close()
@@ -705,6 +711,11 @@ func TestOpenChoosesVaultWhenJoining(t *testing.T) {
 // anchors of a newer schema, it stops with StopStateNewer instead. With
 // both copies of refused damaged and a new key file of K2 in keys/, which
 // the key-file pass authenticates, neither anchors nor keyfiles is saved.
+// And in a session opened while every state file was whole, a refresh that
+// loads keyfiles to add the copy of a new key file of K2 and finds both its
+// copies damaged stops writes with StopStateDamaged and publishes the view
+// again, report-only, as at Open, which Refresh reports as a change; it
+// saves no state file, and the next Open still stops.
 //
 // F-213 is the closest rule: the device records each superseded key and
 // never drops it, as a save over anchors' damaged copies would, in silence;
@@ -768,6 +779,49 @@ func TestOpenKeepsDamagedAndNewerState(t *testing.T) {
 			}
 		})
 	}
+
+	// Damage found during a session: finding
+	// fit/in-session-damage-not-report-only of the review of slice 4's part
+	// A, where Status listed the stop and the view stayed writable.
+	t.Run("keyfiles damaged during a session", func(t *testing.T) {
+		r := newReplaced(t, "keeps state keyfiles damaged in a session")
+		dir := filepath.Join(r.o.StateRoot, "vaults", hex.EncodeToString(r.tv.ID[:]))
+		v := mustOpen(t, r.s, Unlocker{Password: []byte(r.p2), VaultID: r.tv.ID}, r.o)
+		defer v.Close()
+		if st := v.Status(); v.Snapshot().ReportOnly() || len(st.Stops) != 0 {
+			t.Fatalf("before the damage, the view is report-only: %v, and Status lists stops %+v; want neither", v.Snapshot().ReportOnly(), st.Stops)
+		}
+		plantFile(t, dir, "keyfiles", []byte("damaged"))
+		plantFile(t, dir, "keyfiles.2", []byte("damaged too"))
+		putKeyFile(t, r.f, 2, r.tv.keyFile(r.k2, 2, r.p2, withHistory(r.k1)))
+		before := stateFiles(t, r.o.StateRoot)
+		changed, err := v.Refresh(t.Context())
+		if err != nil {
+			t.Fatalf("Refresh: %v", err)
+		}
+		if st := v.Status(); !hasStop(st, StopStateDamaged) {
+			t.Errorf("after the refresh, Status.Stops is %+v, want StopStateDamaged", st.Stops)
+		}
+		if !v.Snapshot().ReportOnly() {
+			t.Error("after the refresh found keyfiles damaged, the session's view is not report-only")
+		}
+		if !changed {
+			t.Error("Refresh reports no change, though the view turned report-only")
+		}
+		if after := stateFiles(t, r.o.StateRoot); !maps.EqualFunc(after, before, bytes.Equal) {
+			t.Error("the refresh changed this device's state")
+		}
+		v.Close()
+		v2 := mustOpen(t, r.s, Unlocker{Password: []byte(r.p2), VaultID: r.tv.ID}, r.o)
+		st, reportOnly := v2.Status(), v2.Snapshot().ReportOnly()
+		v2.Close()
+		if !hasStop(st, StopStateDamaged) || !reportOnly {
+			t.Errorf("the next Open lists stops %+v and is report-only: %v; want StopStateDamaged, report-only", st.Stops, reportOnly)
+		}
+		if after := stateFiles(t, r.o.StateRoot); !maps.EqualFunc(after, before, bytes.Equal) {
+			t.Error("the next Open changed this device's state")
+		}
+	})
 }
 
 // newerSchema returns the state file b with its schema version, the u16

@@ -589,8 +589,8 @@ func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha
 	}
 	// keyfiles is held only while it is used (the slice 4 plan's 2.5).
 	ss.keyFiles = nil
+	v.publishView(tree.Empty(noHistory{}))
 	v.publishKeys(res)
-	v.snap.Store(&Snapshot{Snapshot: tree.Empty(noHistory{}), reportOnly: ss.reportOnly()})
 	return v, nil
 }
 

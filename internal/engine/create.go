@@ -35,7 +35,15 @@ const (
 // characters in 13 groups of four, and the check character alone.
 const recoveryGroups = 15
 
-// readBackGroups is how many different groups of the recovery key the
+// firstKeyGroup and lastKeyGroup number the groups that hold the recovery
+// key's 52 key characters, of the recoveryGroups it is shown in (F-142):
+// groups 1 to 13. Only they count toward the read-back.
+const (
+	firstKeyGroup = 1
+	lastKeyGroup  = recoveryGroups - 2
+)
+
+// readBackGroups is how many different key groups of the recovery key the
 // person must type back before Create writes anything (design 8.1, 5.1;
 // M2-D59).
 const readBackGroups = 2
@@ -43,11 +51,11 @@ const readBackGroups = 2
 // VaultDraft is a new vault that is not written yet (design 5.1, M2-D59):
 // its vault id, its first vault key with that key's id, and its recovery
 // key, which NewVault drew. Setup shows RecoveryKeyText, asks the person to
-// type two groups of it back, hands each to ConfirmGroup, and then calls
-// Create, which refuses until two different groups were confirmed. The
-// recovery key exists only inside the draft, which Create, once it has made
-// the vault, and Wipe wipe; setup holds no copy but the text it shows. A
-// draft is safe for concurrent use.
+// type two of its key groups back, hands each to ConfirmGroup, and then
+// calls Create, which refuses until two different key groups were
+// confirmed. The recovery key exists only inside the draft, which Create,
+// once it has made the vault, and Wipe wipe; setup holds no copy but the
+// text it shows. A draft is safe for concurrent use.
 type VaultDraft struct {
 	o Options
 
@@ -101,15 +109,21 @@ func (d *VaultDraft) RecoveryKeyText() string {
 // ConfirmGroup reports whether typed reads, under the typing rules of F-143,
 // as group number group, counted from 0, of the 15 groups the recovery key
 // is shown in (F-142), compared in constant time
-// (format.RecoveryGroupMatches); and when it does, the draft remembers the
-// group as confirmed, for Create. A text that does not match, or that holds
-// a character F-143 refuses, and a group number outside 0 to 14, confirm
-// nothing and take back no group confirmed before. A wiped draft confirms
-// nothing.
+// (format.RecoveryGroupMatches), when that group is a key group, 1 to 13;
+// and when it does, the draft remembers the group as confirmed, for Create.
+// Groups 0 and 14 confirm nothing, as a group number outside 0 to 14 does:
+// group 0 is the version character and the vault id's fingerprint, the
+// same for every recovery key of the vault, and group 14 the check
+// character alone, so typing them back proves nothing about the key the
+// person wrote down; setup asks for two key groups (design 8.1; the main
+// Claude session's decision on finding fit/readback-accepts-non-key-groups
+// of the review of slice 4's part A). A text that does not match, or that
+// holds a character F-143 refuses, confirms nothing either, and none takes
+// back a group confirmed before. A wiped draft confirms nothing.
 func (d *VaultDraft) ConfirmGroup(group int, typed string) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.wiped || group < 0 || group >= recoveryGroups {
+	if d.wiped || group < firstKeyGroup || group > lastKeyGroup {
 		return false
 	}
 	if !format.RecoveryGroupMatches(format.FormatRecoveryKey(&d.recovery, d.vaultID), group, typed) {
@@ -128,7 +142,7 @@ func (d *VaultDraft) ConfirmGroup(group int, typed string) bool {
 // Options.Floor (F-075), and a recovery slot for the draft's recovery key
 // (F-061).
 //
-// Create refuses with ErrReadBack, writing nothing, until two different
+// Create refuses with ErrReadBack, writing nothing, until two different key
 // groups of the recovery key were confirmed (M2-D59), and with ErrNotEmpty,
 // writing nothing, when keys/ holds any file a reader would consider
 // (F-084): files whose names begin with ".", and the system files F-236

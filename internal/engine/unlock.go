@@ -26,8 +26,10 @@ var errUnlockOtherVault = errors.New("engine: the unlocker expects another vault
 // refresh: it authenticates the files that key reaches, records them within
 // the budget of the plan's 5.4, and saves the keyfiles copies, then anchors
 // (design 6.3), unless a durable state file loaded damaged or newer (S4-7),
-// when the pass runs in memory and nothing is saved. Merging the segments
-// that waited for that key comes with the segments, later in slice 4.
+// when the pass runs in memory and nothing is saved; a save that loads
+// keyfiles and finds it so makes the view report-only, as a refresh does.
+// Merging the segments that waited for that key comes with the segments,
+// later in slice 4.
 //
 // An unlocker that opens a key file of a key this device records as
 // superseded, or as retired with no key file of the key recorded, gives
