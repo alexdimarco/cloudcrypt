@@ -133,7 +133,7 @@ var (
 	ErrNotEmpty = errors.New("engine: keys/ already holds key files; join this vault instead")
 	// ErrReadBack: Create was called before two different key groups of the
 	// recovery key, of groups 1 to 13, were confirmed (M2-D59).
-	ErrReadBack = errors.New("engine: confirm two groups of the recovery key before the vault is made")
+	ErrReadBack = errors.New("engine: confirm two key groups (1 to 13) of the recovery key before the vault is made")
 	// ErrLayout: an entry stands in the place of keys/, packs/ or log/
 	// (F-198, M2R-31).
 	ErrLayout = errors.New("engine: the vault folder's keys/, packs/ or log/ is not an exact, real folder")

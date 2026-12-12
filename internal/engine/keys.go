@@ -800,8 +800,11 @@ type keyPass struct {
 type passCounts struct {
 	// scans counts the history entries the pass read, at every step;
 	// loads the key files it read again to authenticate them; tries the
-	// keys it tried on them.
-	scans, loads, tries int
+	// keys it tried on them; visits the edges that cascade visited, as it
+	// counted them and as it took them back (finding
+	// chain-cost-test-misses-vouching-and-cascade of the second fix round
+	// of the review of slice 4's part A).
+	scans, loads, tries, visits int
 	// history and cutoffs are the history entries, and the cutoff
 	// readings (runs and retired ids), that the session's key files held
 	// once the pass had authenticated every file it could: the most a pass
@@ -1403,10 +1406,23 @@ func (p *keyPass) edges() []edge {
 // other keys among them are superseded by it, while a real key replacement,
 // whose new key no file of the old key can list with its real key, still
 // supersedes the old key.
+//
+// The reach leaves out the edges from keys this device's state records as
+// superseded (the notes beside F-213 and design 7.2 count only the listings
+// of key files that are not superseded): a key file of such a key keeps no
+// history from the moment it authenticates (take), while one recorded
+// before its key became superseded keeps its history for the rest of the
+// session, so with those edges the reach, and what the rounds supersede,
+// depended on what the session held (finding
+// slim-superseded-files-change-s48-reach of the second fix round of the
+// review of slice 4's part A). The edges from keys that the rounds of this
+// pass supersede stay in the reach for this pass [judgement].
 func (p *keyPass) rounds(edges []edge) (map[[16]byte]bool, []edge) {
 	next := map[[16]byte][][16]byte{}
 	for _, e := range edges {
-		next[e.from] = append(next[e.from], e.to)
+		if !p.sup0[e.from] {
+			next[e.from] = append(next[e.from], e.to)
+		}
 	}
 	reach := map[[16]byte]map[[16]byte]bool{}
 	for t := range p.trusted {

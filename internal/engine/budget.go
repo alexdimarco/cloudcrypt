@@ -323,6 +323,7 @@ func (p *keyPass) cascade(sup1 map[[16]byte]bool, news []*passFile, pl *recordPl
 	into := map[[16]byte]int{}
 	for f, edges := range pl.edges {
 		if counts(f) {
+			p.counts.visits += len(edges)
 			for _, e := range edges {
 				into[e.to]++
 			}
@@ -354,6 +355,7 @@ func (p *keyPass) cascade(sup1 map[[16]byte]bool, news []*passFile, pl *recordPl
 			if !counting {
 				continue
 			}
+			p.counts.visits += len(pl.edges[f])
 			for _, e := range pl.edges[f] {
 				into[e.to]--
 				check(e.to)
