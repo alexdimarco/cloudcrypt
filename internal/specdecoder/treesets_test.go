@@ -172,11 +172,13 @@ func treeSetRecord(version, raw []byte) (record, error) {
 // and negative written times occur often; cache sets and random sets;
 // FuzzMerge's seeds; the fixed set that holds a case of each outcome of
 // F-199 to F-210; and the fixed set of names that are not ASCII, whose
-// collision keys fold together, and of Recovered's lengthened names. Some
-// of their records hold field values that section 7 refuses, as the
-// file's header counts (F-127), so on those the two trees are compared
-// outside the specification. It fails, never skips, when the file is
-// missing, and when it holds no set.
+// collision keys fold together, and of Recovered's lengthened names. The
+// file's header counts the records that hold field values section 7
+// refuses (F-127), on which the two trees would be compared outside the
+// specification: none since 2026-12-12, when the reference's merge began
+// to refuse such values and its generators stopped writing them (finding
+// merge/checkentry-accepts-format-refused-fields). It fails, never skips,
+// when the file is missing, and when it holds no set.
 // It cites the rules that no line of ci/rules-later.txt holds: F-200,
 // F-202, F-203 and F-207 wait there for doctor's tests and the engine's
 // orphan clock, though the sets reach their merge too.

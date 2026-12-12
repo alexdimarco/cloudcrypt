@@ -65,7 +65,18 @@ import (
 // nodes show with no collision suffix first (finding
 // tests/hostile/recovered-name-per-stat-unsuffixed-member), so the cache
 // holds its entries in that order; the trees are those of version 8.
-const CodeVersion = 9
+//
+// Version 10: Merge and the Builder refuse with ErrEntry every chunk-list
+// entry and file size the record decoder refuses (F-127: a pack entry at
+// an offset below 42 or whose frame ends past 33,554,336, an inline entry
+// over 1 MiB, a size that is not the sum of the chunks' plain lengths), and
+// a refused-version map whose base list is out of ascending order, names
+// an id twice or names more than 256 (finding
+// merge/checkentry-accepts-format-refused-fields). So the fixed set's two
+// pack entries move from offsets 3 and 5 to 42: the cache differs from
+// version 9's in those two bytes and the code version's, and the listing
+// is version 9's, line for line.
+const CodeVersion = 10
 
 // Entry is one record of a merged segment, copied out of format.Record,
 // whose Raw and Fields alias the segment body (M2 design 3.1, 3.2). The
@@ -449,14 +460,28 @@ type VersionRef struct {
 	Version format.VersionID
 }
 
-// ErrEntry refuses an entry that no record the format decodes can be: a
-// version or discard of the root node, a put of an unknown node kind, a
-// name the format refuses, a base list the format refuses (more than 256
-// base ids, base ids out of ascending order or one id twice, a delete of
-// no base id, or a move of other than exactly one: F-172's field table), a
-// chunk-list entry the format refuses, a size of 2^48 or more, a negative
-// record index, or a row too large for one block. It is a caller's error,
-// not a refusal of vault bytes: the engine passes only decoded records.
+// ErrEntry refuses an entry that no record the format decodes can be, and
+// a refused-version map that decoded records cannot give. Of a put, move,
+// delete or discard it refuses: a version or discard of the root node; a
+// put of an unknown node kind; a name the format refuses; a base list the
+// format refuses (more than 256 base ids, base ids out of ascending order
+// or one id twice, a delete of no base id, or a move of other than exactly
+// one: F-172's field table); a chunk-list entry the format refuses (an
+// unknown location, a plain length of 0 or over 16 MiB, an inline entry
+// over 1 MiB, a pack entry whose sealed length is not its plain length
+// plus 40, whose offset is below 42 or whose frame ends past 33,554,336,
+// or fields its location does not use: F-126, F-127); a file put whose
+// size is not the sum of its chunks' plain lengths (F-127), or is 2^48 or
+// more; a folder put with a size, a chunk or the executable bit; a record
+// index below 0 or above 2^32-1; and a row too large for one block. Of a
+// refused-version map it refuses a base list of more than 256 ids, or with
+// ids out of ascending order or one id twice. It does not refuse a record
+// longer than the format's 1 MiB that fits a block, an entry of an inline
+// chunk that its segment's inline table does not hold, which only the
+// segment says, or a raise-min-writer's level, which a reader refuses at 0
+// and above its segment's writer level; and it ignores the fields an
+// entry's kind does not carry. It is a caller's error, not a refusal of
+// vault bytes: the engine passes only decoded records.
 var ErrEntry = errors.New("tree: an entry that no decoded record can be")
 
 // ErrCache refuses merged-tree cache bytes that Decode cannot use: more than

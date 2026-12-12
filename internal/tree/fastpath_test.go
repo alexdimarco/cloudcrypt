@@ -80,7 +80,7 @@ func oneEach(refused map[format.VersionID]Refused, entries ...Entry) []step {
 // that a refused version's base list names (refusedNames).
 func TestMergeNonVersionMoveLateBase(t *testing.T) {
 	n := nid(0x61)
-	refused := map[format.VersionID]Refused{vid("nv-r"): {Node: n, Base: vids("nv-d", "nv-y")}}
+	refused := map[format.VersionID]Refused{vid("nv-r"): {Node: n, Base: baseIDs("nv-d", "nv-y")}}
 	want, _ := stepsAgree(t, oneEach(refused,
 		in(edit("nv-p", n, 1), 1, 0), in(del("nv-d", n, 3, "nv-p"), 2, 0), in(edit("nv-e", n, 4, "nv-p"), 3, 0),
 		in(move("nv-m", n, root, "moved.txt", 6, "nv-r"), 4, 0), in(edit("nv-y", n, 5, "nv-d"), 5, 0),
@@ -88,7 +88,7 @@ func TestMergeNonVersionMoveLateBase(t *testing.T) {
 	wantHeads(t, want, n, "nv-e:conflict nv-m:winner")
 	wantPath(t, want, n, "/moved.txt")
 
-	honest := map[format.VersionID]Refused{vid("nv-r2"): {Node: n, Base: vids("nv-d2", "nv-y2")}}
+	honest := map[format.VersionID]Refused{vid("nv-r2"): {Node: n, Base: baseIDs("nv-d2", "nv-y2")}}
 	want, _ = stepsAgree(t, oneEach(honest,
 		in(edit("nv-p2", n, 1), 1, 0), in(del("nv-d2", n, 3, "nv-p2"), 2, 0),
 		in(filePut("nv-e2", n, root, "f.txt", 4, inline("other", 10), "nv-p2"), 3, 0),

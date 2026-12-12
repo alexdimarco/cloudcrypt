@@ -168,7 +168,7 @@ func decodeFuzzMergeSetUpTo(data []byte, most int) *fuzzMergeSet {
 		switch b[0] & 7 {
 		case 0, 5:
 			c := []content{inline("fz-c0", 3), inline("fz-c1", 3), {size: 20, chunks: []format.ChunkRef{
-				{Location: format.InPack, ChunkID: cid("fz-p"), Object: sid(0x50), Offset: 7, SealedLen: 60, PlainLen: 20},
+				{Location: format.InPack, ChunkID: cid("fz-p"), Object: sid(0x50), Offset: 42, SealedLen: 60, PlainLen: 20},
 			}}, {size: 9, chunks: []format.ChunkRef{
 				{Location: format.InlineHere, ChunkID: cid("fz-c0"), PlainLen: 3},
 				{Location: format.InlineElsewhere, ChunkID: cid("fz-e"), Object: sid(0x51), PlainLen: 6},

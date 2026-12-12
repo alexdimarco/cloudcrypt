@@ -263,7 +263,7 @@ func TestGroupsTellPrefixTwinsApart(t *testing.T) {
 		same("g1", 10, 2, at(40, 42)),
 		same("g2", 20, 3, packed(x2, 40)),
 		same("g3", 30, 4, at(77, 4096)),
-		same("g4", 40, 5, at(78, 0)),
+		same("g4", 40, 5, at(78, 100)),
 	}
 	maxReads := map[string]int{"g1": 0, "g2": 1, "g3": 2, "g4": 2}
 	buildEach(t, nil, entries, func(t *testing.T, s *Snapshot) {

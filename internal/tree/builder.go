@@ -162,10 +162,15 @@ func (s *Snapshot) appendBlocks(blocks [][]byte, nodes []uint32) error {
 // folders (3.3 steps 7 to 9) and returns the snapshot, whose overlay is
 // empty. refused is the refused-version map and release the release set
 // (M2 design 3.1), of orphan roots (Root); neither is kept by reference. b
-// is then spent. An error from the Store wraps ErrStore.
+// is then spent. An error from the Store wraps ErrStore. A refused-version
+// map holding a base list no decoded record holds is refused with ErrEntry
+// (checkRefused), and b is not spent.
 func (b *Builder) Finish(refused map[format.VersionID]Refused, release map[Root]bool) (*Snapshot, error) {
 	if b.spent || b.err != nil {
 		return nil, cmp.Or(b.err, errSpent)
+	}
+	if err := checkRefused(refused); err != nil {
+		return nil, err
 	}
 	b.spent = true
 	if err := b.flush(); err != nil {

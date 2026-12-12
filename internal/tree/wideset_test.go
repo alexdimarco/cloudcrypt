@@ -373,7 +373,7 @@ func (g *wideGen) content() content {
 	case k < 6:
 		c = inline(fmt.Sprint("wc", k%4), uint32(3+k%2))
 	case k < 7:
-		c = content{size: 20, chunks: []format.ChunkRef{{Location: format.InPack, ChunkID: cid("wp"), Object: sid(0x40), Offset: 9, SealedLen: 60, PlainLen: 20}}}
+		c = content{size: 20, chunks: []format.ChunkRef{{Location: format.InPack, ChunkID: cid("wp"), Object: sid(0x40), Offset: 42, SealedLen: 60, PlainLen: 20}}}
 	case k < 8:
 		c = content{size: 6, chunks: []format.ChunkRef{{Location: format.InlineElsewhere, ChunkID: cid("we"), Object: sid(0x41), PlainLen: 6}}}
 	default:

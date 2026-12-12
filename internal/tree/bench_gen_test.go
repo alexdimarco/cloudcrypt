@@ -283,7 +283,7 @@ func (g *benchGen) content(node int, k uint32) (uint64, []format.ChunkRef) {
 			pack := int(mix64(uint64(node)<<20^uint64(k)<<4^uint64(i)) % benchPacks)
 			refs[i] = format.ChunkRef{
 				Location: format.InPack, ChunkID: benchChunkID(node, k, i), Object: benchPackID(pack),
-				Offset: uint64(i) << 20, SealedLen: plain + sealOverhead, PlainLen: plain,
+				Offset: format.ObjectHeaderSize + uint64(i)<<20, SealedLen: plain + sealOverhead, PlainLen: plain,
 			}
 			size += uint64(plain)
 		}

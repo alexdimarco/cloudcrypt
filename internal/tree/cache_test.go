@@ -39,7 +39,7 @@ func cacheSet(seed uint64) ([]Entry, map[format.VersionID]Refused, map[Root]bool
 	entries, refused, _ := randomSet(seed)
 	F, G, H, O, P := nid(20), nid(21), nid(22), nid(23), nid(24)
 	X, Y, m, w := nid(30), nid(31), nid(32), nid(33)
-	pack := content{size: 20, chunks: []format.ChunkRef{{Location: format.InPack, ChunkID: cid("p"), Object: sid(40), Offset: 7, SealedLen: 60, PlainLen: 20}}}
+	pack := content{size: 20, chunks: []format.ChunkRef{{Location: format.InPack, ChunkID: cid("p"), Object: sid(40), Offset: 42, SealedLen: 60, PlainLen: 20}}}
 	elsewhere := content{size: 5, exec: true, chunks: []format.ChunkRef{{Location: format.InlineElsewhere, ChunkID: cid("e"), Object: sid(41), PlainLen: 5}}}
 	pre := fmt.Sprint("cs", seed, "-")
 	entries = append(entries,
@@ -808,7 +808,7 @@ func goldenSet() ([]Entry, map[format.VersionID]Refused, map[Root]bool) {
 		folderPut("g-F", F, root, "Docs", 1),
 		filePut("g-a", a, F, "plan.txt", 2, inline("g-a", 10)),
 		in(filePut("g-b", b, F, "Plan.TXT", 3, inline("g-b", 10)), 2, 1),
-		filePut("g-c1", c, root, "c.txt", 10, content{size: 20, chunks: []format.ChunkRef{{Location: format.InPack, ChunkID: cid("g-c"), Object: sid(9), Offset: 3, SealedLen: 60, PlainLen: 20}}}),
+		filePut("g-c1", c, root, "c.txt", 10, content{size: 20, chunks: []format.ChunkRef{{Location: format.InPack, ChunkID: cid("g-c"), Object: sid(9), Offset: 42, SealedLen: 60, PlainLen: 20}}}),
 		in(filePut("g-c2", c, F, "c.txt", 4, inline("g-c2", 10)), 3, 0),
 		folderPut("g-K", K, root, "Kept", 1),
 		del("g-Kd", K, 5, "g-K"),
@@ -877,7 +877,7 @@ func goldenSet() ([]Entry, map[format.VersionID]Refused, map[Root]bool) {
 	// group; a file head and a folder head, never one group; and two moves
 	// whose content waits, with the same parent and name, a group each.
 	entries = append(entries, sized("g-gr0", nid(0x12), "group.txt", 1, 10),
-		one("g-gr1", nid(0x12), "group.txt", 2, format.ChunkRef{Location: format.InPack, ChunkID: cid("g-gr"), Object: sid(10), Offset: 5, SealedLen: 50, PlainLen: 10}, "g-gr0"),
+		one("g-gr1", nid(0x12), "group.txt", 2, format.ChunkRef{Location: format.InPack, ChunkID: cid("g-gr"), Object: sid(10), Offset: 42, SealedLen: 50, PlainLen: 10}, "g-gr0"),
 		one("g-gr2", nid(0x12), "group.txt", 3, format.ChunkRef{Location: format.InlineElsewhere, ChunkID: cid("g-gr"), Object: sid(11), PlainLen: 10}, "g-gr0"))
 	entries = append(entries, file("g-ch0", nid(0x13), Q, "chunks.txt", 1),
 		one("g-ch1", nid(0x13), "chunks.txt", 2, format.ChunkRef{Location: format.InlineHere, ChunkID: cid("g-chA"), PlainLen: 10}, "g-ch0"),
@@ -935,7 +935,7 @@ func goldenSet() ([]Entry, map[format.VersionID]Refused, map[Root]bool) {
 	refused[vid("g-pr1")] = Refused{Node: nid(0x1d), Base: vids("g-pr0")}
 	refused[vid("g-lp1")] = Refused{Node: nid(0x1e), Base: vids("g-lp2")}
 	refused[vid("g-lp2")] = Refused{Node: nid(0x1e), Base: vids("g-lp1")}
-	refused[vid("g-msr")] = Refused{Node: nid(0x22), Base: vids("g-ms0", "g-ms1")}
+	refused[vid("g-msr")] = Refused{Node: nid(0x22), Base: baseIDs("g-ms0", "g-ms1")}
 	refused[vid("g-mn-r")] = Refused{Node: nid(0x25)}
 	// F-201 and F-206: a deleted file that nothing keeps; a deleted folder
 	// kept for a conflict head's copy in it; two deleted folders, one in

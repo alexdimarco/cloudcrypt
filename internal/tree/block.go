@@ -64,6 +64,11 @@ const (
 	// maxSize is the largest file size a row and a head row hold: 2^48
 	// bytes, far above what a record's chunk list can reach.
 	maxSize = 1<<48 - 1
+	// maxFrameEnd is where a pack entry's frame ends at most, its offset
+	// plus its sealed length: the pack cap of F-098, less the 4-byte
+	// trailer and the smallest sealed footer, 92 bytes (F-127), as the
+	// record decoder bounds it.
+	maxFrameEnd = format.PackMaxSize - 4 - 92
 )
 
 // Reasons a block does not decode, inside a *StoreError.
@@ -137,10 +142,15 @@ func checkEntry(e *Entry) error {
 			if e.Size > maxSize {
 				return entryError(e, "size %d is 2^48 or more", e.Size)
 			}
+			var sum uint64
 			for i := range e.Chunks {
 				if err := checkChunkRef(&e.Chunks[i]); err != nil {
 					return entryError(e, "chunk-list entry %d: %v", i, err)
 				}
+				sum += uint64(e.Chunks[i].PlainLen)
+			}
+			if e.Size != sum {
+				return entryError(e, "size %d is not the sum of its chunks' plain lengths, %d (F-127)", e.Size, sum)
 			}
 		case format.NodeFolder:
 			if e.Executable || e.Size != 0 || len(e.Chunks) != 0 {
@@ -180,37 +190,74 @@ func checkBase(e *Entry) error {
 	case e.Kind == format.KindDelete && n == 0:
 		return entryError(e, "a delete of no base id")
 	}
-	for i := 1; i < len(e.Base); i++ {
-		if bytes.Compare(e.Base[i-1][:], e.Base[i][:]) >= 0 {
-			return entryError(e, "base ids out of ascending order, or one twice")
+	if !ascending(e.Base) {
+		return entryError(e, "base ids out of ascending order, or one twice")
+	}
+	return nil
+}
+
+// ascending reports whether ids are in strictly ascending order, as a
+// record's base list holds them (F-172): no id comes twice.
+func ascending(ids []format.VersionID) bool {
+	for i := 1; i < len(ids); i++ {
+		if bytes.Compare(ids[i-1][:], ids[i][:]) >= 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// checkRefused refuses with ErrEntry a refused-version map that holds a
+// base list no decoded record holds, as checkBase refuses an entry's (F-172's
+// field table): more than 256 ids, or ids out of ascending order or one id
+// twice (finding merge/checkentry-accepts-format-refused-fields). The map
+// does not hold a refused version's kind, so a move's one base and a
+// delete's at least one cannot be checked here.
+func checkRefused(refused map[format.VersionID]Refused) error {
+	for id, r := range refused {
+		switch {
+		case len(r.Base) > maxBases:
+			return fmt.Errorf("%w: refused version %x: %d base ids, more than %d", ErrEntry, id[:8], len(r.Base), maxBases)
+		case !ascending(r.Base):
+			return fmt.Errorf("%w: refused version %x: base ids out of ascending order, or one twice", ErrEntry, id[:8])
 		}
 	}
 	return nil
 }
 
 // checkChunkRef refuses a chunk-list entry the record decoder never gives
-// (F-126, F-127): an unknown location, a plain length of 0 or above 16 MiB,
-// a pack entry whose sealed length is not the plain length plus 40 or
-// whose offset does not fit 32 bits, and fields its location does not use.
+// (F-126, F-127, as internal/format's decodeChunkRef keeps them): an
+// unknown location; a plain length of 0 or above 16 MiB; an inline entry
+// (0x02, 0x03) above 1 MiB, the most an inline chunk holds (F-110); a pack
+// entry whose sealed length is not the plain length plus 40, whose offset
+// is below 42, inside the pack's header, or whose frame ends past
+// maxFrameEnd, which also keeps the offset within the 32 bits a row
+// stores; and fields its location does not use (finding
+// merge/checkentry-accepts-format-refused-fields, for the bounds on the
+// offset, the frame's end and an inline entry).
 func checkChunkRef(c *format.ChunkRef) error {
 	if c.PlainLen == 0 || c.PlainLen > format.MaxChunkSize {
 		return fmt.Errorf("plain length %d", c.PlainLen)
 	}
 	switch c.Location {
 	case format.InPack:
-		if c.SealedLen != c.PlainLen+sealOverhead || c.Offset > 1<<32-1 {
-			return errors.New("pack frame out of range")
+		if c.SealedLen != c.PlainLen+sealOverhead || c.Offset < format.ObjectHeaderSize || c.Offset > maxFrameEnd-uint64(c.SealedLen) {
+			return fmt.Errorf("pack frame of %d bytes at offset %d out of range", c.SealedLen, c.Offset)
 		}
+		return nil
 	case format.InlineHere:
-		if c.Object != (wire.ObjectID{}) || c.Offset != 0 || c.SealedLen != 0 {
+		if c.Object != (wire.ObjectID{}) {
 			return errors.New("an inline entry with a pack's fields")
 		}
 	case format.InlineElsewhere:
-		if c.Offset != 0 || c.SealedLen != 0 {
-			return errors.New("an inline entry with a pack's fields")
-		}
 	default:
 		return fmt.Errorf("unknown location %#x", byte(c.Location))
+	}
+	if c.Offset != 0 || c.SealedLen != 0 {
+		return errors.New("an inline entry with a pack's fields")
+	}
+	if c.PlainLen > format.MaxInlineSize {
+		return fmt.Errorf("an inline entry of %d bytes, over 1 MiB", c.PlainLen)
 	}
 	return nil
 }

@@ -121,7 +121,7 @@ func TestMergeCountedBases(t *testing.T) {
 		vid("r3"): {Node: e, Base: vids("r4")},
 		vid("r4"): {Node: e, Base: vids("r3")},
 		vid("g1"): {Node: g, Base: vids("g0")},
-		vid("r5"): {Node: h, Base: vids("h1", "h2")},
+		vid("r5"): {Node: h, Base: baseIDs("h1", "h2")},
 		vid("x"):  {Node: nid(99), Base: vids("i1")},
 		vid("y"):  {Node: j, Base: vids("j1")},
 		vid("r6"): {Node: k, Base: vids("k2")},
@@ -249,7 +249,7 @@ func TestMergeMoves(t *testing.T) {
 	p := filePut("p", a, root, "a.txt", 10, x)
 	p.Modified = 123
 	refused := map[format.VersionID]Refused{
-		vid("r"):  {Node: g, Base: vids("g1", "g2")},
+		vid("r"):  {Node: g, Base: baseIDs("g1", "g2")},
 		vid("rx"): {Node: nid(99), Base: vids("hp")},
 		vid("fr"): {Node: f},
 	}

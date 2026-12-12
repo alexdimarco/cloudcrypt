@@ -520,9 +520,10 @@ func TestMergeStoreErrors(t *testing.T) {
 }
 
 // TestMergeRefusesEntries checks that Merge refuses with ErrEntry each
-// entry no decoded record can be (refusedEntries), merging nothing of the
-// call, and refuses no snapshot at all.
-// Break it by: in Merge, skip checkEntry.
+// entry no decoded record can be (refusedEntries), and each refused-version
+// map that holds a base list no decoded record holds (refusedMaps), merging
+// nothing of the call, and refuses no snapshot at all.
+// Break it by: in Merge, skip checkEntry; or skip checkRefused.
 func TestMergeRefusesEntries(t *testing.T) {
 	s := mergeEach(t, false, edit("a0", nid(1), 1))
 	want := canonical(t, s)
@@ -530,6 +531,12 @@ func TestMergeRefusesEntries(t *testing.T) {
 		got, _, err := Merge(s, Input{Add: []Entry{edit("a1", nid(1), 2, "a0"), tc.e}})
 		if !errors.Is(err, ErrEntry) || got != nil {
 			t.Errorf("Merge of %s: %v, %v; want ErrEntry", tc.name, got != nil, err)
+		}
+	}
+	for _, tc := range refusedMaps(nid(1)) {
+		got, _, err := Merge(s, Input{Add: []Entry{edit("a1", nid(1), 2, "a0")}, Refused: tc.refused})
+		if !errors.Is(err, ErrEntry) || got != nil {
+			t.Errorf("Merge with %s: %v, %v; want ErrEntry", tc.name, got != nil, err)
 		}
 	}
 	if canonical(t, s) != want {

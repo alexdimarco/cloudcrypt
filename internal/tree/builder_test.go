@@ -28,12 +28,34 @@ type refusedEntry struct {
 // refusedEntries returns an entry of node a for each way that an entry
 // can be one no decoded record can be (ErrEntry): among them each base
 // list the record decoder refuses (F-172's table; finding
-// merge/equivalence/move-of-two-bases-still-diverges).
+// merge/equivalence/move-of-two-bases-still-diverges), and each chunk-list
+// entry and size it refuses (F-127), the first of each pair past a bound
+// as the skeptic's check of commits cd01346 to 4a505ee wrote it and the
+// second one past the bound (finding
+// merge/checkentry-accepts-format-refused-fields).
 func refusedEntries(a format.NodeID) []refusedEntry {
 	bad := func(f func(e *Entry)) Entry {
 		e := edit("bad", a, 10)
 		f(&e)
 		return e
+	}
+	// pack returns a pack entry of 10 plain bytes, which edit's size is,
+	// at offset off.
+	pack := func(off uint64) func(e *Entry) {
+		return func(e *Entry) {
+			e.Chunks[0] = format.ChunkRef{Location: format.InPack, ChunkID: cid("c"), Object: sid(4), Offset: off, SealedLen: 10 + sealOverhead, PlainLen: 10}
+		}
+	}
+	// inlineOf returns an entry of location loc and n plain bytes, with the
+	// size of the put n.
+	inlineOf := func(loc format.ChunkLocation, n uint32) func(e *Entry) {
+		return func(e *Entry) {
+			e.Chunks[0] = format.ChunkRef{Location: loc, ChunkID: cid("c"), PlainLen: n}
+			if loc == format.InlineElsewhere {
+				e.Chunks[0].Object = sid(4)
+			}
+			e.Size = uint64(n)
+		}
 	}
 	tooMany := make([]string, maxBases+1)
 	for i := range tooMany {
@@ -63,6 +85,15 @@ func refusedEntries(a format.NodeID) []refusedEntry {
 			e.Chunks[0] = format.ChunkRef{Location: format.InPack, ChunkID: cid("c"), Object: sid(4), Offset: 42, SealedLen: 10, PlainLen: 10}
 		})},
 		{"an inline entry with an object", bad(func(e *Entry) { e.Chunks[0].Object = sid(4) })},
+		{"a pack entry at offset 9", bad(pack(9))},
+		{"a pack entry at offset 41, in the pack's header", bad(pack(41))},
+		{"a pack frame past 33,554,336", bad(pack(1 << 30))},
+		{"a pack frame ending at 33,554,337", bad(pack(33554337 - 10 - sealOverhead))},
+		{"an inline chunk of 2 MiB", bad(inlineOf(format.InlineHere, 2<<20))},
+		{"an inline chunk of 1 MiB and a byte", bad(inlineOf(format.InlineHere, 1<<20+1))},
+		{"a chunk inline elsewhere of 1 MiB and a byte", bad(inlineOf(format.InlineElsewhere, 1<<20+1))},
+		{"a size that is not the sum of the chunks", bad(func(e *Entry) { e.Size++ })},
+		{"a size and no chunk", bad(func(e *Entry) { e.Chunks = nil })},
 		{"a size of 2^48", bad(func(e *Entry) { e.Size = 1 << 48 })},
 		{"a negative record index", bad(func(e *Entry) { e.Home.Index = -1 })},
 		{"an executable folder", bad(func(e *Entry) { *e = folderPut("bad", a, root, "d", 1); e.Executable = true })},
@@ -70,10 +101,44 @@ func refusedEntries(a format.NodeID) []refusedEntry {
 	}
 }
 
+// refusedMap is a refused-version map that holds a base list no decoded
+// record holds, which Merge and Finish refuse with ErrEntry, and what makes
+// it so.
+type refusedMap struct {
+	name    string
+	refused map[format.VersionID]Refused
+}
+
+// refusedMaps returns, for each way a base list can be one no decoded
+// record holds (F-172's table, as the record decoder's readBase keeps it),
+// a map of one refused version of node a with such a list (finding
+// merge/checkentry-accepts-format-refused-fields). A refused version's
+// kind is not in the map, so a move's one base and a delete's at least one
+// are not among them.
+func refusedMaps(a format.NodeID) []refusedMap {
+	tooMany := make([]string, maxBases+1)
+	for i := range tooMany {
+		tooMany[i] = fmt.Sprint("rb", i)
+	}
+	xy := baseIDs("x", "y")
+	one := func(base ...format.VersionID) map[format.VersionID]Refused {
+		return map[format.VersionID]Refused{vid("bad refused"): {Node: a, Base: base}}
+	}
+	return []refusedMap{
+		{"a refused version of 257 base ids", one(baseIDs(tooMany...)...)},
+		{"a refused version whose base ids are out of ascending order", one(xy[1], xy[0])},
+		{"a refused version that names a base id twice", one(xy[0], xy[0])},
+	}
+}
+
 // TestBuilderRefusesEntries checks that Add refuses with ErrEntry each entry
 // that no decoded record can be (refusedEntries), keeps nothing of it, and
-// goes on.
-// Break it by: in checkEntry, accept a version of the root node.
+// goes on; and that Finish refuses with ErrEntry a refused-version map that
+// holds a base list no decoded record holds (refusedMaps), and can be
+// called again.
+// Break it by: in checkEntry, accept a version of the root node; or in
+// checkChunkRef, accept a pack entry at offset 41; or in checkRefused,
+// accept a base id twice.
 func TestBuilderRefusesEntries(t *testing.T) {
 	a := nid(1)
 	for _, tc := range refusedEntries(a) {
@@ -88,6 +153,22 @@ func TestBuilderRefusesEntries(t *testing.T) {
 			s, err := b.Finish(nil, nil)
 			if err != nil {
 				t.Fatal(err)
+			}
+			wantHeads(t, s, a, "good:winner")
+		})
+	}
+	for _, tc := range refusedMaps(a) {
+		t.Run(tc.name, func(t *testing.T) {
+			b := NewBuilder(newMemStore())
+			if err := b.Add([]Entry{edit("good", a, 20)}); err != nil {
+				t.Fatal(err)
+			}
+			if s, err := b.Finish(tc.refused, nil); !errors.Is(err, ErrEntry) || s != nil {
+				t.Fatalf("Finish: %v, %v; want ErrEntry", s != nil, err)
+			}
+			s, err := b.Finish(nil, nil)
+			if err != nil {
+				t.Fatalf("Finish after a refusal: %v", err)
 			}
 			wantHeads(t, s, a, "good:winner")
 		})
@@ -225,7 +306,7 @@ func randomSet(seed uint64) ([]Entry, map[format.VersionID]Refused, []format.Nod
 		case 5:
 			e = discard(v, n, w, pick(n))
 		case 6:
-			refused[vid(v)] = Refused{Node: nodes[r.IntN(len(nodes))], Base: vids(pick(n), pick(n))}
+			refused[vid(v)] = Refused{Node: nodes[r.IntN(len(nodes))], Base: baseIDs(pick(n), pick(n))}
 			continue
 		}
 		e.Base = slices.Compact(e.Base)

@@ -37,17 +37,18 @@ import (
 // ascending order of tag, with the field values the generators give, under
 // the version id its set gives it, which is a label's hash and not the
 // record's (F-129), so that sets with records no writer makes, such as
-// loops of bases, are compared too. Some of those field values are ones
-// section 7 refuses: a pack entry whose offset is below 42 (F-127), which
-// makes a vault's segment malformed (F-172) before any merge, so on such a
-// record the two trees are compared on an input outside the specification
-// (finding rules/tests/tree-sets-not-section7-bytes). The file's header
-// counts the records that format.DecodeRecord, section 7's reader of one
-// record, refuses, so TestTreeSetsFile keeps the count true: 64 of the
-// 3,551 records, each for a pack entry, when this was written on
-// 2026-12-12. Each listing is that of a device that refused the set's
-// refused versions and released the orphan roots of its release set
-// (F-207), as the decoder now does too.
+// loops of bases, are compared too. The file's header counts the records
+// that format.DecodeRecord, section 7's reader of one record, refuses, so
+// TestTreeSetsFile keeps the count true. On such a record the two trees
+// would be compared on an input outside the specification (finding
+// rules/tests/tree-sets-not-section7-bytes): 64 of the 3,551 records were
+// until 2026-12-12, each a pack entry whose offset is below 42 (F-127).
+// The merge now refuses those with ErrEntry, as it does every chunk-list
+// entry and file size the decoder refuses, and the generators write none
+// (finding merge/checkentry-accepts-format-refused-fields), so the count
+// is 0. Each listing is that of a device that refused the set's refused
+// versions and released the orphan roots of its release set (F-207), as
+// the decoder now does too.
 
 // updateTreeSets is the flag that writes the tree sets' file from the
 // generators and the reference merge.
@@ -70,8 +71,9 @@ const treeSetsHeader = `# CloudCrypt tree sets, format 2. Written by internal/tr
 # Each set: "set" and its name; a "record" line per record, as many as the
 # set holds, copies included, with its version id (64 hex) and its bytes
 # (hex) in section 7's layout, with the field values the generators give,
-# some of which section 7 refuses (F-127, F-172); a "refused" line per
-# refused version, with its version id, node id (32 hex) and base ids; a
+# the count after this header saying how many section 7 refuses (F-127,
+# F-172); a "refused" line per refused version, with its version id, node
+# id (32 hex) and base ids; a
 # "release" line per orphan root of the set's release set, with its node
 # id and the id that holds it back (32 hex each, F-207); a "tree" line per
 # line of the reference merge's tree listing (F-211) with those refused
@@ -133,7 +135,7 @@ func treeSets(many bool) []treeSet {
 // the body's length as a uvarint and the body, the fields of e's kind in
 // ascending order of tag, each a tag, a uvarint length and the value, with
 // e's values as they are, so the record is one section 7 refuses where a
-// value is (F-127, F-172), such as a pack entry's offset below 42. A move
+// value is (F-127, F-172), and the file's header counts it. A move
 // or a delete with no base and a put with no base leave the base field
 // out, as a record of no base would; a kind the merge ignores has an empty
 // body.
