@@ -11,8 +11,10 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -737,6 +739,144 @@ func TestKeyRingHistoryCandidates(t *testing.T) {
 			t.Errorf("Status.Locked is %+v; want K7's key file alone, which this device cannot authenticate", st.Locked)
 		}
 	})
+}
+
+// TestKeyRowKeepsOnlyWhatDecisionsRead checks that a row of keys/ keeps of
+// a key file's unverified header only what a decision reads, so that a
+// keys/ that someone filled costs each row a size no file chooses (the
+// slice 4 plan's 2.3, R8 and S4-11; finding key-row-keeps-feature-lists of
+// the review of slice 4's part A): the vault id, by which key files are
+// grouped and others ignored (F-171); the key id, fileGen and key
+// generation, which choose what is tried and what Locks; minWriter; and the
+// Argon2id numbers by which F-077 caps a password attempt. Junk planted
+// with no key, a real key file's bytes with 16 optional feature names of 32
+// bytes spliced into its header, passes F-074's steps 1 to 3; its row keeps
+// the header's numbers and neither feature list, and a row holds no slice
+// and no map at all.
+//
+// Rules: F-074, F-077, F-171.
+// Break it by: keep the unverified header's feature lists in keyRow.
+func TestKeyRowKeepsOnlyWhatDecisionsRead(t *testing.T) {
+	tv := newTestVault(t, "key row")
+	b := tv.keyFile(tv.newKey(0), 7, "a password")
+	if b[83] != 0 || b[84] != 0 {
+		t.Fatalf("the key file's feature lists hold %d and %d names; want none, so the junk can splice names in at bytes 83 and 84", b[83], b[84])
+	}
+	opt := []byte{16}
+	for i := range 16 {
+		name := fmt.Sprintf("feature-%02d-%s", i, strings.Repeat("x", 21))
+		opt = append(append(opt, byte(len(name))), name...)
+	}
+	junk := slices.Concat(b[:84], opt, b[85:])
+	kf, err := format.ParseKeyFile(junk, testFloor)
+	if err != nil || len(kf.Unverified.Optional) != 16 {
+		t.Fatalf("the junk parses with %v and %d optional feature names; want no error and 16", err, len(kf.Unverified.Optional))
+	}
+	f := newVaultFolder(t)
+	plantFile(t, f.Root(), format.KeyFilePath(7, wire.ObjectIDOf(junk)), junk)
+	rows, err := readKeys(t.Context(), f, testFloor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].class != keyParsed {
+		t.Fatalf("keys/ reads as %d rows; want the junk's, parsed", len(rows))
+	}
+	h, r := kf.Unverified, rows[0].hdr
+	if r.VaultID != h.VaultID || r.KeyID != h.KeyID || r.FileGen != h.FileGen || r.KeyGen != h.KeyGen || r.MinWriter != h.MinWriter || r.Argon != h.Argon {
+		t.Errorf("the row keeps vault %x, key %x, fileGen %d, key generation %d, minWriter %d and Argon2id %+v; want the junk's header's", r.VaultID, r.KeyID, r.FileGen, r.KeyGen, r.MinWriter, r.Argon)
+	}
+	if path := listIn(reflect.TypeOf(keyRow{}), "keyRow"); path != "" {
+		t.Errorf("a row of keys/ holds %s, a list whose length a planted file chooses; want none", path)
+	}
+}
+
+// listIn returns the path of the first slice or map that a value of type t
+// holds, itself or in an array or a struct it holds, or "" when it holds
+// none.
+func listIn(t reflect.Type, path string) string {
+	switch t.Kind() {
+	case reflect.Slice, reflect.Map:
+		return path
+	case reflect.Array:
+		return listIn(t.Elem(), path+"[]")
+	case reflect.Struct:
+		for i := range t.NumField() {
+			if p := listIn(t.Field(i).Type, path+"."+t.Field(i).Name); p != "" {
+				return p
+			}
+		}
+	}
+	return ""
+}
+
+// TestKeyFileChainCostLinear checks that what a key-file pass does grows
+// with the key files it authenticates times their history entries, not with
+// the square of a chain of key files that each list the next one's key
+// (finding chain-authentication-quadratic of the review of slice 4's part
+// A): a key file that authenticates gives its history keys to try at once,
+// so each key file is read again once per new key of its id, and no step of
+// the pass reads every history block again for each link of a chain. A
+// holder of the current key K2, past a file budget of 1, writes a K2 key
+// file that lists a key C1 it made, a key file of C1 that lists C2, and so
+// on, each listing 31 more keys it made, for chains of 40 and 80 key files;
+// past the budget the chain is never recorded, so each new session walks it
+// again. The pass of a new session opened with K2's saved key reads at most
+// 8 history entries per key file and history entry of the chain, and each
+// key file at most twice, and the longer chain costs it at most 2.5 times
+// the shorter one's history entries.
+//
+// Rules: F-064, F-073.
+// Break it by: authenticate in rounds, each taking as candidates the history
+// keys of every key file authenticated before it, so a chain authenticates
+// one key file a round and each round reads every history block again.
+func TestKeyFileChainCostLinear(t *testing.T) {
+	const h = 32
+	tv := newTestVault(t, "key file chain")
+	k2 := tv.newKey(1)
+	scans := map[int]int{}
+	for _, n := range []int{40, 80} {
+		o, _ := testOptions(t, fmt.Sprint("key file chain ", n))
+		o = withBudget(o, func(b *keyBudget) { b.files = 1 })
+		o, counts := withPassCounts(o)
+		f := newVaultFolder(t)
+		putKeyFile(t, f, 1, tv.keyFile(k2, 1, "the second password"))
+		mustOpen(t, f, Unlocker{Password: []byte("the second password"), VaultID: tv.ID}, o).Close()
+		chain := make([]testKey, n)
+		for i := range chain {
+			chain[i] = tv.newKey(0)
+		}
+		// listing returns next and h-1 keys no key file holds.
+		listing := func(next testKey) func(*format.KeyFileSpec) {
+			keys := []testKey{next}
+			for range h - 1 {
+				keys = append(keys, tv.newKey(0))
+			}
+			return withHistory(keys...)
+		}
+		putKeyFile(t, f, 2, tv.keyFile(k2, 2, "the holder's password", listing(chain[0])))
+		for i := range n {
+			var edits []func(*format.KeyFileSpec)
+			if i+1 < n {
+				edits = append(edits, listing(chain[i+1]))
+			}
+			putKeyFile(t, f, uint64(10+i), tv.keyFile(chain[i], uint64(10+i), "the holder's password", edits...))
+		}
+
+		_, st := openStatus(t, f, Unlocker{VaultKey: &k2.Key, KeyID: k2.ID, VaultID: tv.ID}, o)
+		all := counts()
+		c := all[len(all)-1]
+		t.Logf("a chain of %d key files with %d history entries each: %d history entries read, %d key files read, %d keys tried", n, h, c.scans, c.loads, c.tries)
+		if c.scans > 8*n*h || c.loads > 2*(n+2) {
+			t.Errorf("a chain of %d key files: the pass read %d history entries and %d key files; want at most %d and %d", n, c.scans, c.loads, 8*n*h, 2*(n+2))
+		}
+		if !overBudget(st, 1) {
+			t.Errorf("a chain of %d key files: Status counts %d over the budget; want the K2 key file that lists the chain's first key", n, st.KeyFilesOverBudget)
+		}
+		scans[n] = c.scans
+	}
+	if 2*scans[80] > 5*scans[40] {
+		t.Errorf("the pass read %d history entries for a chain of 40 key files and %d for one of 80; want at most 2.5 times as many", scans[40], scans[80])
+	}
 }
 
 // TestAnchorsOnlyFromAuthenticated checks that a device records numbers

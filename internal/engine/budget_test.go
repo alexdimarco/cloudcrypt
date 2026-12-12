@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"maps"
 	"os"
@@ -19,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
+	"github.com/alexdimarco/cloudcrypt/internal/seal"
 	"github.com/alexdimarco/cloudcrypt/internal/state"
 	"github.com/alexdimarco/cloudcrypt/internal/store"
 	"github.com/alexdimarco/cloudcrypt/internal/wire"
@@ -146,6 +148,86 @@ func TestSupersededKeyFilesNotRecorded(t *testing.T) {
 			t.Errorf("KeyForKeychain gives key %x; want K2's", item.KeyID)
 		}
 	})
+}
+
+// withPassCounts returns o with what each key-file pass counts kept, in
+// order, and a function that returns what was kept (Options.countPass).
+func withPassCounts(o Options) (Options, func() []passCounts) {
+	var got []passCounts
+	o.countPass = func(c passCounts) { got = append(got, c) }
+	return o, func() []passCounts { return got }
+}
+
+// bigCutoffs returns an edit that gives a key file blocks cutoff blocks
+// sealed under sealing, each retiring retired and holding runs runs, whose
+// device tags salt makes differ from those of other key files.
+func bigCutoffs(sealing, retired testKey, blocks, runs, salt int) func(*format.KeyFileSpec) {
+	return func(spec *format.KeyFileSpec) {
+		for b := range blocks {
+			c := format.Cutoff{SealingKeyID: sealing.ID, Retired: [][16]byte{retired.ID}}
+			for r := range runs {
+				var tag [16]byte
+				tag[0] = 1
+				binary.BigEndian.PutUint32(tag[1:], uint32(b))
+				binary.BigEndian.PutUint32(tag[5:], uint32(r))
+				binary.BigEndian.PutUint32(tag[9:], uint32(salt))
+				c.Runs = append(c.Runs, format.CutoffRun{DeviceTag: tag, Count: 1, NewestSeq: 1, NewestHash: [32]byte{1}})
+			}
+			spec.Cutoffs = append(spec.Cutoffs, c)
+		}
+	}
+}
+
+// TestSupersededKeyFilesNotHeld checks that a key-file pass keeps of a key
+// file of a key this device records as superseded only its SHA-256 and key
+// id, from the moment it authenticates (Rule A; the slice 4 plan's 2.3, 5.5
+// and R5; finding superseded-key-files-held-whole-in-pass of the review of
+// slice 4's part A): no history entry, no cutoff reading and no history key
+// for the ring, since no decision reads them and such a file gives no
+// candidate (design 7.2), so a holder of an old key costs each Open time,
+// not memory. This device recorded K1, then K2, whose key file lists K1, so
+// K1 is superseded. A holder of K1 writes 6 key files of K1 of about 3.9 MB
+// each, with 4 cutoff blocks of 16,384 runs. The pass of a new session, as
+// each Open makes, authenticates them under K1's key from K2's history;
+// once it has authenticated every file it can, the most it holds, its key
+// files hold one history entry, K2's file's, and no cutoff reading, and
+// Status counts the 6 files as a superseded key's, with no stop.
+//
+// Rules: F-167, F-213.
+// Break it by: in take, keep the history and cutoff readings of a key file
+// whose key this device records as superseded.
+func TestSupersededKeyFilesNotHeld(t *testing.T) {
+	tv := newTestVault(t, "superseded key files not held")
+	k0, k1, k2 := tv.newKey(0), tv.newKey(0), tv.newKey(1)
+	const p1, p2, holders = "the first password", "the second password", "the old key holder's password"
+	o, _ := testOptions(t, "superseded key files not held")
+	o, counts := withPassCounts(o)
+	f := newVaultFolder(t)
+	putKeyFile(t, f, 0, tv.keyFile(k1, 0, p1))
+	mustOpen(t, f, Unlocker{Password: []byte(p1), VaultID: tv.ID}, o).Close()
+	putKeyFile(t, f, 1, tv.keyFile(k2, 1, p2, withHistory(k1)))
+	mustOpen(t, f, Unlocker{Password: []byte(p2), VaultID: tv.ID}, o).Close()
+	if a := loadAnchors(t, o.StateRoot, tv.ID); !slices.Contains(a.Superseded, k1.ID) {
+		t.Fatalf("anchors records %x as superseded; want K1, so the case tests what it says", a.Superseded)
+	}
+	const flood, blocks, runs = 6, 4, 16384
+	for i := range flood {
+		b := tv.keyFile(k1, uint64(100+i), holders, withHistory(k0), bigCutoffs(k1, k0, blocks, runs, i))
+		if len(b) < 3_900_000 {
+			t.Fatalf("a flood key file is %d bytes; want about 3.9 MB", len(b))
+		}
+		putKeyFile(t, f, uint64(100+i), b)
+	}
+
+	_, st := openStatus(t, f, Unlocker{VaultKey: &k2.Key, KeyID: k2.ID, VaultID: tv.ID}, o)
+	all := counts()
+	c := all[len(all)-1]
+	if c.cutoffs != 0 || c.history != 1 {
+		t.Errorf("at its most, the pass of a new session held %d cutoff readings and %d history entries; want none, and K2's key file's one", c.cutoffs, c.history)
+	}
+	if st.SupersededKeyFiles != flood || len(st.Stops) != 0 {
+		t.Errorf("Status counts %d superseded key files, and stops %+v; want %d and none", st.SupersededKeyFiles, st.Stops, flood)
+	}
 }
 
 // TestCurrentKeyFilesKeptWhileCurrent checks Rule B of the slice 4 plan's
@@ -285,6 +367,14 @@ func overBudget(st Status, n int) bool {
 // still not recorded and K9 never becomes a current key (F-213), and no
 // stop remains.
 //
+// A replacement's supersession frees the budget within its own pass
+// (finding fit/over-budget-break-line-false of the review of slice 4's part
+// A): K1's three key files fill the file budget of 3, and the owner's
+// replacement K2 arrives in one pass with a second key file of K2 that
+// lists nothing, which is no replacement. Once the replacement supersedes
+// K1, K1's key files no longer count, so both key files of K2 are recorded,
+// none is past the budget, and a refresh keeps it so.
+//
 // Rules: F-081, F-213.
 // Break it by: check the budget before applying the new file's
 // supersessions.
@@ -355,6 +445,35 @@ func TestKeyFilesOverBudget(t *testing.T) {
 			}
 		})
 	}
+
+	// Finding fit/over-budget-break-line-false: the case that the Break-it-by
+	// line above turns red.
+	t.Run("a replacement and another key file of its key in one pass", func(t *testing.T) {
+		o, _ := testOptions(t, "over budget same pass")
+		o = withBudget(o, func(b *keyBudget) { b.files = 3 })
+		f := newVaultFolder(t)
+		for gen, b := range files {
+			putKeyFile(t, f, uint64(gen), b)
+		}
+		mustOpen(t, f, Unlocker{Password: []byte(p1), VaultID: tv.ID}, o).Close()
+		putKeyFile(t, f, 4, replacement)
+		putKeyFile(t, f, 5, tv.keyFile(k2, 5, p2))
+		v, st := openStatus(t, f, Unlocker{Password: []byte(p2), VaultID: tv.ID}, o)
+		a := loadAnchors(t, o.StateRoot, tv.ID)
+		n := 0
+		for _, e := range a.Entries {
+			if e.KeyID == k2.ID {
+				n++
+			}
+		}
+		if n != 2 || !slices.Contains(a.Superseded, k1.ID) || !overBudget(st, 0) {
+			t.Errorf("anchors records %d key files of K2 and K1 superseded: %v, and Status counts %d over the budget, stops %+v; want 2, true, and none", n, slices.Contains(a.Superseded, k1.ID), st.KeyFilesOverBudget, st.Stops)
+		}
+		mustRefresh(t, v)
+		if st := v.Status(); !overBudget(st, 0) {
+			t.Errorf("after a refresh, Status counts %d over the budget; want none", st.KeyFilesOverBudget)
+		}
+	})
 
 	t.Run("an unrecorded file proves nothing", func(t *testing.T) {
 		o, _ := testOptions(t, "over budget proves nothing")
@@ -687,6 +806,230 @@ func TestReplacementRecordedPastIDBudget(t *testing.T) {
 			t.Errorf("after the replacement, Status counts %d over the budget and stops %+v; want 0 and no stop", st.KeyFilesOverBudget, st.Stops)
 		}
 	})
+}
+
+// recordsAnyKey reports whether a records a key file of any of keys.
+func recordsAnyKey(a *state.Anchors, keys []testKey) bool {
+	return slices.ContainsFunc(keys, func(k testKey) bool { return recordsKey(a, k) })
+}
+
+// supersedesAnyKey reports whether a records any of keys as superseded.
+func supersedesAnyKey(a *state.Anchors, keys []testKey) bool {
+	return slices.ContainsFunc(keys, func(k testKey) bool { return slices.Contains(a.Superseded, k.ID) })
+}
+
+// TestSupersessionsWithinReserve checks Rule C's reserve of the slice 4
+// plan's section 5.4 (decision Q1) for the supersessions that come from no
+// newly recorded key file (finding
+// superseded-ids-bypass-reserve-and-state-cap of the review of slice 4's
+// part A): no key file but a key replacement takes anchors' superseded ids
+// past the reserve, lowered for the test to 8 ids, whether the supersession
+// comes from a key file recorded before or from a key file of a key that
+// the pass finds superseded (Rule A). A holder of the current key K2 writes
+// a K2 key file that lists a key Ka it made, while no key file of Ka exists,
+// which is recorded within every budget; then two key files of Ka, each
+// listing 10 keys it made, and a key file of each of those 20 keys:
+//   - a refresh records Ka as superseded, through the recorded K2 key file,
+//     and nothing more: the listings of Ka's key files would take the
+//     superseded ids to 21, so they supersede nothing, and, as a file left
+//     unrecorded by the budget, prove nothing (the plan's 4.3, point 3), so
+//     the 20 keys, which only those listings give, are not held and their
+//     key files are not authenticated; those files Lock the vault, their
+//     fileGens being above the mark (design 7.1), and Status counts Ka's two
+//     key files as a superseded key's; reading goes on, and a second refresh
+//     changes nothing;
+//   - the owner's key replacement K3 then supersedes K2, and after two more
+//     refreshes none of the 20 keys is recorded, superseded or current: a
+//     key that only a listing past the reserve gave never becomes current
+//     once the key that listed it is superseded.
+//
+// Rules: F-213, F-167.
+// Break it by: count the supersessions of key files recorded before, and of
+// key files of superseded keys, without checking them against Rule C's
+// reserve.
+func TestSupersessionsWithinReserve(t *testing.T) {
+	tv := newTestVault(t, "supersessions within reserve")
+	k2, ka, k3 := tv.newKey(1), tv.newKey(0), tv.newKey(2)
+	const p2, p3, holders = "the second password", "the third password", "the holder's password"
+	o, _ := testOptions(t, "supersessions within reserve")
+	o = withBudget(o, func(b *keyBudget) { b.idList = 8 })
+	f := newVaultFolder(t)
+	putKeyFile(t, f, 1, tv.keyFile(k2, 1, p2))
+	v := mustOpen(t, f, Unlocker{Password: []byte(p2), VaultID: tv.ID}, o)
+	defer v.Close()
+	putKeyFile(t, f, 2, tv.keyFile(k2, 2, holders, withHistory(ka)))
+	mustRefresh(t, v)
+	if a := loadAnchors(t, o.StateRoot, tv.ID); len(a.Entries) != 2 || len(a.Superseded) != 0 || !sameIDs(a.Retired, [][16]byte{ka.ID}) {
+		t.Fatalf("anchors holds %d entries, superseded %x and retired %x; want K2's two key files, none and Ka", len(a.Entries), a.Superseded, a.Retired)
+	}
+
+	var xs []testKey
+	for range 20 {
+		xs = append(xs, tv.newKey(0))
+	}
+	putKeyFile(t, f, 3, tv.keyFile(ka, 3, holders, withHistory(xs[:10]...)))
+	putKeyFile(t, f, 4, tv.keyFile(ka, 4, holders, withHistory(xs[10:]...)))
+	var xFiles [][]byte
+	var xIDs []wire.ObjectID
+	for i, x := range xs {
+		b := tv.keyFile(x, uint64(5+i), holders)
+		putKeyFile(t, f, uint64(5+i), b)
+		xFiles, xIDs = append(xFiles, b), append(xIDs, wire.ObjectIDOf(b))
+	}
+	mustRefresh(t, v)
+	a := loadAnchors(t, o.StateRoot, tv.ID)
+	if !sameIDs(a.Superseded, [][16]byte{ka.ID}) || len(a.Entries) != 2 {
+		t.Errorf("anchors holds %d superseded ids, Ka among them: %v, and %d entries; want Ka alone, within the reserve of 8, and K2's two key files", len(a.Superseded), slices.Contains(a.Superseded, ka.ID), len(a.Entries))
+	}
+	before := keyState(t, o.StateRoot)
+	held := func() (keys, files int) {
+		v.gate.Lock()
+		defer v.gate.Unlock()
+		for i, x := range xs {
+			if v.ring.provenKey(x.ID) != nil {
+				keys++
+			}
+			if v.keys.authenticated(sha256.Sum256(xFiles[i])) {
+				files++
+			}
+		}
+		return keys, files
+	}
+	for refresh := 1; refresh <= 2; refresh++ {
+		if refresh == 2 {
+			mustRefresh(t, v)
+		}
+		st := v.Status()
+		if keys, files := held(); keys != 0 || files != 0 {
+			t.Errorf("refresh %d: the ring holds %d of the 20 keys as proven, and %d of their key files are authenticated; want none", refresh, keys, files)
+		}
+		if !lockedOnly(st, StopLockedNewKey, xIDs...) || st.SupersededKeyFiles != 2 || !overBudget(st, 0) {
+			t.Errorf("refresh %d: Status shows Locked %+v, %d superseded key files and %d over the budget; want the 20 key files Locked, Ka's 2, and none", refresh, st.Locked, st.SupersededKeyFiles, st.KeyFilesOverBudget)
+		}
+		if v.Snapshot().ReportOnly() {
+			t.Errorf("refresh %d: the session's view is report-only; reading goes on", refresh)
+		}
+		if after := keyState(t, o.StateRoot); !maps.EqualFunc(after, before, bytes.Equal) {
+			t.Errorf("refresh %d changed anchors or keyfiles", refresh)
+		}
+	}
+
+	putKeyFile(t, f, 100, tv.keyFile(k3, 100, p3, withHistory(k2)))
+	if err := v.Unlock(t.Context(), Unlocker{Password: []byte(p3), VaultID: tv.ID}); err != nil {
+		t.Fatalf("Unlock with K3's password: %v", err)
+	}
+	for range 2 {
+		mustRefresh(t, v)
+	}
+	a = loadAnchors(t, o.StateRoot, tv.ID)
+	if !recordsKey(a, k3) || !sameIDs(a.Superseded, [][16]byte{ka.ID, k2.ID}) || recordsAnyKey(a, xs) || recordsKey(a, ka) {
+		t.Errorf("after the replacement, anchors records K3: %v, %d superseded ids, and a key file of the 20 keys: %v, of Ka: %v; want K3, Ka and K2 alone superseded, and none", recordsKey(a, k3), len(a.Superseded), recordsAnyKey(a, xs), recordsKey(a, ka))
+	}
+	if keys, files := held(); keys != 0 || files != 0 {
+		t.Errorf("after the replacement, the ring holds %d of the 20 keys as proven, and %d of their key files are authenticated; want none", keys, files)
+	}
+	if item := v.KeyForKeychain(); item.KeyID != k3.ID {
+		t.Errorf("after the replacement, KeyForKeychain gives key %x; want K3's", item.KeyID)
+	}
+}
+
+// TestSupersessionsBelowStateCap checks that no key-file pass makes a save
+// of anchors pass state's cap of superseded ids (the slice 4 plan's 5.5,
+// with Rule C of 5.4; finding superseded-ids-bypass-reserve-and-state-cap of
+// the review of slice 4's part A), so a holder of a key can never stop a
+// device from opening the vault. This device's anchors records the current
+// key K2's key file that lists a key Ka its holder made, and, put there
+// through internal/state, state's cap of superseded ids less 6, so the
+// reserve of Rule C is used up. A key file of Ka listing 10 keys the holder
+// made, and a key file of each, are planted:
+//   - Open with K2's saved key succeeds, twice: Ka's supersession, from a
+//     key file recorded before, and the 10 that Ka's key file lists are past
+//     the reserve, so none is recorded, and anchors keeps its superseded ids
+//     as they were;
+//   - the owner's key replacement K3 is then recorded past the reserve, as
+//     Rule C allows, within state's cap: Open with K3's password succeeds,
+//     K2 is superseded, and Ka and the 10 keys are neither recorded nor
+//     superseded.
+//
+// Rules: F-213, F-167.
+// Break it by: count the supersessions of key files recorded before, and of
+// key files of superseded keys, without checking them against state's caps
+// or Rule C's reserve.
+func TestSupersessionsBelowStateCap(t *testing.T) {
+	tv := newTestVault(t, "supersessions below state cap")
+	k2, ka, k3 := tv.newKey(1), tv.newKey(0), tv.newKey(2)
+	const p2, p3, holders = "the second password", "the third password", "the holder's password"
+	o, _ := testOptions(t, "supersessions below state cap")
+	f := newVaultFolder(t)
+	putKeyFile(t, f, 1, tv.keyFile(k2, 1, p2))
+	v := mustOpen(t, f, Unlocker{Password: []byte(p2), VaultID: tv.ID}, o)
+	putKeyFile(t, f, 2, tv.keyFile(k2, 2, holders, withHistory(ka)))
+	mustRefresh(t, v)
+	v.Close()
+
+	d, err := state.Open(o.StateRoot, tv.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seeded, err := d.LoadAnchors()
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := seal.TestOnlySource("supersessions below state cap, seed")
+	for range state.MaxKeyIDs - 6 {
+		id, err := src.ID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		seeded.Superseded = append(seeded.Superseded, id)
+	}
+	if err := d.SaveAnchors(seeded); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	var xs []testKey
+	for range 10 {
+		xs = append(xs, tv.newKey(0))
+	}
+	keys := append([]testKey{ka}, xs...)
+	putKeyFile(t, f, 3, tv.keyFile(ka, 3, holders, withHistory(xs...)))
+	for i, x := range xs {
+		putKeyFile(t, f, uint64(5+i), tv.keyFile(x, uint64(5+i), holders))
+	}
+	for open := 1; open <= 2; open++ {
+		v, err := Open(t.Context(), f, Unlocker{VaultKey: &k2.Key, KeyID: k2.ID, VaultID: tv.ID}, o)
+		if err != nil {
+			t.Fatalf("Open %d with K2's saved key: %v", open, err)
+		}
+		reportOnly := v.Snapshot().ReportOnly()
+		v.Close()
+		a := loadAnchors(t, o.StateRoot, tv.ID)
+		if len(a.Superseded) != len(seeded.Superseded) || supersedesAnyKey(a, keys) {
+			t.Errorf("Open %d: anchors holds %d superseded ids, Ka or one of the 10 keys among them: %v; want the %d seeded alone", open, len(a.Superseded), supersedesAnyKey(a, keys), len(seeded.Superseded))
+		}
+		if reportOnly {
+			t.Errorf("Open %d: the session's view is report-only; reading goes on", open)
+		}
+	}
+
+	putKeyFile(t, f, 100, tv.keyFile(k3, 100, p3, withHistory(k2)))
+	v, err = Open(t.Context(), f, Unlocker{Password: []byte(p3), VaultID: tv.ID}, o)
+	if err != nil {
+		t.Fatalf("Open with the replacement K3's password: %v", err)
+	}
+	defer v.Close()
+	a := loadAnchors(t, o.StateRoot, tv.ID)
+	if !recordsKey(a, k3) || !slices.Contains(a.Superseded, k2.ID) || len(a.Superseded) != len(seeded.Superseded)+1 ||
+		recordsAnyKey(a, keys) || supersedesAnyKey(a, keys) {
+		t.Errorf("after the replacement, anchors records K3: %v, K2 superseded: %v, %d superseded ids, and Ka or one of the 10 keys recorded: %v or superseded: %v; want K3, K2 alone added, and none",
+			recordsKey(a, k3), slices.Contains(a.Superseded, k2.ID), len(a.Superseded), recordsAnyKey(a, keys), supersedesAnyKey(a, keys))
+	}
+	if item := v.KeyForKeychain(); item.KeyID != k3.ID {
+		t.Errorf("after the replacement, KeyForKeychain gives key %x; want K3's", item.KeyID)
+	}
 }
 
 // entrySHAs returns the SHA-256 of each entry of a.

@@ -528,7 +528,7 @@ func (op *opener) unlockStored(ss *sessionState, presentErr error) (*format.Open
 		if err != nil {
 			continue
 		}
-		rows = append(rows, keyRow{class: keyParsed, sha: sum, hdr: kf.Unverified, pwRefused: kf.PasswordRefused() != nil})
+		rows = append(rows, keyRow{class: keyParsed, sha: sum, hdr: headOf(&kf.Unverified), pwRefused: kf.PasswordRefused() != nil})
 		files = append(files, kf)
 	}
 	idx := make([]int, len(rows))

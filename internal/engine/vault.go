@@ -43,15 +43,18 @@ type Options struct {
 	// Limits are the engine's times: DefaultLimits() outside tests.
 	Limits Limits
 
-	// budget and openDir are seams for the engine's own tests, unexported so
-	// that no caller sets them (the slice 4 plan's 2.1 and 2.2). budget
-	// lowers the budgets of key files of the plan's section 5, so a test
-	// reaches them with a few files; nil gives defaultKeyBudget, the plan's
-	// numbers. openDir opens this device's state folder of a vault in place
-	// of state.Open, so a test can wrap it (faultDir, the plan's 2.5); nil
-	// gives state.Open.
-	budget  *keyBudget
-	openDir func(root string, vault [16]byte) (stateDir, error)
+	// budget, openDir and countPass are seams for the engine's own tests,
+	// unexported so that no caller sets them (the slice 4 plan's 2.1 and
+	// 2.2). budget lowers the budgets of key files of the plan's section 5,
+	// so a test reaches them with a few files; nil gives defaultKeyBudget,
+	// the plan's numbers. openDir opens this device's state folder of a
+	// vault in place of state.Open, so a test can wrap it (faultDir, the
+	// plan's 2.5); nil gives state.Open. countPass, when set, is given what
+	// each key-file pass counted as it ends, so a test can bound what a pass
+	// does and holds with counts rather than with times or heap figures.
+	budget    *keyBudget
+	openDir   func(root string, vault [16]byte) (stateDir, error)
+	countPass func(passCounts)
 }
 
 // keyBudget returns the budgets of key files this session keeps to.
@@ -242,6 +245,7 @@ func (v *Vault) runKeys(ctx context.Context, now time.Time, copies [][]byte, rk 
 		ctx: ctx, s: v.s, floor: v.o.Floor, now: now, grace: v.o.Limits.Grace,
 		ks: v.keys, ring: v.ring, anchors: v.anchors, copies: copies,
 		firstSeen: v.ss.firstSeen(), rk: rk, noCopies: v.ss.durableBad, budget: v.o.keyBudget(),
+		countPass: v.o.countPass,
 	}
 	return p.run()
 }

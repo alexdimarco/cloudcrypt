@@ -41,25 +41,17 @@ type keyBudget struct {
 // defaultKeyBudget returns the plan's numbers: 1,024 files and 4 MiB of
 // key-file bytes of keys not superseded, 16,384 ids, state's 65,536 ids less
 // a reserve of 16,400 for key replacements, 16 files of each superseded key,
-// and 1,024 files and 2 MiB of all superseded keys.
+// and 1,024 files and 2 MiB of all superseded keys. Every anchors and
+// keyfiles the engine saves also stays under state's caps
+// (state.MaxKeyFileEntries, state.MaxKeyIDs, state.MaxBodyAnchors and
+// state.MaxBodyKeyFiles), so a save never fails with state.ErrOverCap; a key
+// replacement is checked against those alone (Rule C).
 func defaultKeyBudget() keyBudget {
 	return keyBudget{
-		files: 1024, bytes: 4 << 20, ids: 16384, idList: stateKeyIDs - 16400,
+		files: 1024, bytes: 4 << 20, ids: 16384, idList: state.MaxKeyIDs - 16400,
 		perKey: 16, supFiles: 1024, supBytes: 2 << 20,
 	}
 }
-
-// The caps of internal/state that every anchors and keyfiles the engine
-// saves stays under, so a save never fails with state.ErrOverCap [repo:
-// maxKeyFileEntries, maxKeyIDs, maxBodyAnchors and maxBodyKeyFiles in
-// internal/state/codec.go]. A key replacement is checked against these
-// alone (Rule C).
-const (
-	stateKeyFileEntries = 4096
-	stateKeyIDs         = 1 << 16
-	stateAnchorsBody    = 64 << 20
-	stateKeyFilesBody   = 64 << 20
-)
 
 // recordPlan is what one key-file pass decided to record (the slice 4
 // plan's 4.3 and 5.4).
@@ -69,13 +61,23 @@ type recordPlan struct {
 	// over holds the authenticated files left recorded nowhere whose key
 	// ends not superseded: past Rule C's budget.
 	over map[*passFile]bool
-	// sup is the superseded keys once the files recorded nowhere are left
-	// out (the plan's 4.3, point 3).
+	// refused holds the key files that no new entry records, recorded
+	// before or of a key the rounds leave superseded, whose supersessions
+	// would take anchors' superseded ids past Rule C's reserve or state's
+	// caps: their edges supersede nothing and vouch for no key (finding
+	// superseded-ids-bypass-reserve-and-state-cap of the review of slice
+	// 4's part A).
+	refused map[*passFile]bool
+	// edges holds, by file, the edges that counted in the rounds.
+	edges map[*passFile][]edge
+	// sup is the superseded keys once the files recorded nowhere, and the
+	// supersessions refused, are left out (the plan's 4.3, point 3).
 	sup map[[16]byte]bool
 }
 
 // plan decides which of the files that authenticated, and that anchors does
-// not record yet, the pass records (the slice 4 plan's 4.3 and 5.4):
+// not record yet, the pass records, and which supersessions it records (the
+// slice 4 plan's 4.3 and 5.4):
 //
 //  1. The rounds run over every file that authenticated (S4-8). A file whose
 //     key they leave superseded, whether this device's state recorded it so
@@ -86,23 +88,38 @@ type recordPlan struct {
 //     first, whatever Rule C's budgets say, checked only against state's caps
 //     (S4-9): the owner's key replacement always ends a flood of the old
 //     key's files, and the stop it causes.
-//  3. The other files are recorded in the order of recordOrder, each only
+//  3. Then the supersessions of the files that no new entry records: those
+//     recorded before, then those of step 1, each in the order of
+//     recordOrder [judgement]. A file's supersessions are counted whole or
+//     not at all, and only while they keep Rule C's reserve and state's
+//     caps (fitsSupersede): no file but a replacement takes anchors'
+//     superseded ids past the reserve, and no save of anchors passes a cap
+//     (the plan's 5.4 and 5.5; finding
+//     superseded-ids-bypass-reserve-and-state-cap of the review of slice
+//     4's part A). A file whose supersessions do not fit is refused.
+//  4. The other files are recorded in the order of recordOrder, each only
 //     when the budget of Rule C holds with it (fitsBudget): reading and
 //     merging go on with the files recorded, and while any file of a key
 //     not superseded is left unrecorded, writes stop (StopKeyFilesOverBudget).
-//     A file of a key that a replacement supersedes in this pass no longer
-//     counts toward the budget.
-//  4. A file left unrecorded by the budget supersedes nothing (the plan's
-//     4.3, point 3): the superseded keys are those of the rounds' edges from
-//     the other files. A file of step 1 whose key is then not superseded is
-//     left over too, as past the budget, and its edges count no more.
-//  5. A file left unrecorded by the budget proves nothing either: a key
-//     first proven in this pass stays proven only when a file the pass may
-//     use lists it (vouched). A file that authenticated in this pass under a
-//     key nothing vouches for is not authenticated, and the steps above run
-//     again without it, so that, for example, a key that only an unrecorded
-//     file of an old key's holder gives can never become current once that
-//     old key is superseded.
+//     A file of a key that the supersessions of this pass leave superseded
+//     no longer counts toward the budget.
+//  5. A file left unrecorded by the budget, and a file refused, supersedes
+//     nothing (the plan's 4.3, point 3): the superseded keys are those of
+//     the rounds' edges from the other files (cascade). A file of step 1
+//     whose key is then not superseded is left over too, as past the budget,
+//     and its edges count no more. When that leaves a key not superseded
+//     that the budget counted as superseded, steps 2 to 5 run again, the
+//     files left over and refused staying so, until the budget counts the
+//     keys that end superseded.
+//  6. A file left unrecorded by the budget proves nothing either, and an
+//     edge the budget refused proves nothing: a key first proven in this
+//     pass stays proven only when a file the pass may use lists it (vouched)
+//     in a listing the budget did not refuse. A file that authenticated in
+//     this pass under a key nothing vouches for is not authenticated, and
+//     the steps above run again without it, so that, for example, a key that
+//     only an unrecorded file of an old key's holder gives, or a listing past
+//     the reserve, can never become current once the key that listed it is
+//     superseded.
 func (p *keyPass) plan() *recordPlan {
 	for {
 		pl := p.choose()
@@ -129,7 +146,10 @@ func (p *keyPass) plan() *recordPlan {
 // does not record as superseded, which the pass records or which recorded
 // files supersede, and which itself authenticated under a key vouched for:
 // the files whose history keys the pass tried (design 7.2), less those that
-// the budget left unrecorded.
+// the budget left unrecorded, and less the entries of a refused file that
+// list a key its refused edges would have superseded. It works from a list,
+// each file's history read once its own key is vouched for, so a chain of
+// such files costs it the chain's length, not its square.
 func (p *keyPass) unvouched(pl *recordPlan) ([]*passFile, map[*ringKey]bool) {
 	recording := map[*passFile]bool{}
 	for _, f := range pl.order {
@@ -137,20 +157,39 @@ func (p *keyPass) unvouched(pl *recordPlan) ([]*passFile, map[*ringKey]bool) {
 	}
 	vouched := map[*ringKey]bool{}
 	ok := func(k *ringKey) bool { return k != nil && (k.root || !p.newly[k] || vouched[k]) }
-	for changed := true; changed; {
-		changed = false
-		for _, f := range p.files {
-			a := f.st.auth
-			switch {
-			case a == nil, pl.over[f], p.sup0[f.keyID], f.fresh && !ok(a.via),
-				!p.recorded[f.sha] && !recording[f] && !pl.sup[f.keyID]:
+	var ready []*passFile
+	waiting := map[*ringKey][]*passFile{}
+	for _, f := range p.files {
+		a := f.st.auth
+		switch {
+		case a == nil, pl.over[f], p.sup0[f.keyID],
+			!p.recorded[f.sha] && !recording[f] && !pl.sup[f.keyID]:
+			// It vouches for nothing.
+		case f.fresh && !ok(a.via):
+			waiting[a.via] = append(waiting[a.via], f)
+		default:
+			ready = append(ready, f)
+		}
+	}
+	for len(ready) > 0 {
+		f := ready[0]
+		ready = ready[1:]
+		var refused map[[16]byte]bool
+		if pl.refused[f] {
+			refused = map[[16]byte]bool{}
+			for _, e := range pl.edges[f] {
+				refused[e.to] = true
+			}
+		}
+		history := f.st.auth.history
+		p.counts.scans += len(history)
+		for _, h := range history {
+			if refused[h.id] || !p.newly[h.k] || vouched[h.k] {
 				continue
 			}
-			for _, h := range a.history {
-				if p.newly[h.k] && !vouched[h.k] {
-					vouched[h.k], changed = true, true
-				}
-			}
+			vouched[h.k] = true
+			ready = append(ready, waiting[h.k]...)
+			delete(waiting, h.k)
 		}
 	}
 	var bad []*passFile
@@ -162,13 +201,12 @@ func (p *keyPass) unvouched(pl *recordPlan) ([]*passFile, map[*ringKey]bool) {
 	return bad, vouched
 }
 
-// choose is steps 1 to 4 of plan.
+// choose is steps 1 to 5 of plan.
 func (p *keyPass) choose() *recordPlan {
-	pl := &recordPlan{over: map[*passFile]bool{}}
 	sup1, counted := p.rounds(p.edges())
-	byFile := map[*passFile][]edge{}
+	pl := &recordPlan{over: map[*passFile]bool{}, refused: map[*passFile]bool{}, edges: map[*passFile][]edge{}}
 	for _, e := range counted {
-		byFile[e.f] = append(byFile[e.f], e)
+		pl.edges[e.f] = append(pl.edges[e.f], e)
 	}
 	current0 := map[[16]byte]bool{}
 	for _, e := range p.anchors.Entries {
@@ -176,76 +214,143 @@ func (p *keyPass) choose() *recordPlan {
 			current0[e.KeyID] = true
 		}
 	}
-	var news, replacements, rest []*passFile
+	var news, replacements, rest, before, ruleA []*passFile
 	for _, f := range p.files {
 		a := f.st.auth
-		if a == nil || a.left != leftNone || p.recorded[f.sha] {
+		if a == nil || a.left != leftNone {
+			continue
+		}
+		if p.recorded[f.sha] {
+			if len(pl.edges[f]) > 0 {
+				before = append(before, f)
+			}
 			continue
 		}
 		news = append(news, f)
 		switch {
 		case sup1[f.keyID]:
-		case slices.ContainsFunc(byFile[f], func(e edge) bool { return current0[e.to] }):
+			if len(pl.edges[f]) > 0 {
+				ruleA = append(ruleA, f)
+			}
+		case slices.ContainsFunc(pl.edges[f], func(e edge) bool { return current0[e.to] }):
 			replacements = append(replacements, f)
 		default:
 			rest = append(rest, f)
 		}
 	}
-	slices.SortFunc(replacements, p.recordOrder)
-	slices.SortFunc(rest, p.recordOrder)
-	t := p.newTally(sup1, counted, byFile)
-	for _, f := range replacements {
-		if t.fitsState(f) {
-			t.add(f)
-			pl.order = append(pl.order, f)
-		} else {
-			pl.over[f] = true
-		}
+	for _, files := range [][]*passFile{replacements, before, ruleA, rest} {
+		slices.SortFunc(files, p.recordOrder)
 	}
-	for _, f := range rest {
-		if t.fitsBudget(f) && t.fitsState(f) {
-			t.add(f)
-			pl.order = append(pl.order, f)
-		} else {
-			pl.over[f] = true
-		}
-	}
-	for {
-		pl.sup = maps.Clone(p.sup0)
-		for _, e := range counted {
-			if !pl.over[e.f] {
-				pl.sup[e.to] = true
+	sources := slices.Concat(before, ruleA)
+	for assumed := sup1; ; {
+		pl.order = nil
+		t := p.newTally(assumed, pl.edges)
+		for _, f := range replacements {
+			if !pl.over[f] && t.fitsState(f) {
+				t.add(f)
+				pl.order = append(pl.order, f)
+			} else {
+				pl.over[f] = true
 			}
 		}
-		changed := false
-		for _, f := range news {
-			if sup1[f.keyID] && !pl.sup[f.keyID] && !pl.over[f] {
-				pl.over[f], changed = true, true
+		for _, f := range sources {
+			if !pl.refused[f] && t.fitsSupersede(f) {
+				t.supersede(f)
+			} else {
+				pl.refused[f] = true
 			}
 		}
-		if !changed {
+		for _, f := range rest {
+			if !pl.over[f] && t.fitsBudget(f) && t.fitsState(f) {
+				t.add(f)
+				pl.order = append(pl.order, f)
+			} else {
+				pl.over[f] = true
+			}
+		}
+		pl.sup = p.cascade(sup1, news, pl)
+		// pl.sup is within assumed, since files left over or refused stay
+		// so: the steps run again only while it shrinks.
+		if len(pl.sup) == len(assumed) {
 			return pl
 		}
+		assumed = pl.sup
 	}
 }
 
-// tally is what anchors and keyfiles would hold, as a pass records files one
-// at a time (the slice 4 plan's 5.4 and 5.5): the counts Rule C bounds, and
-// the sizes state's caps bound.
+// cascade returns the superseded keys of pl (step 5 of plan): those this
+// device's state records, and the targets of the edges of the files neither
+// left over nor refused. It leaves over each file of step 1, of news, whose
+// key no such edge supersedes, whose own edges then count no more, in turn.
+// Each file is left over once and each edge uncounted once, so a chain of
+// such files costs it the chain's length, not its square.
+func (p *keyPass) cascade(sup1 map[[16]byte]bool, news []*passFile, pl *recordPlan) map[[16]byte]bool {
+	counts := func(f *passFile) bool { return !pl.over[f] && !pl.refused[f] }
+	into := map[[16]byte]int{}
+	for f, edges := range pl.edges {
+		if counts(f) {
+			for _, e := range edges {
+				into[e.to]++
+			}
+		}
+	}
+	byKey := map[[16]byte][]*passFile{}
+	for _, f := range news {
+		if sup1[f.keyID] && !pl.over[f] {
+			byKey[f.keyID] = append(byKey[f.keyID], f)
+		}
+	}
+	var lost [][16]byte
+	queued := map[[16]byte]bool{}
+	check := func(id [16]byte) {
+		if into[id] == 0 && len(byKey[id]) > 0 && !p.sup0[id] && !queued[id] {
+			queued[id] = true
+			lost = append(lost, id)
+		}
+	}
+	for _, f := range news {
+		check(f.keyID)
+	}
+	for len(lost) > 0 {
+		id := lost[0]
+		lost = lost[1:]
+		for _, f := range byKey[id] {
+			counting := counts(f)
+			pl.over[f] = true
+			if !counting {
+				continue
+			}
+			for _, e := range pl.edges[f] {
+				into[e.to]--
+				check(e.to)
+			}
+		}
+	}
+	sup := maps.Clone(p.sup0)
+	for id, n := range into {
+		if n > 0 {
+			sup[id] = true
+		}
+	}
+	return sup
+}
+
+// tally is what anchors and keyfiles would hold, as a pass records files and
+// supersessions one at a time (the slice 4 plan's 5.4 and 5.5): the counts
+// Rule C bounds, and the sizes state's caps bound.
 type tally struct {
 	b      keyBudget
-	sup1   map[[16]byte]bool
 	byFile map[*passFile][]edge
-	// files and bytes count the recorded key files of keys sup1 leaves not
-	// superseded; ids holds the history and retired ids their entries list,
-	// and current their keys.
+	// files and bytes count the recorded key files of keys that plan
+	// assumes end not superseded; ids holds the history and retired ids
+	// their entries list, and current their keys.
 	files   int
 	bytes   int64
 	ids     map[[16]byte]bool
 	current map[[16]byte]bool
 	// sup and retired are what anchors' superseded and retired ids would
-	// hold; entries, anchors and copies the number of entries and the
-	// encoded sizes of anchors' and keyfiles' bodies.
+	// hold at most; entries, anchors and copies the number of entries and
+	// the encoded sizes of anchors' and keyfiles' bodies.
 	sup, retired map[[16]byte]bool
 	entries      int
 	anchors      int64
@@ -253,35 +358,43 @@ type tally struct {
 }
 
 // newTally returns the tally of what anchors records before the pass, with
-// the superseded and retired ids that the files it does not decide on add:
-// the files recorded before, and those superseded at first sight.
-func (p *keyPass) newTally(sup1 map[[16]byte]bool, counted []edge, byFile map[*passFile][]edge) *tally {
+// Rule C's counts taken over the entries of the keys that sup, the keys plan
+// assumes end superseded, leaves not superseded. Its retired ids are every
+// one the pass's save could hold: those recorded, and each id that an entry
+// of a key current before the pass lists, but the keys certain to stay
+// current, since a device retires ids only from current keys' entries
+// (F-214) [judgement: counted so whichever keys the pass supersedes in the
+// end, which may count a few ids that are never retired].
+func (p *keyPass) newTally(sup map[[16]byte]bool, byFile map[*passFile][]edge) *tally {
 	t := &tally{
-		b: p.budget, sup1: sup1, byFile: byFile,
+		b: p.budget, byFile: byFile,
 		ids: map[[16]byte]bool{}, current: map[[16]byte]bool{},
 		sup: maps.Clone(p.sup0), retired: setOf(p.anchors.Retired),
 	}
-	for _, e := range counted {
-		if p.recorded[e.f.sha] || sup1[e.f.keyID] {
-			t.sup[e.to] = true
-		}
-	}
+	listed := map[[16]byte]bool{}
 	for i := range p.anchors.Entries {
 		e := &p.anchors.Entries[i]
 		size := p.sizeOf(e.SHA256)
 		t.entries++
 		t.anchors += entrySize(e)
 		t.copies += 4 + size
-		if !sup1[e.KeyID] {
+		if p.sup0[e.KeyID] {
+			continue
+		}
+		ids := idsOf(e)
+		for _, id := range ids {
+			listed[id] = true
+		}
+		if !sup[e.KeyID] {
 			t.files++
 			t.bytes += size
 			t.current[e.KeyID] = true
-			for _, id := range idsOf(e) {
+			for _, id := range ids {
 				t.ids[id] = true
 			}
 		}
 	}
-	for id := range t.ids {
+	for id := range listed {
 		if !t.current[id] {
 			t.retired[id] = true
 		}
@@ -289,6 +402,18 @@ func (p *keyPass) newTally(sup1 map[[16]byte]bool, counted []edge, byFile map[*p
 	t.anchors += anchorsFixedSize(p.anchors) + 16*int64(len(t.sup)+len(t.retired))
 	t.copies += 4
 	return t
+}
+
+// supersedes returns how many keys that the tally does not yet count as
+// superseded f's edges supersede.
+func (t *tally) supersedes(f *passFile) int {
+	seen := map[[16]byte]bool{}
+	for _, e := range t.byFile[f] {
+		if !t.sup[e.to] {
+			seen[e.to] = true
+		}
+	}
+	return len(seen)
 }
 
 // gains returns what recording f would add: the ids its entry lists that no
@@ -304,38 +429,52 @@ func (t *tally) gains(f *passFile) (newIDs, newSup, newRet int) {
 			newRet++
 		}
 	}
-	seen := map[[16]byte]bool{}
-	for _, e := range t.byFile[f] {
-		if !t.sup[e.to] && !seen[e.to] {
-			seen[e.to] = true
-			newSup++
-		}
-	}
-	return newIDs, newSup, newRet
+	return newIDs, t.supersedes(f), newRet
 }
+
+// within reports whether a count of n, with add more, stays within max. A
+// count already past it is not passed again by a file that adds nothing to
+// it [judgement].
+func within(n, add, max int) bool { return add == 0 || n+add <= max }
 
 // fitsBudget reports whether recording f keeps Rule C: at most b.files
 // recorded key files of keys not superseded and b.bytes of their bytes, at
 // most b.ids history and retired ids that they list, and anchors' superseded
 // and retired ids at most b.idList each, the rest of state's cap being the
-// reserve for key replacements. A count already past its budget is not
-// passed again by a file that adds nothing to it [judgement].
+// reserve for key replacements.
 func (t *tally) fitsBudget(f *passFile) bool {
 	newIDs, newSup, newRet := t.gains(f)
-	within := func(n, add, max int) bool { return add == 0 || n+add <= max }
 	return t.files+1 <= t.b.files && t.bytes+f.size <= t.b.bytes &&
 		within(len(t.ids), newIDs, t.b.ids) &&
 		within(len(t.sup), newSup, t.b.idList) && within(len(t.retired), newRet, t.b.idList)
+}
+
+// fitsSupersede reports whether the supersessions of f, a key file that no
+// new entry records (step 3 of plan), keep Rule C's reserve and state's
+// caps: anchors' superseded ids at most b.idList, since only a replacement
+// may take them past it, and the save of anchors under state's caps.
+func (t *tally) fitsSupersede(f *passFile) bool {
+	n := t.supersedes(f)
+	return within(len(t.sup), n, t.b.idList) && len(t.sup)+n <= state.MaxKeyIDs &&
+		t.anchors+16*int64(n) <= state.MaxBodyAnchors
+}
+
+// supersede counts the supersessions of f.
+func (t *tally) supersede(f *passFile) {
+	t.anchors += 16 * int64(t.supersedes(f))
+	for _, e := range t.byFile[f] {
+		t.sup[e.to] = true
+	}
 }
 
 // fitsState reports whether recording f keeps anchors and keyfiles under
 // state's caps, so their saves never fail with state.ErrOverCap.
 func (t *tally) fitsState(f *passFile) bool {
 	_, newSup, newRet := t.gains(f)
-	return t.entries+1 <= stateKeyFileEntries &&
-		len(t.sup)+newSup <= stateKeyIDs && len(t.retired)+newRet <= stateKeyIDs &&
-		t.anchors+entrySize(&f.st.auth.entry)+16*int64(newSup+newRet) <= stateAnchorsBody &&
-		t.copies+4+f.size <= stateKeyFilesBody
+	return t.entries+1 <= state.MaxKeyFileEntries &&
+		len(t.sup)+newSup <= state.MaxKeyIDs && len(t.retired)+newRet <= state.MaxKeyIDs &&
+		t.anchors+entrySize(&f.st.auth.entry)+16*int64(newSup+newRet) <= state.MaxBodyAnchors &&
+		t.copies+4+f.size <= state.MaxBodyKeyFiles
 }
 
 // add counts f as recorded.

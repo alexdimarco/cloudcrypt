@@ -69,10 +69,40 @@ type keyRow struct {
 	// sha is the SHA-256 of the bytes read, for every class but
 	// keyNotReady.
 	sha [sha256.Size]byte
-	// hdr is the unverified header of a keyParsed file, and pwRefused says
-	// that F-076 refused its password slot.
-	hdr       format.KeyFileHeader
+	// hdr is what the row keeps of a keyParsed file's unverified header,
+	// and pwRefused says that F-076 refused its password slot.
+	hdr       keyHead
 	pwRefused bool
+}
+
+// keyHead is what a row keeps of a key file's unverified header: the
+// numbers a decision reads before the file authenticates, and no list, so
+// that each row of a keys/ that someone filled costs a size that no file
+// chooses (the slice 4 plan's 2.3, R8 and S4-11; finding
+// key-row-keeps-feature-lists of the review of slice 4's part A). The vault
+// id groups the key files and leaves other vaults' aside (F-171); the key
+// id chooses the keys tried on a file; fileGen orders an unlock (F-077),
+// says whether a file still arriving keeps an unlocker waiting, and, with
+// the key generation, whether a file the device cannot authenticate Locks
+// (F-082, F-224); the Argon2id numbers cap a password attempt (F-077).
+// MinWriter is kept beside them, though no decision reads it from an
+// unverified header [repo]: the effective minWriter counts authenticated key
+// files only (F-189). The feature lists, which F-074's parse alone reads
+// (F-032, F-033), are not kept.
+type keyHead struct {
+	VaultID, KeyID [16]byte
+	FileGen        uint64
+	KeyGen         uint32
+	MinWriter      uint16
+	Argon          seal.ArgonParams
+}
+
+// headOf returns what a row keeps of the unverified header h.
+func headOf(h *format.KeyFileHeader) keyHead {
+	return keyHead{
+		VaultID: h.VaultID, KeyID: h.KeyID, FileGen: h.FileGen, KeyGen: h.KeyGen,
+		MinWriter: h.MinWriter, Argon: h.Argon,
+	}
 }
 
 // id returns the object id of the bytes read (F-012).
@@ -167,7 +197,7 @@ func readKeyRow(ctx context.Context, s store.Store, it store.Item, floor seal.Fl
 	case err != nil:
 		row.class = keyRefused
 	default:
-		row.class, row.hdr, row.pwRefused = keyParsed, kf.Unverified, kf.PasswordRefused() != nil
+		row.class, row.hdr, row.pwRefused = keyParsed, headOf(&kf.Unverified), kf.PasswordRefused() != nil
 	}
 	return row, true
 }
@@ -695,6 +725,10 @@ type keyPass struct {
 	noCopies bool
 	// budget is section 5.4's numbers.
 	budget keyBudget
+	// counts is what the pass counted, and countPass, when set, a test's
+	// function that run gives it to as the pass ends (Options.countPass).
+	counts    passCounts
+	countPass func(passCounts)
 
 	files    []*passFile
 	recorded map[[sha256.Size]byte]bool
@@ -705,6 +739,38 @@ type keyPass struct {
 	// and sizes the length of each file of the pass, by SHA-256.
 	newly map[*ringKey]bool
 	sizes map[[sha256.Size]byte]int64
+}
+
+// passCounts is what one key-file pass counted, for the engine's tests of
+// what a pass does and holds (findings chain-authentication-quadratic and
+// superseded-key-files-held-whole-in-pass of the review of slice 4's part
+// A): counts that do not depend on timing or on the garbage collector.
+type passCounts struct {
+	// scans counts the history entries the pass read, at every step;
+	// loads the key files it read again to authenticate them; tries the
+	// keys it tried on them.
+	scans, loads, tries int
+	// history and cutoffs are the history entries, and the cutoff
+	// readings (runs and retired ids), that the session's key files held
+	// once the pass had authenticated every file it could: the most a pass
+	// holds, since only authenticating a file adds readings.
+	history, cutoffs int
+}
+
+// held counts the history entries and cutoff readings that the files of
+// the pass hold now.
+func (p *keyPass) held() (history, cutoffs int) {
+	for _, f := range p.files {
+		a := f.st.auth
+		if a == nil {
+			continue
+		}
+		history += len(a.history)
+		for _, c := range a.entry.Cutoffs {
+			cutoffs += len(c.Runs) + len(c.Retired)
+		}
+	}
+	return history, cutoffs
 }
 
 // passResult is what a key-file pass decided.
@@ -744,12 +810,17 @@ func (p *keyPass) run() (res *passResult, err error) {
 		if err != nil {
 			p.undo()
 		}
+		if p.countPass != nil {
+			p.countPass(p.counts)
+		}
 	}()
 	p.prepare()
 	if err := p.authenticate(); err != nil {
 		return nil, err
 	}
+	p.counts.history, p.counts.cutoffs = p.held()
 	pl := p.plan()
+	p.dropReadings(pl)
 	res = &passResult{superseded: pl.sup, undo: p.undo}
 	p.trim(pl)
 	if err := p.record(res, pl); err != nil {
@@ -883,22 +954,106 @@ func (p *keyPass) sizeOf(sum [sha256.Size]byte) int64 {
 // recorded, after the recovery key authenticated it (F-083), or with the
 // recovery key the person typed for this call. A file that leaves keys/ or
 // changes meanwhile stays unauthenticated in this pass.
+//
+// It works from a list (finding chain-authentication-quadratic of the
+// review of slice 4's part A): the history keys of a file that
+// authenticates are candidates at once, and the files of their key ids are
+// then tried with the keys new to them, so each history entry is read once
+// and each file again once per batch of new keys of its id. A chain of key
+// files that each list the next one's key then costs a pass the chain's
+// length times its history entries, not the square of its length.
 func (p *keyPass) authenticate() error {
-	for {
-		valid, pw := p.candidates(func(f *passFile) bool { return !p.sup0[f.keyID] })
-		progress := false
-		for _, f := range p.files {
-			if f.st.auth != nil {
-				continue
+	w := &authWork{valid: map[*ringKey]bool{}, pw: map[*ringKey]bool{}, waiting: map[[16]byte][]*passFile{}, queued: map[[16]byte]bool{}}
+	for _, keys := range p.ring.keys {
+		for _, k := range keys {
+			if k.proven {
+				w.valid[k] = true
 			}
-			ok, err := p.tryFile(f, valid, pw)
+		}
+	}
+	var recovery []*passFile
+	for _, f := range p.files {
+		switch {
+		case f.st.auth != nil:
+			p.give(w, f)
+		case f.pwRefused && !p.recorded[f.sha] && !p.ks.recOpened[f.sha]:
+			recovery = append(recovery, f)
+		default:
+			w.waiting[f.keyID] = append(w.waiting[f.keyID], f)
+			w.push(f.keyID)
+		}
+	}
+	for _, f := range recovery {
+		ok, err := p.tryRecovery(f)
+		if err != nil {
+			return err
+		}
+		if ok {
+			w.valid[f.st.auth.via] = true
+			w.push(f.keyID)
+			p.give(w, f)
+		}
+	}
+	for len(w.queue) > 0 {
+		id := w.queue[0]
+		w.queue = w.queue[1:]
+		delete(w.queued, id)
+		var left []*passFile
+		for _, f := range w.waiting[id] {
+			ok, err := p.tryFile(f, w.valid, w.pw)
 			if err != nil {
 				return err
 			}
-			progress = progress || ok
+			if ok {
+				p.give(w, f)
+			} else {
+				left = append(left, f)
+			}
 		}
-		if !progress {
-			return nil
+		w.waiting[id] = left
+	}
+	return nil
+}
+
+// authWork is the work list of authenticate: the keys a pass may try and
+// those a file gives whose password slot the person's password opened (as
+// candidates gives them), the files not authenticated yet by key id, and
+// the key ids whose files have keys to try that are new to them.
+type authWork struct {
+	valid, pw map[*ringKey]bool
+	waiting   map[[16]byte][]*passFile
+	queue     [][16]byte
+	queued    map[[16]byte]bool
+}
+
+// push queues id, whose files have a key to try that is new to them.
+func (w *authWork) push(id [16]byte) {
+	if !w.queued[id] {
+		w.queued[id] = true
+		w.queue = append(w.queue, id)
+	}
+}
+
+// give makes the history keys of f, which authenticated, keys the pass may
+// try, when this device's state does not record f's key as superseded, and
+// queues the ids of those new to the pass.
+func (p *keyPass) give(w *authWork, f *passFile) {
+	a := f.st.auth
+	if p.sup0[f.keyID] {
+		return
+	}
+	pw := p.ks.pwOpened[f.sha]
+	p.counts.scans += len(a.history)
+	for _, h := range a.history {
+		if h.k.dropped {
+			continue
+		}
+		if pw {
+			w.pw[h.k] = true
+		}
+		if !w.valid[h.k] {
+			w.valid[h.k] = true
+			w.push(h.id)
 		}
 	}
 }
@@ -921,6 +1076,7 @@ func (p *keyPass) candidates(source func(f *passFile) bool) (valid, pw map[*ring
 		if a == nil || !source(f) {
 			continue
 		}
+		p.counts.scans += len(a.history)
 		for _, h := range a.history {
 			if h.k.dropped {
 				continue
@@ -950,11 +1106,13 @@ func (p *keyPass) tryFile(f *passFile, valid, pw map[*ringKey]bool) (bool, error
 		return false, nil
 	}
 	slices.SortStableFunc(keys, func(a, b *ringKey) int { return rankKeys(a, b, pw) })
+	p.counts.loads++
 	kf, err := p.load(f)
 	if err != nil {
 		return false, p.ctx.Err()
 	}
 	for _, k := range keys {
+		p.counts.tries++
 		o, err := kf.UnlockWithVaultKey(&k.key)
 		if err != nil {
 			if f.st.tried == nil {
@@ -1003,10 +1161,12 @@ func (p *keyPass) tryRecovery(f *passFile) (bool, error) {
 		return false, nil
 	}
 	p.recTried[f.sha] = true
+	p.counts.loads++
 	kf, err := p.load(f)
 	if err != nil {
 		return false, p.ctx.Err()
 	}
+	p.counts.tries++
 	o, err := kf.UnlockRecovery(p.rk)
 	if err != nil {
 		return false, nil
@@ -1032,13 +1192,23 @@ func (p *keyPass) load(f *passFile) (*format.KeyFile, error) {
 
 // take keeps what f's authenticated file o gives, which authenticated under
 // the ring's key via: its entry, from the authenticated header only (F-081),
-// and its history keys, which join the ring as candidates. It wipes o.
+// and its history keys, which join the ring as candidates. Of a file whose
+// key this device's state records as superseded it keeps only the SHA-256
+// and the key id, from the moment it authenticates: such a file is recorded
+// nowhere (Rule A), gives no candidate (design 7.2) and supersedes nothing
+// (F-213), so no step reads its readings, and a keys/ flooded with an old
+// key's files costs the pass time, not memory (the slice 4 plan's 2.3, 5.5
+// and R5; finding superseded-key-files-held-whole-in-pass of the review of
+// slice 4's part A). It wipes o.
 func (p *keyPass) take(f *passFile, o *format.OpenedKeyFile, via *ringKey) {
 	defer o.Wipe()
 	h := o.Header
-	a := &authFile{via: via, entry: state.KeyFileEntry{
-		SHA256: f.sha, FileGen: h.FileGen, KeyID: h.KeyID, KeyGen: h.KeyGen, MinWriter: h.MinWriter,
-	}}
+	a := &authFile{via: via, entry: state.KeyFileEntry{SHA256: f.sha, KeyID: h.KeyID}}
+	f.st.auth, f.fresh = a, true
+	if p.sup0[h.KeyID] {
+		return
+	}
+	a.entry.FileGen, a.entry.KeyGen, a.entry.MinWriter = h.FileGen, h.KeyGen, h.MinWriter
 	for i := range o.History {
 		he := &o.History[i]
 		a.entry.History = append(a.entry.History, he.KeyID)
@@ -1047,7 +1217,28 @@ func (p *keyPass) take(f *passFile, o *format.OpenedKeyFile, via *ringKey) {
 	for _, c := range o.Cutoffs {
 		a.entry.Cutoffs = append(a.entry.Cutoffs, cutoffReading(c))
 	}
-	f.st.auth, f.fresh = a, true
+}
+
+// dropReadings keeps of each key file that the pass authenticated, and that
+// is neither recorded nor one pl records, only its SHA-256 and key id, as
+// soon as plan has decided (the slice 4 plan's 2.3, 5.5 and R5; finding
+// superseded-key-files-held-whole-in-pass of the review of slice 4's part
+// A): after plan, no step reads such a file's history or cutoff readings,
+// since the ring's candidates come from recorded key files only (trim) and
+// only the files pl records give an entry (record). settle then says why
+// each is recorded nowhere.
+func (p *keyPass) dropReadings(pl *recordPlan) {
+	recording := map[*passFile]bool{}
+	for _, f := range pl.order {
+		recording[f] = true
+	}
+	for _, f := range p.files {
+		a := f.st.auth
+		if a == nil || a.left != leftNone || p.recorded[f.sha] || recording[f] {
+			continue
+		}
+		f.st.auth = &authFile{entry: state.KeyFileEntry{SHA256: f.sha, KeyID: f.keyID}, via: a.via}
+	}
 }
 
 // cutoffReading is the reading of one cutoff block that anchors records,
@@ -1079,6 +1270,7 @@ func (p *keyPass) edges() []edge {
 		if a == nil {
 			continue
 		}
+		p.counts.scans += len(a.history)
 		for _, h := range a.history {
 			if h.k.proven && !h.k.dropped {
 				out = append(out, edge{f.keyID, h.id, f})
