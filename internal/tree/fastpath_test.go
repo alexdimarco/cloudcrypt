@@ -97,6 +97,57 @@ func TestMergeNonVersionMoveLateBase(t *testing.T) {
 	wantHeads(t, want, n, "nv-m2:winner")
 }
 
+// TestMergeRefusesMoveOfTwoBases checks that Merge refuses with ErrEntry a
+// move whose base list holds two ids, which no decoded record can be (a
+// move's base is exactly one id: F-172's table, F-230), keeping the
+// snapshot as it was, and that the merges of the other records answer as
+// their fresh merge does (finding
+// merge/equivalence/move-of-two-bases-still-diverges). Node n gets put p
+// (written at 1), delete d of p (3), put e of p (4), move m to moved.txt
+// (6) whose base list is d and y, in ascending order so that the count is
+// the only thing the record decoder refuses, and then y, a put of d
+// written at 5, one record a call, in the three ways of layout 3.5. A
+// Merge that accepted m made it no version, since its chain reached only
+// d, and so kept no pending name for y; y then took the fast path, which
+// showed e:conflict y:winner at f.txt where the fresh merge of the same
+// records shows e:conflict m:winner at moved.txt.
+// Break it by: in checkEntry, accept a move of any number of bases.
+func TestMergeRefusesMoveOfTwoBases(t *testing.T) {
+	n := nid(0x62)
+	m := move("tb-m", n, root, "moved.txt", 6, "tb-d")
+	m.Base = vids("tb-d", "tb-y")
+	slices.SortFunc(m.Base, func(a, b format.VersionID) int { return bytes.Compare(a[:], b[:]) })
+	seq := []Entry{
+		in(edit("tb-p", n, 1), 1, 0), in(del("tb-d", n, 3, "tb-p"), 2, 0), in(edit("tb-e", n, 4, "tb-p"), 3, 0),
+		in(m, 4, 0), in(edit("tb-y", n, 5, "tb-d"), 5, 0),
+	}
+	nodes := []format.NodeID{n}
+	for mode, name := range modeNames {
+		u := newRunner(t, mode, 1)
+		u.checkChanges = true
+		for _, e := range seq {
+			before := everything(t, u.s, seq, nodes)
+			err := u.try(step{add: []Entry{e}})
+			switch {
+			case e.Version != m.Version && err != nil:
+				t.Fatalf("%s: Merge of %s: %v", name, lbl(e.Version), err)
+			case e.Version == m.Version && err == nil:
+				t.Errorf("%s: Merge accepted a move of two bases", name)
+			case e.Version == m.Version && !errors.Is(err, ErrEntry):
+				t.Fatalf("%s: Merge of the move of two bases: %v, want ErrEntry", name, err)
+			case err != nil && everything(t, u.s, seq, nodes) != before:
+				t.Fatalf("%s: a refused Merge changed the snapshot", name)
+			}
+		}
+		if g, w := everything(t, u.s, seq, nodes), everything(t, fresh(t, u.m.entries, nil, nil), seq, nodes); g != w {
+			t.Errorf("%s: the merge answers otherwise than the fresh merge: %s", name, firstDiff(g, w))
+		}
+	}
+	if err := NewBuilder(newMemStore()).Add([]Entry{m}); !errors.Is(err, ErrEntry) {
+		t.Errorf("Builder.Add of the move of two bases: %v, want ErrEntry", err)
+	}
+}
+
 // TestMergeFastPathRefusedArrivesLate checks the fast path's check that a
 // new id is a refused version of its node (finding
 // tests/fastpath-refused-guards-uncaught, its guard (a)): y, written at 20,
@@ -208,6 +259,7 @@ func fastPathNode(t *testing.T, n format.NodeID, pending, waiting int) (*Snapsho
 	for i := range pending {
 		named.Base = append(named.Base, vid(fmt.Sprint("fp-absent", i)))
 	}
+	named.Base = baseList(named.Base)
 	add := []Entry{first, named}
 	for i := range waiting {
 		add = append(add, in(discard(fmt.Sprint("fp-discard", i), n, 3, fmt.Sprint("fp-target", i)), 1, 2+i))
@@ -317,6 +369,7 @@ func TestMergeBoundsNames(t *testing.T) {
 			for j := range 255 {
 				e.Base = append(e.Base, vid(fmt.Sprint("bn-absent", i, "-", j)))
 			}
+			e.Base = baseList(e.Base)
 			entries = append(entries, e)
 			var err error
 			if s, _, err = Merge(s, Input{Add: []Entry{e}}); err != nil {
@@ -345,9 +398,9 @@ func TestMergeBoundsNames(t *testing.T) {
 		for i := range maxNodeNames + 2 {
 			v := fmt.Sprint("bo", i)
 			e := in(edit(v, n, int64(i)), 1, i)
-			e.Base = vids(fmt.Sprint("bo-absent", i))
+			e.Base = baseIDs(fmt.Sprint("bo-absent", i))
 			if prev != "" {
-				e.Base = vids(prev, fmt.Sprint("bo-absent", i))
+				e.Base = baseIDs(prev, fmt.Sprint("bo-absent", i))
 			}
 			entries = append(entries, e)
 			var err error

@@ -18,11 +18,18 @@ import (
 	"github.com/alexdimarco/cloudcrypt/internal/wire"
 )
 
-// TestBuilderRefusesEntries checks that Add refuses with ErrEntry each entry
-// that no decoded record can be, keeps nothing of it, and goes on.
-// Break it by: in checkEntry, accept a version of the root node.
-func TestBuilderRefusesEntries(t *testing.T) {
-	a := nid(1)
+// refusedEntry is an entry of node a that no decoded record can be, which
+// Merge and the Builder refuse with ErrEntry, and what makes it so.
+type refusedEntry struct {
+	name string
+	e    Entry
+}
+
+// refusedEntries returns an entry of node a for each way that an entry
+// can be one no decoded record can be (ErrEntry): among them each base
+// list the record decoder refuses (F-172's table; finding
+// merge/equivalence/move-of-two-bases-still-diverges).
+func refusedEntries(a format.NodeID) []refusedEntry {
 	bad := func(f func(e *Entry)) Entry {
 		e := edit("bad", a, 10)
 		f(&e)
@@ -36,10 +43,8 @@ func TestBuilderRefusesEntries(t *testing.T) {
 	for i := range 33000 {
 		huge.chunks = append(huge.chunks, format.ChunkRef{Location: format.InlineHere, ChunkID: cid(fmt.Sprint(i)), PlainLen: 1})
 	}
-	for _, tc := range []struct {
-		name string
-		e    Entry
-	}{
+	xy := baseIDs("x", "y")
+	return []refusedEntry{
 		{"a version of the root", edit("bad", root, 10)},
 		{"a discard of the root", discard("bad", root, 10, "x")},
 		{"an unknown node kind", bad(func(e *Entry) { e.NodeKind = 3 })},
@@ -47,6 +52,11 @@ func TestBuilderRefusesEntries(t *testing.T) {
 		{"a name with a slash", bad(func(e *Entry) { e.Name = "a/b" })},
 		{"a name of 1,025 bytes", bad(func(e *Entry) { e.Name = strings.Repeat("n", 1025) })},
 		{"257 base ids", edit("bad", a, 10, tooMany...)},
+		{"base ids out of ascending order", bad(func(e *Entry) { e.Base = []format.VersionID{xy[1], xy[0]} })},
+		{"a base id twice", bad(func(e *Entry) { e.Base = []format.VersionID{xy[0], xy[0]} })},
+		{"a delete of no base", del("bad", a, 10)},
+		{"a move of no base", bad(func(e *Entry) { *e = move("bad", a, root, "m", 10, "x"); e.Base = nil })},
+		{"a move of two bases", bad(func(e *Entry) { *e = move("bad", a, root, "m", 10, "x"); e.Base = xy })},
 		{"a chunk of no bytes", bad(func(e *Entry) { e.Chunks[0].PlainLen = 0 })},
 		{"an unknown location", bad(func(e *Entry) { e.Chunks[0].Location = 4 })},
 		{"a pack entry's sealed length", bad(func(e *Entry) {
@@ -57,7 +67,16 @@ func TestBuilderRefusesEntries(t *testing.T) {
 		{"a negative record index", bad(func(e *Entry) { e.Home.Index = -1 })},
 		{"an executable folder", bad(func(e *Entry) { *e = folderPut("bad", a, root, "d", 1); e.Executable = true })},
 		{"a row too large for a block", filePut("bad", a, root, "huge", 1, huge)},
-	} {
+	}
+}
+
+// TestBuilderRefusesEntries checks that Add refuses with ErrEntry each entry
+// that no decoded record can be (refusedEntries), keeps nothing of it, and
+// goes on.
+// Break it by: in checkEntry, accept a version of the root node.
+func TestBuilderRefusesEntries(t *testing.T) {
+	a := nid(1)
+	for _, tc := range refusedEntries(a) {
 		t.Run(tc.name, func(t *testing.T) {
 			b := NewBuilder(newMemStore())
 			if err := b.Add([]Entry{tc.e}); !errors.Is(err, ErrEntry) {

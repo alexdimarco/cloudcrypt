@@ -116,7 +116,7 @@ func TestHeadsReadTheirModifiedTime(t *testing.T) {
 		modifiedAt(filePut("d2", D, root, "d.txt", 61, packed(cid("d2"), 42)), 7062),
 		discard("dx", D, 62, "d1"),
 		modifiedAt(filePut("x0", X, root, "x.txt", 70, packed(cid("x0"), 43)), 7070),
-		del("xd", X, 71),
+		del("xd", X, 71, "xd absent"),
 		modifiedAt(filePut("z0", Z, root, "z.txt", 80, packed(cid("z0"), 44)), 7080),
 		move("zm", Z, root, "z.txt", 81, "absent"),
 	}

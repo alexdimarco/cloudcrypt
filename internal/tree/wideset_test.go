@@ -478,7 +478,13 @@ func (g *wideGen) record(n format.NodeID) {
 		p, name := g.placement(n)
 		e = move(v, n, p, name, w, g.pick(n))
 	case k < 64:
-		e = del(v, n, w, g.bases(n)...)
+		bases := g.bases(n)
+		if len(bases) == 0 {
+			// A delete names one base at least (F-172's table): the heads
+			// its writer sees.
+			bases = g.view[n]
+		}
+		e = del(v, n, w, bases...)
 	case k < 84:
 		g.discards(n, v, w)
 		return
@@ -486,7 +492,7 @@ func (g *wideGen) record(n format.NodeID) {
 		// A version that names every version of n made so far: it ends a
 		// void state, or brings a deleted node back (F-203).
 		e = g.put(v, n, folder, w)
-		e.Base = vids(slices.Compact(slices.Sorted(slices.Values(g.all[n])))...)
+		e.Base = baseIDs(g.all[n]...)
 	}
 	g.finish(n, e)
 }
@@ -536,7 +542,7 @@ func (g *wideGen) discards(n format.NodeID, v string, w int64) {
 			e := del(g.label(), n, g.time(), heads...)
 			if g.chance(60) {
 				e = g.put(lbl(e.Version), n, slices.Contains(wideFolders, n), e.Written)
-				e.Base = vids(heads...)
+				e.Base = baseIDs(heads...)
 			}
 			g.finish(n, e)
 		}

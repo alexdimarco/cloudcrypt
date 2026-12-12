@@ -150,11 +150,40 @@ func checkEntry(e *Entry) error {
 			return entryError(e, "unknown node kind %#x", byte(e.NodeKind))
 		}
 	}
-	if isVersionKind(e.Kind) && len(e.Base) > maxBases {
-		return entryError(e, "%d base ids, more than %d", len(e.Base), maxBases)
+	if isVersionKind(e.Kind) {
+		if err := checkBase(e); err != nil {
+			return err
+		}
 	}
 	if rowMax(e) > MaxBlock-blockHeaderBound {
 		return entryError(e, "too large for one block")
+	}
+	return nil
+}
+
+// checkBase refuses the base list of a put, move or delete that the record
+// decoder never gives (F-172's field table, which internal/format's
+// readBase keeps): more than 256 ids, ids out of ascending order or one id
+// twice, a delete of no id, whose base field is required, and a move of
+// other than exactly one id (F-230: a move names one base, and a writer
+// ends a group's other members with discards). Merge's promise that its
+// result answers as the fresh merge does rests on the last: a move that is
+// no version records no pending name, so a second base that arrived later
+// took the fast path (finding
+// merge/equivalence/move-of-two-bases-still-diverges).
+func checkBase(e *Entry) error {
+	switch n := len(e.Base); {
+	case n > maxBases:
+		return entryError(e, "%d base ids, more than %d", n, maxBases)
+	case e.Kind == format.KindMove && n != 1:
+		return entryError(e, "a move of %d base ids, not one", n)
+	case e.Kind == format.KindDelete && n == 0:
+		return entryError(e, "a delete of no base id")
+	}
+	for i := 1; i < len(e.Base); i++ {
+		if bytes.Compare(e.Base[i-1][:], e.Base[i][:]) >= 0 {
+			return entryError(e, "base ids out of ascending order, or one twice")
+		}
 	}
 	return nil
 }

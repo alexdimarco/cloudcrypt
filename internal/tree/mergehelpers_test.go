@@ -93,12 +93,21 @@ func newRunner(t *testing.T, mode int, seed uint64) *runner {
 // merge applies one step, then spills, encodes and decodes as the mode
 // says.
 func (u *runner) merge(st step) {
+	u.t.Helper()
+	if err := u.try(st); err != nil {
+		u.t.Fatalf("Merge: %v", err)
+	}
+}
+
+// try is merge, but returns the error of a Merge that fails, which then
+// changes nothing.
+func (u *runner) try(st step) error {
 	t := u.t
 	t.Helper()
 	prev := u.s
 	s, ch, err := Merge(prev, Input{Add: st.add, Remove: st.remove, Refused: st.refused, Release: st.release})
 	if err != nil {
-		t.Fatalf("Merge: %v", err)
+		return err
 	}
 	if u.checkChanges {
 		wantChanges(t, prev, s, ch)
@@ -117,6 +126,7 @@ func (u *runner) merge(st step) {
 		}
 	}
 	u.s = s
+	return nil
 }
 
 func (u *runner) spill(s *Snapshot) *Snapshot {

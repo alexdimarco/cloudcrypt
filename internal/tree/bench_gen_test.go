@@ -7,6 +7,7 @@
 package tree
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"math/rand/v2"
@@ -35,7 +36,10 @@ import (
 //     one edit in 100 has a concurrent twin, a version with the same base
 //     in a later segment, so the file has a conflict head until its next
 //     edit names both, and one such conflict in 4 also gets a discard of
-//     the twin; half the renames move the file to another folder.
+//     the twin; half the renames move the file to another folder. A rename
+//     names one base, the file's last version, since a move holds one
+//     (F-172's table), and leaves a twin a head: the twin is in a group of
+//     its own, which F-230 ends with no discard.
 //   - How segments are cut depends on whether the year states its segment
 //     count. Without one, the year is design 9.3's mix without M3's quiet
 //     window: each autosave is a segment of its own, and edits and renames
@@ -322,8 +326,9 @@ func (g *benchGen) put(node int, w int64) Entry {
 	return e
 }
 
-// heads returns node's current heads, which a new version names, and ends
-// its conflict.
+// heads returns node's current heads, which a new version names, in
+// ascending order as a base list holds them (F-172), and ends its
+// conflict.
 func (g *benchGen) heads(node int) []format.VersionID {
 	k := g.count[node]
 	if k == 0 {
@@ -333,6 +338,7 @@ func (g *benchGen) heads(node int) []format.VersionID {
 	if t, ok := g.twinOf[uint32(node)]; ok {
 		bases = append(bases, benchVersionID(node, t|benchTwin))
 		delete(g.twinOf, uint32(node))
+		slices.SortFunc(bases, func(a, b format.VersionID) int { return bytes.Compare(a[:], b[:]) })
 	}
 	return bases
 }
@@ -460,11 +466,16 @@ func (g *benchGen) ordinarySegment(n int) []Entry {
 		}
 		used[node] = true
 		if rename {
-			bases := g.heads(node)
+			// A move names one base (F-172's table): the file's last
+			// version. A twin it leaves is a conflict head in a group of
+			// its own, which F-230 does not end with a discard (only the
+			// base's own group's other members), so it stays a head until
+			// the next edit names both.
 			g.renamed[node-y.folders]++
 			parent, name := g.placement(node)
 			k := g.count[node]
-			out = append(out, Entry{Version: benchVersionID(node, k), Kind: format.KindMove, Node: benchNodeID(node), Parent: parent, Name: name, Base: bases, Written: w})
+			base := []format.VersionID{benchVersionID(node, k-1)}
+			out = append(out, Entry{Version: benchVersionID(node, k), Kind: format.KindMove, Node: benchNodeID(node), Parent: parent, Name: name, Base: base, Written: w})
 			g.count[node] = k + 1
 			continue
 		}

@@ -37,6 +37,13 @@ import (
 // compare the fast path with the slow path (layout 3.5).
 var forceSlow bool
 
+// skipRefusedNames leaves out fastOK's check that a new id is one that the
+// base list of a refused version of the node names. Only tests set it, to
+// show that their steps reach the case that check guards, by answering
+// otherwise without it (finding
+// merge/tests/large-sets-break-it-by-false-since-c9f1db7).
+var skipRefusedNames bool
+
 // pathsTaken, when not nil, is called by each Merge that succeeds with how
 // many nodes the fast path and the slow path derived. Only tests set it, to
 // count the paths a fuzz target's seeds reach (finding
@@ -506,9 +513,11 @@ func (m *merger) finish(r uint32, rs *rowSet, k int) {
 // waits for one, LR-7), a refused version of the node, or an id that the
 // base list of a refused version of the node names (so no move that is no
 // version gains a candidate for a step of its chain: a move holds one base,
-// F-230, so only step 2's replacement through a refused version that is
-// not present gives a step several, among them ids that may arrive later,
-// and a move that is no version keeps no pending name; finding
+// F-230, which checkEntry enforces (finding
+// merge/equivalence/move-of-two-bases-still-diverges), so only step 2's
+// replacement through a refused version that is not present gives a step
+// several, among them ids that may arrive later, and a move that is no
+// version keeps no pending name; finding
 // equivalence/nonversion-move-late-base); and every base, after step 2's
 // replacement, and every discard target names a head, a new record or an
 // id the filter certainly does not hold. Ids of other nodes count as any
@@ -527,7 +536,7 @@ func (m *merger) fastOK(r uint32, rs *rowSet, k int) bool {
 		fresh[rs.row(i).id] = true
 	}
 	for id := range fresh {
-		if _, ok := refused[id]; ok || refusedNames[id] || names[id] || s.isHead(r, id) || s.bloom.mayContain(&id) {
+		if _, ok := refused[id]; ok || refusedNames[id] && !skipRefusedNames || names[id] || s.isHead(r, id) || s.bloom.mayContain(&id) {
 			return false
 		}
 	}

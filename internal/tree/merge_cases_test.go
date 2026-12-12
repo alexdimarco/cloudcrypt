@@ -519,16 +519,18 @@ func TestMergeStoreErrors(t *testing.T) {
 	u.st.failRead = 0
 }
 
-// TestMergeRefusesEntries checks that Merge refuses with ErrEntry an entry
-// no decoded record can be, merging nothing of the call, and refuses no
-// snapshot at all.
+// TestMergeRefusesEntries checks that Merge refuses with ErrEntry each
+// entry no decoded record can be (refusedEntries), merging nothing of the
+// call, and refuses no snapshot at all.
 // Break it by: in Merge, skip checkEntry.
 func TestMergeRefusesEntries(t *testing.T) {
 	s := mergeEach(t, false, edit("a0", nid(1), 1))
 	want := canonical(t, s)
-	got, _, err := Merge(s, Input{Add: []Entry{edit("a1", nid(1), 2, "a0"), edit("bad", root, 3)}})
-	if !errors.Is(err, ErrEntry) || got != nil {
-		t.Fatalf("Merge of a version of the root: %v, %v; want ErrEntry", got != nil, err)
+	for _, tc := range refusedEntries(nid(1)) {
+		got, _, err := Merge(s, Input{Add: []Entry{edit("a1", nid(1), 2, "a0"), tc.e}})
+		if !errors.Is(err, ErrEntry) || got != nil {
+			t.Errorf("Merge of %s: %v, %v; want ErrEntry", tc.name, got != nil, err)
+		}
 	}
 	if canonical(t, s) != want {
 		t.Error("a refused Merge changed prev")

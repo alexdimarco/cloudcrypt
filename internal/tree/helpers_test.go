@@ -7,6 +7,7 @@
 package tree
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -65,6 +66,22 @@ func vids(labels ...string) []format.VersionID {
 	return out
 }
 
+// baseIDs returns the version ids of labels as a record's base list holds
+// them: in ascending order, each once (F-172), so that the entries the
+// helpers make are ones a decoded record can be (checkEntry; finding
+// merge/equivalence/move-of-two-bases-still-diverges).
+func baseIDs(labels ...string) []format.VersionID {
+	return baseList(vids(labels...))
+}
+
+// baseList returns ids in ascending order, each once: a base list as a
+// record holds it (F-172).
+func baseList(ids []format.VersionID) []format.VersionID {
+	out := slices.Clone(ids)
+	slices.SortFunc(out, func(a, b format.VersionID) int { return bytes.Compare(a[:], b[:]) })
+	return slices.Compact(out)
+}
+
 // nid returns a node id, never the root's.
 func nid(b byte) format.NodeID { return format.NodeID{0x4e, b} }
 
@@ -104,7 +121,7 @@ func filePut(v string, n, p format.NodeID, name string, w int64, c content, base
 	return Entry{
 		Version: vid(v), Kind: format.KindPut, Node: n, Parent: p, Name: name,
 		NodeKind: format.NodeFile, Size: c.size, Modified: w, Executable: c.exec,
-		Chunks: slices.Clone(c.chunks), Base: vids(bases...), Written: w, Home: home(1, 0),
+		Chunks: slices.Clone(c.chunks), Base: baseIDs(bases...), Written: w, Home: home(1, 0),
 	}
 }
 
@@ -118,7 +135,7 @@ func edit(v string, n format.NodeID, w int64, bases ...string) Entry {
 func folderPut(v string, n, p format.NodeID, name string, w int64, bases ...string) Entry {
 	return Entry{
 		Version: vid(v), Kind: format.KindPut, Node: n, Parent: p, Name: name,
-		NodeKind: format.NodeFolder, Modified: w, Base: vids(bases...), Written: w, Home: home(1, 0),
+		NodeKind: format.NodeFolder, Modified: w, Base: baseIDs(bases...), Written: w, Home: home(1, 0),
 	}
 }
 
@@ -132,7 +149,7 @@ func move(v string, n, p format.NodeID, name string, w int64, base string) Entry
 
 // del returns a delete of node n with the given bases.
 func del(v string, n format.NodeID, w int64, bases ...string) Entry {
-	return Entry{Version: vid(v), Kind: format.KindDelete, Node: n, Base: vids(bases...), Written: w, Home: home(1, 0)}
+	return Entry{Version: vid(v), Kind: format.KindDelete, Node: n, Base: baseIDs(bases...), Written: w, Home: home(1, 0)}
 }
 
 // discard returns a discard of node n's version target.

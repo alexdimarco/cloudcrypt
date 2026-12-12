@@ -232,11 +232,12 @@ func TestLoserStaysHeadAfterWinnerEdit(t *testing.T) {
 // put its chain reaches through moves, and that put's Home is its content
 // home; a chain that reaches a delete, directly, through moves, or through
 // a delete that arrives after the move (condition LR-7), makes the move no
-// version; a chain that reaches an absent id, or no id, makes a version
-// whose content waits; and a refused base of the move's own node gives the
-// content of the latest present version it resolves to, while another
-// node's refused version is not replaced, so the content waits. It leaves
-// out F-202's doctor clause.
+// version; a chain that reaches an absent id, or no id (its base a refused
+// version of its node that names none: a move names one base, F-172's
+// table), makes a version whose content waits; and a refused base of the
+// move's own node gives the content of the latest present version it
+// resolves to, while another node's refused version is not replaced, so
+// the content waits. It leaves out F-202's doctor clause.
 // Break it by: in deriveNode's step 3, make a move whose chain reaches a
 // delete a version whose content waits.
 func TestMergeMoves(t *testing.T) {
@@ -250,6 +251,7 @@ func TestMergeMoves(t *testing.T) {
 	refused := map[format.VersionID]Refused{
 		vid("r"):  {Node: g, Base: vids("g1", "g2")},
 		vid("rx"): {Node: nid(99), Base: vids("hp")},
+		vid("fr"): {Node: f},
 	}
 	entries := []Entry{
 		in(p, 5, 2), in(move("m1", a, nid(50), "n1", 20, "p"), 6, 0), in(move("m2", a, root, "n2", 30, "m1"), 7, 1),
@@ -257,7 +259,7 @@ func TestMergeMoves(t *testing.T) {
 		edit("cp", c, 10), del("cd", c, 20, "cp"), move("cm1", c, root, "c", 30, "cd"), move("cm2", c, root, "c", 40, "cm1"),
 		edit("dp", d, 1), move("dm", d, root, "d", 5, "dd"), del("dd", d, 3, "dp"),
 		edit("ep", e, 10), move("em", e, root, "e", 20, "absent"),
-		{Version: vid("fm"), Kind: format.KindMove, Node: f, Parent: root, Name: "f", Written: 10, Home: home(1, 0)},
+		move("fm", f, root, "f", 10, "fr"),
 		edit("g1", g, 10), edit("g2", g, 20), move("gm", g, root, "g", 30, "r"),
 		edit("hp", h, 10), move("hm", h, root, "h", 20, "rx"),
 	}
@@ -297,7 +299,7 @@ func TestMergeMoves(t *testing.T) {
 		}
 		wantHeads(t, s, f, "fm:winner")
 		if fm := version(t, s, f, "fm"); !fm.ContentWaiting {
-			t.Errorf("fm, a move with no base: %+v; want its content waiting", fm)
+			t.Errorf("fm, a move whose chain reaches no id: %+v; want its content waiting", fm)
 		}
 		wantHeads(t, s, g, "gm:winner")
 		if gm := version(t, s, g, "gm"); gm.ContentWaiting || gm.Chunks[0].ChunkID != cid("content g2") {

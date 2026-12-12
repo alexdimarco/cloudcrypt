@@ -118,7 +118,7 @@ func TestMergeDerivesEachNodeAfresh(t *testing.T) {
 		at(1, discard("st disc", n(0x17), 1, "st absent")),
 		// kind
 		at(1, folderPut("kd put", n(0x18), root, "kd", 1)),
-		at(1, del("kd del", n(0x19), 1)),
+		at(1, del("kd del", n(0x19), 1, "kd absent")),
 		// pending, waitingDiscards
 		at(1, filePut("nl put", n(0x1a), root, "nl.txt", 2, inline("nl", 3), "nl absent")),
 		at(1, discard("nl disc", n(0x1a), 3, "nl target")),

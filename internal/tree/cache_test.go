@@ -848,8 +848,7 @@ func goldenSet() ([]Entry, map[format.VersionID]Refused, map[Root]bool) {
 	}
 	zeroTarget := discard("g-inz", nid(0x26), 5, "unused")
 	zeroTarget.Target = format.VersionID{}
-	noBase := move("g-mn", nid(0x25), Q, "nobase.txt", 2, "unused")
-	noBase.Base = nil
+	noBase := move("g-mn", nid(0x25), Q, "nobase.txt", 2, "g-mn-r")
 	checkpoint := Entry{Version: vid("g-ckpt"), Kind: format.RecordKind(0x07), Node: nid(0x1a), Home: home(8, 0)}
 	tieLo, tieHi := file("g-tlo", nid(0x2b), Q, "tie.txt", 5, "g-t0"), file("g-thi", nid(0x2b), Q, "tie.txt", 5, "g-t0")
 	tieLo.Version, tieHi.Version = rawVid("g-tlo", 0x7f), rawVid("g-thi", 0x80)
@@ -908,7 +907,10 @@ func goldenSet() ([]Entry, map[format.VersionID]Refused, map[Root]bool) {
 	// is a refused version whose bases are two puts, which takes the
 	// later's content; a move whose chain reaches a delete, which is no
 	// version; a move whose base is another node's version; and a move
-	// with no base.
+	// whose chain reaches no id, its base a refused version of its node
+	// that names none (a move names one base, F-172's table, so the case
+	// of a move with no base, which CodeVersion 7's set held, is this one
+	// since CodeVersion 8).
 	entries = append(entries, move("g-wm", nid(0x16), Q, "wait.txt", 2, "g-wm-absent"), file("g-wc", nid(0x17), nid(0x16), "child.txt", 1))
 	entries = append(entries, sized("g-mc0", nid(0x21), "chain.txt", 1, 12), move("g-mc1", nid(0x21), Q, "chain1.txt", 2, "g-mc0"),
 		move("g-mc2", nid(0x21), Q, "chain2.txt", 3, "g-mc1"))
@@ -936,6 +938,7 @@ func goldenSet() ([]Entry, map[format.VersionID]Refused, map[Root]bool) {
 	refused[vid("g-lp1")] = Refused{Node: nid(0x1e), Base: vids("g-lp2")}
 	refused[vid("g-lp2")] = Refused{Node: nid(0x1e), Base: vids("g-lp1")}
 	refused[vid("g-msr")] = Refused{Node: nid(0x22), Base: vids("g-ms0", "g-ms1")}
+	refused[vid("g-mn-r")] = Refused{Node: nid(0x25)}
 	// F-201 and F-206: a deleted file that nothing keeps; a deleted folder
 	// kept for a conflict head's copy in it; two deleted folders, one in
 	// the other, kept for a file in the inner; a deleted folder kept with

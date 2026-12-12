@@ -44,7 +44,10 @@ import (
 // target, each by its bits 0 and 1: 0 one of the three records of the same
 // node before it, as an edit names (bits 2 and up choose which), 1 any
 // record by its index, 2 an id no record has, 3 none (the zero id for a
-// target); byte 6 the written time, a signed byte, or a raise's level;
+// target), a move taking the first only, and a move or a delete that names
+// none naming an id no record has, since a record of either names one base
+// at least (F-172's table); byte 6 the written time, a signed byte, or a
+// raise's level;
 // byte 7 the step (bits 0 and 1), the order within it (bits 2 to 4) and
 // the segment (bits 5 to 7).
 const (
@@ -183,6 +186,11 @@ func decodeFuzzMergeSetUpTo(data []byte, most int) *fuzzMergeSet {
 			e.Target, _ = ref(b[5], node)
 		case 7:
 			e = Entry{Version: e.Version, Kind: format.KindRaiseMinWriter, Level: uint16(b[6])}
+		}
+		if len(e.Base) == 0 && (e.Kind == format.KindMove || e.Kind == format.KindDelete) {
+			// A move or a delete names one base at least (F-172's table):
+			// one that names none here names an id no record has.
+			e.Base = vids("fz-absent0")
 		}
 		e.Base = slices.Compact(slices.SortedFunc(slices.Values(e.Base), func(x, y format.VersionID) int { return bytes.Compare(x[:], y[:]) }))
 		if e.Kind != format.KindRaiseMinWriter {

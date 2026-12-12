@@ -33,9 +33,12 @@ import (
 // the step's kind in bits 0 to 2 and, in bits 3 to 7,
 // the node it is about, an index into the set's nodes and those the plan
 // added; byte 1 its argument, whose bits 4 to 7 choose a name of madNames.
-// The kinds: 0 a move of the node into the node or the root that bits 0
-// to 3 choose; 1 a move under a node no record has, so that the node and
-// what shows under it wait; 2 a delete of the node's heads, or, with bit 3
+// A move names the node's first head in byte order, and a move or a delete
+// of a node with no head names madLost, since a record of either names one
+// base at least (F-172's table). The kinds: 0 a move of the node into the
+// node or the root that bits 0 to 3 choose; 1 a move under a node no record
+// has, so that the node and what shows under it wait; 2 a delete of the
+// node's heads, or, with bit 3
 // of the argument set, a discard of the node's head that bits 0 to 2
 // choose, of its heads in byte order, or of madLost when it has fewer, so
 // that the discard waits; 3 a folder put of the node in the root, based on
@@ -298,7 +301,12 @@ func madEntry(s *Snapshot, nodes []format.NodeID, i int, kind uint8, who int, ar
 	}
 	slices.SortFunc(heads, func(a, b format.VersionID) int { return bytes.Compare(a[:], b[:]) })
 	heads = heads[:min(len(heads), maxBases)]
-	first := heads[:min(len(heads), 1)]
+	if len(heads) == 0 {
+		// A move or a delete names one base at least (F-172's table), so
+		// one of a node with no head names an id no record has.
+		heads = []format.VersionID{madLost}
+	}
+	first := heads[:1]
 	name := madNames[int(arg>>4)%len(madNames)]
 	e := Entry{Version: vid(fmt.Sprint("mad", i)), Node: n, Written: int64(100 + i), Home: home(0x60+byte(i), 0)}
 	switch kind {

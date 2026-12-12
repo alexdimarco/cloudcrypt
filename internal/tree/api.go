@@ -52,7 +52,15 @@ import (
 // rules/f209-psince-loop-decoder-overflow). The fixed set of
 // TestCodeVersionPinned gains a case of each: its listing holds every line
 // of version 6's and adds the new nodes' lines.
-const CodeVersion = 7
+//
+// Version 8: Merge and the Builder refuse with ErrEntry every base list
+// the record decoder refuses, a move of other than one base among them
+// (finding merge/equivalence/move-of-two-bases-still-diverges), so the
+// fixed set's move with no base becomes a move whose base is a refused
+// version of its node that names none, which reaches no id as it did; the
+// cache holds that refused version and the move's one base, and the
+// listing is version 7's, line for line.
+const CodeVersion = 8
 
 // Entry is one record of a merged segment, copied out of format.Record,
 // whose Raw and Fields alias the segment body (M2 design 3.1, 3.2). The
@@ -438,10 +446,12 @@ type VersionRef struct {
 
 // ErrEntry refuses an entry that no record the format decodes can be: a
 // version or discard of the root node, a put of an unknown node kind, a
-// name the format refuses, more than 256 base ids, a chunk-list entry the
-// format refuses, a size of 2^48 or more, a negative record index, or a
-// row too large for one block. It is a caller's error, not a refusal of
-// vault bytes: the engine passes only decoded records.
+// name the format refuses, a base list the format refuses (more than 256
+// base ids, base ids out of ascending order or one id twice, a delete of
+// no base id, or a move of other than exactly one: F-172's field table), a
+// chunk-list entry the format refuses, a size of 2^48 or more, a negative
+// record index, or a row too large for one block. It is a caller's error,
+// not a refusal of vault bytes: the engine passes only decoded records.
 var ErrEntry = errors.New("tree: an entry that no decoded record can be")
 
 // ErrCache refuses merged-tree cache bytes that Decode cannot use: more than

@@ -8,6 +8,7 @@ package tree
 
 import (
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"slices"
 	"testing"
@@ -68,25 +69,41 @@ func TestMergeIncrementalEqualsFresh(t *testing.T) {
 }
 
 // TestMergeLargeSetsEachStep merges wide sets of about 1,500 random records
-// (largeWideSet), large enough that a move's chain meets a refused version
-// with two or more bases, one of which arrives late, which no set of the
-// other property tests' size gave (finding
-// equivalence/nonversion-move-late-base). They are merged in steps of 1 to
-// 12 records with about 8% of them moved later, each step under the whole
-// refused-version map and release set, in the three ways of layout 3.5; and
-// after every step the tree (treeOf: each node's view, heads and their
-// digest, the listing, conflicts and orphans) must be the fresh merge's,
-// and each merge's Changes must list the nodes whose rendering changed. A
-// later step can derive a node again and hide what an earlier one got
-// wrong, so the tree is compared after every step; the other queries are
-// compared on the smaller sets (propertySets), on which they take
-// milliseconds, where on these they would take minutes.
+// (largeWideSet) in steps of 1 to 12 records with about 8% of them moved
+// later, each step under the whole refused-version map and release set, in
+// the three ways of layout 3.5; and after every step the tree (treeOf:
+// each node's view, heads and their digest, the listing, conflicts and
+// orphans) must be the fresh merge's, and each merge's Changes must list
+// the nodes whose rendering changed. A later step can derive a node again
+// and hide what an earlier one got wrong, so the tree is compared after
+// every step; the other queries are compared on the smaller sets
+// (propertySets), on which they take milliseconds, where on these they
+// would take minutes. Each run also merges, at fixed steps, a fixed
+// sequence of a node no generated record names (lateBaseSteps): the case
+// of finding equivalence/nonversion-move-late-base, a move that is no
+// version gaining, from a late arrival, a candidate that the base list of
+// a refused version names. Whether the random records reach that case
+// depends on the generator: they did at seed 1, step 235, until commit
+// c9f1db7 appended records and shifted every step after them, and at this
+// test's change they reach it at seed 24, never spilled, and at four other
+// seeds of the first 32 in one way each [measured], but at neither seed
+// here (finding merge/tests/large-sets-break-it-by-false-since-c9f1db7).
+// So the same steps run again with fastOK's check of those ids switched
+// off (skipRefusedNames), and in each way of each seed they must show
+// otherwise than the fresh merge after some step: the test fails if its
+// steps stop reaching the case.
 // Break it by: in merger.fastOK, leave out the check that a new id is one
-// that a refused version's base list names (seed 1, never spilled, then
-// differs after its step 235).
+// that a refused version's base list names; the merge then shows otherwise
+// than the fresh merge after the step that merges the fixed sequence's
+// late put (seed 0, never spilled, step 174 of 261).
 func TestMergeLargeSetsEachStep(t *testing.T) {
+	t.Cleanup(func() { skipRefusedNames = false })
 	for seed := range uint64(2) {
 		entries, refused, release, nodes := largeWideSet(seed)
+		late, lateRefused, lateNode := lateBaseSteps()
+		refused = maps.Clone(refused)
+		maps.Copy(refused, lateRefused)
+		nodes = append(slices.Clone(nodes), lateNode)
 		several := 0
 		for _, rf := range refused {
 			if len(rf.Base) >= 2 {
@@ -99,8 +116,15 @@ func TestMergeLargeSetsEachStep(t *testing.T) {
 		for mode, name := range modeNames {
 			r := rand.New(rand.NewPCG(seed, uint64(mode)))
 			steps := chop(r, lateOrder(r, entries, 80), 12)
+			for i, at := range []int{0, len(steps) / 3, 2 * len(steps) / 3} {
+				steps[at].add = append(steps[at].add, late[i]...)
+			}
 			u := newRunner(t, mode, seed)
 			u.checkChanges = true
+			// v merges the same steps with the check switched off, until
+			// it first shows otherwise than the fresh merge.
+			v := newRunner(t, mode, seed)
+			reached := -1
 			for i, st := range steps {
 				st.refused, st.release = refused, release
 				u.merge(st)
@@ -108,9 +132,39 @@ func TestMergeLargeSetsEachStep(t *testing.T) {
 				if got := treeOf(t, u.s, nodes); got != want {
 					t.Fatalf("seed %d, %s: after step %d of %d, the merge shows otherwise than the fresh merge: %s", seed, name, i, len(steps), firstDiff(got, want))
 				}
+				if reached < 0 {
+					skipRefusedNames = true
+					v.merge(st)
+					skipRefusedNames = false
+					if treeOf(t, v.s, nodes) != want {
+						reached = i
+					}
+				}
 			}
+			if reached < 0 {
+				t.Errorf("seed %d, %s: the steps never reach the case that fastOK's check of the ids a refused version's base list names guards: with it switched off, every step shows as the fresh merge does", seed, name)
+			}
+			t.Logf("seed %d, %s: with the check switched off, the merge first shows otherwise after step %d of %d", seed, name, reached, len(steps))
 		}
 	}
+}
+
+// lateBaseSteps returns the fixed sequence TestMergeLargeSetsEachStep
+// merges into each run, in three parts for three steps, its refused
+// version and its node: node n's put p (written at 1), delete d of p (3)
+// and put e of p (4); then move m (6), whose base is the refused version r
+// of bases d and y, which no record has; then y, a put of d written at 5.
+// Until y arrives m's chain reaches only d, so m is no version; y is the
+// later of its candidates and makes it a version that wins (as in
+// TestMergeNonVersionMoveLateBase).
+func lateBaseSteps() ([3][]Entry, map[format.VersionID]Refused, format.NodeID) {
+	n := nid(0x60)
+	return [3][]Entry{
+			{in(edit("lb-p", n, 1), 0x30, 0), in(del("lb-d", n, 3, "lb-p"), 0x31, 0), in(edit("lb-e", n, 4, "lb-p"), 0x32, 0)},
+			{in(move("lb-m", n, root, "moved.txt", 6, "lb-r"), 0x33, 0)},
+			{in(edit("lb-y", n, 5, "lb-d"), 0x34, 0)},
+		}, map[format.VersionID]Refused{vid("lb-r"): {Node: n, Base: baseIDs("lb-d", "lb-y")}},
+		n
 }
 
 // TestMergeRemovalEqualsFresh merges random record sets (propertySets),
@@ -292,6 +346,10 @@ func liveSteps(t *testing.T, seed uint64) []step {
 			case k < 6 && len(bases) > 0:
 				e = move(v, n, folders[r.IntN(len(folders))], fmt.Sprint("m", r.IntN(3)), w, bases[r.IntN(len(bases))])
 			case k < 7:
+				if len(bases) == 0 {
+					// A delete names one base at least (F-172's table).
+					bases = []string{fmt.Sprint("l", seed, "-absent")}
+				}
 				e = del(v, n, w, bases...)
 			case k < 9 && len(heads) > 0:
 				e = discard(v, n, w, lbl(heads[r.IntN(len(heads))].ID))
