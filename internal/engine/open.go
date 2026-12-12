@@ -242,6 +242,23 @@ func (op *opener) hasVaultFile(vault [16]byte) bool {
 // file of the vault, or of any vault for the zero id: a residual, since that
 // file may be junk or of a superseded key. The first-seen time is the one
 // timers holds, or now, as for a device joining, which keeps none.
+//
+// Two residuals stay, each recorded in the plan. A device joining without
+// the vault id opens no state before a file opens, so it keeps no timers,
+// and every first-seen time is now: a wrong password is told to wait for as
+// long as bytes stay at a correct name whose fileGen is above that of every
+// delivered key file, with no limit, while a device joining with the vault
+// id opens its state first and stops waiting after Limits.Grace; a correct
+// password still opens its file (the plan's 3.1 step 5; finding
+// joining-wrong-password-waits-without-limit of the third fix round of the
+// review of slice 4's part A). And the mark is this device's, while F-054
+// bounds a new key file's fileGen by its writer's: when this device
+// recorded a key file of a current key newer than any the writer of a key
+// replacement had seen, as after a password change on another device, the
+// replacement's name is at or below the mark, and while its file arrives
+// the right new password is called wrong, against M2R-21, which the owner
+// weighs (the plan's section 8; finding
+// waiting-mark-misses-concurrent-current-key-file of the same round).
 func (op *opener) arriving(rows []keyRow, vault [16]byte, timers *state.Timers, a *state.Anchors) bool {
 	var top uint64
 	delivered := false
@@ -607,7 +624,14 @@ func (op *opener) unlockOne(kf *format.KeyFile) (*format.OpenedKeyFile, error) {
 // Limits.Grace ago, counts it as present, so the vault is waiting with
 // writes going on (M2R-33). The copies are tried as keys/ is, in F-077's
 // order and, for a password, within F-077's caps, one at a time, and the
-// SHA-256 of the copy that opened comes with it. When no copy opens, it
+// SHA-256 of the copy that opened comes with it. Those caps are the
+// copies' own, not what the attempt left of them in keys/: the copies are
+// this device's own copies of its current keys' key files, recorded within
+// the plan's Rule C, not files a writer of the folder chose, so one
+// password attempt at Open tries at most 8 files of keys/ and 4 sets of
+// Argon2id numbers, then at most 8 copies and 4 sets (the main Claude
+// session's decision on finding stored-copies-own-try-budget of the third
+// fix round of the review of slice 4's part A). When no copy opens, it
 // returns presentErr, what keys/ gave, but for a recovery key that a copy's
 // vault id matched and that opened none, which gets format's one refusal
 // (F-078).
@@ -738,6 +762,14 @@ type sessionState struct {
 	damaged, newer []string
 	durableBad     bool
 	timersNewer    bool
+	// anchorsLost: anchors must be rebuilt, its load having given
+	// state.ErrDamaged, both copies damaged or both missing while the
+	// manifest names it (M2R-25), so this device cannot check a key
+	// against the supersessions it recorded, and KeyForKeychain gives no key
+	// until accepting the folder rebuilds anchors (M2R-5; the main Claude
+	// session's decision on finding damaged-anchors-old-key-keychain of the
+	// third fix round of the review of slice 4's part A).
+	anchorsLost bool
 }
 
 // openState opens this device's state of the vault vault under o.StateRoot,
@@ -799,6 +831,7 @@ func loadState(d stateDir) (*sessionState, error) {
 		return nil, err
 	}
 	ss.anchors, err = d.LoadAnchors()
+	ss.anchorsLost = errors.Is(err, state.ErrDamaged)
 	if err := note("anchors", true, err); err != nil {
 		return nil, err
 	}

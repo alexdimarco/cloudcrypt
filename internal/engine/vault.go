@@ -203,7 +203,15 @@ type KeychainItem struct {
 // that holds both files. The item is zero when the session does not hold
 // the winner's key, as when the fork's other key was recorded in an earlier
 // session and this one was opened with the losing key's password
-// [judgement], and after Close. It never takes the gate (design 4.2).
+// [judgement], and after Close. It is zero too while this device's anchors
+// must be rebuilt, both its copies damaged or both missing while the
+// manifest names it (S4-7; M2R-25): the device cannot then check a key
+// against the supersessions it recorded, so an old password or an old
+// keychain key opens the vault on the old key, and M4 stores no key until
+// accepting the folder rebuilds anchors (M2R-5; the main Claude session's
+// decision on finding damaged-anchors-old-key-keychain of the third fix
+// round of the review of slice 4's part A). It never takes the gate (design
+// 4.2).
 func (v *Vault) KeyForKeychain() KeychainItem {
 	if it := v.keychain.Load(); it != nil {
 		return *it
@@ -258,7 +266,8 @@ func (v *Vault) runKeys(ctx context.Context, now time.Time, copies [][]byte, rk 
 
 // publishKeys makes what a saved key-file pass decided the session's: the
 // anchors it keeps, the facts Status reports, with the stops of local
-// state, and the key KeyForKeychain gives. The save may have loaded
+// state, and the key KeyForKeychain gives, none while anchors must be
+// rebuilt (sessionState.anchorsLost). The save may have loaded
 // keyfiles and found it damaged or newer (S4-7): the view is then
 // published again, report-only, before Status lists the stop, as at Open
 // (design 6.1, "Versions"; finding fit/in-session-damage-not-report-only of
@@ -273,7 +282,7 @@ func (v *Vault) publishKeys(res *passResult) (published bool) {
 	f.stateDamaged, f.stateNewer = len(v.ss.damaged) > 0, len(v.ss.newer) > 0
 	v.facts.Store(&f)
 	var item *KeychainItem
-	if res.hasWinner {
+	if res.hasWinner && !v.ss.anchorsLost {
 		if k := v.ring.provenKey(res.winner); k != nil {
 			item = &KeychainItem{VaultID: v.vaultID, KeyID: res.winner, Key: k.key}
 		}

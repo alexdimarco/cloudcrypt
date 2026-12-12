@@ -518,6 +518,93 @@ func TestKeyFilesOverBudget(t *testing.T) {
 	})
 }
 
+// TestLeftRetiredKeyFileJudgedOnceCurrent checks what becomes of a key
+// file that a pass left recorded nowhere as a retired key's file, one of a
+// key this device records as retired with no key file of it recorded, that
+// is no key replacement (F-213, as draft 7 amends its last sentence;
+// keyPass.settle), once a key replacement in another key file makes its key
+// current: the pass that records the replacement forgets the file without
+// counting it, since the budget has not judged it and no budget was
+// lowered, and the next pass judges it within the budget (finding
+// left-retired-file-counted-over-budget of the third fix round of the
+// review of slice 4's part A). The current key K2's key file lists K1 with
+// bytes that are not K1's key, so this device records K1 as retired. K1's
+// key file A, whose Argon2id numbers are below this build's floor so that
+// only the recovery key opens it (F-083), is opened at Open by the recovery
+// key, which opens K2's key file first, and left so. Then K1's key file B
+// arrives, below the floor too, listing K2 with K2's own key, as only a
+// holder of K2 can write, and Unlock with the recovery key makes K1 current
+// through it, K2 superseded:
+//   - with the plan's budgets, Status counts no key file past the budget and
+//     lists no stop after the Unlock, and the next refresh records A;
+//   - with Rule C's file budget lowered to 1 through Options, which K2's key
+//     file keeps to and B, a replacement, passes, the Unlock leaves the same,
+//     and the next refresh finds A past the budget: Status counts it, with
+//     StopKeyFilesOverBudget.
+//
+// Rules: F-213, F-083.
+// Break it by: in settle, count a file left as a retired key's file past
+// the budget, before forgetting it, once its key is current.
+func TestLeftRetiredKeyFileJudgedOnceCurrent(t *testing.T) {
+	tv := newTestVault(t, "left retired judged")
+	k1, k2 := tv.newKey(0), tv.newKey(1)
+	const p2, weak = "the second password", "a password under weak settings"
+	notK1 := testKey{ID: k1.ID, Gen: k1.Gen, Key: tv.newKey(0).Key}
+	f2 := tv.keyFile(k2, 1, p2, withHistory(notK1))
+	below := func(s *format.KeyFileSpec) { s.Argon = belowFloor }
+	a := tv.keyFileAt(lowFloor, 1, k1, 0, weak, below)
+	b := tv.keyFileAt(lowFloor, 1, k1, 3, weak, below, withHistory(k2))
+	for _, c := range []struct {
+		name   string
+		budget func(*keyBudget)
+		// over is how many key files the refresh after the Unlock finds past
+		// the budget: A, or none.
+		over int
+	}{
+		{"the plan's budgets", func(*keyBudget) {}, 0},
+		{"a file budget of 1", func(b *keyBudget) { b.files = 1 }, 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			o, _ := testOptions(t, "left retired judged "+c.name)
+			o = withBudget(o, c.budget)
+			f := newVaultFolder(t)
+			putKeyFile(t, f, 1, f2)
+			mustOpen(t, f, Unlocker{Password: []byte(p2), VaultID: tv.ID}, o).Close()
+			putKeyFile(t, f, 0, a)
+			rk := Unlocker{RecoveryKey: tv.recoveryKey(), VaultID: tv.ID}
+			v, st := openStatus(t, f, rk, o)
+			if an := loadAnchors(t, o.StateRoot, tv.ID); recordsKey(an, k1) || !sameIDs(an.Retired, [][16]byte{k1.ID}) || !overBudget(st, 0) {
+				t.Fatalf("after Open with the recovery key, anchors records K1's key file: %v, and retired %x, and Status counts %d past the budget; want no key file of K1, K1 retired, and none",
+					recordsKey(an, k1), an.Retired, st.KeyFilesOverBudget)
+			}
+			putKeyFile(t, f, 3, b)
+			mustRefresh(t, v)
+			if err := v.Unlock(t.Context(), rk); err != nil {
+				t.Fatalf("Unlock with the recovery key gives %v; want nil, B opening", err)
+			}
+			an := loadAnchors(t, o.StateRoot, tv.ID)
+			if item := v.KeyForKeychain(); !sameIDs(an.Superseded, [][16]byte{k2.ID}) || len(an.Entries) != 2 || item.KeyID != k1.ID {
+				t.Fatalf("after the Unlock, anchors records superseded %x and %d entries, and KeyForKeychain gives key %x; want K2 superseded, K2's key file and B, and K1's key",
+					an.Superseded, len(an.Entries), item.KeyID)
+			}
+			if st := v.Status(); !overBudget(st, 0) {
+				t.Errorf("after the Unlock made K1 current, Status counts %d key files past the budget and lists stops %+v; want none, with no budget lowered", st.KeyFilesOverBudget, st.Stops)
+			}
+			mustRefresh(t, v)
+			n := 0
+			for _, e := range loadAnchors(t, o.StateRoot, tv.ID).Entries {
+				if e.KeyID == k1.ID {
+					n++
+				}
+			}
+			if st := v.Status(); !overBudget(st, c.over) || n != 2-c.over {
+				t.Errorf("after the next refresh, Status counts %d key files past the budget and lists stops %+v, and anchors records %d key files of K1; want %d past it and %d recorded",
+					st.KeyFilesOverBudget, st.Stops, n, c.over, 2-c.over)
+			}
+		})
+	}
+}
+
 // TestCanceledKeyPassProvesNothing checks that a key-file pass that ends
 // early, or whose save fails, leaves no key proven that it alone proved and
 // no key file authenticated that it authenticated, so a key never vouches

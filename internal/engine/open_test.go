@@ -119,6 +119,123 @@ func TestOpenCurrentKeyFileGone(t *testing.T) {
 	}
 }
 
+// TestStoredCopiesTriedWithinOwnCaps checks the caps on the stored copies
+// that Open tries for a password (unlockStored; the slice 4 plan's 3.1 step
+// 5, with the main Claude session's decision on finding
+// stored-copies-own-try-budget of the third fix round of the review of
+// slice 4's part A): F-077's caps, at most 8 files and 4 sets of Argon2id
+// numbers, apply to the copies on their own, not to what the attempt left
+// of them in keys/, since the copies are this device's own copies of its
+// current keys' key files, recorded within the plan's Rule C, not files a
+// writer of the folder chose. This device recorded every key file of its
+// current key, each with a password of its own, as after password changes,
+// and then all of them left keys/:
+//   - of ten copies, the password of the eighth in F-077's order (fileGen 2)
+//     opens the vault through its copy, as an older vault, and the passwords
+//     of the ninth and tenth (fileGens 1 and 0) open nothing:
+//     format.ErrUnlock;
+//   - of five copies under five sets of Argon2id numbers, the password of
+//     the fourth set's opens the vault, and that of the fifth set's, the
+//     last in F-077's order, opens nothing;
+//   - with eight key files of keys this device never recorded planted in
+//     keys/, at fileGens above those of two copies, each tried, so that
+//     keys/ takes a whole budget of 8 tries, the password of the newest
+//     copy still opens the vault through it.
+//
+// Rules: F-077, F-213.
+// Break it by: try every stored copy, giving the copies no caps of their
+// own.
+func TestStoredCopiesTriedWithinOwnCaps(t *testing.T) {
+	tv := newTestVault(t, "stored copies caps")
+	password := func(gen uint64) string { return fmt.Sprintf("the password of fileGen %d", gen) }
+	// gone returns the vault folder, and the Options, of a device that
+	// opened the vault with the password of the newest of files, of fileGens
+	// 0 and up, all in keys/ at once, and so recorded all of them, once
+	// every one has left keys/.
+	gone := func(t *testing.T, name string, files [][]byte) (*recordingFolder, Options) {
+		t.Helper()
+		o, _ := testOptions(t, "stored copies caps "+name)
+		f := newVaultFolder(t)
+		var names []string
+		for gen, b := range files {
+			names = append(names, putKeyFile(t, f, uint64(gen), b))
+		}
+		mustOpen(t, f, Unlocker{Password: []byte(password(uint64(len(files) - 1))), VaultID: tv.ID}, o).Close()
+		if a := loadAnchors(t, o.StateRoot, tv.ID); len(a.Entries) != len(files) {
+			t.Fatalf("anchors records %d key files; want all %d", len(a.Entries), len(files))
+		}
+		for _, n := range names {
+			if err := os.Remove(filepath.Join(f.Root(), "keys", n)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return newRecordingFolder(f), o
+	}
+	// open opens the vault of s with the password of the key file of fileGen
+	// gen, and returns the session's Status.
+	open := func(t *testing.T, s store.Store, o Options, gen uint64) (Status, error) {
+		t.Helper()
+		v, err := Open(t.Context(), s, Unlocker{Password: []byte(password(gen)), VaultID: tv.ID}, o)
+		if err != nil {
+			return Status{}, err
+		}
+		defer v.Close()
+		return v.Status(), nil
+	}
+
+	t.Run("ten copies", func(t *testing.T) {
+		k := tv.newKey(0)
+		var files [][]byte
+		for gen := range uint64(10) {
+			files = append(files, tv.keyFile(k, gen, password(gen)))
+		}
+		s, o := gone(t, "ten copies", files)
+		if st, err := open(t, s, o, 2); err != nil || st.OlderVault == nil {
+			t.Errorf("the password of the eighth copy gives %v, an older vault: %v; want nil, and an older vault", err, st.OlderVault != nil)
+		}
+		for _, gen := range []uint64{1, 0} {
+			if _, err := open(t, s, o, gen); !errors.Is(err, format.ErrUnlock) {
+				t.Errorf("the password of the copy of fileGen %d, past F-077's 8 files, gives %v; want format.ErrUnlock", gen, err)
+			}
+		}
+	})
+
+	t.Run("five sets of Argon2id numbers", func(t *testing.T) {
+		k := tv.newKey(0)
+		var files [][]byte
+		for gen := range uint64(5) {
+			argon := testArgon
+			argon.MemoryKiB *= uint32(5 - gen)
+			files = append(files, tv.keyFile(k, gen, password(gen), func(s *format.KeyFileSpec) { s.Argon = argon }))
+		}
+		s, o := gone(t, "five sets", files)
+		if _, err := open(t, s, o, 1); err != nil {
+			t.Errorf("the password of the fourth set's copy gives %v; want nil", err)
+		}
+		if _, err := open(t, s, o, 0); !errors.Is(err, format.ErrUnlock) {
+			t.Errorf("the password of the fifth set's copy, past F-077's 4 sets, gives %v; want format.ErrUnlock", err)
+		}
+	})
+
+	t.Run("keys/ takes a whole budget first", func(t *testing.T) {
+		k := tv.newKey(0)
+		s, o := gone(t, "planted", [][]byte{tv.keyFile(k, 0, password(0)), tv.keyFile(k, 1, password(1))})
+		var planted []string
+		for i := range uint64(8) {
+			gen := 10 + i
+			planted = append(planted, putKeyFile(t, s, gen, tv.keyFile(tv.newKey(5), gen, "a planter's password")))
+		}
+		if _, err := open(t, s, o, 1); err != nil {
+			t.Errorf("with eight planted key files tried first, the password of the newest copy gives %v; want nil", err)
+		}
+		for _, n := range planted {
+			if got := keyGets(s.Calls(), []string{n}); got < 2 {
+				t.Errorf("the planted key file %s was read %d times; want twice or more, once when keys/ is read and once tried", n, got)
+			}
+		}
+	})
+}
+
 // replaced is a vault whose first key K1 was replaced by K2, as a device
 // that recorded both sees it: K1's key file n0 (fileGen 0, password p1) and
 // K2's key file n1 (fileGen 1, password p2), whose history lists K1 with
@@ -1335,6 +1452,104 @@ func TestOpenKeepsDamagedAndNewerState(t *testing.T) {
 		}
 		if after := stateFiles(t, r.o.StateRoot); !maps.EqualFunc(after, before, bytes.Equal) {
 			t.Error("the next Open changed this device's state")
+		}
+	})
+}
+
+// TestNoKeychainItemWhileAnchorsLost checks that KeyForKeychain gives the
+// zero item while this device's anchors must be rebuilt, both its copies
+// damaged, or both missing while the manifest names it (S4-7; M2R-25): the
+// device cannot then check the key it would give against the supersessions
+// it recorded, so M4 stores no key until accepting the folder rebuilds
+// anchors (M2R-5; the main Claude session's decision on finding
+// damaged-anchors-old-key-keychain of the third fix round of the review of
+// slice 4's part A). The device recorded K1 and its replacement K2, so its
+// anchors records K1 as superseded. With anchors lost:
+//   - K1's old password and K1's keychain key still open the vault, as
+//     before this decision, since no key is stale while anchors loads as
+//     empty: the view is report-only, with StopStateDamaged, and Locked by
+//     K2's key file, which K1 cannot read; KeyForKeychain gives no key, not
+//     K1's;
+//   - in that session, an Unlock with K2's password ends Locked, and
+//     KeyForKeychain still gives no key;
+//   - K2's password opens the vault, report-only and not Locked, and
+//     KeyForKeychain gives no key either.
+//
+// With anchors whole and both copies of refused damaged, KeyForKeychain
+// still gives K2's key: the device can check it against what anchors
+// records.
+//
+// F-213 is the closest rule: a device records each superseded key, never
+// drops it and never goes back to an older key, which a lost anchors keeps
+// it from checking; no rule covers local state's own files (the plan's
+// decision Q15).
+//
+// Rules: F-213.
+// Break it by: give KeyForKeychain's item whatever anchors' load gave.
+func TestNoKeychainItemWhileAnchorsLost(t *testing.T) {
+	for _, l := range []struct {
+		name string
+		lose func(t *testing.T, dir string)
+	}{
+		{"anchors damaged", func(t *testing.T, dir string) {
+			plantFile(t, dir, "anchors", []byte("damaged"))
+			plantFile(t, dir, "anchors.2", []byte("damaged too"))
+		}},
+		{"anchors missing while the manifest names it", func(t *testing.T, dir string) {
+			for _, name := range []string{"anchors", "anchors.2"} {
+				if err := os.Remove(filepath.Join(dir, name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}},
+	} {
+		for _, u := range []struct {
+			name string
+			u    func(r *replaced) Unlocker
+			// old: an unlocker of K1, the superseded key.
+			old bool
+		}{
+			{"K1's password", func(r *replaced) Unlocker { return Unlocker{Password: []byte(r.p1), VaultID: r.tv.ID} }, true},
+			{"K1's keychain key", func(r *replaced) Unlocker {
+				return Unlocker{VaultKey: &r.k1.Key, KeyID: r.k1.ID, VaultID: r.tv.ID}
+			}, true},
+			{"K2's password", func(r *replaced) Unlocker { return Unlocker{Password: []byte(r.p2), VaultID: r.tv.ID} }, false},
+		} {
+			t.Run(l.name+", "+u.name, func(t *testing.T) {
+				r := newReplaced(t, "no keychain item "+l.name+" "+u.name)
+				l.lose(t, filepath.Join(r.o.StateRoot, "vaults", hex.EncodeToString(r.tv.ID[:])))
+				v, st := openStatus(t, r.s, u.u(r), r.o)
+				if reportOnly := v.Snapshot().ReportOnly(); !hasStop(st, StopStateDamaged) || !reportOnly || (len(st.Locked) > 0) != u.old {
+					t.Errorf("Open with %s lists stops %+v and Locked %+v, report-only: %v; want StopStateDamaged, report-only, and Locked by K2's key file for K1's unlockers alone",
+						u.name, st.Stops, st.Locked, reportOnly)
+				}
+				if item := v.KeyForKeychain(); item != (KeychainItem{}) {
+					t.Errorf("Open with %s: KeyForKeychain gives key %x; want no key while anchors must be rebuilt", u.name, item.KeyID)
+				}
+				if !u.old {
+					return
+				}
+				if err := v.Unlock(t.Context(), Unlocker{Password: []byte(r.p2), VaultID: r.tv.ID}); err != nil {
+					t.Fatalf("Unlock with K2's password gives %v; want nil", err)
+				}
+				if st := v.Status(); len(st.Locked) != 0 || !hasStop(st, StopStateDamaged) {
+					t.Errorf("after the Unlock with K2's password, Status lists Locked %+v and stops %+v; want no Locked state, and StopStateDamaged", st.Locked, st.Stops)
+				}
+				if item := v.KeyForKeychain(); item != (KeychainItem{}) {
+					t.Errorf("after the Unlock with K2's password, KeyForKeychain gives key %x; want no key while anchors must be rebuilt", item.KeyID)
+				}
+			})
+		}
+	}
+
+	t.Run("refused damaged", func(t *testing.T) {
+		r := newReplaced(t, "no keychain item refused damaged")
+		dir := filepath.Join(r.o.StateRoot, "vaults", hex.EncodeToString(r.tv.ID[:]))
+		plantFile(t, dir, "refused", []byte("damaged"))
+		plantFile(t, dir, "refused.2", []byte("damaged too"))
+		v, st := openStatus(t, r.s, Unlocker{Password: []byte(r.p2), VaultID: r.tv.ID}, r.o)
+		if item := v.KeyForKeychain(); !hasStop(st, StopStateDamaged) || item.KeyID != r.k2.ID || item.Key != r.k2.Key {
+			t.Errorf("with refused damaged and anchors whole, Status lists stops %+v and KeyForKeychain gives key %x; want StopStateDamaged and K2's key", st.Stops, item.KeyID)
 		}
 	})
 }

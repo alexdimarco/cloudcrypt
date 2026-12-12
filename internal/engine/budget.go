@@ -697,9 +697,12 @@ func (p *keyPass) trimSuperseded(a *state.Anchors, sup map[[16]byte]bool) bool {
 // current, by a key replacement in another key file, or as superseded: it
 // stops nothing and is counted in no fact [judgement] (the main Claude
 // session's decision on finding retired-refusal-blocks-owner-replacement of
-// the second fix round of the review of slice 4's part A). Once its key is
-// current, it counts as past the budget until the next pass judges it again
-// within the budget.
+// the second fix round of the review of slice 4's part A). The pass that
+// records its key as current forgets it without counting it, so it stops
+// nothing then either, and the next pass authenticates it again and judges
+// it within the budget: the budget has not judged it, and no budget was
+// lowered (the main Claude session's decision on finding
+// left-retired-file-counted-over-budget of the third fix round).
 func (p *keyPass) settle(res *passResult, pl *recordPlan) {
 	recorded := map[[sha256.Size]byte]bool{}
 	keyRecorded := map[[16]byte]bool{}
@@ -724,10 +727,14 @@ func (p *keyPass) settle(res *passResult, pl *recordPlan) {
 			res.facts.supersededFiles++
 		case (pl.stale[f] || a.left == leftRetired) && retired[f.keyID] && !keyRecorded[f.keyID]:
 			left = leftRetired
+		case a.left == leftRetired:
+			// Its key is current now: forgotten, and counted in no fact.
+			f.st.auth = nil
+			continue
 		default:
 			res.facts.overBudget++
 		}
-		if left == leftOver && (a.left == leftRetired || (a.left == leftOver && grew)) {
+		if left == leftOver && a.left == leftOver && grew {
 			f.st.auth = nil
 			continue
 		}
