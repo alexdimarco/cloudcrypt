@@ -261,11 +261,18 @@ const (
 )
 
 // held estimates the memory d's slices and maps hold, which a merge keeps
-// for its next node.
+// for its next node, the arrays of the lists in long among them: step 2
+// gives one to each version whose bases its replacement changed, and they
+// grow as the square of a node's versions when those name a chain of
+// refused versions (finding oracle-alloc/held-omits-long-lists).
 func (d *derived) held() int {
-	return (cap(d.heads)+cap(d.reps))*4 + cap(d.slots) + cap(d.members)*memberBytes +
+	n := (cap(d.heads)+cap(d.reps))*4 + cap(d.slots) + cap(d.members)*memberBytes +
 		(cap(d.pending)+cap(d.waitingDiscards))*namedIDBytes +
 		(len(d.content)+len(d.long)+len(d.seeded))*mapEntryBytes
+	for _, l := range d.long {
+		n += 4 * cap(l)
+	}
+	return n
 }
 
 // reset lets d's memory go once a merge has stored its node, if it holds

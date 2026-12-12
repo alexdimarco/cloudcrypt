@@ -210,12 +210,16 @@ func TestMergeDerivesEachNodeAfresh(t *testing.T) {
 // where condition LR-15's hook samples the merger's tables (finding
 // investigate/alloc-bound-folder-merges): a file put and then moved 30,000
 // times, each move naming the one before, merged in one call, whose
-// derivation holds a content source for each move. A merge of small nodes
-// keeps the derivation for the next, but no head's chunk list or name in
-// step 6's members.
+// derivation holds a content source for each move; and a file of 1,500
+// puts, put i naming refused version r_i, whose bases are put i-1 and
+// r_(i-1), so that step 2 gives put i a list of i counted bases, kept in
+// the derivation's long, about 4.8 MB in all, which held's estimate must
+// count (finding oracle-alloc/held-omits-long-lists). A merge of small
+// nodes keeps the derivation for the next, but no head's chunk list or
+// name in step 6's members.
 // Break it by: in merger.node, leave out the derivation's reset once the
 // slow path's node is stored; or in deriving.step6, leave out the clearing
-// of the members.
+// of the members; or in derived.held, leave out the lists in long.
 func TestMergeLetsALargeDerivationGo(t *testing.T) {
 	const moves = 30000
 	a := nid(0x62)
@@ -223,25 +227,57 @@ func TestMergeLetsALargeDerivationGo(t *testing.T) {
 	for i := 1; i <= moves; i++ {
 		file = append(file, in(move(fmt.Sprint("mv ", i), a, root, fmt.Sprint("mv ", i, ".txt"), int64(1+i), fmt.Sprint("mv ", i-1)), byte(1+i%200), i/200))
 	}
-	m := &merger{prev: Empty(newMemStore()), removed: map[uint32]bool{}, affected: map[uint32]bool{}}
-	m.s = m.prev.fork()
-	var peak int
-	peakHook = func(p peakPoint) {
-		if p == peakSlowPath {
-			peak = max(peak, m.d.held())
+	const puts = 1500
+	b := nid(0x77)
+	var chain []Entry
+	refused := make(map[format.VersionID]Refused)
+	for i := range puts {
+		p, r := fmt.Sprint("hl p", i), fmt.Sprint("hl r", i)
+		var bases []format.VersionID
+		if i > 0 {
+			bases = baseIDs(fmt.Sprint("hl p", i-1), fmt.Sprint("hl r", i-1))
 		}
+		refused[vid(r)] = Refused{Node: b, Base: bases}
+		chain = append(chain, in(filePut(p, b, root, "f.txt", int64(i+1), inline(p, 3), r), 1, i))
+	}
+	// longBytes returns what the arrays of the lists in d's long hold.
+	longBytes := func(d *derived) int {
+		n := 0
+		for _, l := range d.long {
+			n += 4 * cap(l)
+		}
+		return n
 	}
 	defer func() { peakHook = nil }()
-	err := m.run(&Input{Add: file})
-	peakHook = nil
-	if err != nil {
-		t.Fatal(err)
-	}
-	if peak <= workSetKeep {
-		t.Fatalf("the file's derivation held %d bytes at the slow path, by held's estimate; want more than workSetKeep, %d", peak, workSetKeep)
-	}
-	if got := m.d.held(); got != 0 {
-		t.Errorf("once the file of %d moves was stored, the merge kept %d bytes of its derivation, of the %d it held; want none", moves, got, peak)
+	for _, c := range []struct {
+		name string
+		in   Input
+	}{
+		{fmt.Sprint("the file of ", moves, " moves"), Input{Add: file}},
+		{fmt.Sprint("the file of ", puts, " puts naming a chain of refused versions"), Input{Add: chain, Refused: refused}},
+	} {
+		m := &merger{prev: Empty(newMemStore()), removed: map[uint32]bool{}, affected: map[uint32]bool{}}
+		m.s = m.prev.fork()
+		var peak, peakLong int
+		peakHook = func(p peakPoint) {
+			if p == peakSlowPath {
+				peak, peakLong = max(peak, m.d.held()), max(peakLong, longBytes(&m.d))
+			}
+		}
+		err := m.run(&c.in)
+		peakHook = nil
+		if err != nil {
+			t.Fatal(err)
+		}
+		if size := max(peak, peakLong); size <= workSetKeep {
+			t.Fatalf("%s: the derivation held %d bytes at the slow path, by held's estimate, its lists in long %d; want more than workSetKeep, %d", c.name, peak, peakLong, workSetKeep)
+		}
+		if peak < peakLong {
+			t.Errorf("%s: held's estimate at the slow path was %d bytes, less than the %d bytes of the lists in long", c.name, peak, peakLong)
+		}
+		if got, kept := m.d.held(), longBytes(&m.d); got != 0 || kept != 0 {
+			t.Errorf("%s: once it was stored, the merge kept %d bytes of its derivation by held's estimate, of the %d it held, and %d lists in long of %d bytes; want none", c.name, got, peak, len(m.d.long), kept)
+		}
 	}
 
 	var small []Entry
@@ -249,7 +285,7 @@ func TestMergeLetsALargeDerivationGo(t *testing.T) {
 		label := fmt.Sprint("small ", i)
 		small = append(small, in(filePut(label, nid(0x63+byte(i)), root, label+".txt", 1, inline(label, 3)), 1, i))
 	}
-	m = &merger{prev: Empty(newMemStore()), removed: map[uint32]bool{}, affected: map[uint32]bool{}}
+	m := &merger{prev: Empty(newMemStore()), removed: map[uint32]bool{}, affected: map[uint32]bool{}}
 	m.s = m.prev.fork()
 	if err := m.run(&Input{Add: small}); err != nil {
 		t.Fatal(err)
