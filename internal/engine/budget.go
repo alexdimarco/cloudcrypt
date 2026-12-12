@@ -73,11 +73,19 @@ type recordPlan struct {
 	// replacement while no replacement this pass records makes their key
 	// current, and those that supersede a key current before the pass but
 	// are not verified replacements (plan, step 2): recorded nowhere, they
-	// supersede, retire and prove nothing, and stop nothing (F-213, as draft
-	// 7 amends its last sentence, with the main Claude session's decisions on
-	// findings retired-refusal-blocks-owner-replacement and
+	// supersede, retire and prove nothing (F-213, as draft 7 amends its last
+	// sentence, with the main Claude session's decisions on findings
+	// retired-refusal-blocks-owner-replacement and
 	// old-recovery-key-forged-pair-one-step of the second and fourth fix
-	// rounds of the review of slice 4's part A).
+	// rounds of the review of slice 4's part A). Such a file stops nothing
+	// unless this pass records a verified replacement of its key, which
+	// makes its key current: settle then counts it past the budget
+	// (StopKeyFilesOverBudget). And a key first proven in this pass that only
+	// such a file's listing gives is unvouched (plan, step 6), so a key file
+	// under that key is one this device cannot read, which Locks the vault
+	// when its fileGen is above the recorded mark or its key generation above
+	// the current one (locked; finding
+	// stale-replacement-stops-writes-despite-comments of the fifth fix round).
 	stale map[*passFile]bool
 	// replacedBy holds the keys of the key replacements pl records that
 	// authenticated under a key the person's unlocker gave, and that list a
@@ -109,15 +117,22 @@ type recordPlan struct {
 //     under a key the person's unlocker gave, and its listing of a key
 //     current before the pass gives the key under which a key file of that
 //     key this device records authenticated. Any other replacement of such a
-//     key is left stale, as in step 4, whether or not the pass refuses the
-//     unlocker (keyPass.refused): a holder of the old key's recovery key
-//     could otherwise plant a key file bearing the current key's id under a
-//     key of its own, whose recovery slot wraps that recovery key, beside a
-//     key file of the old key that lists that id with that key, and the
-//     recovery key, opening both, would make the old key current in one step
-//     (F-213, as draft 7 amends its last sentence, with the main Claude
-//     session's decision on finding old-recovery-key-forged-pair-one-step of
-//     the fourth fix round of the review of slice 4's part A).
+//     key is left stale, whether or not the pass refuses the unlocker
+//     (keyPass.refused): a holder of the old key's recovery key could
+//     otherwise plant a key file bearing the current key's id under a key of
+//     its own, whose recovery slot wraps that recovery key, beside a key file
+//     of the old key that lists that id with that key, and the recovery key,
+//     opening both, would make the old key current in one step (F-213, as
+//     draft 7 amends its last sentence, with the main Claude session's
+//     decision on finding old-recovery-key-forged-pair-one-step of the fourth
+//     fix round of the review of slice 4's part A). Like a file that step 4
+//     leaves stale, it stops nothing unless this pass also records a
+//     verified replacement of its key (settle); and a key first proven in
+//     this pass that only its listing gives is unvouched (step 6), so a key
+//     file under that key Locks the vault as one this device cannot read
+//     when it claims a newer fileGen or key generation (locked; finding
+//     stale-replacement-stops-writes-despite-comments of the fifth fix
+//     round).
 //  3. Then the supersessions of the files that no new entry records: those
 //     recorded before, then those of step 1, each in the order of
 //     recordOrder [judgement]. A file's supersessions are counted whole or
