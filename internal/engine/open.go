@@ -106,9 +106,10 @@ func (u *Unlocker) check() error {
 //     retired, with no key file of it recorded, becomes current only through
 //     a key replacement. When every key whose key files u opened itself, not
 //     through a history block, is stale, and no key file of them that u
-//     opened is a key replacement the pass records, Open gives ErrStaleKey
-//     and saves nothing (F-213, as draft 7 amends its last sentence; M2-D68;
-//     keyPass.refused).
+//     opened is a key replacement the pass records whose listing of a
+//     current key gives the key that opens a key file of that key this
+//     device records, Open gives ErrStaleKey and saves nothing (F-213, as
+//     draft 7 amends its last sentence; M2-D68; keyPass.refused).
 //
 // The tree's cache, a full listing of log/ and packs/, and the merge (the
 // plan's 3.1 steps 7 to 9) come with later parts of slice 4; until then the

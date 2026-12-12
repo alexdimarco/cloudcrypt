@@ -934,19 +934,31 @@ func (p *keyPass) undo() {
 // it recorded, and no key file of such a retired key that the unlocker
 // opened itself, under the key it gave, is a key replacement that pl
 // records, one that supersedes a key current before the pass (the slice 4
-// plan's 4.3). Such a replacement makes its key current as any replacement
-// does, so the owner's replacement of a key passes even when a holder of the
-// replaced key listed the new key's id with bytes that are not its key, and
-// this device recorded that listing as a retirement (the main Claude
-// session's decision on finding retired-refusal-blocks-owner-replacement of
-// the second fix round of the review of slice 4's part A): a holder of an
-// old key cannot list a current key with that key's own key, so an old
-// password stays refused. A superseded key never passes, since its key files
-// supersede nothing (F-213). Only the keys of the key files the unlocker
-// opens itself count, not keys that their history blocks give: otherwise a
-// holder of a retired key could list a key it made, beside that key's own
-// key file, and the old password would open the vault on the retired key
-// again, its holder's fileGen raising the marks.
+// plan's 4.3), whose listing of that current key gives the key under which
+// a key file of it that this device records authenticated: its file in
+// keys/, its stored copy, or its file that left keys/ in this session
+// (pl.replacedBy). Such a replacement makes its key current as any
+// replacement does, so the owner's replacement of a key passes even when a
+// holder of the replaced key listed the new key's id with bytes that are
+// not its key, and this device recorded that listing as a retirement (the
+// main Claude session's decision on finding
+// retired-refusal-blocks-owner-replacement of the second fix round of the
+// review of slice 4's part A). A holder of an old key cannot list a current
+// key with the key that opens that key's recorded key files. It can write a
+// key file bearing the current key's id under a key of its own, and list
+// the id with that key in a key file of the old key, which supersedes the
+// current key by F-213's first sentence: counted as a replacement, that
+// listing let an old password, keychain key or recovery key take the device
+// back to the old key for good, so the listing's key is checked against the
+// key files this device recorded, not against every key file with that id
+// (the main Claude session's decision on finding
+// retired-replacement-forged-pair-goes-back of the third fix round). A
+// superseded key never passes, since its key files supersede nothing
+// (F-213). Only the keys of the key files the unlocker opens itself count,
+// not keys that their history blocks give: otherwise a holder of a retired
+// key could list a key it made, beside that key's own key file, and the old
+// password would open the vault on the retired key again, its holder's
+// fileGen raising the marks.
 func (p *keyPass) refused(pl *recordPlan) bool {
 	if len(p.given) == 0 {
 		return false

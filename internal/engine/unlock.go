@@ -42,15 +42,18 @@ var errUnlockOtherVault = errors.New("engine: the unlocker expects another vault
 // changes nothing, as at Open: at once for a superseded key, whose key
 // files supersede nothing, and for a retired one once the key-file pass has
 // found that no key file of it that the unlocker opened is a key
-// replacement, a file that supersedes a key current before the pass, which
-// would make the key current as any replacement does (keyPass.refused; the
-// main Claude session's decision on finding
-// retired-refusal-blocks-owner-replacement of the second fix round of the
-// review of slice 4's part A); the pass then gives back what it proved,
-// authenticated and took from the unlocker. When no untried file opens, the
-// unlocker is also tried, within what is left of F-077's caps, on the files
-// of keys/ of stale keys that the session has authenticated, which it
-// never tries otherwise, so an old password is told it is old there too.
+// replacement, a file that supersedes a key current before the pass through
+// a listing of that key with the key that opens a key file of it this
+// device records, which would make the key current as any replacement does
+// (keyPass.refused; the main Claude session's decisions on findings
+// retired-refusal-blocks-owner-replacement and
+// retired-replacement-forged-pair-goes-back of the second and third fix
+// rounds of the review of slice 4's part A); the pass then gives back what
+// it proved, authenticated and took from the unlocker. When no untried file
+// opens, the unlocker is also tried, within what is left of F-077's caps,
+// on the files of keys/ of stale keys that the session has authenticated,
+// which it never tries otherwise, so an old password is told it is old
+// there too.
 //
 // When no file opens, a password or a recovery key gives an error of class
 // wire.Waiting while a file is listed at its correct name but not

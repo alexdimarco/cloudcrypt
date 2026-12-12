@@ -78,7 +78,9 @@ type recordPlan struct {
 	// review of slice 4's part A).
 	stale map[*passFile]bool
 	// replacedBy holds the keys of the key replacements pl records that
-	// authenticated under a key the person's unlocker gave (keyPass.refused).
+	// authenticated under a key the person's unlocker gave, and that list a
+	// key current before the pass with the key under which a key file of it
+	// that this device records authenticated (keyPass.refused).
 	replacedBy map[[16]byte]bool
 	// edges holds, by file, the edges that counted in the rounds.
 	edges map[*passFile][]edge
@@ -266,6 +268,37 @@ func (p *keyPass) choose() *recordPlan {
 		slices.SortFunc(files, p.recordOrder)
 	}
 	sources := slices.Concat(before, ruleA)
+	// opens holds, by key current before the pass, the keys under which a key
+	// file of it that this device records authenticated: its file in keys/,
+	// its stored copy, or its file that left keys/ in this session. verified
+	// holds the replacements that authenticated under a key the person's
+	// unlocker gave and whose listing of a key they supersede, one current
+	// before the pass, gives one of those keys, not merely a key under which
+	// some key file bearing its id authenticates (keyPass.refused; finding
+	// retired-replacement-forged-pair-goes-back of the third fix round of the
+	// review of slice 4's part A). Each such file's history is read once.
+	opens := map[[16]byte]map[*ringKey]bool{}
+	for _, g := range p.files {
+		if a := g.st.auth; a != nil && a.via != nil && p.recorded[g.sha] && current0[g.keyID] {
+			if opens[g.keyID] == nil {
+				opens[g.keyID] = map[*ringKey]bool{}
+			}
+			opens[g.keyID][a.via] = true
+		}
+	}
+	verified := map[*passFile]bool{}
+	for _, f := range replacements {
+		if via := f.st.auth.via; via == nil || !via.root {
+			continue
+		}
+		into := map[[16]byte]bool{}
+		for _, e := range pl.edges[f] {
+			into[e.to] = true
+		}
+		history := f.st.auth.history
+		p.counts.scans += len(history)
+		verified[f] = slices.ContainsFunc(history, func(h histRef) bool { return into[h.id] && opens[h.id][h.k] })
+	}
 	for assumed := sup1; ; {
 		pl.order, pl.replacedBy = nil, map[[16]byte]bool{}
 		replaced := map[[16]byte]bool{}
@@ -275,7 +308,7 @@ func (p *keyPass) choose() *recordPlan {
 				t.add(f)
 				pl.order = append(pl.order, f)
 				replaced[f.keyID] = true
-				if via := f.st.auth.via; via != nil && via.root {
+				if verified[f] {
 					pl.replacedBy[f.keyID] = true
 				}
 			} else {
