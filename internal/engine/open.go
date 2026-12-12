@@ -315,7 +315,7 @@ func (op *opener) open() (*Vault, error) {
 				return nil, waiting(errNoKeyFile)
 			}
 		}
-		if ss, err = openState(op.o.StateRoot, vault); err != nil {
+		if ss, err = openState(op.o, vault); err != nil {
 			return nil, err
 		}
 		if err := ss.noteKeyFiles(op.rows, op.now); err != nil {
@@ -341,7 +341,7 @@ func (op *opener) open() (*Vault, error) {
 			}
 			return nil, err
 		}
-		if ss, err = openState(op.o.StateRoot, opened.Header.VaultID); err != nil {
+		if ss, err = openState(op.o, opened.Header.VaultID); err != nil {
 			opened.Wipe()
 			return nil, err
 		}
@@ -561,7 +561,7 @@ func (op *opener) unlockStored(ss *sessionState, presentErr error) (*format.Open
 func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha256.Size]byte) (*Vault, error) {
 	vault, keyID := opened.Header.VaultID, opened.Header.KeyID
 	ring := newKeyRing()
-	ring.prove(keyID, &opened.VaultKey)
+	ring.root(keyID, &opened.VaultKey)
 	opened.Wipe()
 	ks := newKeySession(vault, keyID, op.rows, op.now, op.o.Limits.FullListing, ss.keyFiles.Files)
 	switch {
@@ -626,10 +626,15 @@ type sessionState struct {
 	timersNewer    bool
 }
 
-// openState opens this device's state of the vault vault under root,
-// creating its folder if it is new (design 6.1), and loads it.
-func openState(root string, vault [16]byte) (*sessionState, error) {
-	d, err := state.Open(root, vault)
+// openState opens this device's state of the vault vault under o.StateRoot,
+// creating its folder if it is new (design 6.1), and loads it. A test may
+// open it through o.openDir instead.
+func openState(o *Options, vault [16]byte) (*sessionState, error) {
+	open := o.openDir
+	if open == nil {
+		open = func(root string, vault [16]byte) (stateDir, error) { return state.Open(root, vault) }
+	}
+	d, err := open(o.StateRoot, vault)
 	if err != nil {
 		return nil, fmt.Errorf("engine: opening this device's state of the vault: %w", err)
 	}
@@ -735,49 +740,80 @@ func loadState(d stateDir) (*sessionState, error) {
 }
 
 // saveKeys saves what a key-file pass recorded, in the order of the slice
-// 4 plan's 3.5: the new keyfiles copies, then anchors, so a key is never
-// recorded before its copy. keyfiles is loaded for it when the session does
-// not hold it, and a copy that no entry records, left by a crash between
-// the two saves, goes with the save. While S4-7 holds, no durable file is
-// saved, and a keyfiles that loads damaged or newer here starts it. A
-// failed save stops the operation before it acts (design 6.3).
+// 4 plan's 3.5: when files are recorded, keyfiles with their new copies and
+// every copy it held, then anchors, so a key is never recorded before its
+// copy; when entries were trimmed (Rule D), anchors, then keyfiles without
+// their copies, so a crash leaves at worst a copy with no entry, which the
+// next save drops, as it drops one left by a crash of either order.
+// keyfiles is loaded for it when the session does not hold it. While S4-7
+// holds, no durable file is saved, and a keyfiles that loads damaged or
+// newer here starts it. A failed save stops the operation before it acts
+// (design 6.3).
 func (ss *sessionState) saveKeys(ks *keySession, res *passResult) error {
 	if ss.durableBad {
 		return nil
 	}
+	recorded := map[[sha256.Size]byte]bool{}
+	for _, e := range res.anchors.Entries {
+		recorded[e.SHA256] = true
+	}
+	stale := false
+	for sum := range ks.copies {
+		stale = stale || !recorded[sum]
+	}
+	if len(res.newCopies) == 0 && !stale {
+		return ss.saveAnchors(res)
+	}
+	kf := ss.keyFiles
+	if kf == nil {
+		loaded, err := ss.dir.LoadKeyFiles()
+		if err := ss.note("keyfiles", true, err); err != nil {
+			return err
+		}
+		if ss.durableBad {
+			return nil
+		}
+		kf = loaded
+	}
+	files := kf.Files
 	if len(res.newCopies) > 0 {
-		kf := ss.keyFiles
-		if kf == nil {
-			loaded, err := ss.dir.LoadKeyFiles()
-			if err := ss.note("keyfiles", true, err); err != nil {
-				return err
-			}
-			if ss.durableBad {
-				return nil
-			}
-			kf = loaded
-		}
-		recorded := map[[sha256.Size]byte]bool{}
-		for _, e := range res.anchors.Entries {
-			recorded[e.SHA256] = true
-		}
-		files := slices.DeleteFunc(slices.Clone(kf.Files), func(c []byte) bool { return !recorded[sha256.Sum256(c)] })
-		files = append(files, res.newCopies...)
-		if err := ss.dir.SaveKeyFiles(&state.KeyFiles{Files: files}); err != nil {
-			return fmt.Errorf("engine: saving keyfiles: %w", err)
-		}
-		clear(ks.copied)
-		for _, c := range files {
-			ks.copied[sha256.Sum256(c)] = true
-		}
-		if ss.keyFiles != nil {
-			ss.keyFiles = &state.KeyFiles{Files: files}
+		files = append(slices.Clone(files), res.newCopies...)
+		if err := ss.saveKeyFiles(ks, files); err != nil {
+			return err
 		}
 	}
-	if res.anchorsChanged {
-		if err := ss.dir.SaveAnchors(res.anchors); err != nil {
-			return fmt.Errorf("engine: saving anchors: %w", err)
+	if err := ss.saveAnchors(res); err != nil {
+		return err
+	}
+	if stale {
+		files = slices.DeleteFunc(slices.Clone(files), func(c []byte) bool { return !recorded[sha256.Sum256(c)] })
+		if err := ss.saveKeyFiles(ks, files); err != nil {
+			return err
 		}
+	}
+	return nil
+}
+
+// saveAnchors saves the anchors a pass changed.
+func (ss *sessionState) saveAnchors(res *passResult) error {
+	if !res.anchorsChanged {
+		return nil
+	}
+	if err := ss.dir.SaveAnchors(res.anchors); err != nil {
+		return fmt.Errorf("engine: saving anchors: %w", err)
+	}
+	return nil
+}
+
+// saveKeyFiles saves files as keyfiles, and makes them what the session
+// knows keyfiles holds.
+func (ss *sessionState) saveKeyFiles(ks *keySession, files [][]byte) error {
+	if err := ss.dir.SaveKeyFiles(&state.KeyFiles{Files: files}); err != nil {
+		return fmt.Errorf("engine: saving keyfiles: %w", err)
+	}
+	ks.noteCopies(files)
+	if ss.keyFiles != nil {
+		ss.keyFiles = &state.KeyFiles{Files: files}
 	}
 	return nil
 }

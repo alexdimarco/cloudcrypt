@@ -228,6 +228,7 @@ func (v *Vault) Status() Status {
 		st.NeedsNewer.MinWriter = f.minWriter
 	}
 	st.KeyFileCopiesMissing = f.copiesMissing
+	st.SupersededKeyFiles, st.KeyFilesOverBudget = f.supersededFiles, f.overBudget
 	st.Waiting.NotDelivered = waitCount(f.notDelivered, v.o.Clock.Now(), v.o.Limits.Grace)
 	st.Stops = f.stops()
 	return st
@@ -253,6 +254,11 @@ type keyFacts struct {
 	// minWriter is the key-file half of the effective minWriter (F-189,
 	// 4.10).
 	minWriter uint16
+	// supersededFiles counts the key files present of a superseded key that
+	// are recorded nowhere, and overBudget the authenticated key files present
+	// of a key not superseded that are recorded nowhere, past the budget (the
+	// slice 4 plan's Rules A and C).
+	supersededFiles, overBudget int
 }
 
 // minWriterAbove reports whether the key-file half of the effective
@@ -276,6 +282,7 @@ func (f *keyFacts) stops() []WriteStop {
 		{f.minWriterAbove(), StopNeedsNewerWriter, "a key file of the vault needs a newer CloudCrypt to write"},
 		{f.stateNewer, StopStateNewer, "a local state file was written by a newer CloudCrypt"},
 		{f.stateDamaged, StopStateDamaged, "both copies of a local state file are damaged"},
+		{f.overBudget > 0, StopKeyFilesOverBudget, "more key files of the vault's current key than this device records; a key replacement ends this"},
 	} {
 		if r.on {
 			stops = append(stops, WriteStop{Reason: r.reason, Detail: r.detail})

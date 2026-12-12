@@ -42,6 +42,24 @@ type Options struct {
 	Chunking ChunkParams
 	// Limits are the engine's times: DefaultLimits() outside tests.
 	Limits Limits
+
+	// budget and openDir are seams for the engine's own tests, unexported so
+	// that no caller sets them (the slice 4 plan's 2.1 and 2.2). budget
+	// lowers the budgets of key files of the plan's section 5, so a test
+	// reaches them with a few files; nil gives defaultKeyBudget, the plan's
+	// numbers. openDir opens this device's state folder of a vault in place
+	// of state.Open, so a test can wrap it (faultDir, the plan's 2.5); nil
+	// gives state.Open.
+	budget  *keyBudget
+	openDir func(root string, vault [16]byte) (stateDir, error)
+}
+
+// keyBudget returns the budgets of key files this session keeps to.
+func (o *Options) keyBudget() keyBudget {
+	if o.budget != nil {
+		return *o.budget
+	}
+	return defaultKeyBudget()
 }
 
 // check refuses Options that no session can use, before anything is drawn
@@ -222,7 +240,7 @@ func (v *Vault) runKeys(ctx context.Context, now time.Time, copies [][]byte, rk 
 	p := &keyPass{
 		ctx: ctx, s: v.s, floor: v.o.Floor, now: now, grace: v.o.Limits.Grace,
 		ks: v.keys, ring: v.ring, anchors: v.anchors, copies: copies,
-		firstSeen: v.ss.firstSeen(), rk: rk, noCopies: v.ss.durableBad,
+		firstSeen: v.ss.firstSeen(), rk: rk, noCopies: v.ss.durableBad, budget: v.o.keyBudget(),
 	}
 	return p.run()
 }
