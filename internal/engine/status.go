@@ -187,7 +187,11 @@ type OverflowFacts struct {
 	// again at each listing of their shard folder, so at each full listing,
 	// and when the keys held change (S4-11).
 	Segments int
-	// SeenTags counts the tags dropped from seen/tags past its budget.
+	// SeenTags counts the tags this session dropped from seen/tags past its
+	// budget, at Open and at each refresh: tags that seen lists only name
+	// first, then tags of merged segments, the least recent first. A tag
+	// dropped loses its withholding check (F-233) and its highest merged
+	// sequence number (the slice 4 plan's 5.7).
 	SeenTags int
 }
 
@@ -274,6 +278,7 @@ func (v *Vault) Status() Status {
 	st.KeyFileCopiesMissing = f.copiesMissing
 	st.SupersededKeyFiles, st.KeyFilesOverBudget = f.supersededFiles, f.overBudget
 	st.Overflow.KeyFiles = f.overKeyFiles
+	st.Overflow.SeenTags = int(v.tagsDropped.Load())
 	st.StaleStoreFiles = v.staleLogs
 	if fail := v.failure.Load(); fail != nil {
 		last := *fail

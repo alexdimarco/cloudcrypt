@@ -337,7 +337,8 @@ type pendingSeg struct {
 // saveSeen saves the rows of the fresh segments of add, and the updates ups
 // of rows of the seen set (rowUpdate), in their seen/xx files, one shard
 // file at a time, each loaded, changed and saved, then, when add holds a
-// segment, seen/tags (the plan's 3.3 and 3.5; design 6.3), and only then
+// segment, seen/tags (the plan's 3.3 and 3.5; design 6.3), within its
+// budget, the tags dropped past it counted (seenTagsWith), and only then
 // adds the fresh rows to the seen set in memory, unmerged until the merge
 // holds them, and gives the rows their updates. A shard whose load gives
 // state.ErrDamaged or state.ErrNewer starts S4-7: no more is saved, and
@@ -399,11 +400,12 @@ func (v *Vault) saveSeen(add []*pendingSeg, ups map[wire.ObjectID]rowUpdate) (st
 		}
 	}
 	if len(add) > 0 {
-		tags := seenTagsWith(v.ss.seenTags, add)
+		tags, dropped := seenTagsWith(v.ss.seenTags, add, v.o.seenTagsBudget())
 		if err := v.ss.dir.SaveSeenTags(tags); err != nil {
 			return false, failed(fmt.Errorf("engine: saving seen/tags: %w", err), false)
 		}
 		v.ss.seenTags = tags
+		v.tagsDropped.Add(int64(dropped))
 	}
 	for _, p := range add {
 		v.seen.add(&p.entry, rowUnmerged)
@@ -473,56 +475,83 @@ func (ss *sessionState) seenEntries(ids []wire.ObjectID) (map[wire.ObjectID]stat
 // names are not counted [judgement: a row counts as above only past its
 // tag's highest number, so no later Open reads it again; a later segment of
 // the same tag names, as F-197 builds it, at least as much, and only
-// withholding reads them, warn-only]. Nothing is repaired while S4-7 holds,
-// when no durable file is saved (the plan's 2.5). A failed save of
-// seen/tags, or a load of a seen/xx file that fails for now, stops Open
-// before it acts (design 6.3).
+// withholding reads them, warn-only].
+//
+// seen/tags keeps its budget here as a refresh does (seenTagsWith): past it,
+// tags are dropped and counted (Status.Overflow.SeenTags), so no save
+// fails with state.ErrOverCap, and a seen/tags over the budget, as an
+// earlier build or a larger budget saved it, is saved within it. The rows of
+// a merged tag that the budget dropped are above seen/tags too, so once it
+// holds the budget's worth of merged tags, which it does from the first
+// merged tag it drops, only a row of a tag it holds as merged counts as
+// above: Open neither reads again the segments of a tag the budget dropped
+// nor adds the tag back, pushing out one merged more recently, at every
+// Open (the main Claude session's decision on finding
+// seen-tags-over-cap-bricks-open, which the owner will confirm) [judgement:
+// a crash that leaves the first row of a new tag out of seen/tags while it
+// is that full loses the tag, as the budget would, until a later segment of
+// the tag merges]. Nothing is repaired while S4-7 holds, when no durable
+// file is saved (the plan's 2.5). A failed save of seen/tags, or a load of a
+// seen/xx file that fails for now, stops Open before it acts (design 6.3).
 func (v *Vault) repairSeenTags(ctx context.Context) error {
 	if v.ss.durableBad {
 		return nil
 	}
-	top := map[[16]byte]uint64{}
+	budget := v.o.seenTagsBudget()
+	// top holds, by the seen set's number of each tag its rows name, the
+	// highest merged sequence number seen/tags records for the tag, 0 when
+	// it does not hold the tag as merged; merged counts its merged tags.
+	top := make([]uint64, len(v.seen.tags))
+	merged := 0
 	for _, t := range v.ss.seenTags.Tags {
-		top[t.Tag] = t.HighestSeq
-	}
-	var above []wire.ObjectID
-	v.seen.each(func(r *seenRow) {
-		if r.flags&rowGone == 0 && r.seq > top[v.seen.tag(r)] {
-			above = append(above, r.id)
-		}
-	})
-	if len(above) == 0 {
-		return nil
-	}
-	slices.SortFunc(above, func(a, b wire.ObjectID) int { return bytes.Compare(a[:], b[:]) })
-	entries, err := v.ss.seenEntries(above)
-	if err != nil || v.ss.durableBad {
-		return err
-	}
-	var add []*pendingSeg
-	for _, id := range above {
-		e, ok := entries[id]
-		if !ok {
+		if t.HighestSeq == 0 {
 			continue
 		}
-		p := &pendingSeg{id: id, rel: e.Name, key: e.KeyID, fresh: true, entry: e}
-		seg, ok, err := v.loadSegment(ctx, p)
-		if err != nil {
+		merged++
+		if i, ok := v.seen.tagAt[t.Tag]; ok {
+			top[i] = t.HighestSeq
+		}
+	}
+	full := merged >= budget
+	var above []wire.ObjectID
+	v.seen.each(func(r *seenRow) {
+		if r.flags&rowGone != 0 || r.seq <= top[r.tag] || full && top[r.tag] == 0 {
+			return
+		}
+		above = append(above, r.id)
+	})
+	var add []*pendingSeg
+	if len(above) > 0 {
+		slices.SortFunc(above, func(a, b wire.ObjectID) int { return bytes.Compare(a[:], b[:]) })
+		entries, err := v.ss.seenEntries(above)
+		if err != nil || v.ss.durableBad {
 			return err
 		}
-		if ok {
-			p.named = slices.Clone(seg.Seen)
+		for _, id := range above {
+			e, ok := entries[id]
+			if !ok {
+				continue
+			}
+			p := &pendingSeg{id: id, rel: e.Name, key: e.KeyID, fresh: true, entry: e}
+			seg, ok, err := v.loadSegment(ctx, p)
+			if err != nil {
+				return err
+			}
+			if ok {
+				p.named = slices.Clone(seg.Seen)
+			}
+			add = append(add, p)
 		}
-		add = append(add, p)
 	}
-	if len(add) == 0 {
+	if len(add) == 0 && len(v.ss.seenTags.Tags) <= budget {
 		return nil
 	}
-	tags := seenTagsWith(v.ss.seenTags, add)
+	tags, dropped := seenTagsWith(v.ss.seenTags, add, budget)
 	if err := v.ss.dir.SaveSeenTags(tags); err != nil {
 		return failed(fmt.Errorf("engine: saving seen/tags: %w", err), false)
 	}
 	v.ss.seenTags = tags
+	v.tagsDropped.Add(int64(dropped))
 	return nil
 }
 
@@ -568,56 +597,140 @@ func (v *Vault) cleanFacts(ctx context.Context) error {
 	return nil
 }
 
+// defaultSeenTagsBudget is the most tags seen/tags keeps (the slice 4 plan's
+// 5.7) [judgement, the plan's number]: half of state's cap
+// (state.MaxSeenTags), so that no save of seen/tags fails with
+// state.ErrOverCap however many tags the seen lists of merged segments
+// name, up to 1,024 a segment (F-108). A session holds seen/tags whole,
+// 64 bytes a tag, so 16 MiB at the budget (the note of 2026-12-12 beside
+// the plan's 5.7).
+const defaultSeenTagsBudget = 1 << 18
+
 // seenTagsWith returns t with the segments of add merged, in the order of
-// add (design 6.2, seen/tags): for each one's tag, the highest sequence
-// number merged and that segment's SHA-256, and for each tag its seen list
-// names, the highest sequence number named (F-108; for withholding, F-233).
-// The tags are kept in the order of their last merge, most recent last, as
-// seen/tags keeps them (the slice 3 review's fitness/seen-tags-has-no-
-// recency): a tag merged now moves to the end, and a tag only named is
-// added at the end when it is new [judgement]. Its budget of 2^18 tags (the
-// plan's 5.7) is not kept yet.
-func seenTagsWith(t *state.SeenTags, add []*pendingSeg) *state.SeenTags {
-	at := map[[16]byte]int{}
-	tags := slices.Clone(t.Tags)
-	for i := range tags {
-		at[tags[i].Tag] = i
+// add (design 6.2, seen/tags), within budget tags (the plan's 5.7), and how
+// many tags it dropped past the budget. For each segment's tag it keeps the
+// highest sequence number merged and that segment's SHA-256, and for each
+// tag its seen list names, the highest sequence number named (F-108; for
+// withholding, F-233).
+//
+// The tags are kept in the order seen/tags keeps them, the least recent
+// first (the slice 3 review's fitness/seen-tags-has-no-recency): the tags
+// that seen lists only name, which no merged segment carries, in the order
+// they were last named, then the tags of merged segments, in the order of
+// their last merge. A tag merged now moves to the end; a tag only named
+// that a seen list of add names moves to the end of those only named; a
+// merged tag that a seen list names keeps its place. Past the budget the
+// least recent are dropped, so every tag only named goes before any tag of a
+// merged segment, and a flood of named tags never pushes out a merged one;
+// within each kind the most recent are kept (the main Claude session's
+// decision on finding seen-tags-over-cap-bricks-open of the review of slice
+// 4's part B1, which the owner will confirm) [judgement: a tag only named is
+// as recent as the last seen list that names it, where the first half of
+// sub-step 7 left it where it was first named]. Only the tags add gives are
+// held apart, so a save costs the tags it returns and those of add, not a
+// second copy of t.
+func seenTagsWith(t *state.SeenTags, add []*pendingSeg, budget int) (*state.SeenTags, int) {
+	// touch is what add gives one tag: the highest sequence number merged
+	// and that segment's SHA-256, the highest one named, and the places in
+	// add of the last segment of the tag (merged) and of the last segment
+	// whose seen list names it (named), -1 for none; old: t holds the tag.
+	type touch struct {
+		st            state.SeenTag
+		merged, named int
+		old           bool
 	}
-	get := func(tag [16]byte) *state.SeenTag {
+	var touched []touch
+	at := map[[16]byte]int{}
+	get := func(tag [16]byte) int {
 		i, ok := at[tag]
 		if !ok {
-			i = len(tags)
-			tags = append(tags, state.SeenTag{Tag: tag})
+			i = len(touched)
+			touched = append(touched, touch{st: state.SeenTag{Tag: tag}, merged: -1, named: -1})
 			at[tag] = i
 		}
-		return &tags[i]
+		return i
 	}
-	// merged holds the place each tag merged now takes, in the order of its
-	// last merge.
-	merged := map[[16]byte]int{}
 	for i, p := range add {
-		st := get(p.entry.Tag)
-		if p.entry.Seq > st.HighestSeq {
-			st.HighestSeq, st.HighestHash = p.entry.Seq, p.entry.SHA256
+		tc := &touched[get(p.entry.Tag)]
+		if p.entry.Seq > tc.st.HighestSeq {
+			tc.st.HighestSeq, tc.st.HighestHash = p.entry.Seq, p.entry.SHA256
 		}
+		tc.merged = i
 		for _, n := range p.named {
-			nt := get(n.Tag)
-			nt.HighestNamed = max(nt.HighestNamed, n.Seq)
+			nc := &touched[get(n.Tag)]
+			nc.st.HighestNamed = max(nc.st.HighestNamed, n.Seq)
+			nc.named = i
 		}
-		merged[p.entry.Tag] = i
 	}
-	slices.SortStableFunc(tags, func(a, b state.SeenTag) int {
-		pa, oka := merged[a.Tag]
-		pb, okb := merged[b.Tag]
-		switch {
-		case oka && okb:
-			return cmp.Compare(pa, pb)
-		case oka:
-			return 1
-		case okb:
-			return -1
+	// The stored order: the tags only named that add does not name, in t's
+	// order; those it names, by their last naming; the merged tags it does
+	// not merge, in t's order; those it merges, by their last merge. Tags
+	// that one seen list names keep the order they had: t's, then the order
+	// in which add first gives them.
+	var namedNow, mergedNow []int
+	pick := func(i int) {
+		switch tc := &touched[i]; {
+		case tc.merged >= 0:
+			mergedNow = append(mergedNow, i)
+		case tc.st.HighestSeq == 0:
+			namedNow = append(namedNow, i)
 		}
-		return 0
-	})
-	return &state.SeenTags{Tags: tags}
+	}
+	// What t holds of a tag of add came first, so its highest merged
+	// sequence number wins a tie.
+	fresh := len(touched)
+	for _, e := range t.Tags {
+		i, ok := at[e.Tag]
+		if !ok {
+			continue
+		}
+		tc := &touched[i]
+		if e.HighestSeq >= tc.st.HighestSeq {
+			tc.st.HighestSeq, tc.st.HighestHash = e.HighestSeq, e.HighestHash
+		}
+		tc.st.HighestNamed = max(tc.st.HighestNamed, e.HighestNamed)
+		if !tc.old {
+			tc.old = true
+			fresh--
+			pick(i)
+		}
+	}
+	for i := range touched {
+		if !touched[i].old {
+			pick(i)
+		}
+	}
+	slices.SortStableFunc(namedNow, func(a, b int) int { return cmp.Compare(touched[a].named, touched[b].named) })
+	slices.SortStableFunc(mergedNow, func(a, b int) int { return cmp.Compare(touched[a].merged, touched[b].merged) })
+	n := len(t.Tags) + fresh
+	keep := min(n, budget)
+	out := make([]state.SeenTag, 0, keep)
+	skip := n - keep
+	emit := func(st state.SeenTag) {
+		if skip > 0 {
+			skip--
+			return
+		}
+		out = append(out, st)
+	}
+	for _, e := range t.Tags {
+		if _, ok := at[e.Tag]; !ok && e.HighestSeq == 0 {
+			emit(e)
+		}
+	}
+	for _, i := range namedNow {
+		emit(touched[i].st)
+	}
+	for _, e := range t.Tags {
+		switch i, ok := at[e.Tag]; {
+		case !ok && e.HighestSeq > 0:
+			emit(e)
+		case ok && touched[i].merged < 0 && touched[i].st.HighestSeq > 0:
+			emit(touched[i].st)
+		}
+	}
+	for _, i := range mergedNow {
+		emit(touched[i].st)
+	}
+	return &state.SeenTags{Tags: out}, n - keep
 }

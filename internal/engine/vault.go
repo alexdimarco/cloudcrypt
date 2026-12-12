@@ -45,10 +45,10 @@ type Options struct {
 	// Limits are the engine's times: DefaultLimits() outside tests.
 	Limits Limits
 
-	// budget, openDir, countPass, published and caps are seams for the
-	// engine's own tests, unexported so that no caller sets them (the slice 4
-	// plan's 2.1 and 2.2). budget lowers the budgets of key files of the plan's
-	// section 5, so a test reaches them with a few files; nil gives
+	// budget, openDir, countPass, published, caps and tagBudget are seams
+	// for the engine's own tests, unexported so that no caller sets them (the
+	// slice 4 plan's 2.1 and 2.2). budget lowers the budgets of key files of
+	// the plan's section 5, so a test reaches them with a few files; nil gives
 	// defaultKeyBudget, the plan's numbers. openDir opens this device's
 	// state folder of a vault in place of state.Open, so a test can wrap it
 	// (faultDir, the plan's 2.5); nil gives state.Open. countPass, when set,
@@ -65,6 +65,18 @@ type Options struct {
 	// files of keys/ and of segments that cannot merge (its 5.7), so a test
 	// reaches them with a few files; nil gives defaultTableCaps.
 	caps *tableCaps
+	// tagBudget lowers the budget of seen/tags of the plan's 5.7, so a test
+	// reaches it with a few tags; 0 gives defaultSeenTagsBudget, the plan's
+	// number.
+	tagBudget int
+}
+
+// seenTagsBudget returns the most tags seen/tags keeps in this session.
+func (o *Options) seenTagsBudget() int {
+	if o.tagBudget > 0 {
+		return o.tagBudget
+	}
+	return defaultSeenTagsBudget
 }
 
 // keyBudget returns the budgets of key files this session keeps to.
@@ -204,6 +216,10 @@ type Vault struct {
 	// staleLogs counts the old generations of the history file that Open
 	// could not remove (layout 4); it is set before Open returns.
 	staleLogs int
+	// tagsDropped counts the tags the session dropped from seen/tags past
+	// its budget (Status.Overflow.SeenTags): changed under the gate, and
+	// read by Status without it.
+	tagsDropped atomic.Int64
 	// life ends when Close begins, so that a refresh stops between two
 	// published steps of a merge rather than make Close wait for the rest
 	// (the plan's 2.3 and 3.3).

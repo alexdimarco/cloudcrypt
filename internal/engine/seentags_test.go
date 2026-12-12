@@ -1,0 +1,268 @@
+// Copyright 2026 DiMarco Technology Solutions Inc
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+package engine
+
+// The test of the budget of seen/tags (the slice 4 plan's 5.7), which a
+// holder of the current key fills through the seen lists of the segments it
+// writes.
+
+import (
+	"bytes"
+	"errors"
+	"slices"
+	"testing"
+
+	"github.com/alexdimarco/cloudcrypt/internal/format"
+	"github.com/alexdimarco/cloudcrypt/internal/state"
+	"github.com/alexdimarco/cloudcrypt/internal/wire"
+)
+
+// TestSeenTagsWithinBudget checks the budget of seen/tags (the slice 4
+// plan's 5.7, as the main Claude session decided on finding
+// seen-tags-over-cap-bricks-open, adversarial, MAJOR, of the review of
+// slice 4's part B1, which the owner will confirm), lowered through Options
+// to 9 tags. In that finding a holder of the current key planted 513
+// segments whose seen lists (F-108) each named 1,024 fresh tags, which took
+// seen/tags past state's cap of 2^19 tags, so that the refresh, and then
+// every Open, failed with state.ErrOverCap. Here a holder of the current key
+// K1 plants segments whose seen lists name fresh tags, in a vault folder
+// that holds K1's key file and a segment of the tag 01, merged at Open.
+//   - Two refreshes merge a segment of the tag 40 whose seen list names six
+//     fresh tags, then one of the tag 41 naming six others: seen/tags keeps
+//     the 3 tags of merged segments and the six tags named last, and
+//     Status.Overflow counts the six named first as dropped, since a tag
+//     that seen lists only name ranks below every tag of a merged segment.
+//   - A reopen succeeds, and saves no seen/tags, since no row of the seen
+//     set is above it. A segment of the tag 42 then names one of the six
+//     tags again, which makes it the most recently named, so the refresh,
+//     with 4 merged tags, drops the one named least recently. Six segments
+//     of the tags 43 to 48 with no seen list then make 10 merged tags:
+//     seen/tags keeps the 9 merged most recently, dropping the tag 01 and
+//     the five tags only named.
+//   - A second reopen succeeds and saves no seen/tags: the row of the tag
+//     01, whose tag the budget dropped, is neither read again nor added back
+//     to seen/tags, so no reopen pushes out another tag for it. The view
+//     still holds that segment's folder.
+//   - In a vault folder of its own, the segments of the tags 40 and 41
+//     arrive together, and the refresh's save of seen/tags fails after their
+//     seen/xx files were saved, as a crash between the two leaves state. The
+//     reopen's repair reads both segments again, keeps the 3 merged tags and
+//     the six tags of the segment it merges last, by object id, and counts
+//     the six others. A reopen under a budget of 5 then saves seen/tags
+//     within it, as for a seen/tags that an earlier build saved past the
+//     budget: the 3 merged tags and the last 2 of those six, counting 4.
+//
+// Each save of seen/tags holds at most the budget, and the plan's budget of
+// 2^18 tags is below state's cap, so no save of seen/tags fails with
+// state.ErrOverCap.
+//
+// Rules: F-108.
+// Break it by: rank a tag that seen lists only name with the tags of merged
+// segments, by when it was last named.
+func TestSeenTagsWithinBudget(t *testing.T) {
+	if defaultSeenTagsBudget >= state.MaxSeenTags {
+		t.Fatalf("the budget of seen/tags is %d tags, at or past state's cap of %d", defaultSeenTagsBudget, state.MaxSeenTags)
+	}
+	const budget = 9
+	lv := newListingVault(t, "seen tags budget")
+	tv, k1 := lv.tv, lv.k1
+	tag := func(b ...byte) (t [16]byte) {
+		copy(t[:], b)
+		return t
+	}
+	// names returns the six fresh tags EE n j, for j from 0 to 5, each named
+	// at sequence number 3, in the order of their bytes (F-108).
+	names := func(n byte) []format.SeenEntry {
+		var out []format.SeenEntry
+		for j := range 6 {
+			out = append(out, format.SeenEntry{Tag: tag(0xEE, n, byte(j)), Seq: 3})
+		}
+		return out
+	}
+	// named returns the tags of es with the sequence numbers they name.
+	named := func(es []format.SeenEntry) map[[16]byte]uint64 {
+		m := map[[16]byte]uint64{}
+		for _, e := range es {
+			m[e.Tag] = e.Seq
+		}
+		return m
+	}
+	tags := func(devs ...byte) [][16]byte {
+		var out [][16]byte
+		for _, d := range devs {
+			out = append(out, tag(d))
+		}
+		return out
+	}
+	// seg returns a segment under K1 of the device tag dev, at sequence
+	// number 1, whose seen list is seen and which puts the folder dev-1.
+	seg := func(dev byte, seen []format.SeenEntry) []byte {
+		return segmentSeen(tv, k1, dev, 1, [32]byte{}, seen, folderPut(dev, 1, 1))
+	}
+	n0, n1 := names(0), names(1)
+	s01, s40, s41 := seg(1, nil), seg(0x40, n0), seg(0x41, n1)
+
+	// want fails t unless seen/tags, as saved under root, holds at most the
+	// budget, and exactly the tags of merged, each with a merged sequence
+	// number, and those of only, which no merged segment carries, each at
+	// the sequence number only gives.
+	want := func(t *testing.T, when, root string, merged [][16]byte, only map[[16]byte]uint64) {
+		t.Helper()
+		got := readState(t, root, tv.ID).tags
+		if len(got) > budget {
+			t.Errorf("%s: seen/tags holds %d tags, past the budget of %d", when, len(got), budget)
+		}
+		have := map[[16]byte]state.SeenTag{}
+		for _, st := range got {
+			have[st.Tag] = st
+		}
+		for _, m := range merged {
+			switch st, ok := have[m]; {
+			case !ok:
+				t.Errorf("%s: seen/tags lacks the merged tag %x", when, m[:1])
+			case st.HighestSeq == 0:
+				t.Errorf("%s: seen/tags holds the tag %x as only named, not merged", when, m[:1])
+			}
+		}
+		for n, seq := range only {
+			switch st, ok := have[n]; {
+			case !ok:
+				t.Errorf("%s: seen/tags lacks the named tag %x", when, n[:3])
+			case st.HighestSeq != 0 || st.HighestNamed != seq:
+				t.Errorf("%s: seen/tags holds the named tag %x merged at %d and named at %d; want only named, at %d", when, n[:3], st.HighestSeq, st.HighestNamed, seq)
+			}
+		}
+		if len(have) != len(merged)+len(only) {
+			var all [][]byte
+			for _, st := range got {
+				all = append(all, st.Tag[:3])
+			}
+			t.Errorf("%s: seen/tags holds the %d tags %x; want the %d merged and the %d only named", when, len(got), all, len(merged), len(only))
+		}
+	}
+	overflow := func(t *testing.T, when string, v *Vault, n int) {
+		t.Helper()
+		if got := v.Status().Overflow.SeenTags; got != n {
+			t.Errorf("%s: Status.Overflow counts %d tags dropped from seen/tags, want %d", when, got, n)
+		}
+	}
+	savedTags := func(d *faultDir) bool { return slices.Contains(d.Calls(), "SaveSeenTags") }
+
+	o, clock := testOptions(t, "seen tags budget")
+	o.tagBudget = budget
+	o, dir := withFaultDir(o)
+	f := newVaultFolder(t)
+	root := f.Root()
+	putKeyFile(t, f, 0, lv.kf0)
+	plantFile(t, root, "log/"+segName(s01), s01)
+	refresh := func(v *Vault, segs ...[]byte) {
+		t.Helper()
+		for _, s := range segs {
+			plantFile(t, root, "log/"+segName(s), s)
+		}
+		clock.Advance(o.Limits.FullListing)
+		mustRefresh(t, v)
+	}
+
+	v := mustOpen(t, f, lv.u, o)
+	refresh(v, s40)
+	want(t, "after the segment of the tag 40", o.StateRoot, tags(1, 0x40), named(n0))
+	overflow(t, "after the segment of the tag 40", v, 0)
+	refresh(v, s41)
+	want(t, "after the segment of the tag 41", o.StateRoot, tags(1, 0x40, 0x41), named(n1))
+	overflow(t, "after the segment of the tag 41", v, 6)
+	if err := v.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	v = mustOpen(t, f, lv.u, o)
+	if savedTags(dir()) {
+		t.Error("the reopen saved seen/tags, which no row of the seen set is above")
+	}
+	overflow(t, "after the reopen", v, 0)
+	for _, d := range []byte{1, 0x40, 0x41} {
+		if _, ok := v.Snapshot().Node(format.NodeID{d, 1}); !ok {
+			t.Errorf("after the reopen, the view lacks the folder %x-1", d)
+		}
+	}
+	again := []format.SeenEntry{{Tag: n1[0].Tag, Seq: 4}}
+	refresh(v, seg(0x42, again))
+	left := named(n1)
+	left[n1[0].Tag] = 4
+	delete(left, n1[1].Tag)
+	want(t, "after the segment of the tag 42", o.StateRoot, tags(1, 0x40, 0x41, 0x42), left)
+	overflow(t, "after the segment of the tag 42", v, 1)
+	var flood [][]byte
+	for d := byte(0x43); d <= 0x48; d++ {
+		flood = append(flood, seg(d, nil))
+	}
+	refresh(v, flood...)
+	kept := tags(0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48)
+	want(t, "after the segments of the tags 43 to 48", o.StateRoot, kept, nil)
+	overflow(t, "after the segments of the tags 43 to 48", v, 7)
+	if err := v.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	v = mustOpen(t, f, lv.u, o)
+	if savedTags(dir()) {
+		t.Error("the second reopen saved seen/tags: it added back a tag that the budget dropped")
+	}
+	overflow(t, "after the second reopen", v, 0)
+	want(t, "after the second reopen", o.StateRoot, kept, nil)
+	if _, ok := v.Snapshot().Node(format.NodeID{1, 1}); !ok {
+		t.Error("after the second reopen, the view lacks the folder of the segment of the tag 01, whose tag seen/tags dropped")
+	}
+	if err := v.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// The crash between the seen/xx files and seen/tags, in a vault folder
+	// and a state of its own.
+	oc, clockc := testOptions(t, "seen tags budget crash")
+	oc.tagBudget = budget
+	oc, dirc := withFaultDir(oc)
+	fc := newVaultFolder(t)
+	putKeyFile(t, fc, 0, lv.kf0)
+	plantFile(t, fc.Root(), "log/"+segName(s01), s01)
+	v = mustOpen(t, fc, lv.u, oc)
+	for _, s := range [][]byte{s40, s41} {
+		plantFile(t, fc.Root(), "log/"+segName(s), s)
+	}
+	clockc.Advance(oc.Limits.FullListing)
+	dirc().failCalls(func(call string) error {
+		if call == "SaveSeenTags" {
+			return errInjected
+		}
+		return nil
+	})
+	if _, err := v.Refresh(t.Context()); !errors.Is(err, errInjected) {
+		t.Fatalf("the refresh whose save of seen/tags fails gives %v, want the injected failure", err)
+	}
+	if err := v.Close(); err != nil {
+		t.Fatal(err)
+	}
+	v = mustOpen(t, fc, lv.u, oc)
+	last := n0
+	if id40, id41 := wire.ObjectIDOf(s40), wire.ObjectIDOf(s41); bytes.Compare(id41[:], id40[:]) > 0 {
+		last = n1
+	}
+	want(t, "after the reopen's repair", oc.StateRoot, tags(1, 0x40, 0x41), named(last))
+	overflow(t, "after the reopen's repair", v, 6)
+	if err := v.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// seen/tags as a larger budget saved it, opened under a budget of 5.
+	oc.tagBudget = 5
+	v = mustOpen(t, fc, lv.u, oc)
+	want(t, "after a reopen under a budget of 5", oc.StateRoot, tags(1, 0x40, 0x41), named(last[4:]))
+	overflow(t, "after a reopen under a budget of 5", v, 4)
+	if err := v.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
