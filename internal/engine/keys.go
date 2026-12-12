@@ -359,18 +359,27 @@ func (r *keyRing) root(id [16]byte, k *seal.Key) *ringKey {
 	return rk
 }
 
-// roots returns the ids of the keys the person's unlocker gave: the keys of
-// the key files it opened itself, not those their history blocks gave.
-func (r *keyRing) roots() map[[16]byte]bool {
-	ids := map[[16]byte]bool{}
-	for id, ks := range r.keys {
-		for _, k := range ks {
-			if k.root {
-				ids[id] = true
-			}
+// rootUndoable is root, and also returns a function that puts the ring back
+// as it was before, for an unlocker that is then refused (F-213, as draft 7
+// amends its last sentence): a key that was new to the ring leaves it, wiped,
+// and one the ring held already gets back what it was, a candidate or a key
+// proven before.
+func (r *keyRing) rootUndoable(id [16]byte, k *seal.Key) (*ringKey, func()) {
+	for _, rk := range r.keys[id] {
+		if seal.Equal(rk.key[:], k[:]) {
+			proven, root := rk.proven, rk.root
+			rk.proven, rk.root = true, true
+			return rk, func() { rk.proven, rk.root = proven, root }
 		}
 	}
-	return ids
+	rk := r.root(id, k)
+	return rk, func() {
+		r.keys[id] = slices.DeleteFunc(r.keys[id], func(x *ringKey) bool { return x == rk })
+		if len(r.keys[id]) == 0 {
+			delete(r.keys, id)
+		}
+		r.discard(rk)
+	}
 }
 
 // provenKey returns the first proven key the ring holds for id, or nil.
@@ -496,6 +505,15 @@ const (
 	// not superseded. The session judges it again once a pass supersedes a
 	// key, which may free the budget.
 	leftOver
+	// leftRetired: its key is one this device records as retired, with no
+	// key file of it recorded, and the file is no key replacement, so the key
+	// stays no current key (F-213, as draft 7 amends its last sentence, with
+	// the main Claude session's decision on finding
+	// retired-refusal-blocks-owner-replacement of the second fix round of the
+	// review of slice 4's part A). It stops nothing and is counted in no fact
+	// [judgement]. The session judges it again once its key is recorded as
+	// current, by a replacement in another key file, or as superseded.
+	leftRetired
 )
 
 // histRef is one history entry of an authenticated key file: the key id it
@@ -624,8 +642,10 @@ func (ks *keySession) noteRetries(read, again map[string]bool, now time.Time, fu
 // untried returns the files of keys/ that an Unlock tries (design 7.7): the
 // parsed files the session has not authenticated, set-aside ones included.
 // Whether a file still arriving keeps the unlocker waiting is judged against
-// every delivered file of the vault, as at Open (opener.arriving), not
-// against these alone (finding unlock-waits-for-junk-below-current-filegen).
+// this device's fileGen mark, as at Open (opener.arriving; finding
+// unlock-waiting-unrecorded-filegen of the second fix round of the review of
+// slice 4's part A), not against these files (finding
+// unlock-waits-for-junk-below-current-filegen).
 func (ks *keySession) untried(rows []keyRow) []keyRow {
 	var out []keyRow
 	for i := range rows {
@@ -650,6 +670,25 @@ func (ks *keySession) authenticatedOf(rows []keyRow, keep func(id [16]byte) bool
 		}
 	}
 	return out
+}
+
+// markOpened marks the key file of SHA-256 sum as one whose password slot
+// the person's password, or whose recovery slot the recovery key, u opened
+// in this session (pwOpened, recOpened), and returns a function that takes
+// the mark back, for an unlocker that is then refused.
+func (ks *keySession) markOpened(sum [sha256.Size]byte, u *Unlocker) func() {
+	var marks map[[sha256.Size]byte]bool
+	switch {
+	case u.Password != nil:
+		marks = ks.pwOpened
+	case u.RecoveryKey != nil:
+		marks = ks.recOpened
+	}
+	if marks == nil || marks[sum] {
+		return func() {}
+	}
+	marks[sum] = true
+	return func() { delete(marks, sum) }
 }
 
 // authenticated reports whether the key file of SHA-256 sum authenticated
@@ -720,6 +759,14 @@ type keyPass struct {
 	// rk is the recovery key the person typed for this call, if any, tried
 	// on the key files whose password slot F-076 refused (F-083).
 	rk *format.RecoveryKey
+	// given holds the ids of the keys the person's unlocker gave in this
+	// call, at Open or Unlock, those rk opened in the pass included; it is
+	// empty for a refresh. When each is stale, the pass refuses the unlocker
+	// unless a key file of one of them is a key replacement it records
+	// (refused). rollback puts back what the pass gave the unlocker, the
+	// ring's roots and the files the recovery key opened, when it is refused.
+	given    map[[16]byte]bool
+	rollback []func()
 	// noCopies: no durable file is saved while S4-7 holds, so no copy is
 	// gathered for keyfiles.
 	noCopies bool
@@ -735,6 +782,11 @@ type keyPass struct {
 	sup0     map[[16]byte]bool
 	trusted  map[[16]byte]bool
 	recTried map[[sha256.Size]byte]bool
+	// retiredOnly holds the keys this device's state records as retired
+	// while it records no key file of them and no supersession: such a key
+	// becomes current only through a key replacement (F-213, as draft 7
+	// amends its last sentence).
+	retiredOnly map[[16]byte]bool
 	// newly holds the ring's keys that first became proven in this pass,
 	// and sizes the length of each file of the pass, by SHA-256.
 	newly map[*ringKey]bool
@@ -804,7 +856,9 @@ type passResult struct {
 // decides which files are recorded (plan), and everything else is decided
 // from the files recorded and the superseded keys that follow from them. A
 // pass that ends with an error, as when its context is canceled while it
-// reads a key file, takes back what it proved and authenticated (undo).
+// reads a key file, takes back what it proved and authenticated (undo). A
+// pass that refuses the person's unlocker (refused) gives ErrStaleKey, and
+// also takes back what it gave that unlocker (rollback).
 func (p *keyPass) run() (res *passResult, err error) {
 	defer func() {
 		if err != nil {
@@ -820,6 +874,12 @@ func (p *keyPass) run() (res *passResult, err error) {
 	}
 	p.counts.history, p.counts.cutoffs = p.held()
 	pl := p.plan()
+	if p.refused(pl) {
+		for i := len(p.rollback) - 1; i >= 0; i-- {
+			p.rollback[i]()
+		}
+		return nil, ErrStaleKey
+	}
 	p.dropReadings(pl)
 	res = &passResult{superseded: pl.sup, undo: p.undo}
 	p.trim(pl)
@@ -834,7 +894,7 @@ func (p *keyPass) run() (res *passResult, err error) {
 			res.facts.notDelivered = append(res.facts.notDelivered, time.Unix(0, p.firstSeen["keys/"+r.name]))
 		}
 	}
-	p.settle(res)
+	p.settle(res, pl)
 	p.ks.prune()
 	return res, nil
 }
@@ -863,10 +923,44 @@ func (p *keyPass) undo() {
 	}
 }
 
+// refused reports whether the pass refuses the person's unlocker, so a
+// device never goes back to an older key because someone typed an old
+// password (F-213, as draft 7 amends its last sentence; design 5.2 step 4;
+// M2-D22, M2-D68): every key the unlocker gave in this call is one this
+// device's state records as superseded, or as retired with no key file of
+// it recorded, and no key file of such a retired key that the unlocker
+// opened itself, under the key it gave, is a key replacement that pl
+// records, one that supersedes a key current before the pass (the slice 4
+// plan's 4.3). Such a replacement makes its key current as any replacement
+// does, so the owner's replacement of a key passes even when a holder of the
+// replaced key listed the new key's id with bytes that are not its key, and
+// this device recorded that listing as a retirement (the main Claude
+// session's decision on finding retired-refusal-blocks-owner-replacement of
+// the second fix round of the review of slice 4's part A): a holder of an
+// old key cannot list a current key with that key's own key, so an old
+// password stays refused. A superseded key never passes, since its key files
+// supersede nothing (F-213). Only the keys of the key files the unlocker
+// opens itself count, not keys that their history blocks give: otherwise a
+// holder of a retired key could list a key it made, beside that key's own
+// key file, and the old password would open the vault on the retired key
+// again, its holder's fileGen raising the marks.
+func (p *keyPass) refused(pl *recordPlan) bool {
+	if len(p.given) == 0 {
+		return false
+	}
+	for id := range p.given {
+		if stale := p.sup0[id] || p.retiredOnly[id]; !stale || pl.replacedBy[id] {
+			return false
+		}
+	}
+	return true
+}
+
 // prepare reads what the pass starts from: the recorded key files, the
-// recorded superseded keys and the trusted keys, the current keys this
-// device's state records, or, when it records none, the key the unlocker
-// opened (S4-8); then it gathers the files.
+// recorded superseded keys, the keys recorded as retired alone, and the
+// trusted keys, the current keys this device's state records, or, when it
+// records none, the key the unlocker opened (S4-8); then it gathers the
+// files.
 func (p *keyPass) prepare() {
 	p.recorded = map[[sha256.Size]byte]bool{}
 	p.sup0 = setOf(p.anchors.Superseded)
@@ -879,6 +973,13 @@ func (p *keyPass) prepare() {
 	}
 	if len(p.trusted) == 0 {
 		p.trusted[p.ks.unlocked] = true
+	}
+	p.retiredOnly = map[[16]byte]bool{}
+	stale := staleKeys(p.anchors)
+	for _, id := range p.anchors.Retired {
+		if stale(id) && !p.sup0[id] {
+			p.retiredOnly[id] = true
+		}
 	}
 	p.recTried = map[[sha256.Size]byte]bool{}
 	p.newly = map[*ringKey]bool{}
@@ -1155,7 +1256,11 @@ func rankKeys(a, b *ringKey, pw map[*ringKey]bool) int {
 // a key file whose password slot F-076 refused and that this device has not
 // recorded: once the recovery key authenticates it, F-081 applies to it
 // like any other (F-083; design 7.1). Its key is then proven, as the
-// person's own.
+// person's own, and is one the unlocker gave (given), which the pass takes
+// back if it refuses the unlocker (rollback). A key this device records as
+// retired, with no key file of it recorded, still becomes current only
+// through a key replacement (plan; the first fix round's open item on a
+// recovery key that opens such a key's file beside a current key's).
 func (p *keyPass) tryRecovery(f *passFile) (bool, error) {
 	if p.rk == nil || p.recTried[f.sha] {
 		return false, nil
@@ -1171,8 +1276,14 @@ func (p *keyPass) tryRecovery(f *passFile) (bool, error) {
 	if err != nil {
 		return false, nil
 	}
-	p.ks.recOpened[f.sha] = true
-	p.take(f, o, p.ring.root(o.Header.KeyID, &o.VaultKey))
+	if !p.ks.recOpened[f.sha] {
+		p.ks.recOpened[f.sha] = true
+		p.rollback = append(p.rollback, func() { delete(p.ks.recOpened, f.sha) })
+	}
+	rk, undo := p.ring.rootUndoable(o.Header.KeyID, &o.VaultKey)
+	p.rollback = append(p.rollback, undo)
+	p.given[o.Header.KeyID] = true
+	p.take(f, o, rk)
 	return true, nil
 }
 

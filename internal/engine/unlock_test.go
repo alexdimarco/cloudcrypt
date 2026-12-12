@@ -123,7 +123,9 @@ func TestUnlockWaitsForArrivingKeyFile(t *testing.T) {
 //   - K2's key file lists K1 with a key that is not K1's, so this device
 //     recorded K1 as retired, and cannot authenticate K1's key file once it
 //     arrives: K1's password and K1's keychain key open that file, and each
-//     is refused (finding old-password-retired-key-becomes-current).
+//     is refused (finding old-password-retired-key-becomes-current), since
+//     that file is no key replacement, which would make K1 current instead
+//     (TestRetiredKeyReplacementBecomesCurrent).
 //
 // K2 stays the key KeyForKeychain gives.
 //
@@ -209,11 +211,14 @@ func TestUnlockRefusesOlderKey(t *testing.T) {
 // keeps Unlock waiting (design 7.7, "Unlock", with its notes; the slice 4
 // plan's 3.1 step 5; finding unlock-waits-for-junk-below-current-filegen of
 // the review of slice 4's part A): only one listed at its correct name with
-// a name's fileGen above that of every delivered key file of the vault, the
-// ones the session authenticated included, as at Open, since a newer key
-// file's fileGen is above every one its writer recorded (F-054). The session
-// authenticated the current key's file of fileGen 5; bytes that are no key
-// file are left at a correct name:
+// a name's fileGen above the fileGen mark this device records, which the key
+// files the session authenticated set, as at Open, since a newer key file's
+// fileGen is above every one its writer recorded (F-054). Before the second
+// fix round's finding unlock-waiting-unrecorded-filegen this read "above
+// that of every delivered key file of the vault", which gives the same
+// answers here (TestArrivingKeyFileJudgedByMarks has the cases that differ).
+// The session authenticated the current key's file of fileGen 5, its mark;
+// bytes that are no key file are left at a correct name:
 //   - of fileGen 3 or 5: a wrong password gets format.ErrUnlock at Unlock,
 //     as at Open, not an error of class wire.Waiting;
 //   - of fileGen 6: Unlock waits, an error of class wire.Waiting.
@@ -246,6 +251,202 @@ func TestUnlockWaitsOnlyForNewerKeyFile(t *testing.T) {
 			_, err = Open(t.Context(), f, u, o)
 			if got := wire.ClassOf(err) == wire.Waiting; got != c.waiting || (!c.waiting && !errors.Is(err, format.ErrUnlock)) {
 				t.Errorf("Open with a wrong password gives %v; want class Waiting: %v, else format.ErrUnlock", err, c.waiting)
+			}
+		})
+	}
+}
+
+// TestArrivingKeyFileJudgedByMarks checks which key file still arriving
+// keeps an unlocker waiting, as the main Claude session refined the slice 4
+// plan's 3.1 step 5 toward M2R-21 (finding unlock-waiting-unrecorded-filegen
+// of the second fix round of the review of slice 4's part A; design 7.7,
+// "Unlock", with its notes): a key file listed at its correct name but not
+// delivered may be a new key file when its name's fileGen is above the
+// fileGen mark this device recorded, since a new key file's fileGen is above
+// every fileGen its writer recorded (F-054), and a device records fileGens
+// only from key files that authenticated and are not superseded (F-081). A
+// key file delivered says nothing of it, whatever its fileGen, when it is
+// junk or of a superseded key. This device recorded K1, then the replacement
+// K2 at fileGen 2, so its mark is 2. Delivered at fileGen 1000 is:
+//   - a key file of K1 that a holder of K1 wrote, which the device
+//     authenticates under K1's key from K2's key file and, K1 being
+//     superseded, records nowhere;
+//   - or a key file of a key the device does not hold, which Locks the vault
+//     (F-082's state, cited with Commit in slice 5).
+//
+// The owner's next replacement K3 is listed at fileGen 3, not delivered: K3's
+// password, at Unlock and at Open, gets an error of class wire.Waiting,
+// never format.ErrUnlock. Once K3's key file is whole, K3's password unlocks
+// it, and K3 is current.
+//
+// Rules: F-078, F-054, F-081.
+// Break it by: compare a name's fileGen with every delivered key file of
+// the vault, as before this change.
+func TestArrivingKeyFileJudgedByMarks(t *testing.T) {
+	tv := newTestVault(t, "arriving judged by marks")
+	k1, k2, k3 := tv.newKey(0), tv.newKey(1), tv.newKey(2)
+	const p1, p2, p3, holders = "the first password", "the second password", "the third password", "the holder's password"
+	f3 := tv.keyFile(k3, 3, p3, withHistory(k2, k1))
+	for _, c := range []struct {
+		name string
+		high []byte
+	}{
+		{"a superseded key's key file", tv.keyFile(k1, 1000, holders)},
+		{"a key file of a key not held", tv.keyFile(tv.newKey(5), 1000, holders)},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			o, _ := testOptions(t, "arriving judged by marks "+c.name)
+			f := newVaultFolder(t)
+			putKeyFile(t, f, 0, tv.keyFile(k1, 0, p1))
+			putKeyFile(t, f, 2, tv.keyFile(k2, 2, p2, withHistory(k1)))
+			v := mustOpen(t, f, Unlocker{Password: []byte(p2), VaultID: tv.ID}, o)
+			defer v.Close()
+			putKeyFile(t, f, 1000, c.high)
+			mustRefresh(t, v)
+			if a := loadAnchors(t, o.StateRoot, tv.ID); a.MarkFileGen != 2 {
+				t.Fatalf("after the key file of fileGen 1000, the fileGen mark is %d; want 2, K2's key file's", a.MarkFileGen)
+			}
+			name := keyFileName(f3, 3)
+			plantFile(t, f.Root(), "keys/"+name, f3[:len(f3)/2])
+			u := Unlocker{Password: []byte(p3), VaultID: tv.ID}
+			if err := v.Unlock(t.Context(), u); wire.ClassOf(err) != wire.Waiting {
+				t.Errorf("while K3's key file arrives, Unlock with K3's password gives %v; want an error of class Waiting", err)
+			}
+			if _, err := Open(t.Context(), f, u, o); wire.ClassOf(err) != wire.Waiting {
+				t.Errorf("while K3's key file arrives, Open with K3's password gives %v; want an error of class Waiting", err)
+			}
+			plantFile(t, f.Root(), "keys/"+name, f3)
+			if err := v.Unlock(t.Context(), u); err != nil {
+				t.Fatalf("with K3's key file whole, Unlock with K3's password gives %v", err)
+			}
+			if item := v.KeyForKeychain(); item.KeyID != k3.ID {
+				t.Errorf("after the Unlock, KeyForKeychain gives key %x; want K3's", item.KeyID)
+			}
+		})
+	}
+}
+
+// TestUnlockTriesPastStaleKeyFiles checks that Open and Unlock keep trying
+// their unlocker past a key file of a stale key, one this device records as
+// superseded, or as retired with no key file of it recorded, and refuse with
+// ErrStaleKey only when no key file of another key opens (the main Claude
+// session's decision on the first fix round's open item on the recovery
+// key; F-077's order; F-213, as draft 7 amends it). A recovery key can open
+// key files of several keys, since a recovery slot binds no fileGen and can
+// be copied into a forged key file (F-062), and so can a password a person
+// kept across a key replacement. K2 replaced K1, so K1 is superseded, and a
+// holder of K1 writes a K1 key file of fileGen 1000 that the vault's
+// recovery key opens, or that K2's password does:
+//   - Open with that recovery key, also when joining, which reads this
+//     device's state of the vault only once a file opens, or with K2's
+//     password, opens the vault on K2, though the K1 file comes first in
+//     F-077's order, and records nothing of K1;
+//   - in a session that holds K2, the owner's next replacement K3 arrives at
+//     fileGen 3, beside that K1 file, before a refresh reads either: Unlock
+//     with the recovery key, which opens both, unlocks K3, which supersedes
+//     K2.
+//
+// Rules: F-077, F-213.
+// Break it by: stop at the first key file that opens, whatever its key, as
+// before this change.
+func TestUnlockTriesPastStaleKeyFiles(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		u    func(r *replaced) Unlocker
+		// holders is the password of the K1 file of fileGen 1000.
+		holders func(r *replaced) string
+	}{
+		{"the recovery key", func(r *replaced) Unlocker { return Unlocker{RecoveryKey: r.tv.recoveryKey(), VaultID: r.tv.ID} },
+			func(*replaced) string { return "the holder's password" }},
+		{"the recovery key, joining", func(r *replaced) Unlocker { return Unlocker{RecoveryKey: r.tv.recoveryKey()} },
+			func(*replaced) string { return "the holder's password" }},
+		{"K2's password", func(r *replaced) Unlocker { return Unlocker{Password: []byte(r.p2), VaultID: r.tv.ID} },
+			func(r *replaced) string { return r.p2 }},
+	} {
+		t.Run("Open with "+c.name, func(t *testing.T) {
+			r := newReplaced(t, "tries past stale "+c.name)
+			putKeyFile(t, r.f, 1000, r.tv.keyFile(r.k1, 1000, c.holders(r)))
+			before := keyState(t, r.o.StateRoot)
+			v, err := Open(t.Context(), r.s, c.u(r), r.o)
+			if err != nil {
+				t.Fatalf("Open with %s gives %v; want nil, K2's key file opening", c.name, err)
+			}
+			defer v.Close()
+			if item := v.KeyForKeychain(); item.KeyID != r.k2.ID {
+				t.Errorf("Open with %s: KeyForKeychain gives key %x; want K2's", c.name, item.KeyID)
+			}
+			if after := keyState(t, r.o.StateRoot); !maps.EqualFunc(after, before, bytes.Equal) {
+				t.Error("the Open recorded something of the K1 key file")
+			}
+		})
+	}
+
+	t.Run("Unlock with the recovery key", func(t *testing.T) {
+		r := newReplaced(t, "tries past stale unlock")
+		k3 := r.tv.newKey(2)
+		v := mustOpen(t, r.s, Unlocker{VaultKey: &r.k2.Key, KeyID: r.k2.ID, VaultID: r.tv.ID}, r.o)
+		defer v.Close()
+		putKeyFile(t, r.f, 1000, r.tv.keyFile(r.k1, 1000, "the holder's password"))
+		putKeyFile(t, r.f, 3, r.tv.keyFile(k3, 3, "the third password", withHistory(r.k2, r.k1)))
+		if err := v.Unlock(t.Context(), Unlocker{RecoveryKey: r.tv.recoveryKey(), VaultID: r.tv.ID}); err != nil {
+			t.Fatalf("Unlock with the recovery key gives %v; want nil, K3's key file opening", err)
+		}
+		a := loadAnchors(t, r.o.StateRoot, r.tv.ID)
+		if !recordsKey(a, k3) || !sameIDs(a.Superseded, [][16]byte{r.k1.ID, r.k2.ID}) {
+			t.Errorf("after the Unlock, anchors records K3's key file: %v, and superseded %x; want K3's, and K1 and K2 superseded", recordsKey(a, k3), a.Superseded)
+		}
+		if item := v.KeyForKeychain(); item.KeyID != k3.ID {
+			t.Errorf("after the Unlock, KeyForKeychain gives key %x; want K3's", item.KeyID)
+		}
+	})
+}
+
+// TestStaleKeyFilesCountTowardPasswordCaps checks that the tries past key
+// files of a stale key, as TestUnlockTriesPastStaleKeyFiles makes them, stay
+// within F-077's caps on one password attempt, at most 8 files and 4 sets
+// of Argon2id numbers. K2 replaced K1, so K1 is superseded, and a holder of
+// K1 who knows K2's password writes key files of K1 that it opens, at
+// fileGens above that of K2's key file:
+//   - with seven, Open with K2's password tries them, then K2's key file,
+//     the eighth, and opens the vault on K2;
+//   - with eight, F-077's caps leave no try for K2's key file, which is read
+//     only when keys/ is read, and Open refuses with ErrStaleKey: F-077's
+//     residual, which the recovery key escapes, since F-077 caps only a
+//     password's tries, each an Argon2id derivation [judgement: a recovery
+//     key's tries derive no Argon2id key (F-147), and the engine caps none,
+//     as format.UnlockWithRecoveryKey does not]; the recovery key opens the
+//     vault on K2.
+//
+// Rules: F-077, F-213.
+// Break it by: give the tries past a stale key's file a budget of their
+// own.
+func TestStaleKeyFilesCountTowardPasswordCaps(t *testing.T) {
+	for _, n := range []int{7, 8} {
+		t.Run(fmt.Sprintf("%d key files of K1", n), func(t *testing.T) {
+			r := newReplaced(t, fmt.Sprintf("stale caps %d", n))
+			for i := range n {
+				gen := uint64(10 + i)
+				putKeyFile(t, r.f, gen, r.tv.keyFile(r.k1, gen, r.p2))
+			}
+			gets := keyGets(r.s.Calls(), []string{r.n1})
+			v, err := Open(t.Context(), r.s, Unlocker{Password: []byte(r.p2), VaultID: r.tv.ID}, r.o)
+			if err == nil {
+				v.Close()
+			}
+			read := keyGets(r.s.Calls(), []string{r.n1}) - gets
+			switch {
+			case n == 7 && (err != nil || read < 2):
+				t.Errorf("Open with K2's password gives %v, reading K2's key file %d times; want nil, K2's key file read again and opened", err, read)
+			case n == 8 && (!errors.Is(err, ErrStaleKey) || read != 1):
+				t.Errorf("Open with K2's password gives %v, reading K2's key file %d times; want ErrStaleKey, K2's key file read once, when keys/ is read", err, read)
+			}
+			v, err = Open(t.Context(), r.s, Unlocker{RecoveryKey: r.tv.recoveryKey(), VaultID: r.tv.ID}, r.o)
+			if err != nil {
+				t.Fatalf("Open with the recovery key gives %v; want nil", err)
+			}
+			defer v.Close()
+			if item := v.KeyForKeychain(); item.KeyID != r.k2.ID {
+				t.Errorf("Open with the recovery key: KeyForKeychain gives key %x; want K2's", item.KeyID)
 			}
 		})
 	}

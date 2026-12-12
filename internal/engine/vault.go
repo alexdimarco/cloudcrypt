@@ -125,7 +125,8 @@ type Clock interface {
 var (
 	// ErrStaleKey: the unlocker opens only key files of keys this device
 	// records as superseded, or as retired with no key file of the key
-	// recorded, or a saved key opens none (5.2 step 4, F-213, M2-D68).
+	// recorded, and none of them is a key replacement, or a saved key opens
+	// none (5.2 step 4, F-213, M2-D68).
 	ErrStaleKey = errors.New("engine: this saved key or old password does not open the vault's current key; unlock with the newest password")
 	// ErrNotEmpty: Create found a file in keys/ that a reader would
 	// consider (F-084).
@@ -239,14 +240,18 @@ func (v *Vault) Close() error {
 
 // runKeys runs a key-file pass over the rows of keys/ the session last read
 // (the slice 4 plan's 3.1 step 6 and 3.2 step 1): copies are the keyfiles
-// copies when the caller loaded them, at Open, and rk the recovery key the
-// person typed for this call, if any (F-083).
-func (v *Vault) runKeys(ctx context.Context, now time.Time, copies [][]byte, rk *format.RecoveryKey) (*passResult, error) {
+// copies when the caller loaded them, at Open, rk the recovery key the
+// person typed for this call, if any (F-083), and given the ids of the keys
+// the person's unlocker gave in this call, at Open or Unlock. A pass given
+// such keys refuses the unlocker with ErrStaleKey when each is stale and no
+// key file of them is a key replacement it records, and takes back what it
+// proved, authenticated and gave the unlocker (keyPass.refused).
+func (v *Vault) runKeys(ctx context.Context, now time.Time, copies [][]byte, rk *format.RecoveryKey, given ...[16]byte) (*passResult, error) {
 	p := &keyPass{
 		ctx: ctx, s: v.s, floor: v.o.Floor, now: now, grace: v.o.Limits.Grace,
 		ks: v.keys, ring: v.ring, anchors: v.anchors, copies: copies,
-		firstSeen: v.ss.firstSeen(), rk: rk, noCopies: v.ss.durableBad, budget: v.o.keyBudget(),
-		countPass: v.o.countPass,
+		firstSeen: v.ss.firstSeen(), rk: rk, given: setOf(given), noCopies: v.ss.durableBad,
+		budget: v.o.keyBudget(), countPass: v.o.countPass,
 	}
 	return p.run()
 }

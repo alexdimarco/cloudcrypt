@@ -82,11 +82,17 @@ func (u *Unlocker) check() error {
 //     not delivered get their first-seen times.
 //  5. u is tried on the key files of keys/, then on this device's stored
 //     copies of its current keys' key files that are not in keys/ as files
-//     it can read (F-213). When none opens, a saved key gives ErrStaleKey; a
-//     password or recovery key gives an error of class wire.Waiting while a
-//     newer key file is still arriving, and otherwise format.ErrUnlock
-//     (F-078), or format.ErrRecoveryKeyOtherVault for a recovery key of
-//     another vault (F-146).
+//     it can read (F-213). A key file of a stale key, one this device
+//     records as superseded, or as retired with no key file of it recorded,
+//     does not end the attempt: u is tried on, within F-077's caps for a
+//     password, and the stored copies are tried too, until a file of a key
+//     that is not stale opens; only when none does is the stale key's file
+//     the one u opened (the main Claude session's decision on the first fix
+//     round's open item on the recovery key). When none opens, a saved key
+//     gives ErrStaleKey; a password or recovery key gives an error of class
+//     wire.Waiting while a key file that may be new is still arriving, and
+//     otherwise format.ErrUnlock (F-078), or format.ErrRecoveryKeyOtherVault
+//     for a recovery key of another vault (F-146).
 //  6. The key-file pass authenticates every key file of the vault whose key
 //     u gives, directly or through the history blocks of key files whose
 //     key is not recorded as superseded, present or stored, and records
@@ -96,10 +102,13 @@ func (u *Unlocker) check() error {
 //     key-file half of minWriter and the key KeyForKeychain gives, an older
 //     vault, and the key files that Lock the vault (design 7.1, 7.2). A key
 //     file whose password slot F-076 refused is recorded only once a
-//     recovery key authenticated it (F-083). When every key whose key files
-//     u opened itself, not through a history block, is one this device
-//     records as superseded, or as retired with no key file of it recorded,
-//     Open gives ErrStaleKey and saves nothing (F-213; M2-D68).
+//     recovery key authenticated it (F-083). A key this device records as
+//     retired, with no key file of it recorded, becomes current only through
+//     a key replacement. When every key whose key files u opened itself, not
+//     through a history block, is stale, and no key file of them that u
+//     opened is a key replacement the pass records, Open gives ErrStaleKey
+//     and saves nothing (F-213, as draft 7 amends its last sentence; M2-D68;
+//     keyPass.refused).
 //
 // The tree's cache, a full listing of log/ and packs/, and the merge (the
 // plan's 3.1 steps 7 to 9) come with later parts of slice 4; until then the
@@ -216,19 +225,32 @@ func (op *opener) hasVaultFile(vault [16]byte) bool {
 
 // arriving reports whether a key file of rows, the whole reading of keys/,
 // is listed at its name (F-015) but not delivered, or not ready, first seen
-// less than Limits.Grace ago, with a name's fileGen above that of every
-// delivered key file of the vault, or of any vault for the zero id (the
-// slice 4 plan's 3.1 step 5) [judgement]: it may be the file a new password
-// or recovery key opens, so that one is not called wrong. A file below the
-// newest delivered one cannot be a new key file (F-054). The first-seen
-// time is the one timers holds, or now, as for a device joining, which
-// keeps none.
-func (op *opener) arriving(rows []keyRow, vault [16]byte, timers *state.Timers) bool {
+// less than Limits.Grace ago, with a name's fileGen above the fileGen mark
+// that a, this device's anchors of the vault, records (the slice 4 plan's
+// 3.1 step 5, as the main Claude session refined it toward M2R-21)
+// [judgement]: it may be the file a new password or recovery key opens, so
+// that one is not called wrong. A new key file's fileGen is above every
+// fileGen its writer recorded (F-054), and a device records fileGens only
+// from key files that authenticated and are not superseded (F-081), so the
+// mark says where a new key file's fileGen can be, and a delivered key file
+// does not: junk, or a key file of a superseded key, at any fileGen, neither
+// keeps a wrong password waiting nor makes a right one wrong (finding
+// unlock-waiting-unrecorded-filegen of the second fix round of the review of
+// slice 4's part A). A device whose anchors record no key file, as one
+// joining (a nil a), has no mark, and compares with the newest delivered key
+// file of the vault, or of any vault for the zero id: a residual, since that
+// file may be junk or of a superseded key. The first-seen time is the one
+// timers holds, or now, as for a device joining, which keeps none.
+func (op *opener) arriving(rows []keyRow, vault [16]byte, timers *state.Timers, a *state.Anchors) bool {
 	var top uint64
 	delivered := false
-	for i := range rows {
-		if r := &rows[i]; r.class == keyParsed && (vault == [16]byte{} || r.hdr.VaultID == vault) {
-			top, delivered = max(top, r.hdr.FileGen), true
+	if a != nil && len(a.Entries) > 0 {
+		top, delivered = a.MarkFileGen, true
+	} else {
+		for i := range rows {
+			if r := &rows[i]; r.class == keyParsed && (vault == [16]byte{} || r.hdr.VaultID == vault) {
+				top, delivered = max(top, r.hdr.FileGen), true
+			}
 		}
 	}
 	first := map[string]int64{}
@@ -325,21 +347,19 @@ func (op *opener) open() (*Vault, error) {
 			ss.close()
 			return nil, err
 		}
-		if opened, sum, err = op.unlockPresent(vault, &tryBudget{}); err != nil {
-			if opened, sum, err = op.unlockStored(ss, err); err != nil {
-				if op.u.VaultKey == nil && op.arriving(op.rows, vault, ss.timers) {
-					err = waiting(errKeyFileArriving)
-				}
-				ss.close()
-				return nil, err
+		if opened, sum, err = op.unlockOwn(ss, vault); err != nil {
+			if op.u.VaultKey == nil && op.arriving(op.rows, vault, ss.timers, ss.anchors) {
+				err = waiting(errKeyFileArriving)
 			}
+			ss.close()
+			return nil, err
 		}
 	} else {
 		if !op.hasVaultFile([16]byte{}) {
 			return nil, waiting(errNoKeyFile)
 		}
 		if opened, sum, err = op.chooseVault(); err != nil {
-			if op.arriving(op.rows, [16]byte{}, nil) {
+			if op.arriving(op.rows, [16]byte{}, nil, nil) {
 				err = waiting(errKeyFileArriving)
 			}
 			return nil, err
@@ -367,11 +387,14 @@ func (op *opener) open() (*Vault, error) {
 // their unverified header vault id, and tries u on each group, the group
 // with the highest fileGen first, then by vault id [judgement]; a password
 // within F-077's caps in total over every group, and a recovery key only on
-// the groups whose vault id its fingerprint matches (F-146). The first file
-// that opens chooses the vault (F-171); its SHA-256 comes with it. When none
-// opens, it returns the last refusal, format's one refusal for a password
-// or recovery key that was tried (F-078), or the refusal of a recovery key
-// that belongs to none of the vaults.
+// the groups whose vault id its fingerprint matches (F-146). The first group
+// in which a file opens chooses the vault (F-171), and of that group the
+// file unlockPresent gives, which tries past key files of keys that this
+// device's state of that vault, if it has one, records as stale
+// (storedStale); its SHA-256 comes with it. When none opens, it returns the
+// last refusal, format's one refusal for a password or recovery key that was
+// tried (F-078), or the refusal of a recovery key that belongs to none of
+// the vaults.
 func (op *opener) chooseVault() (*format.OpenedKeyFile, [sha256.Size]byte, error) {
 	type group struct {
 		id  [16]byte
@@ -406,7 +429,7 @@ func (op *opener) chooseVault() (*format.OpenedKeyFile, [sha256.Size]byte, error
 		if op.u.RecoveryKey != nil && !op.u.RecoveryKey.BelongsTo(g.id) {
 			continue
 		}
-		o, sum, gerr := op.unlockPresent(g.id, budget)
+		o, sum, gerr := op.unlockPresent(g.id, budget, op.storedStale(g.id))
 		if gerr == nil {
 			return o, sum, nil
 		}
@@ -416,6 +439,61 @@ func (op *opener) chooseVault() (*format.OpenedKeyFile, [sha256.Size]byte, error
 		err = gerr
 	}
 	return nil, [sha256.Size]byte{}, err
+}
+
+// storedStale returns, for a device joining, the test of stale keys
+// (staleKeys) of this device's state of the vault vault, read without
+// writing, and only once a file opens: a vault whose state this device does
+// not hold, or cannot read now, reports no key [judgement: Open opens the
+// chosen vault's state properly afterwards, and the key-file pass then
+// refuses a stale key's unlocker as at any Open].
+func (op *opener) storedStale(vault [16]byte) func(id [16]byte) bool {
+	var stale func(id [16]byte) bool
+	return func(id [16]byte) bool {
+		if stale == nil {
+			stale = func([16]byte) bool { return false }
+			if d, err := state.OpenReadOnly(op.o.StateRoot, vault); err == nil {
+				if a, err := d.LoadAnchors(); err == nil && a != nil {
+					stale = staleKeys(a)
+				}
+				d.Close()
+			}
+		}
+		return stale(id)
+	}
+}
+
+// unlockOwn tries u on the key files of the vault vault, whose state this
+// device opened as ss (the slice 4 plan's 3.1 step 5): on the key files of
+// keys/ (unlockPresent), then on this device's stored copies of its current
+// keys' key files that are not in keys/ as files it can read
+// (unlockStored), both when nothing in keys/ opens and when only key files
+// of stale keys do, since a stored copy is a current key's (the main Claude
+// session's decision on the first fix round's open item on the recovery
+// key). It returns the first file that opens of a key that is not stale, or
+// else the first key file of a stale key that u opened, which the key-file
+// pass then refuses unless it is a key replacement (keyPass.refused).
+func (op *opener) unlockOwn(ss *sessionState, vault [16]byte) (*format.OpenedKeyFile, [sha256.Size]byte, error) {
+	stale := staleKeys(ss.anchors)
+	opened, sum, err := op.unlockPresent(vault, &tryBudget{}, stale)
+	if err == nil && !stale(opened.Header.KeyID) {
+		return opened, sum, nil
+	}
+	presentErr := err
+	if opened != nil {
+		presentErr = ErrStaleKey
+	}
+	o, s, serr := op.unlockStored(ss, presentErr)
+	switch {
+	case serr == nil:
+		if opened != nil {
+			opened.Wipe()
+		}
+		return o, s, nil
+	case opened != nil:
+		return opened, sum, nil
+	}
+	return nil, [sha256.Size]byte{}, serr
 }
 
 // unlockPresent tries u on the parsed key files of the vault vault in keys/
@@ -428,7 +506,23 @@ func (op *opener) chooseVault() (*format.OpenedKeyFile, [sha256.Size]byte, error
 // which file opened: the SHA-256 of its bytes comes with it, since the
 // history keys of a file whose password slot the person's password opened
 // rank first among candidates (the slice 4 plan's 4.2).
-func (op *opener) unlockPresent(vault [16]byte, budget *tryBudget) (*format.OpenedKeyFile, [sha256.Size]byte, error) {
+//
+// A file that opens of a key that stale reports, one this device records
+// as superseded, or as retired with no key file of it recorded, does not
+// end the attempt: u is tried on the files after it, still within budget
+// for a password, so a key file of an old key that comes first in F-077's
+// order cannot hide a current key's file that u also opens, as a recovery
+// key does, whose recovery slot many key files hold (F-062) (the main
+// Claude session's decision on the first fix round's open item on the
+// recovery key). It returns the first file that opens of a key stale does
+// not report, or, when none does, the first that opened [judgement: the
+// key-file pass then refuses it unless it is a key replacement]. A nil
+// stale reports no key, and a saved key needs none: every file it opens is
+// of its own key.
+func (op *opener) unlockPresent(vault [16]byte, budget *tryBudget, stale func(id [16]byte) bool) (*format.OpenedKeyFile, [sha256.Size]byte, error) {
+	if op.u.VaultKey != nil {
+		stale = nil
+	}
 	var none [sha256.Size]byte
 	var idx []int
 	for i := range op.rows {
@@ -445,6 +539,9 @@ func (op *opener) unlockPresent(vault [16]byte, budget *tryBudget) (*format.Open
 	if op.u.Password != nil {
 		_, err = format.UnlockWithPassword(nil, op.u.Password)
 	}
+	// held is the first file that opened of a key stale reports.
+	var held *format.OpenedKeyFile
+	var heldSum [sha256.Size]byte
 	for _, i := range try {
 		r := &op.rows[i]
 		switch {
@@ -455,17 +552,30 @@ func (op *opener) unlockPresent(vault [16]byte, budget *tryBudget) (*format.Open
 		kf, _, lerr := loadKeyFile(op.ctx, op.s, r, op.o.Floor)
 		if lerr != nil {
 			if ctxErr := op.ctx.Err(); ctxErr != nil {
+				if held != nil {
+					held.Wipe()
+				}
 				return nil, none, ctxErr
 			}
 			continue
 		}
 		o, uerr := op.unlockOne(kf)
-		if uerr == nil {
+		switch {
+		case uerr == nil && (stale == nil || !stale(o.Header.KeyID)):
+			if held != nil {
+				held.Wipe()
+			}
 			return o, r.sha, nil
-		}
-		if op.u.RecoveryKey != nil {
+		case uerr == nil && held == nil:
+			held, heldSum = o, r.sha
+		case uerr == nil:
+			o.Wipe()
+		case op.u.RecoveryKey != nil:
 			err = uerr
 		}
+	}
+	if held != nil {
+		return held, heldSum, nil
 	}
 	if op.u.VaultKey != nil {
 		return nil, none, ErrStaleKey
@@ -560,7 +670,10 @@ func (op *opener) unlockStored(ss *sessionState, presentErr error) (*format.Open
 // returns the session. opened is wiped. A password that opened the file
 // ranks its history keys first (the plan's 4.2), and a recovery key that
 // opened it lets the device record it even when F-076 refused its password
-// slot (F-083); a recovery key is also tried on the other such files.
+// slot (F-083); a recovery key is also tried on the other such files. The
+// pass refuses an unlocker whose keys are each stale, unless a key file of
+// one of them that it opened is a key replacement (keyPass.refused): Open
+// then gives ErrStaleKey and saves nothing.
 func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha256.Size]byte) (*Vault, error) {
 	vault, keyID := opened.Header.VaultID, opened.Header.KeyID
 	ring := newKeyRing()
@@ -574,14 +687,10 @@ func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha
 		ks.recOpened[sum] = true
 	}
 	v := &Vault{o: *op.o, s: op.s, ss: ss, vaultID: vault, ring: ring, keys: ks, anchors: ss.anchors}
-	res, err := v.runKeys(op.ctx, op.now, ss.keyFiles.Files, op.u.RecoveryKey)
+	res, err := v.runKeys(op.ctx, op.now, ss.keyFiles.Files, op.u.RecoveryKey, keyID)
 	if err != nil {
 		ring.wipe()
 		return nil, err
-	}
-	if staleOnly(ring.roots(), staleKeys(ss.anchors)) {
-		ring.wipe()
-		return nil, ErrStaleKey
 	}
 	if err := ss.saveKeys(ks, res); err != nil {
 		ring.wipe()
@@ -594,38 +703,17 @@ func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha
 	return v, nil
 }
 
-// staleOnly reports whether every key whose key files the unlocker opened
-// itself, roots, is stale: then the unlocker is an old password, an old
-// recovery key or a stale keychain item, refused before anything is saved,
-// so a device never goes back to an older key (F-213, as draft 7 amends its
-// last sentence; design 5.2 step 4; M2-D22, M2-D68). The keys that the
-// history blocks of those files give do not count. For a superseded key
-// this changes nothing, since a superseded key's history block gives no
-// key to try (design 7.2); for a retired key it does: otherwise a holder of
-// that key could list in a key file of it a key it made, beside that key's
-// own key file, and the old password would open the vault on the retired
-// key again, its holder's fileGen raising the marks.
-func staleOnly(roots map[[16]byte]bool, stale func(id [16]byte) bool) bool {
-	if len(roots) == 0 {
-		return false
-	}
-	for id := range roots {
-		if !stale(id) {
-			return false
-		}
-	}
-	return true
-}
-
 // staleKeys returns a test of the keys that a, this device's anchors, says
-// no unlocker may open the vault with (F-213 as amended in draft 7; M2-D68,
-// with the decision of the main Claude session on finding
-// old-password-retired-key-becomes-current): a key it records as superseded,
-// and a key it records as retired (F-214) with no key file of the key
-// recorded, which is then not one of its current keys. Such a retired key
-// was listed by a current key's own key file; a session that holds that
-// current key still supersedes it once the key's file is there (F-167), as
-// before.
+// are stale (F-213 as amended in draft 7; M2-D68, with the decisions of the
+// main Claude session on findings old-password-retired-key-becomes-current
+// and retired-refusal-blocks-owner-replacement): a key it records as
+// superseded, and a key it records as retired (F-214) with no key file of
+// the key recorded, which is then not one of its current keys. Such a
+// retired key was listed by a current key's own key file; a session that
+// holds that current key still supersedes it once the key's file is there
+// (F-167), as before. An unlocker that opens only key files of stale keys
+// is refused, unless a key file of a retired one that it opens is a key
+// replacement (keyPass.refused), so a retired key becomes current only so.
 func staleKeys(a *state.Anchors) func(id [16]byte) bool {
 	superseded, retired := setOf(a.Superseded), setOf(a.Retired)
 	recorded := map[[16]byte]bool{}

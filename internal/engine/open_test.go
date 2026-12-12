@@ -12,6 +12,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -533,7 +534,10 @@ func TestOpenRefusesOlderKey(t *testing.T) {
 //     history blocks give.
 //
 // In each case K2's password then opens the vault, with K1 superseded, since
-// K2's history gives K1's key (F-167), and the marks of K2's key file.
+// K2's history gives K1's key (F-167), and the marks of K2's key file. None
+// of these key files of K1 lists K2 with K2's key: one that did would be a
+// key replacement, which makes its key current instead
+// (TestRetiredKeyReplacementBecomesCurrent).
 //
 // Rules: F-213, F-167.
 // Break it by: refuse only an unlocker whose keys are all recorded as
@@ -609,6 +613,285 @@ func TestOpenRefusesRetiredKey(t *testing.T) {
 				t.Errorf("with K2's password, KeyForKeychain gives key %x, Locked %+v and stops %+v; want K2's key, and neither", item.KeyID, st.Locked, st.Stops)
 			}
 		})
+	}
+}
+
+// TestRetiredKeyReplacementBecomesCurrent checks that a key this device
+// records as retired, with no key file of it recorded, still becomes current
+// through a key replacement: a key file of it, opened by the unlocker
+// itself, that lists one of the device's current keys with that key's own
+// key (F-213, as draft 7 amends its last sentence after the main Claude
+// session's decision on finding retired-refusal-blocks-owner-replacement,
+// of the second fix round of the review of slice 4's part A; F-167; the
+// slice 4 plan's 4.3 and R1; design 7.2, "A current key is never retired").
+// So a holder of the key being replaced cannot make a device refuse the
+// owner's new key for good. The device holds the key K1. The owner replaces
+// it with K2: K2's key file lists K1 with K1's key, and its recovery slot
+// wraps a recovery key of its own (F-070). A holder of K1, who read K2's key
+// id from the header of K2's key file, writes a K1 key file that lists K2's
+// id with bytes that are not K2's key, in its history block, or also in a
+// cutoff block's retired list, which F-168 allows only for a key that the
+// history block lists. With K1's keychain key, the device records that file,
+// and so K2 as retired with no key file of K2 recorded, before K2's key file
+// arrives or in the same refresh; K2's key file, which it cannot read, Locks
+// it. Then K2's password, K2's keychain key and K2's recovery key, each at
+// Unlock and at Open, open K2's key file, which supersedes K1, a current
+// key, as a key replacement does: K2 becomes current, with its key file
+// recorded and its marks, K1 superseded, the Locked state ends, nothing
+// stops, and KeyForKeychain gives K2's key. The record of K2's retirement
+// stays, and yields to K2 being current (F-214's text, which slice 6's
+// tests cite). A holder of K1 cannot list K2 with K2's key, so K1's password
+// stays refused (TestOpenRefusesRetiredKey).
+//
+// Rules: F-213, F-167.
+// Break it by: refuse an unlocker whose keys are each recorded as retired,
+// with no key file of them recorded, whatever its key files supersede, as
+// the first fix round did.
+func TestRetiredKeyReplacementBecomesCurrent(t *testing.T) {
+	tv := newTestVault(t, "retired key replacement")
+	k1, k2 := tv.newKey(0), tv.newKey(1)
+	const p1, p2, holders = "the first password", "the second password", "the holder's password"
+	rec2 := tv.newKey(0).Key
+	f1 := tv.keyFile(k1, 0, p1)
+	f2 := tv.keyFile(k2, 1, p2, withHistory(k1), withRecovery(&rec2))
+	// notK2 lists K2's id with bytes that are not K2's key, of a key
+	// generation no higher than K1's, as F-168 asks of a retired key.
+	notK2 := testKey{ID: k2.ID, Gen: 0, Key: tv.newKey(0).Key}
+	listings := []struct {
+		name string
+		fj   []byte
+	}{
+		{"in a history block", tv.keyFile(k1, 2, holders, withHistory(notK2))},
+		{"in a cutoff block's retired list", tv.keyFile(k1, 2, holders, withHistory(notK2), withCutoff(k1, notK2))},
+	}
+	keychain1 := Unlocker{VaultKey: &k1.Key, KeyID: k1.ID, VaultID: tv.ID}
+	unlockers := []struct {
+		name string
+		u    Unlocker
+	}{
+		{"K2's password", Unlocker{Password: []byte(p2), VaultID: tv.ID}},
+		{"K2's keychain key", Unlocker{VaultKey: &k2.Key, KeyID: k2.ID, VaultID: tv.ID}},
+		{"K2's recovery key", Unlocker{RecoveryKey: recoveryKeyOf(t, &rec2, tv.ID), VaultID: tv.ID}},
+	}
+	for _, l := range listings {
+		for _, together := range []bool{false, true} {
+			order := "the junk listing first"
+			if together {
+				order = "both key files together"
+			}
+			for _, atOpen := range []bool{false, true} {
+				at := "at Unlock"
+				if atOpen {
+					at = "at Open"
+				}
+				for _, u := range unlockers {
+					name := fmt.Sprintf("%s, %s, %s with %s", l.name, order, at, u.name)
+					t.Run(name, func(t *testing.T) {
+						o, _ := testOptions(t, "retired key replacement "+name)
+						f := newVaultFolder(t)
+						putKeyFile(t, f, 0, f1)
+						mustOpen(t, f, Unlocker{Password: []byte(p1), VaultID: tv.ID}, o).Close()
+						if !together {
+							putKeyFile(t, f, 2, l.fj)
+							mustOpen(t, f, keychain1, o).Close()
+						}
+						putKeyFile(t, f, 1, f2)
+						if together {
+							putKeyFile(t, f, 2, l.fj)
+						}
+						v, st := openStatus(t, f, keychain1, o)
+						a := loadAnchors(t, o.StateRoot, tv.ID)
+						if !sameIDs(a.Retired, [][16]byte{k2.ID}) || len(a.Superseded) != 0 || recordsKey(a, k2) || !lockedOnly(st, StopLockedNewKey, wire.ObjectIDOf(f2)) {
+							t.Fatalf("with K1's keychain key, anchors records retired %x, superseded %x and K2's key file: %v, and Status.Locked is %+v; want K2 retired alone, no key file of K2, and K2's key file Locking",
+								a.Retired, a.Superseded, recordsKey(a, k2), st.Locked)
+						}
+						if atOpen {
+							v.Close()
+							v, _ = openStatus(t, f, u.u, o)
+						} else if err := v.Unlock(t.Context(), u.u); err != nil {
+							t.Fatalf("Unlock with %s gives %v; want nil", u.name, err)
+						}
+						a = loadAnchors(t, o.StateRoot, tv.ID)
+						if !sameIDs(a.Superseded, [][16]byte{k1.ID}) || !recordsKey(a, k2) || a.MarkFileGen != 1 || a.MarkKeyGen != 1 || !slices.Contains(a.Retired, k2.ID) {
+							t.Errorf("after %s, anchors records superseded %x, K2's key file: %v, marks %d and %d, and retired %x; want K1 superseded, K2's key file and its marks, 1 and 1, and K2's retirement still recorded",
+								u.name, a.Superseded, recordsKey(a, k2), a.MarkFileGen, a.MarkKeyGen, a.Retired)
+						}
+						if st := v.Status(); len(st.Locked) != 0 || len(st.Stops) != 0 {
+							t.Errorf("after %s, Status shows Locked %+v and stops %+v; want none", u.name, st.Locked, st.Stops)
+						}
+						if item := v.KeyForKeychain(); item.KeyID != k2.ID || item.Key != k2.Key {
+							t.Errorf("after %s, KeyForKeychain gives key %x; want K2's", u.name, item.KeyID)
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+// TestRetiredKeyNotCurrentWithoutReplacement checks the other half of the
+// rule of TestRetiredKeyReplacementBecomesCurrent: a key this device records
+// as retired, with no key file of it recorded, becomes current only through
+// a key replacement, whatever opens its key files (F-213, as draft 7 amends
+// it; the first fix round's open item on F-083 and the recovery key). The
+// current key K2's own key file lists K1 with bytes that are not K1's key,
+// so the device records K1 as retired, and cannot read K1's key file once it
+// arrives. That key file's password slot F-076 refused, its Argon2id
+// numbers being below this build's floor, and the vault's recovery key opens
+// its recovery slot (F-083):
+//   - at Open, the recovery key opens K2's key file first, and the key-file
+//     pass then opens K1's with it too, as the person's own key: K1's key
+//     file is recorded nowhere, K1 is no current key and stays retired,
+//     KeyForKeychain gives K2's key, and nothing stops;
+//   - at Unlock, in a session that holds K2, the recovery key opens K1's key
+//     file alone: it is refused with ErrStaleKey, and nothing changes;
+//   - when K1's key file also lists K2 with K2's own key, which only a
+//     holder of K2 can write, it supersedes K2, a current key, as a key
+//     replacement does: at Open and at Unlock, K1 becomes current and K2
+//     superseded.
+//
+// Rules: F-083, F-213.
+// Break it by: record a key file of a key that anchors records as retired,
+// with no key file of it recorded, as any other, replacement or not.
+func TestRetiredKeyNotCurrentWithoutReplacement(t *testing.T) {
+	tv := newTestVault(t, "retired key no replacement")
+	k1, k2 := tv.newKey(0), tv.newKey(1)
+	const p2, weak = "the second password", "a password under weak settings"
+	notK1 := testKey{ID: k1.ID, Gen: k1.Gen, Key: tv.newKey(0).Key}
+	f2 := tv.keyFile(k2, 1, p2, withHistory(notK1))
+	below := func(s *format.KeyFileSpec) { s.Argon = belowFloor }
+	for _, c := range []struct {
+		name        string
+		low         []byte
+		replacement bool
+	}{
+		{"K1's key file lists nothing", tv.keyFileAt(lowFloor, 1, k1, 0, weak, below), false},
+		{"K1's key file lists K2 with K2's key", tv.keyFileAt(lowFloor, 1, k1, 0, weak, below, withHistory(k2)), true},
+	} {
+		for _, atOpen := range []bool{false, true} {
+			at := "at Unlock"
+			if atOpen {
+				at = "at Open"
+			}
+			t.Run(c.name+", "+at, func(t *testing.T) {
+				o, _ := testOptions(t, "retired key no replacement "+c.name+" "+at)
+				f := newVaultFolder(t)
+				putKeyFile(t, f, 1, f2)
+				v, _ := openStatus(t, f, Unlocker{Password: []byte(p2), VaultID: tv.ID}, o)
+				if a := loadAnchors(t, o.StateRoot, tv.ID); !sameIDs(a.Retired, [][16]byte{k1.ID}) || len(a.Superseded) != 0 {
+					t.Fatalf("after K2's password, anchors records retired %x and superseded %x; want K1 retired alone", a.Retired, a.Superseded)
+				}
+				putKeyFile(t, f, 0, c.low)
+				mustRefresh(t, v)
+				before := keyState(t, o.StateRoot)
+				rk := Unlocker{RecoveryKey: tv.recoveryKey(), VaultID: tv.ID}
+				var err error
+				if atOpen {
+					v.Close()
+					v, err = Open(t.Context(), f, rk, o)
+					if err != nil {
+						t.Fatalf("Open with the recovery key gives %v; want nil, K2's key file opening", err)
+					}
+					t.Cleanup(func() { v.Close() })
+				} else {
+					err = v.Unlock(t.Context(), rk)
+				}
+				a := loadAnchors(t, o.StateRoot, tv.ID)
+				st := v.Status()
+				if c.replacement {
+					if err != nil || !recordsKey(a, k1) || !sameIDs(a.Superseded, [][16]byte{k2.ID}) || v.KeyForKeychain().KeyID != k1.ID {
+						t.Errorf("%s, the recovery key gives %v, and anchors records K1's key file: %v and superseded %x, KeyForKeychain giving %x; want K1 current, its key file recorded, and K2 superseded",
+							at, err, recordsKey(a, k1), a.Superseded, v.KeyForKeychain().KeyID)
+					}
+					return
+				}
+				if !atOpen && !errors.Is(err, ErrStaleKey) {
+					t.Errorf("Unlock with the recovery key gives %v; want ErrStaleKey", err)
+				}
+				if !atOpen {
+					if after := keyState(t, o.StateRoot); !maps.EqualFunc(after, before, bytes.Equal) {
+						t.Error("the refused Unlock changed anchors or keyfiles")
+					}
+				}
+				if recordsKey(a, k1) || len(a.Superseded) != 0 || !sameIDs(a.Retired, [][16]byte{k1.ID}) {
+					t.Errorf("%s, anchors records K1's key file: %v, superseded %x and retired %x; want no key file of K1, nothing superseded, and K1 retired", at, recordsKey(a, k1), a.Superseded, a.Retired)
+				}
+				if item := v.KeyForKeychain(); item.KeyID != k2.ID || len(st.Locked) != 0 || len(st.Stops) != 0 {
+					t.Errorf("%s, KeyForKeychain gives key %x, Status Locked %+v and stops %+v; want K2's key and neither", at, item.KeyID, st.Locked, st.Stops)
+				}
+			})
+		}
+	}
+}
+
+// TestKeyForkBranchesStayOpen checks that the rule of
+// TestRetiredKeyReplacementBecomesCurrent refuses neither branch of a key
+// fork (F-085; F-213, as draft 7 amends it): K1 was replaced twice at once,
+// by K2a and K2b of one key generation, each listing K1, so neither
+// supersedes the other. This device unlocked both in one session: both are
+// current keys, each with its key file recorded, and neither is retired.
+// Then each branch's keychain key and password opens the vault, with both
+// key files in keys/, and once both have left the folder, through this
+// device's stored copies alone.
+//
+// Rules: F-085, F-213.
+// Break it by: let a key that this device records no key file of become
+// current only through a key replacement while it records a current key,
+// whether or not it records the key as retired.
+func TestKeyForkBranchesStayOpen(t *testing.T) {
+	tv := newTestVault(t, "key fork branches")
+	k1, k2a, k2b := tv.newKey(0), tv.newKey(1), tv.newKey(1)
+	const p1, pa, pb = "the first password", "device A's password", "device B's password"
+	o, _ := testOptions(t, "key fork branches")
+	f := newVaultFolder(t)
+	putKeyFile(t, f, 0, tv.keyFile(k1, 0, p1))
+	v := mustOpen(t, f, Unlocker{Password: []byte(p1), VaultID: tv.ID}, o)
+	na := putKeyFile(t, f, 1, tv.keyFile(k2a, 1, pa, withHistory(k1)))
+	nb := putKeyFile(t, f, 1, tv.keyFile(k2b, 1, pb, withHistory(k1)))
+	mustRefresh(t, v)
+	for _, u := range []struct {
+		name string
+		u    Unlocker
+	}{
+		{"K2a's password", Unlocker{Password: []byte(pa), VaultID: tv.ID}},
+		{"K2b's password", Unlocker{Password: []byte(pb), VaultID: tv.ID}},
+	} {
+		if err := v.Unlock(t.Context(), u.u); err != nil {
+			v.Close()
+			t.Fatalf("Unlock with %s gives %v; want nil", u.name, err)
+		}
+	}
+	v.Close()
+	a := loadAnchors(t, o.StateRoot, tv.ID)
+	if !recordsKey(a, k2a) || !recordsKey(a, k2b) || !sameIDs(a.Superseded, [][16]byte{k1.ID}) || slices.Contains(a.Retired, k2a.ID) || slices.Contains(a.Retired, k2b.ID) {
+		t.Fatalf("after both Unlocks, anchors records K2a's key file: %v, K2b's: %v, superseded %x and retired %x; want both, K1 superseded, and neither retired",
+			recordsKey(a, k2a), recordsKey(a, k2b), a.Superseded, a.Retired)
+	}
+	unlockers := []struct {
+		name string
+		u    Unlocker
+	}{
+		{"K2a's keychain key", Unlocker{VaultKey: &k2a.Key, KeyID: k2a.ID, VaultID: tv.ID}},
+		{"K2b's keychain key", Unlocker{VaultKey: &k2b.Key, KeyID: k2b.ID, VaultID: tv.ID}},
+		{"K2a's password", Unlocker{Password: []byte(pa), VaultID: tv.ID}},
+		{"K2b's password", Unlocker{Password: []byte(pb), VaultID: tv.ID}},
+	}
+	for _, gone := range []bool{false, true} {
+		if gone {
+			for _, n := range []string{na, nb} {
+				if err := os.Remove(filepath.Join(f.Root(), "keys", n)); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		for _, u := range unlockers {
+			v, err := Open(t.Context(), f, u.u, o)
+			if err != nil {
+				t.Errorf("both key files gone: %v; Open with %s gives %v; want nil", gone, u.name, err)
+				continue
+			}
+			v.Close()
+		}
 	}
 }
 

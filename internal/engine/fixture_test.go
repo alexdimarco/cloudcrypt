@@ -218,11 +218,42 @@ func (v *testVault) keyFile(k testKey, fileGen uint64, password string, edits ..
 // its typed form (F-138, F-139).
 func (v *testVault) recoveryKey() *format.RecoveryKey {
 	v.tb.Helper()
-	rk, err := format.ParseRecoveryKey(format.FormatRecoveryKey(&v.Recovery, v.ID))
+	return recoveryKeyOf(v.tb, &v.Recovery, v.ID)
+}
+
+// recoveryKeyOf returns the recovery key rk of the vault vault as an
+// unlocker reads it from its typed form (F-138, F-139).
+func recoveryKeyOf(tb testing.TB, rk *seal.Key, vault [16]byte) *format.RecoveryKey {
+	tb.Helper()
+	r, err := format.ParseRecoveryKey(format.FormatRecoveryKey(rk, vault))
 	if err != nil {
-		v.tb.Fatal(err)
+		tb.Fatal(err)
 	}
-	return rk
+	return r
+}
+
+// withRecovery makes a key file's new recovery slot wrap rk rather than the
+// test vault's recovery key, as a key replacement draws a recovery key of
+// its own (F-070).
+func withRecovery(rk *seal.Key) func(*format.KeyFileSpec) {
+	return func(spec *format.KeyFileSpec) {
+		k := *rk
+		spec.RecoveryKey = &k
+	}
+}
+
+// withCutoff adds to a key file a cutoff block sealed under sealing that
+// retires the keys retired and lists no run (F-066, F-068); F-168 allows
+// only a key that the file's history block lists, of a key generation at
+// most the sealing key's.
+func withCutoff(sealing testKey, retired ...testKey) func(*format.KeyFileSpec) {
+	return func(spec *format.KeyFileSpec) {
+		c := format.Cutoff{SealingKeyID: sealing.ID}
+		for _, k := range retired {
+			c.Retired = append(c.Retired, k.ID)
+		}
+		spec.Cutoffs = append(spec.Cutoffs, c)
+	}
 }
 
 // putKeyFile writes key file b, of fileGen, into s at its correct name

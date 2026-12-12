@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
 )
@@ -31,23 +32,36 @@ var errUnlockOtherVault = errors.New("engine: the unlocker expects another vault
 // Merging the segments that waited for that key comes with the segments,
 // later in slice 4.
 //
-// An unlocker that opens a key file of a key this device records as
-// superseded, or as retired with no key file of the key recorded, gives
-// ErrStaleKey and changes nothing (F-213 as draft 7 amends it; M2-D68), as
-// at Open. When no untried file opens, the unlocker is also tried, within
-// what is left of F-077's caps, on the files of keys/ of such keys that the
-// session has authenticated, which it never tries otherwise, so an old
-// password is told it is old there too.
+// A stale key is one this device records as superseded, or as retired with
+// no key file of the key recorded (F-213 as draft 7 amends it; M2-D68). A
+// file of a stale key that opens does not end the attempt: the unlocker is
+// tried on the untried files after it, within F-077's caps for a password,
+// and a file of a key that is not stale wins (the main Claude session's
+// decision on the first fix round's open item on the recovery key). An
+// unlocker that opens only files of stale keys gives ErrStaleKey and
+// changes nothing, as at Open: at once for a superseded key, whose key
+// files supersede nothing, and for a retired one once the key-file pass has
+// found that no key file of it that the unlocker opened is a key
+// replacement, a file that supersedes a key current before the pass, which
+// would make the key current as any replacement does (keyPass.refused; the
+// main Claude session's decision on finding
+// retired-refusal-blocks-owner-replacement of the second fix round of the
+// review of slice 4's part A); the pass then gives back what it proved,
+// authenticated and took from the unlocker. When no untried file opens, the
+// unlocker is also tried, within what is left of F-077's caps, on the files
+// of keys/ of stale keys that the session has authenticated, which it
+// never tries otherwise, so an old password is told it is old there too.
 //
 // When no file opens, a password or a recovery key gives an error of class
 // wire.Waiting while a file is listed at its correct name but not
-// delivered, or not ready, with a name's fileGen above that of every
-// delivered key file of the vault, first seen less than Limits.Grace ago: it
-// may be the file the unlocker opens, so a correct password is not called
-// wrong (M2R-21; the plan's 3.1 step 5, the rule Open applies) [judgement:
-// the fileGen and the 24 hours are Open's]. Otherwise a password or a
-// recovery key gives format.ErrUnlock, and a saved key ErrStaleKey, as at
-// Open (design 5.2 step 4). A recovery key of another vault gives
+// delivered, or not ready, with a name's fileGen above the fileGen mark this
+// device records, first seen less than Limits.Grace ago: it may be the file
+// the unlocker opens, so a correct password is not called wrong (M2R-21;
+// the plan's 3.1 step 5, the rule Open applies, as the main Claude session
+// refined it; finding unlock-waiting-unrecorded-filegen) [judgement: the
+// mark and the 24 hours are Open's]. Otherwise a password or a recovery key
+// gives format.ErrUnlock, and a saved key ErrStaleKey, as at Open (design
+// 5.2 step 4). A recovery key of another vault gives
 // format.ErrRecoveryKeyOtherVault (F-146). Unlock never writes to the vault
 // folder.
 func (v *Vault) Unlock(ctx context.Context, u Unlocker) error {
@@ -79,20 +93,20 @@ func (v *Vault) Unlock(ctx context.Context, u Unlocker) error {
 	stale := staleKeys(v.anchors)
 	budget := &tryBudget{}
 	op := &opener{ctx: ctx, s: v.s, u: &u, o: &v.o, now: now, rows: v.keys.untried(rows)}
-	opened, sum, err := op.unlockPresent(v.vaultID, budget)
+	opened, sum, err := op.unlockPresent(v.vaultID, budget, stale)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
 		old := &opener{ctx: ctx, s: v.s, u: &u, o: &v.o, now: now, rows: v.keys.authenticatedOf(rows, stale)}
-		if found, _, oerr := old.unlockPresent(v.vaultID, budget); oerr == nil {
+		if found, _, oerr := old.unlockPresent(v.vaultID, budget, nil); oerr == nil {
 			found.Wipe()
 			return ErrStaleKey
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
-		if u.VaultKey == nil && op.arriving(rows, v.vaultID, v.ss.timers) {
+		if u.VaultKey == nil && op.arriving(rows, v.vaultID, v.ss.timers, v.anchors) {
 			return waiting(errKeyFileArriving)
 		}
 		if u.RecoveryKey != nil && errors.Is(err, format.ErrRecoveryKeyOtherVault) {
@@ -103,19 +117,19 @@ func (v *Vault) Unlock(ctx context.Context, u Unlocker) error {
 		return err
 	}
 	keyID := opened.Header.KeyID
-	if stale(keyID) {
+	if slices.Contains(v.anchors.Superseded, keyID) {
 		opened.Wipe()
 		return ErrStaleKey
 	}
-	v.ring.root(keyID, &opened.VaultKey)
+	_, unroot := v.ring.rootUndoable(keyID, &opened.VaultKey)
 	opened.Wipe()
-	switch {
-	case u.Password != nil:
-		v.keys.pwOpened[sum] = true
-	case u.RecoveryKey != nil:
-		v.keys.recOpened[sum] = true
+	unmark := v.keys.markOpened(sum, &u)
+	res, err := v.runKeys(ctx, now, nil, u.RecoveryKey, keyID)
+	if errors.Is(err, ErrStaleKey) {
+		unmark()
+		unroot()
+		return ErrStaleKey
 	}
-	res, err := v.runKeys(ctx, now, nil, u.RecoveryKey)
 	if err != nil {
 		return err
 	}

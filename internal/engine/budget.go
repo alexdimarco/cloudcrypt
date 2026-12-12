@@ -68,6 +68,18 @@ type recordPlan struct {
 	// superseded-ids-bypass-reserve-and-state-cap of the review of slice
 	// 4's part A).
 	refused map[*passFile]bool
+	// stale holds the key files of a key that anchors records as retired,
+	// with no key file of it recorded and no supersession, that are no key
+	// replacement while no replacement this pass records makes their key
+	// current: recorded nowhere, they supersede, retire and prove nothing, and
+	// stop nothing (F-213, as draft 7 amends its last sentence, with the main
+	// Claude session's decision on finding
+	// retired-refusal-blocks-owner-replacement of the second fix round of the
+	// review of slice 4's part A).
+	stale map[*passFile]bool
+	// replacedBy holds the keys of the key replacements pl records that
+	// authenticated under a key the person's unlocker gave (keyPass.refused).
+	replacedBy map[[16]byte]bool
 	// edges holds, by file, the edges that counted in the rounds.
 	edges map[*passFile][]edge
 	// sup is the superseded keys once the files recorded nowhere, and the
@@ -102,24 +114,35 @@ type recordPlan struct {
 //     merging go on with the files recorded, and while any file of a key
 //     not superseded is left unrecorded, writes stop (StopKeyFilesOverBudget).
 //     A file of a key that the supersessions of this pass leave superseded
-//     no longer counts toward the budget.
-//  5. A file left unrecorded by the budget, and a file refused, supersedes
-//     nothing (the plan's 4.3, point 3): the superseded keys are those of
-//     the rounds' edges from the other files (cascade). A file of step 1
-//     whose key is then not superseded is left over too, as past the budget,
-//     and its edges count no more. When that leaves a key not superseded
-//     that the budget counted as superseded, steps 2 to 5 run again, the
-//     files left over and refused staying so, until the budget counts the
-//     keys that end superseded.
-//  6. A file left unrecorded by the budget proves nothing either, and an
-//     edge the budget refused proves nothing: a key first proven in this
-//     pass stays proven only when a file the pass may use lists it (vouched)
-//     in a listing the budget did not refuse. A file that authenticated in
-//     this pass under a key nothing vouches for is not authenticated, and
-//     the steps above run again without it, so that, for example, a key that
-//     only an unrecorded file of an old key's holder gives, or a listing past
-//     the reserve, can never become current once the key that listed it is
-//     superseded.
+//     no longer counts toward the budget. A key that anchors records as
+//     retired, with no key file of it recorded and no supersession, becomes
+//     current only through a replacement (F-213, as draft 7 amends its last
+//     sentence, with the main Claude session's decision on finding
+//     retired-refusal-blocks-owner-replacement of the second fix round of
+//     the review of slice 4's part A): while no replacement recorded in step
+//     2 is of that key, its other files are left stale, recorded nowhere,
+//     with no stop. So a key that a current key's key file lists with bytes
+//     that are not its key, as a holder of the key being replaced lists the
+//     new key's id, still becomes current through the owner's replacement,
+//     and a key file such a listing leaves unreadable, opened by a recovery
+//     key beside a current key's (F-083), does not make its key current.
+//  5. A file left unrecorded by the budget, a file left stale, and a file
+//     refused supersede nothing (the plan's 4.3, point 3): the superseded
+//     keys are those of the rounds' edges from the other files (cascade). A
+//     file of step 1 whose key is then not superseded is left over too, as
+//     past the budget, and its edges count no more. When that leaves a key
+//     not superseded that the budget counted as superseded, steps 2 to 5 run
+//     again, the files left over, stale and refused staying so, until the
+//     budget counts the keys that end superseded.
+//  6. A file left unrecorded by the budget, or stale, proves nothing
+//     either, and an edge the budget refused proves nothing: a key first
+//     proven in this pass stays proven only when a file the pass may use
+//     lists it (vouched) in a listing the budget did not refuse. A file that
+//     authenticated in this pass under a key nothing vouches for is not
+//     authenticated, and the steps above run again without it, so that, for
+//     example, a key that only an unrecorded file of an old key's holder
+//     gives, or a listing past the reserve, can never become current once
+//     the key that listed it is superseded.
 func (p *keyPass) plan() *recordPlan {
 	for {
 		pl := p.choose()
@@ -146,10 +169,11 @@ func (p *keyPass) plan() *recordPlan {
 // does not record as superseded, which the pass records or which recorded
 // files supersede, and which itself authenticated under a key vouched for:
 // the files whose history keys the pass tried (design 7.2), less those that
-// the budget left unrecorded, and less the entries of a refused file that
-// list a key its refused edges would have superseded. It works from a list,
-// each file's history read once its own key is vouched for, so a chain of
-// such files costs it the chain's length, not its square.
+// the budget left unrecorded, less those left stale, and less the entries
+// of a refused file that list a key its refused edges would have
+// superseded. It works from a list, each file's history read once its own
+// key is vouched for, so a chain of such files costs it the chain's length,
+// not its square.
 func (p *keyPass) unvouched(pl *recordPlan) ([]*passFile, map[*ringKey]bool) {
 	recording := map[*passFile]bool{}
 	for _, f := range pl.order {
@@ -162,7 +186,7 @@ func (p *keyPass) unvouched(pl *recordPlan) ([]*passFile, map[*ringKey]bool) {
 	for _, f := range p.files {
 		a := f.st.auth
 		switch {
-		case a == nil, pl.over[f], p.sup0[f.keyID],
+		case a == nil, pl.over[f], pl.stale[f], p.sup0[f.keyID],
 			!p.recorded[f.sha] && !recording[f] && !pl.sup[f.keyID]:
 			// It vouches for nothing.
 		case f.fresh && !ok(a.via):
@@ -204,7 +228,7 @@ func (p *keyPass) unvouched(pl *recordPlan) ([]*passFile, map[*ringKey]bool) {
 // choose is steps 1 to 5 of plan.
 func (p *keyPass) choose() *recordPlan {
 	sup1, counted := p.rounds(p.edges())
-	pl := &recordPlan{over: map[*passFile]bool{}, refused: map[*passFile]bool{}, edges: map[*passFile][]edge{}}
+	pl := &recordPlan{over: map[*passFile]bool{}, refused: map[*passFile]bool{}, stale: map[*passFile]bool{}, edges: map[*passFile][]edge{}}
 	for _, e := range counted {
 		pl.edges[e.f] = append(pl.edges[e.f], e)
 	}
@@ -243,12 +267,17 @@ func (p *keyPass) choose() *recordPlan {
 	}
 	sources := slices.Concat(before, ruleA)
 	for assumed := sup1; ; {
-		pl.order = nil
+		pl.order, pl.replacedBy = nil, map[[16]byte]bool{}
+		replaced := map[[16]byte]bool{}
 		t := p.newTally(assumed, pl.edges)
 		for _, f := range replacements {
 			if !pl.over[f] && t.fitsState(f) {
 				t.add(f)
 				pl.order = append(pl.order, f)
+				replaced[f.keyID] = true
+				if via := f.st.auth.via; via != nil && via.root {
+					pl.replacedBy[f.keyID] = true
+				}
 			} else {
 				pl.over[f] = true
 			}
@@ -261,6 +290,10 @@ func (p *keyPass) choose() *recordPlan {
 			}
 		}
 		for _, f := range rest {
+			if pl.stale[f] || (p.retiredOnly[f.keyID] && !replaced[f.keyID]) {
+				pl.stale[f] = true
+				continue
+			}
 			if !pl.over[f] && t.fitsBudget(f) && t.fitsState(f) {
 				t.add(f)
 				pl.order = append(pl.order, f)
@@ -269,8 +302,8 @@ func (p *keyPass) choose() *recordPlan {
 			}
 		}
 		pl.sup = p.cascade(sup1, news, pl)
-		// pl.sup is within assumed, since files left over or refused stay
-		// so: the steps run again only while it shrinks.
+		// pl.sup is within assumed, since files left over, stale or refused
+		// stay so: the steps run again only while it shrinks.
 		if len(pl.sup) == len(assumed) {
 			return pl
 		}
@@ -280,12 +313,13 @@ func (p *keyPass) choose() *recordPlan {
 
 // cascade returns the superseded keys of pl (step 5 of plan): those this
 // device's state records, and the targets of the edges of the files neither
-// left over nor refused. It leaves over each file of step 1, of news, whose
-// key no such edge supersedes, whose own edges then count no more, in turn.
+// left over, stale nor refused. It leaves over each file of step 1, of news,
+// whose key no such edge supersedes, whose own edges then count no more, in
+// turn.
 // Each file is left over once and each edge uncounted once, so a chain of
 // such files costs it the chain's length, not its square.
 func (p *keyPass) cascade(sup1 map[[16]byte]bool, news []*passFile, pl *recordPlan) map[[16]byte]bool {
-	counts := func(f *passFile) bool { return !pl.over[f] && !pl.refused[f] }
+	counts := func(f *passFile) bool { return !pl.over[f] && !pl.refused[f] && !pl.stale[f] }
 	into := map[[16]byte]int{}
 	for f, edges := range pl.edges {
 		if counts(f) {
@@ -621,11 +655,23 @@ func (p *keyPass) trimSuperseded(a *state.Anchors, sup map[[16]byte]bool) bool {
 // that an earlier pass left past the budget, and whose key is still not
 // superseded, is forgotten too, so the next pass authenticates and judges it
 // again within the budget the supersession may have freed [judgement].
-func (p *keyPass) settle(res *passResult) {
+//
+// A file that pl leaves recorded nowhere as a file of a key recorded as
+// retired alone, which no key replacement makes current (plan, step 4), is
+// remembered so too, and judged again only once its key is recorded as
+// current, by a key replacement in another key file, or as superseded: it
+// stops nothing and is counted in no fact [judgement] (the main Claude
+// session's decision on finding retired-refusal-blocks-owner-replacement of
+// the second fix round of the review of slice 4's part A). Once its key is
+// current, it counts as past the budget until the next pass judges it again
+// within the budget.
+func (p *keyPass) settle(res *passResult, pl *recordPlan) {
 	recorded := map[[sha256.Size]byte]bool{}
+	keyRecorded := map[[16]byte]bool{}
 	for _, e := range res.anchors.Entries {
-		recorded[e.SHA256] = true
+		recorded[e.SHA256], keyRecorded[e.KeyID] = true, true
 	}
+	retired := setOf(res.anchors.Retired)
 	grew := len(res.superseded) > len(p.sup0)
 	for _, f := range p.files {
 		a := f.st.auth
@@ -637,13 +683,16 @@ func (p *keyPass) settle(res *passResult) {
 			continue
 		}
 		left := leftOver
-		if res.superseded[f.keyID] {
+		switch {
+		case res.superseded[f.keyID]:
 			left = leftSuperseded
 			res.facts.supersededFiles++
-		} else {
+		case (pl.stale[f] || a.left == leftRetired) && retired[f.keyID] && !keyRecorded[f.keyID]:
+			left = leftRetired
+		default:
 			res.facts.overBudget++
 		}
-		if left == leftOver && a.left == leftOver && grew {
+		if left == leftOver && (a.left == leftRetired || (a.left == leftOver && grew)) {
 			f.st.auth = nil
 			continue
 		}
