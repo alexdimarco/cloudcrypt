@@ -45,8 +45,14 @@
 # FuzzCacheDecode, FuzzMergeAfterDecode and FuzzMerge in 9 of 10, 10 of 10
 # and 8 of 10 runs, at 2 to 29, 1 to 27 and 1 to 29 seconds, 5 of the 27
 # finds after 25 seconds (measured on 2026-12-12 on that Mac, under a load
-# average of 4 to 11 from other work). CI runs both planted builds' seeds,
-# not their fuzzing.
+# average of 4 to 11 from other work). FuzzCacheDecode now also checks
+# that what Decode returns holds the placement the full placement gives,
+# so a folder entry with another hash or in another folder fails it, not
+# only one that names a node row out of range: with that check such runs
+# found its plant in 10 of 10, at 1 to 16 seconds, and without it in 8 of
+# 10, at 1 to 28 seconds, in runs interleaved with those (measured on
+# 2026-12-12 on that Mac, at commit 9432677, under a load average of 3 to
+# 8). CI runs both planted builds' seeds, not their fuzzing.
 #
 # A malformed line, a target that does not exist and an empty list all fail,
 # because "go test -fuzz" with a name that matches no fuzz target passes.
