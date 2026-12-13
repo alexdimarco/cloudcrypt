@@ -50,9 +50,13 @@ import (
 // changes, and its first-seen time is kept in timers and counted in
 // Status.Waiting.NotDelivered (lister.notReady; the main Claude session's
 // decision on finding unlistable-shard-folder-stops-open, which the owner
-// will confirm). A listing stops between two files once the refresh's
-// context or the session has ended (Close), as the merge does between two
-// steps (finding close-waits-for-listing).
+// will confirm); once it can be listed, each of its files that the listing
+// then finds not delivered or not ready keeps no later first-seen time than
+// the folder's (lister.arrive; finding
+// not-ready-folder-clock-restarts-at-its-files of the third fix round of the
+// review of slice 4's part B1). A listing stops between two files once the
+// refresh's context or the session has ended (Close), as the merge does
+// between two steps (finding close-waits-for-listing).
 //
 // A file of log/ that is new, or whose size or time changed, is read whole
 // and identified (format.IdentifySegment), but for one listed at a size past
@@ -1053,6 +1057,9 @@ func (l *lister) listOne(fl *folderListing, shard string, far bool) error {
 	return l.endShard(func() {
 		if failed == nil && !far {
 			fl.last[shard] = fl.times[shard].UnixNano()
+			// A folder that was not ready leaves the unlisted folders only
+			// now, its files not delivered or not ready having taken its
+			// first-seen time as the listing went (arrive).
 			delete(l.ls.unlisted, folderName(fl.kind, shard))
 			fl.listed[shard] = true
 		}
@@ -2312,11 +2319,26 @@ func (l *lister) keep(p *pendingSeg, seg *format.Segment, size int) {
 // again once its size or time changes, or else after its wait, which is
 // 1 minute after a read that found it changed or new, and twice the last
 // one after a read at the same size and time, up to Limits.FullListing. A
-// misnamed file whose name is too long for timers (state.MaxName), which
-// only a misnamed file's can be, is kept nowhere and counted past the
-// budget of S4-11 (overflow), as a file that no row can keep is (finding
-// long-misnamed-path-over-state-name-cap of the review of slice 4's part
-// B1).
+// file of a shard folder that was not ready, which the listing lists now
+// and whose entry stays among the session's unlisted folders until the
+// folder's batch is saved (lister.listOne), keeps no first-seen time later
+// than the folder's, the earlier of the two being kept, so the clock of a
+// seen segment whose folder can be listed again while its file cannot be
+// read does not start again (F-188; the main Claude session's decision on
+// finding not-ready-folder-clock-restarts-at-its-files of the third fix
+// round of the review of slice 4's part B1, which the owner will confirm).
+// This holds whether or not a seen row records the file, since the folder's
+// time stood for all it held [the main Claude session's judgement]: a file
+// that lands in the folder just before that listing takes the folder's
+// earlier time too, and a file renamed after it starts a time of its own,
+// F-188's clock being per name. A folder that the Open after a restart
+// lists at once is not among the new session's unlisted folders, timers
+// alone holding its time, so its files' times start at that Open [residual,
+// left to the main Claude session]. A misnamed file whose name is too long
+// for timers (state.MaxName), which only a misnamed file's can be, is kept
+// nowhere and counted past the budget of S4-11 (overflow), as a file that no
+// row can keep is (finding long-misnamed-path-over-state-name-cap of the
+// review of slice 4's part B1).
 func (l *lister) arrive(rel string, sig fileSig, claimed wire.ObjectID, fits bool) {
 	if len(rel) > state.MaxName {
 		l.ls.forget(rel, claimed, fits)
@@ -2331,6 +2353,9 @@ func (l *lister) arrive(rel string, sig fileSig, claimed wire.ObjectID, fits boo
 		}
 		a = &arrival{firstSeen: first}
 		l.ls.arriving[rel] = a
+	}
+	if f := l.ls.unlisted[folderName(store.KindSegment, shardOf(rel))]; f != nil && f.firstSeen < a.firstSeen {
+		a.firstSeen = f.firstSeen
 	}
 	l.backOff(a, sig)
 	l.ls.dropMisnamed(rel)

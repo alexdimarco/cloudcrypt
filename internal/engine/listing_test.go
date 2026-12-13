@@ -896,11 +896,27 @@ var errUnlistable = errors.New("engine test: the shard folder cannot be listed n
 //     across a restart, it is tried again after design 5.4's back-off, F-188's
 //     report comes 24 hours after it, and once it can be listed and its files
 //     read, the next try lists it, the segments merge and the count goes.
+//   - The hand-off case (unlistableFolderHandOff; finding
+//     not-ready-folder-clock-restarts-at-its-files of the third fix round of
+//     the review of slice 4's part B1, and the main Claude session's decision
+//     on it, which the owner will confirm): a shard folder in which seen rows
+//     record names cannot be listed nor its files read, and later can be
+//     listed while its files still cannot be read, a file that no row
+//     records having landed in it just before. The first listing that lists
+//     the folder gives each of its files that is not ready the folder's
+//     first-seen time, the earlier of the two, whether or not a row records
+//     it, so F-188's report for them comes 24 hours after the folder's
+//     first-seen time, not after that listing; the files keep that time once
+//     the folder cannot be listed again, and once they can be read the
+//     segments merge and the count goes.
 //
 // Rules: F-188, F-023, F-017.
 // Break it by: stop the listing with the store's error when a shard folder
 // cannot be listed; or put past the budget of folders a shard folder in
-// which a seen row records a name (the far case fails).
+// which a seen row records a name (the far case fails); or give a file of a
+// shard folder that was not ready a first-seen time of its own when a
+// listing first lists the folder, not the folder's (lister.arrive; the
+// hand-off case fails).
 func TestUnlistableShardFolderNotReady(t *testing.T) {
 	lv := newListingVault(t, "unlistable shard")
 	o, clock := testOptions(t, "unlistable shard")
@@ -1047,6 +1063,129 @@ func TestUnlistableShardFolderNotReady(t *testing.T) {
 	t.Run("a folder past the budget of folders in which seen rows record names", func(t *testing.T) {
 		unlistableFarFolder(t, lv)
 	})
+	// The hand-off case, ported from the scratch test of finding
+	// not-ready-folder-clock-restarts-at-its-files of the third fix round of
+	// the review of slice 4's part B1.
+	t.Run("a folder listed again while its files cannot be read", func(t *testing.T) {
+		unlistableFolderHandOff(t, lv)
+	})
+}
+
+// unlistableFolderHandOff is the hand-off case of
+// TestUnlistableShardFolderNotReady (finding
+// not-ready-folder-clock-restarts-at-its-files): three segments of the
+// vault merge from one shard folder, two of them under names that do not fit
+// it (F-019); a sync client renames the folder "<xx> (1)" while the device
+// is off, and the next Open's rows record the names in it (F-021). The
+// folder then can no longer be listed nor its files read; 23 hours on, a
+// file that no row records lands in it, and the folder can be listed again
+// while its files still cannot be read, as online-only placeholders or a
+// writer's permissions give.
+func unlistableFolderHandOff(t *testing.T, lv *listingVault) {
+	o, clock := testOptions(t, "unlistable shard hand-off")
+	f := newVaultFolder(t)
+	root := f.Root()
+	putKeyFile(t, f, 0, lv.kf0)
+	var segs [][]byte
+	for tag := byte(1); tag <= 3; tag++ {
+		segs = append(segs, lv.tv.segmentOf(lv.k1, tag, 1, [32]byte{}, folderPut(tag, 1, 1)))
+	}
+	shard := wire.ObjectIDOf(segs[0]).Shard()
+	for _, b := range segs {
+		plantFile(t, root, "log/"+shard+"/"+wire.ObjectIDOf(b).String()+".ccj", b)
+	}
+	renamed := shard + " (1)"
+	s := newRecordingFolder(f)
+	// shows returns how many of the folders of tags 1 to n the view of v
+	// shows.
+	shows := func(v *Vault, n byte) int {
+		k := 0
+		for tag := byte(1); tag <= n; tag++ {
+			if _, ok := v.Snapshot().Node(format.NodeID{tag, 1}); ok {
+				k++
+			}
+		}
+		return k
+	}
+	v := mustOpen(t, s, lv.u, o)
+	v.Close()
+	renameFile(t, root, "log/"+shard, "log/"+renamed)
+	v = mustOpen(t, s, lv.u, o)
+	v.Close()
+	var files []string
+	for _, b := range segs {
+		e, _ := recordedEntry(t, o.StateRoot, lv.tv.ID, wire.ObjectIDOf(b))
+		if !strings.HasPrefix(e.Name, "log/"+renamed+"/") {
+			t.Fatalf("a row records %q, want a name in log/%s/", e.Name, renamed)
+		}
+		files = append(files, e.Name)
+	}
+
+	var unlistable, unreadable atomic.Bool
+	unlistable.Store(true)
+	unreadable.Store(true)
+	s.failCalls(func(c storeCall) error {
+		switch {
+		case c.Kind != store.KindSegment:
+		case unlistable.Load() && (c.Method == "List" || c.Method == "ListEach") && c.Name == renamed,
+			unreadable.Load() && c.Method == "Get" && strings.HasPrefix(c.Name, renamed+"/"):
+			return errUnlistable
+		}
+		return nil
+	})
+	clock.Advance(time.Minute)
+	first := clock.Now()
+	v = mustOpen(t, s, lv.u, o)
+	defer func() { v.Close() }()
+	wantWait(t, "once the renamed folder cannot be listed", v.Status().Waiting.NotDelivered, 1, 0, first)
+	clock.Set(first.Add(o.Limits.Grace - time.Hour))
+	mustRefresh(t, v)
+	wantWait(t, "at 23 hours", v.Status().Waiting.NotDelivered, 1, 0, first)
+
+	// A file that no row records, a segment of the vault, lands in the
+	// folder, which can then be listed while its files still cannot be read.
+	b4 := lv.tv.segmentOf(lv.k1, 4, 1, [32]byte{}, folderPut(4, 1, 1))
+	late := "log/" + renamed + "/" + wire.ObjectIDOf(b4).String() + ".ccj"
+	plantFile(t, root, late, b4)
+	files = append(files, late)
+	unlistable.Store(false)
+	clock.Set(first.Add(o.Limits.Grace - time.Hour + o.Limits.FullListing + time.Minute))
+	mustRefresh(t, v)
+	if n := shows(v, 4); n != 0 {
+		t.Errorf("while the files of log/%s/ cannot be read, the view shows %d of their 4 folders, want none: a rebuild cannot read them", renamed, n)
+	}
+	wantWait(t, "once the folder can be listed and its files cannot be read", v.Status().Waiting.NotDelivered, len(files), 0, first)
+	tm := loadTimers(t, o.StateRoot, lv.tv.ID)
+	for _, name := range files {
+		if got, ok := firstSeenOf(tm, name); !ok || !got.Equal(first) {
+			t.Errorf("timers gives %s the first-seen time %v (%v), want the folder's, %v: a file of a folder that was not ready keeps no later time than the folder's", name, got, ok, first)
+		}
+	}
+	if _, ok := firstSeenOf(tm, "log/"+renamed+"/"); ok {
+		t.Errorf("once log/%s/ can be listed, timers still holds a first-seen time for it", renamed)
+	}
+	clock.Set(first.Add(o.Limits.Grace))
+	mustRefresh(t, v)
+	wantWait(t, "24 hours after the folder could not be listed", v.Status().Waiting.NotDelivered, len(files), len(files), first)
+
+	// The folder cannot be listed again: its files keep their time, and the
+	// folder has one of its own from now.
+	unlistable.Store(true)
+	again := first.Add(2*o.Limits.Grace - 2*time.Hour)
+	clock.Set(again)
+	mustRefresh(t, v)
+	wantWait(t, "once the folder cannot be listed again", v.Status().Waiting.NotDelivered, len(files)+1, len(files), first)
+
+	// Once the folder can be listed and its files read, the segments merge
+	// and the count goes.
+	unlistable.Store(false)
+	unreadable.Store(false)
+	clock.Set(again.Add(o.Limits.FullListing + time.Minute))
+	mustRefresh(t, v)
+	if n := shows(v, 4); n != 4 {
+		t.Errorf("once log/%s/ can be listed and read, the view shows %d of the 4 folders, want 4", renamed, n)
+	}
+	wantWait(t, "once the files can be read", v.Status().Waiting.NotDelivered, 0, 0, time.Time{})
 }
 
 // unlistableFarFolder is the far case of TestUnlistableShardFolderNotReady
