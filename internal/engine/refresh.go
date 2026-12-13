@@ -64,9 +64,14 @@ import (
 // shows; a shard folder's time is kept only once its batch is saved. What
 // the listing found of copies of rows under other names is saved once it
 // ends, and timers, then what Status reports of the listing. A shard folder
-// that cannot be listed now is not ready (listFolder). The listing and the
-// merge stop between two files, and between two steps, once the refresh's
-// context or the session has ended (Close). The sentinel and the presence
+// that cannot be listed now is not ready (listFolder). The refresh runs on a
+// context that ends with the caller's or with the session, which Close ends
+// before it takes the gate (living), so each of its store calls stops once
+// Close begins, and its reading of keys/, its listing and its merge stop
+// between two files, and between two steps, so that Close waits for one
+// file or one step, not for the rest (findings close-waits-for-listing of
+// the review of slice 4's part B1 and close-waits-for-keys-step of its
+// second fix round). The sentinel and the presence
 // check of the plan's step 8 come with sub-step 8. changed says whether the
 // view changed, also when a later step then gives an error.
 //
@@ -85,6 +90,8 @@ func (v *Vault) Refresh(ctx context.Context) (changed bool, err error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
+	ctx, stop := v.living(ctx)
+	defer stop()
 	now := v.o.Clock.Now()
 	aside, err := v.layoutStoodIn(ctx)
 	if err != nil {
@@ -102,31 +109,44 @@ func (v *Vault) Refresh(ctx context.Context) (changed bool, err error) {
 // layoutStoodIn is Refresh's step 0 (the slice 4 plan's 3.2 step 0): it
 // asks the store's layout check, when the store has one, and returns the
 // kinds whose folder, keys/, packs/ or log/, an entry stands in the place
-// of (F-198, M2R-31), none when the check passes; one stood in for sets
-// StopLayout until a check passes again. The store's error joins one
+// of (F-198, M2R-31), none when the check passes (standIns); one stood in
+// for sets StopLayout until a check passes again. Any other error of the
+// check stops the refresh.
+func (v *Vault) layoutStoodIn(ctx context.Context) (map[store.Kind]bool, error) {
+	aside, _, err := standIns(ctx, v.s)
+	if err != nil {
+		return nil, err
+	}
+	v.layout.Store(len(aside) > 0)
+	return aside, nil
+}
+
+// standIns asks the layout check of s, when s has one, and returns the
+// kinds whose folder, keys/, packs/ or log/, an entry stands in the place
+// of (F-198, M2R-31), with the check's error, which wraps store.ErrLayout;
+// none, and no error, when the check passes. The store's error joins one
 // store.LayoutError for each such folder, read with errors.As; an error
 // that wraps store.ErrLayout but holds no store.LayoutError, as another
 // store's check may give, counts all three [judgement: no folder is taken
-// as empty]. Any other error of the check stops the refresh.
-func (v *Vault) layoutStoodIn(ctx context.Context) (map[store.Kind]bool, error) {
-	var err error
-	if lc, ok := v.s.(store.LayoutChecker); ok {
-		err = lc.CheckLayout(ctx)
+// as empty]. Any other error of the check is returned as err.
+func standIns(ctx context.Context, s store.Store) (aside map[store.Kind]bool, layout, err error) {
+	lc, ok := s.(store.LayoutChecker)
+	if !ok {
+		return nil, nil, nil
 	}
+	layout = lc.CheckLayout(ctx)
 	switch {
-	case err == nil:
-		v.layout.Store(false)
-		return nil, nil
-	case !errors.Is(err, store.ErrLayout):
-		return nil, fmt.Errorf("engine: checking the vault folder's layout: %w", err)
+	case layout == nil:
+		return nil, nil, nil
+	case !errors.Is(layout, store.ErrLayout):
+		return nil, nil, fmt.Errorf("engine: checking the vault folder's layout: %w", layout)
 	}
-	v.layout.Store(true)
-	parts := []error{err}
+	parts := []error{layout}
 	var joined interface{ Unwrap() []error }
-	if errors.As(err, &joined) {
+	if errors.As(layout, &joined) {
 		parts = joined.Unwrap()
 	}
-	aside := map[store.Kind]bool{}
+	aside = map[store.Kind]bool{}
 	for _, part := range parts {
 		var le *store.LayoutError
 		if errors.As(part, &le) {
@@ -138,7 +158,7 @@ func (v *Vault) layoutStoodIn(ctx context.Context) (map[store.Kind]bool, error) 
 			aside[kind] = true
 		}
 	}
-	return aside, nil
+	return aside, layout, nil
 }
 
 // refreshKeys is Refresh's first step, keys/ first (the slice 4 plan's 3.2
@@ -146,14 +166,19 @@ func (v *Vault) layoutStoodIn(ctx context.Context) (map[store.Kind]bool, error) 
 // Open, a failed save stops the refresh before it publishes anything, and
 // the facts Status reports change only once state holds what they rest on
 // (design 6.3). A pass whose save fails takes back what it proved and
-// authenticated, as one that ends with an error does (keyPass.undo). It
-// reports whether it published a view (publishKeys).
+// authenticated, as one that ends with an error does (keyPass.undo). The
+// reading of keys/ stops between two files once ctx, which ends when Close
+// begins (living), has ended, and the pass does not start then. It reports
+// whether it published a view (publishKeys).
 func (v *Vault) refreshKeys(ctx context.Context, now time.Time) (bool, error) {
 	rows, err := v.keys.reread(ctx, v.s, v.o.Floor, now, v.o.Limits.FullListing, v.keyKeeper())
 	if err != nil {
 		return false, fmt.Errorf("engine: reading keys/: %w", err)
 	}
 	if err := v.ss.noteKeyFiles(rows, now); err != nil {
+		return false, err
+	}
+	if err := v.ended(ctx); err != nil {
 		return false, err
 	}
 	res, err := v.runKeys(ctx, now, nil, nil)
@@ -399,6 +424,23 @@ func (v *Vault) ended(ctx context.Context) error {
 		return err
 	}
 	return v.life.Err()
+}
+
+// living returns a context that ends with ctx or with the session, which
+// Close ends before it takes the gate (life), whichever ends first, and the
+// function that releases it. A refresh runs on it, so that each of its store
+// calls, the layout check, the reading of keys/, the shard times and the
+// listings of shard folders included, and each check between two files or
+// two steps, stops once Close begins, and Close waits for one file, not for
+// a whole step (findings close-waits-for-listing of the review of slice 4's
+// part B1 and close-waits-for-keys-step of its second fix round).
+func (v *Vault) living(ctx context.Context) (context.Context, context.CancelFunc) {
+	c, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(v.life, cancel)
+	return c, func() {
+		stop()
+		cancel()
+	}
 }
 
 // noteStateBad makes what a save that found a durable state file damaged

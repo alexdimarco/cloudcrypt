@@ -381,7 +381,9 @@ func (c *fakeClock) Waiting() int {
 // storeCall is one call a recordingStore saw.
 type storeCall struct {
 	// Method is "List", "Get", "GetRange", "PutNew", or for a
-	// recordingFolder also "CheckLayout", "ShardTimes" or "ListEach".
+	// recordingFolder also "CheckLayout", "ShardTimes" or "ListEach";
+	// "ShardTimes" is either form of the shard times, ShardTimes or
+	// ShardTimesEach (store.ShardTimer).
 	Method string
 	// Kind is the kind the call names; 0 for CheckLayout.
 	Kind store.Kind
@@ -510,6 +512,13 @@ func (r *recordingFolder) ShardTimes(ctx context.Context, kind store.Kind) (map[
 	return r.folder.ShardTimes(ctx, kind)
 }
 
+func (r *recordingFolder) ShardTimesEach(ctx context.Context, kind store.Kind, fn func(string, time.Time) error) error {
+	if err := r.record(storeCall{Method: "ShardTimes", Kind: kind}); err != nil {
+		return err
+	}
+	return r.folder.ShardTimesEach(ctx, kind, fn)
+}
+
 func (r *recordingFolder) ListEach(ctx context.Context, kind store.Kind, shard string, fn func([]store.Item) error) error {
 	if err := r.record(storeCall{Method: "ListEach", Kind: kind, Name: shard}); err != nil {
 		return err
@@ -536,6 +545,13 @@ func (r *shardStore) ShardTimes(ctx context.Context, kind store.Kind) (map[strin
 		return nil, err
 	}
 	return r.folder.ShardTimes(ctx, kind)
+}
+
+func (r *shardStore) ShardTimesEach(ctx context.Context, kind store.Kind, fn func(string, time.Time) error) error {
+	if err := r.record(storeCall{Method: "ShardTimes", Kind: kind}); err != nil {
+		return err
+	}
+	return r.folder.ShardTimesEach(ctx, kind, fn)
 }
 
 // batchStore is a recordingStore over a *store.Folder that also has the

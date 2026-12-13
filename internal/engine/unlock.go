@@ -13,6 +13,7 @@ import (
 	"slices"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
+	"github.com/alexdimarco/cloudcrypt/internal/store"
 )
 
 // errUnlockOtherVault: Unlock was given an Unlocker that expects another
@@ -22,7 +23,16 @@ var errUnlockOtherVault = errors.New("engine: the unlocker expects another vault
 // Unlock tries u on the key files of keys/ that this session has not
 // authenticated yet, set-aside ones included, highest fileGen first and, for
 // a password, within F-077's caps (design 7.7, "Unlock"; the slice 4 plan's
-// 4.7). keys/ is read again first, as a refresh reads it, within the cap of
+// 4.7). It first asks the store's layout check, as Refresh's step 0 does
+// (standIns; the plan's 3.2 step 0): while an entry stands in the place of
+// keys/, with no real folder of exactly that name there (F-198), Unlock
+// reads nothing through it and gives ErrLayout naming it, as Open does,
+// before it changes the rows of keys/, their first-seen times in timers or
+// any other state; while only packs/ or log/ is stood in for, it goes on,
+// since it reads keys/ alone (the main Claude session's decision on the open
+// item tests-loose-ends/open-6 of the first fix round of the review of
+// slice 4's part B1, which the owner will confirm). keys/ is read again
+// then, as a refresh reads it, within the cap of
 // the plan's S4-11 (keySession.reread): a file past it keeps no row, so an
 // Unlock does not try it. When a file opens,
 // its key becomes one the session holds, and the key-file pass runs as at a
@@ -93,6 +103,13 @@ func (v *Vault) Unlock(ctx context.Context, u Unlocker) (err error) {
 		return errUnlockOtherVault
 	case u.RecoveryKey != nil && !u.RecoveryKey.BelongsTo(v.vaultID):
 		return format.ErrRecoveryKeyOtherVault
+	}
+	aside, layout, err := standIns(ctx, v.s)
+	switch {
+	case err != nil:
+		return err
+	case aside[store.KindKey]:
+		return fmt.Errorf("%w: %w", ErrLayout, layout)
 	}
 	now := v.o.Clock.Now()
 	rows, err := v.keys.reread(ctx, v.s, v.o.Floor, now, v.o.Limits.FullListing, v.keyKeeper())

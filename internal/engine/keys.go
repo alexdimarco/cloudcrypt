@@ -121,14 +121,21 @@ func (r *keyRow) misnamedRefusal() bool {
 
 // listKeys hands fn each file of keys/ that a reader considers (F-016,
 // F-017, F-236). Through a store.BatchLister it never holds the listing
-// whole (the slice 4 plan's 2.6, decision Q21).
-func listKeys(ctx context.Context, s store.Store, fn func(store.Item)) error {
+// whole (the slice 4 plan's 2.6, decision Q21). It checks ctx before each
+// file, and stops with ctx's error once ctx has ended, as with an error of
+// fn: a refresh's ctx ends when Close begins too (Vault.living), so Close
+// waits for one file, not for the rest of keys/ (finding
+// close-waits-for-keys-step of the second fix round of the review of slice
+// 4's part B1).
+func listKeys(ctx context.Context, s store.Store, fn func(store.Item) error) error {
 	each := func(items []store.Item) error {
 		for _, it := range items {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			fn(it)
+			if err := fn(it); err != nil {
+				return err
+			}
 		}
 		return nil
 	}
@@ -150,10 +157,12 @@ func listKeys(ctx context.Context, s store.Store, fn func(store.Item)) error {
 // A file that leaves keys/ between the listing and its read is not a row.
 // The rows come in name order.
 func readKeys(ctx context.Context, s store.Store, floor seal.Floor, keep *keyKeeper) ([]keyRow, keyOverflow, error) {
-	err := listKeys(ctx, s, func(it store.Item) {
-		if row, ok := readKeyRow(ctx, s, it, floor); ok {
+	err := listKeys(ctx, s, func(it store.Item) error {
+		row, ok, err := readKeyRow(ctx, s, it, floor)
+		if ok {
 			keep.keep(row)
 		}
+		return err
 	})
 	if err != nil {
 		return nil, keyOverflow{}, err
@@ -170,25 +179,32 @@ func sortRows(rows []keyRow) {
 // readKeyRow reads the file it and classes it in the order of F-161: the
 // size cap; for a name that fits F-015, the bytes against the name; then
 // the header and the block framing (format.ParseKeyFile). It reports false
-// for a file no longer there.
-func readKeyRow(ctx context.Context, s store.Store, it store.Item, floor seal.Floor) (keyRow, bool) {
+// for a file no longer there. A read that fails once ctx has ended, as when
+// Close begins during a refresh (Vault.living), classes nothing: it gives
+// ctx's error, so a file is never taken as not ready because the session
+// ended (finding close-waits-for-keys-step of the second fix round of the
+// review of slice 4's part B1).
+func readKeyRow(ctx context.Context, s store.Store, it store.Item, floor seal.Floor) (keyRow, bool, error) {
 	row := keyRow{name: it.Name, size: it.Size, modTime: it.ModTime}
 	row.nameGen, row.nameID, row.fits = format.ParseKeyFilePath("keys/" + it.Name)
 	b, err := getCapped(ctx, s, it.Name)
 	switch {
+	case err == nil:
+	case ctx.Err() != nil:
+		return row, false, ctx.Err()
 	case errors.Is(err, fs.ErrNotExist):
-		return row, false
+		return row, false, nil
 	case wire.ClassOf(err) == wire.TooLarge:
 		row.class = keyRefused
-		return row, true
-	case err != nil:
+		return row, true, nil
+	default:
 		row.class = keyNotReady
-		return row, true
+		return row, true, nil
 	}
 	row.sha = sha256.Sum256(b)
 	if row.fits && row.id() != row.nameID {
 		row.class = keyNotDelivered
-		return row, true
+		return row, true, nil
 	}
 	kf, err := format.ParseKeyFile(b, floor)
 	switch {
@@ -199,7 +215,7 @@ func readKeyRow(ctx context.Context, s store.Store, it store.Item, floor seal.Fl
 	default:
 		row.class, row.hdr, row.pwRefused = keyParsed, headOf(&kf.Unverified), kf.PasswordRefused() != nil
 	}
-	return row, true
+	return row, true, nil
 }
 
 // getCapped reads the key file name of s whole, at most its cap and one
@@ -614,34 +630,38 @@ func (ks *keySession) reread(ctx context.Context, s store.Store, floor seal.Floo
 	var files int
 	var print uint64
 	read, again := map[string]bool{}, map[string]bool{}
-	readRow := func(it store.Item, same bool) {
-		if row, ok := readKeyRow(ctx, s, it, floor); ok {
+	readRow := func(it store.Item, same bool) error {
+		row, ok, err := readKeyRow(ctx, s, it, floor)
+		if ok {
 			keep.keep(row)
 			read[it.Name], again[it.Name] = true, same
 		}
+		return err
 	}
-	err := listKeys(ctx, s, func(it store.Item) {
+	err := listKeys(ctx, s, func(it store.Item) error {
 		p := prev[it.Name]
 		switch {
 		case p == nil && unrowed:
 			files++
 			print ^= sigPrint(it.Name, it.Size, it.ModTime.UnixNano())
 		case p == nil:
-			readRow(it, false)
+			return readRow(it, false)
 		default:
 			same := p.size == it.Size && p.modTime.Equal(it.ModTime)
 			if same && !ks.due(p, now, full) {
 				keep.keep(*p)
-				return
+				return nil
 			}
-			readRow(it, same)
+			return readRow(it, same)
 		}
+		return nil
 	})
 	if err == nil && unrowed && (files != ks.over.files || print != ks.over.print) {
-		err = listKeys(ctx, s, func(it store.Item) {
+		err = listKeys(ctx, s, func(it store.Item) error {
 			if prev[it.Name] == nil {
-				readRow(it, false)
+				return readRow(it, false)
 			}
+			return nil
 		})
 		unrowed = false
 	}

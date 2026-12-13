@@ -290,48 +290,67 @@ func isShardEntry(e os.DirEntry) bool { return e.IsDir() && validPart(e.Name()) 
 // ShardTimes returns the modification time of each shard folder of packs/ or
 // log/ that a reader considers (F-017), keyed by its name, with one Lstat of
 // each folder the kind's folder lists, so a reader lists again only the
-// shards whose time changed (design 5.4). It finds the kind's folder as List
-// does: where the vault folder holds none, there is no shard. KindKey has
-// no shard folders and gives ErrBadName, as an unknown kind does.
+// shards whose time changed (design 5.4): what ShardTimesEach hands over,
+// gathered in one map. KindKey has no shard folders and gives ErrBadName, as
+// an unknown kind does.
 func (f *Folder) ShardTimes(ctx context.Context, kind Kind) (map[string]time.Time, error) {
-	if err := ctx.Err(); err != nil {
+	times := map[string]time.Time{}
+	err := f.ShardTimesEach(ctx, kind, func(shard string, t time.Time) error {
+		times[shard] = t
+		return nil
+	})
+	if err != nil {
 		return nil, err
+	}
+	return times, nil
+}
+
+// ShardTimesEach calls fn with the name and the modification time of each
+// shard folder of packs/ or log/ that a reader considers (F-017), one at a
+// time (ShardTimer): it reads the kind's folder listBatch (1,024) entries at
+// a time, as ListEach does (eachEntry), and takes the time of each shard
+// folder among them with one Lstat, so it never holds more of the kind's
+// folder than one read. It finds the kind's folder as List does: where the
+// vault folder holds none, there is no shard. KindKey has no shard folders
+// and gives ErrBadName, as an unknown kind does.
+func (f *Folder) ShardTimesEach(ctx context.Context, kind Kind, fn func(shard string, t time.Time) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	dir, sharded, ok := kind.folder()
 	if !ok || !sharded {
-		return nil, fmt.Errorf("store: shard times %v: %w", kind, ErrBadName)
+		return fmt.Errorf("store: shard times %v: %w", kind, ErrBadName)
 	}
 	kindDir, err := f.kindDir(dir)
 	if err != nil {
-		return nil, fmt.Errorf("store: shard times %v: %w", kind, err)
+		return fmt.Errorf("store: shard times %v: %w", kind, err)
 	}
-	times := map[string]time.Time{}
 	if kindDir == "" {
-		return times, nil
+		return nil
 	}
-	entries, err := f.readDir(kindDir)
-	if err != nil {
-		return nil, err
-	}
-	for _, e := range entries {
-		if !e.IsDir() || !validPart(e.Name()) {
-			continue
+	return f.eachEntry(ctx, kindDir, func(entries []os.DirEntry) error {
+		for _, e := range entries {
+			if !isShardEntry(e) {
+				continue
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			fi, err := os.Lstat(filepath.Join(kindDir, e.Name()))
+			if errors.Is(err, fs.ErrNotExist) {
+				continue // removed since the folder was read
+			}
+			if err != nil {
+				return fmt.Errorf("store: shard times %v: %w", kind, err)
+			}
+			if fi.IsDir() {
+				if err := fn(e.Name(), fi.ModTime()); err != nil {
+					return err
+				}
+			}
 		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		fi, err := os.Lstat(filepath.Join(kindDir, e.Name()))
-		if errors.Is(err, fs.ErrNotExist) {
-			continue // removed since the folder was read
-		}
-		if err != nil {
-			return nil, fmt.Errorf("store: shard times %v: %w", kind, err)
-		}
-		if fi.IsDir() {
-			times[e.Name()] = fi.ModTime()
-		}
-	}
-	return times, nil
+		return nil
+	})
 }
 
 // kindState is what the vault folder holds under the name of a kind's

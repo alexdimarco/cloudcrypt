@@ -46,8 +46,8 @@ type Options struct {
 	Limits Limits
 
 	// budget, openDir, countPass, published, caps, tagBudget, batchBytes,
-	// countBatch, copyBytes and countCopies are seams for the engine's own
-	// tests, unexported so that no
+	// countBatch, copyBytes, countCopies and countFolders are seams for the
+	// engine's own tests, unexported so that no
 	// caller sets them (the slice 4 plan's 2.1 and 2.2). budget lowers the budgets of key files of
 	// the plan's section 5, so a test reaches them with a few files; nil gives
 	// defaultKeyBudget, the plan's numbers. openDir opens this device's
@@ -89,6 +89,13 @@ type Options struct {
 	// review of slice 4's part B1, which the owner will confirm).
 	copyBytes   int
 	countCopies func(copyCounts)
+	// countFolders, when set, is given what each listing of the shard
+	// folders of log/ or packs/ held of their times as it ends, so a test
+	// bounds it with counts rather than with heap figures (the main Claude
+	// session's decision on the open item listing-bounds/open-18 of the
+	// first fix round of the review of slice 4's part B1, which the owner
+	// will confirm).
+	countFolders func(folderCounts)
 }
 
 // copyBound returns the budget of the table of copies a listing of this

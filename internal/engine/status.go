@@ -200,7 +200,10 @@ type OverflowFacts struct {
 	// keeps of such folders between listings, as the last listing found
 	// them: each is listed only at full listings (S4-11; the main Claude
 	// session's decision on finding shard-folder-flood-unbounded of the
-	// review of slice 4's part B1, which the owner will confirm).
+	// review of slice 4's part B1, which the owner will confirm). A folder
+	// of log/ in which a seen row records a name is never past that budget
+	// (finding far-unlistable-folder-hides-seen-rows of its second fix
+	// round).
 	ShardFolders int
 	// Copies counts the merged segments, as the last full listing found
 	// them, whose file is no longer listed at the name their row records,

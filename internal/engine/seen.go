@@ -14,6 +14,7 @@ import (
 	"hash/maphash"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
 	"github.com/alexdimarco/cloudcrypt/internal/state"
@@ -226,15 +227,45 @@ type seenSet struct {
 	// keeping a row of the budget of S4-11 for it (lister.rowFile).
 	names  map[wire.ObjectID]string
 	byName map[string]wire.ObjectID
+	// folders counts, for each shard folder of log/ whose name is not a
+	// shard name (F-013, F-014), the rows that record a name in it, so that
+	// a listing keeps such a folder whatever the budget of folders, and one
+	// that cannot be listed is not ready (folderListing.recorded; the main
+	// Claude session's decision on finding
+	// far-unlistable-folder-hides-seen-rows of the second fix round of the
+	// review of slice 4's part B1, which the owner will confirm). It has at
+	// most one entry for each name of names.
+	folders map[string]int
 }
 
 func newSeenSet() *seenSet {
 	return &seenSet{
-		tagAt:  map[[16]byte]uint32{},
-		keyAt:  map[[16]byte]uint16{},
-		far:    map[wire.ObjectID][16]byte{},
-		names:  map[wire.ObjectID]string{},
-		byName: map[string]wire.ObjectID{},
+		tagAt:   map[[16]byte]uint32{},
+		keyAt:   map[[16]byte]uint16{},
+		far:     map[wire.ObjectID][16]byte{},
+		names:   map[wire.ObjectID]string{},
+		byName:  map[string]wire.ObjectID{},
+		folders: map[string]int{},
+	}
+}
+
+// noteFolder counts in folders a row that records the name name, which is
+// not its segment's correct one, d being 1 for a row that records it and -1
+// for one that no longer does; a name in a shard folder of a shard name is
+// not counted, since a listing keeps every such folder.
+func (s *seenSet) noteFolder(name string, d int) {
+	shard := shardOf(name)
+	if isShardName(shard) {
+		return
+	}
+	switch n, ok := s.folders[shard]; {
+	case n+d <= 0:
+		delete(s.folders, shard)
+	case ok:
+		s.folders[shard] = n + d
+	default:
+		// A key of its own, so that the map does not keep the whole name.
+		s.folders[strings.Clone(shard)] = n + d
 	}
 }
 
@@ -269,6 +300,7 @@ func (s *seenSet) add(e *state.SeenEntry, flags uint16) *seenRow {
 		r.flags |= rowMisnamed
 		s.names[id] = e.Name
 		s.byName[e.Name] = id
+		s.noteFolder(e.Name, 1)
 	}
 	if e.Gone {
 		r.flags |= rowGone
@@ -342,12 +374,14 @@ func (s *seenSet) update(r *seenRow, u rowUpdate) {
 			delete(s.byName, old)
 		}
 		delete(s.names, r.id)
+		s.noteFolder(old, -1)
 		r.flags &^= rowMisnamed
 	}
 	if u.name != format.SegmentPath(r.id) {
 		r.flags |= rowMisnamed
 		s.names[r.id] = u.name
 		s.byName[u.name] = r.id
+		s.noteFolder(u.name, 1)
 	}
 	r.size, r.mtime = uint32(min(u.sig.size, 1<<32-1)), mtimeCheck(u.sig.mtime)
 }

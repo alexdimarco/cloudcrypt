@@ -9,11 +9,14 @@
 package engine
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -282,6 +285,116 @@ func TestOpenRefusesLayout(t *testing.T) {
 			t.Errorf("anchors holds %d entries, want the key file of keys/ alone", len(a.Entries))
 		}
 	})
+}
+
+// TestUnlockRefusesLayout checks that Unlock asks the store's layout check
+// before it reads keys/, as Open does and as Refresh's step 0 does (design
+// 5.2 step 1, the slice 1 note beside 5.3; the slice 4 plan's 3.2 step 0
+// with its notes), as the main Claude session decided on the open item
+// tests-loose-ends/open-6 of the first fix round of the review of slice 4's
+// part B1, which the owner will confirm. During a session, a link comes to
+// stand in place of keys/ (a symbolic link on Unix, a junction on Windows)
+// and leads to the real folder, moved aside, which holds the session's key
+// file of K1, a key file of a new key K2 whose password the person types,
+// and a key file cut short at its own name, whose first-seen time timers
+// holds (F-188).
+//   - Unlock with K2's password gives ErrLayout naming keys, as Open does
+//     for a broken layout, and touches nothing: it makes no call of keys/,
+//     through the link or otherwise, writes nothing to the vault folder,
+//     changes no file of this device's state, so timers keeps the first-seen
+//     time, and leaves the session's rows of keys/ and Status as they were.
+//   - Once keys/ is put right and links stand in place of packs/ and log/
+//     instead, Unlock goes on, since it reads keys/ alone: K2's password
+//     opens K2's key file, which is recorded, and nothing is written to the
+//     vault folder.
+//
+// Rules: F-198, F-011.
+// Break it by: remove the layout check at the start of Unlock (the case of
+// keys/ fails); or refuse the unlocker whenever the check names a folder,
+// whichever it is (the case of packs/ and log/ fails).
+func TestUnlockRefusesLayout(t *testing.T) {
+	tv := newTestVault(t, "unlock layout")
+	k1, k2 := tv.newKey(0), tv.newKey(1)
+	const p1, p2 = "the first password", "the second password"
+	o, _ := testOptions(t, "unlock layout")
+	f := newVaultFolder(t)
+	root := f.Root()
+	putKeyFile(t, f, 0, tv.keyFile(k1, 0, p1))
+	rs := newRecordingFolder(f)
+	v := mustOpen(t, rs, Unlocker{Password: []byte(p1), VaultID: tv.ID}, o)
+	defer v.Close()
+	f2 := tv.keyFile(k2, 1, p2, withHistory(k1))
+	putKeyFile(t, f, 1, f2)
+	cut := tv.keyFile(k1, 2, p1)
+	cutRel := "keys/" + keyFileName(cut, 2)
+	plantFile(t, root, cutRel, cut[:len(cut)/2])
+	mustRefresh(t, v)
+	if _, ok := firstSeenOf(loadTimers(t, o.StateRoot, tv.ID), cutRel); !ok {
+		t.Fatal("before the layout changed, timers holds no first-seen time for the key file cut short")
+	}
+	rowNames := func() []string {
+		var names []string
+		for _, r := range v.keys.rows {
+			names = append(names, r.name)
+		}
+		return names
+	}
+	u2 := Unlocker{Password: []byte(p2), VaultID: tv.ID}
+
+	rename(t, root, "keys", "keys, moved aside")
+	plantLink(t, filepath.Join(root, "keys"), filepath.Join(root, "keys, moved aside"))
+	state, rows, st, vault := stateFiles(t, o.StateRoot), rowNames(), v.Status(), filesUnder(t, root)
+	start := len(rs.Calls())
+	err := v.Unlock(t.Context(), u2)
+	if !errors.Is(err, ErrLayout) || !errors.Is(err, store.ErrLayout) || !strings.Contains(err.Error(), `"keys"`) {
+		t.Errorf("Unlock with a link in place of keys/ gives %v; want ErrLayout naming \"keys\"", err)
+	}
+	for _, c := range rs.Calls()[start:] {
+		if c.Kind == store.KindKey || c.Method == "PutNew" {
+			t.Errorf("with a link in place of keys/, Unlock called %s %v %q; want no call of keys/ and no write", c.Method, c.Kind, c.Name)
+		}
+	}
+	if got := stateFiles(t, o.StateRoot); !maps.EqualFunc(got, state, bytes.Equal) {
+		t.Error("with a link in place of keys/, Unlock changed this device's state")
+	}
+	if _, ok := firstSeenOf(loadTimers(t, o.StateRoot, tv.ID), cutRel); !ok {
+		t.Error("with a link in place of keys/, Unlock dropped the first-seen time of the key file cut short from timers")
+	}
+	if got := rowNames(); !slices.Equal(got, rows) {
+		t.Errorf("with a link in place of keys/, Unlock left the session the rows of keys/ %q; want %q, as they were", got, rows)
+	}
+	if got := v.Status(); !reflect.DeepEqual(got, st) {
+		t.Errorf("with a link in place of keys/, Unlock changed Status to %+v; want %+v", got, st)
+	}
+	if got := filesUnder(t, root); !slices.Equal(got, vault) {
+		t.Errorf("with a link in place of keys/, Unlock changed the vault folder to %q; want %q", got, vault)
+	}
+
+	rename(t, root, "keys", "keys, a link moved aside")
+	rename(t, root, "keys, moved aside", "keys")
+	elsewhere := t.TempDir()
+	plantFolder(t, elsewhere, "ab")
+	plantLink(t, filepath.Join(root, "packs"), elsewhere)
+	plantLink(t, filepath.Join(root, "log"), elsewhere)
+	vault = filesUnder(t, root)
+	start = len(rs.Calls())
+	if err := v.Unlock(t.Context(), u2); err != nil {
+		t.Fatalf("Unlock with links in place of packs/ and log/ gives %v; want K2's key file opened", err)
+	}
+	if !listsKind(rs.Calls()[start:], store.KindKey) {
+		t.Error("with links in place of packs/ and log/, Unlock did not read keys/")
+	}
+	for _, c := range rs.Calls()[start:] {
+		if c.Method == "PutNew" {
+			t.Errorf("with links in place of packs/ and log/, Unlock wrote %v %q to the vault folder", c.Kind, c.Name)
+		}
+	}
+	if a := loadAnchors(t, o.StateRoot, tv.ID); a.MarkFileGen != 1 || !slices.Contains(a.Superseded, k1.ID) {
+		t.Errorf("after the Unlock, anchors holds the fileGen mark %d and the superseded keys %x; want K2's key file recorded, mark 1, and K1 superseded", a.MarkFileGen, a.Superseded)
+	}
+	if got := filesUnder(t, root); !slices.Equal(got, vault) {
+		t.Errorf("with links in place of packs/ and log/, Unlock changed the vault folder to %q; want %q", got, vault)
+	}
 }
 
 // listsKind reports whether calls list the folder of kind: a List or a

@@ -72,7 +72,19 @@ import (
 // are listed only at full listings, and are counted in
 // Status.Overflow.ShardFolders (the main Claude session's decision on
 // finding shard-folder-flood-unbounded of the review of slice 4's part B1,
-// which the owner will confirm).
+// which the owner will confirm). A folder of log/ in which a row of the seen
+// set records a name is kept besides, whatever that budget, as the key files
+// this device records are kept whatever the cap of keys/ (the main Claude
+// session's decision on finding far-unlistable-folder-hides-seen-rows of the
+// second fix round of that review, which the owner will confirm): each such
+// folder holds the name of at least one row, so there are no more of them
+// than the rows that record a name other than their correct one, whose
+// names a writer with no key can move, by renaming their files, but not add
+// to. Each costs the session about 121 bytes besides its row's name, which
+// costs about 395, with folder names of 6 bytes, and about 350 besides about
+// 528 with names of 120; and about 262 and 477 while it cannot be listed
+// [measured once each, darwin/arm64, Go 1.26.0, the live heap after two
+// collections, with 2,000 such folders, in a scratch test not kept].
 
 // tableCaps holds the caps of S4-11.
 type tableCaps struct {

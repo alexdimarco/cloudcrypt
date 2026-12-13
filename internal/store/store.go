@@ -102,6 +102,19 @@ type ShardTimer interface {
 	// its name. A kind folder that does not exist yet has no shard. KindKey
 	// has no shard folders and gives ErrBadName.
 	ShardTimes(ctx context.Context, kind Kind) (map[string]time.Time, error)
+
+	// ShardTimesEach calls fn with the name and the modification time of
+	// each shard folder that ShardTimes would return, one at a time, so
+	// that its caller never holds every folder's time: a writer of the
+	// vault folder can make any number of shard folders (F-017), and then
+	// costs the caller time, not memory (the slice 4 plan's 3.2 step 2 and
+	// its notes). The folders come in no promised order. fn is never called
+	// concurrently. ctx is checked before each folder, and when it has
+	// ended ShardTimesEach returns ctx.Err() as it is; an error from fn
+	// stops it at once, and it returns that error as it is. Any other error
+	// is the store's, as ShardTimes's errors are. A folder that changes
+	// while it is read gives a listing of no single moment, as List's does.
+	ShardTimesEach(ctx context.Context, kind Kind, fn func(shard string, t time.Time) error) error
 }
 
 // BatchLister is an optional interface of a Store that hands a listing over
