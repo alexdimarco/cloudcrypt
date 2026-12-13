@@ -557,14 +557,22 @@ func (ls *listSession) dueShards(now time.Time) map[string]bool {
 }
 
 // timers returns t with what the listing keeps of log/ and packs/: a
-// first-seen time for each file of log/ not delivered or not ready, and for
-// each shard folder of either that cannot be listed now, named relative to
-// the vault folder with a final "/", so no file's name is the same
-// [judgement: timers.NotDelivered names files, and F-188's clock is the
-// same for a folder]; and the identification of each misnamed file of log/;
-// each in name order after the entries of other folders, which are kept as
-// t holds them. It returns t itself, and false, when the entries of log/
-// and packs/ are those t holds.
+// first-seen time for each file of log/ that this session's listings found
+// not delivered or not ready (ls.arriving), and for each shard folder of
+// either that cannot be listed now, named relative to the vault folder with
+// a final "/", so no file's name is the same [judgement: timers.NotDelivered
+// names files, and F-188's clock is the same for a folder]; and the
+// identification of each misnamed file of log/; each in name order after
+// the entries of other folders, which are kept as t holds them. An entry
+// that t holds for a file of log/ that no listing of this session has
+// reached yet is dropped: a listing that began while timers held it gives
+// it back when it reaches the file (lister.seen), but one that begins
+// later gives the file a first-seen time of its own, or its folder's
+// (lister.arrive), as after a restart while the file's shard folder cannot
+// be listed (finding clock-restarts-at-restart-while-folder-unlisted, which
+// question Q31 of the slice 4 plan's section 8 puts to the owner). It
+// returns t itself, and false, when the entries of log/ and packs/ are
+// those t holds.
 func (ls *listSession) timers(t *state.Timers) (*state.Timers, bool) {
 	inLog := func(name string) bool { return strings.HasPrefix(name, "log/") }
 	listed := func(name string) bool { return inLog(name) || strings.HasPrefix(name, "packs/") }
@@ -2322,23 +2330,34 @@ func (l *lister) keep(p *pendingSeg, seg *format.Segment, size int) {
 // file of a shard folder that was not ready, which the listing lists now
 // and whose entry stays among the session's unlisted folders until the
 // folder's batch is saved (lister.listOne), keeps no first-seen time later
-// than the folder's, the earlier of the two being kept, so the clock of a
-// seen segment whose folder can be listed again while its file cannot be
-// read does not start again (F-188; the main Claude session's decision on
-// finding not-ready-folder-clock-restarts-at-its-files of the third fix
-// round of the review of slice 4's part B1, which the owner will confirm).
-// This holds whether or not a seen row records the file, since the folder's
+// than the folder's, the earlier of the two being kept, so within one
+// session the clock of a seen segment whose folder can be listed again
+// while its file cannot be read does not start again (F-188; the main
+// Claude session's decision on finding
+// not-ready-folder-clock-restarts-at-its-files of the third fix round of
+// the review of slice 4's part B1, which the owner will confirm). This
+// holds whether or not a seen row records the file, since the folder's
 // time stood for all it held [the main Claude session's judgement]: a file
 // that lands in the folder just before that listing takes the folder's
-// earlier time too, and a file renamed after it starts a time of its own,
-// F-188's clock being per name. A folder that the Open after a restart
-// lists at once is not among the new session's unlisted folders, timers
-// alone holding its time, so its files' times start at that Open [residual,
-// left to the main Claude session]. A misnamed file whose name is too long
-// for timers (state.MaxName), which only a misnamed file's can be, is kept
-// nowhere and counted past the budget of S4-11 (overflow), as a file that no
-// row can keep is (finding long-misnamed-path-over-state-name-cap of the
-// review of slice 4's part B1).
+// earlier time too, so one this device never saw is counted past F-188's
+// 24 hours at once when the folder was not ready for 24 hours or more
+// (finding handoff-reports-new-file-at-once); and a file renamed after it
+// starts a time of its own, F-188's clock being per name. Across a restart
+// the clock does start again, which question Q31 of the slice 4 plan's
+// section 8 puts to the owner: a restart while the folder cannot be listed
+// drops its files' first-seen times at the new session's first save of
+// timers, which keeps for log/ only the session's own arrivals and
+// unlisted folders (listSession.timers), so once the folder can be listed
+// its files take its time, that of its latest spell unlisted (finding
+// clock-restarts-at-restart-while-folder-unlisted); and a folder that the
+// Open after a restart lists at once is not among the new session's
+// unlisted folders, timers alone holding its time, so its files' times
+// start at that Open (finding handoff-lost-across-restart). A misnamed file
+// whose name is too long for timers (state.MaxName), which only a misnamed
+// file's can be, is kept nowhere and counted past the budget of S4-11
+// (overflow), as a file that no row can keep is (finding
+// long-misnamed-path-over-state-name-cap of the review of slice 4's part
+// B1).
 func (l *lister) arrive(rel string, sig fileSig, claimed wire.ObjectID, fits bool) {
 	if len(rel) > state.MaxName {
 		l.ls.forget(rel, claimed, fits)
