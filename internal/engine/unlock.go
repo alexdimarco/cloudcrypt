@@ -90,20 +90,25 @@ var errUnlockOtherVault = errors.New("engine: the unlocker expects another vault
 // context that ends with ctx or with the session, which Close ends before
 // it takes the gate (living), so they stop between two key files once Close
 // begins; and before each try it checks that ctx and the session have not
-// ended (opener.stopped). So Close waits for one key file or one try, not
-// for the rest of keys/ that a writer filled, nor for every try F-077
-// allows (finding close-waits-for-unlock of the third fix round of the
-// review of slice 4's part B1; the main Claude session's decision, which
-// the owner will confirm). What the reading of keys/ found becomes the
-// session's only once the tries are over (keySession.read): the rows of
-// keys/, and then their first-seen times in timers, saved before what the
-// tries found is acted on. So an Unlock that Close or ctx cuts short before
-// then gives the context's error and changes nothing: neither those rows
-// nor timers, nor the key ring, the key for the keychain or Status. Once
-// the tries are over, it runs to its end on ctx alone, as before, and Close
-// waits for it: the key-file pass of an unlocker that opened a file reads
-// those rows and times, already the session's, so a pass cut short then
-// would leave them changed [judgement].
+// ended (opener.stopped). The reading of keys/ checks the session directly
+// too (Vault.ended), between two key files and when a read fails, since
+// that context ends with the session only once context.AfterFunc has run
+// (keySession.read; the main Claude session's decision on finding
+// keys-reading-sees-close-late of the third fix round of the review of
+// slice 4's part B1, which the owner will confirm). So Close waits for one
+// key file or one try, not for the rest of keys/ that a writer filled, nor
+// for every try F-077 allows (finding close-waits-for-unlock of the third
+// fix round of the review of slice 4's part B1; the main Claude session's
+// decision, which the owner will confirm). What the reading of keys/ found
+// becomes the session's only once the tries are over (keySession.read): the
+// rows of keys/, and then their first-seen times in timers, saved before
+// what the tries found is acted on. So an Unlock that Close or ctx cuts
+// short before then gives the context's error and changes nothing: neither
+// those rows nor timers, nor the key ring, the key for the keychain or
+// Status. Once the tries are over, it runs to its end on ctx alone, as
+// before, and Close waits for it: the key-file pass of an unlocker that
+// opened a file reads those rows and times, already the session's, so a
+// pass cut short then would leave them changed [judgement].
 func (v *Vault) Unlock(ctx context.Context, u Unlocker) (err error) {
 	if err := u.check(); err != nil {
 		return err
@@ -136,7 +141,8 @@ func (v *Vault) Unlock(ctx context.Context, u Unlocker) (err error) {
 		return fmt.Errorf("%w: %w", ErrLayout, layout)
 	}
 	now := v.o.Clock.Now()
-	rows, commit, err := v.keys.read(live, v.s, v.o.Floor, now, v.o.Limits.FullListing, v.keyKeeper())
+	ended := func() error { return v.ended(live) }
+	rows, commit, err := v.keys.read(live, ended, v.s, v.o.Floor, now, v.o.Limits.FullListing, v.keyKeeper())
 	if err != nil {
 		return fmt.Errorf("engine: reading keys/: %w", err)
 	}

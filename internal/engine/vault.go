@@ -46,8 +46,8 @@ type Options struct {
 	Limits Limits
 
 	// budget, openDir, countPass, published, caps, tagBudget, batchBytes,
-	// countBatch, copyBytes, countCopies and countFolders are seams for the
-	// engine's own tests, unexported so that no
+	// countBatch, copyBytes, countCopies, countFolders and lateLiving are
+	// seams for the engine's own tests, unexported so that no
 	// caller sets them (the slice 4 plan's 2.1 and 2.2). budget lowers the budgets of key files of
 	// the plan's section 5, so a test reaches them with a few files; nil gives
 	// defaultKeyBudget, the plan's numbers. openDir opens this device's
@@ -96,6 +96,15 @@ type Options struct {
 	// first fix round of the review of slice 4's part B1, which the owner
 	// will confirm).
 	countFolders func(folderCounts)
+	// lateLiving, when set, keeps the context that a refresh or an Unlock
+	// runs on (Vault.living) from ending with the session: Close's cancel of
+	// it, which context.AfterFunc runs a moment after Close begins, then
+	// comes only once the call is over, so a test sees that the checks that
+	// read the session directly stop the call, whatever the scheduler does
+	// (the main Claude session's decision on finding
+	// keys-reading-sees-close-late of the third fix round of the review of
+	// slice 4's part B1, which the owner will confirm).
+	lateLiving bool
 }
 
 // copyBound returns the budget of the table of copies a listing of this

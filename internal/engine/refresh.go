@@ -176,10 +176,14 @@ func standIns(ctx context.Context, s store.Store) (aside map[store.Kind]bool, la
 // (design 6.3). A pass whose save fails takes back what it proved and
 // authenticated, as one that ends with an error does (keyPass.undo). The
 // reading of keys/ stops between two files once ctx, which ends when Close
-// begins (living), has ended, and the pass does not start then. It reports
-// whether it published a view (publishKeys).
+// begins (living), or the session has ended, the session read directly
+// (ended), as the listing of log/ reads it (finding
+// keys-reading-sees-close-late of the third fix round of the review of
+// slice 4's part B1), and the pass does not start then. It reports whether
+// it published a view (publishKeys).
 func (v *Vault) refreshKeys(ctx context.Context, now time.Time) (bool, error) {
-	rows, err := v.keys.reread(ctx, v.s, v.o.Floor, now, v.o.Limits.FullListing, v.keyKeeper())
+	stop := func() error { return v.ended(ctx) }
+	rows, err := v.keys.reread(ctx, stop, v.s, v.o.Floor, now, v.o.Limits.FullListing, v.keyKeeper())
 	if err != nil {
 		return false, fmt.Errorf("engine: reading keys/: %w", err)
 	}
@@ -446,9 +450,16 @@ func (v *Vault) ended(ctx context.Context) error {
 // close-waits-for-unlock of the third fix round). It ends with the session
 // only once context.AfterFunc has run cancel, a moment after Close begins,
 // so a check that must see the session's end at once reads life too
-// (Vault.ended, opener.stopped).
+// (Vault.ended, opener.stopped, and the reading of keys/ through
+// keySession.read's stop; finding keys-reading-sees-close-late of the third
+// fix round). Under the test seam Options.lateLiving it does not end with
+// the session at all, only with ctx or once released, so that a test sees
+// those checks alone stop a call.
 func (v *Vault) living(ctx context.Context) (context.Context, context.CancelFunc) {
 	c, cancel := context.WithCancel(ctx)
+	if v.o.lateLiving {
+		return c, cancel
+	}
 	stop := context.AfterFunc(v.life, cancel)
 	return c, func() {
 		stop()

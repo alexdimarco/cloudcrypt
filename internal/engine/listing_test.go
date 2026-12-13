@@ -485,8 +485,13 @@ func TestMisnamedRefusalByObjectID(t *testing.T) {
 //     (F-162); the next full listing comes Limits.FullListing after it, not
 //     before.
 //
+// Both guards are in keySession.read, which keySession.reread calls, since
+// the third fix round of the review of slice 4's part B1; the Break-it-by
+// line named reread until finding clock-back-break-line-names-reread of
+// that round's review.
+//
 // Rules: F-188, F-162, F-018.
-// Break it by: in keySession.reread, leave a next try more than its wait
+// Break it by: in keySession.read, leave a next try more than its wait
 // ahead of now as it is (the cut-short key file is not read again), or
 // leave a last full listing ahead of now as it is (the refused copy is not
 // read again).
@@ -1850,13 +1855,14 @@ func TestLongMisnamedPath(t *testing.T) {
 // keys/ or the rest of its tries, as finding close-waits-for-unlock of the
 // third fix round asked: Close ends the session's context before it takes
 // the gate, a refresh and an Unlock run on a context that ends with it
-// (Vault.living), the listing and the reading of keys/ check it between two
-// files, as a merge does between two steps, and an Unlock checks the
-// session before each try (opener.stopped). In the first three cases the
-// vault folder holds 30 junk files the call reads, under names that do not
-// fit, each read by content and refused (F-019, F-015), and in every case
-// the shard folders of two segments of the vault, which a refresh lists
-// after them.
+// (Vault.living), the listing and the reading of keys/ check that context
+// and the session itself between two files (Vault.ended), as a merge does
+// between two steps, and an Unlock checks the session before each try
+// (opener.stopped). In every case but that of a password try, the vault
+// folder holds 30 junk files the call reads, under names that do not fit,
+// each read by content and refused (F-019, F-015), and in every case the
+// shard folders of two segments of the vault, which a refresh lists after
+// them.
 //   - log/: the junk is in a shard folder listed before every other. While
 //     the refresh's read of the first junk file is held, Close begins; once
 //     that read goes on, the refresh reads no other file of log/ and gives
@@ -1880,6 +1886,15 @@ func TestLongMisnamedPath(t *testing.T) {
 //     file, which F-077 tries first, is held, Close begins; once that read
 //     goes on, its try fails, and the Unlock reads no other file of keys/,
 //     K2's included, and gives context.Canceled.
+//   - late cancel, keys/, and late cancel, Unlock, reading keys/: the cases
+//     of keys/ and of an Unlock's reading of keys/ again, but the context
+//     the call runs on does not end with the session (Options.lateLiving),
+//     as while context.AfterFunc has not yet run the cancel that Close sets
+//     off (Vault.living), so only the checks that read the session directly
+//     can stop the call; it reads no other file of keys/ all the same
+//     (finding keys-reading-sees-close-late of the review of the third fix
+//     round: the cases of keys/ and of an Unlock's reading failed now and
+//     then under the race detector).
 //
 // An Unlock that Close cut short changes nothing (the main Claude session's
 // decision on that finding, which the owner will confirm): the session's
@@ -1893,14 +1908,18 @@ func TestLongMisnamedPath(t *testing.T) {
 // Rules: F-211.
 // Break it by: run Refresh on the caller's context alone, not one that also
 // ends with the session (Vault.living), and check only that context between
-// two files of a listing too, in Vault.ended (both cases of a refresh fail;
-// with the first change alone, the case of keys/ fails); or run Unlock's
-// layout check and reading of keys/ on the caller's context alone (the case
-// of its reading fails); or, in opener.unlockPresent, drop the check before
-// each try; or let what an Unlock read of keys/ become the session's before
-// its tries, as Refresh's reread does; or drop Unlock's check of the
-// session once its tries are over (each of the last three fails the case of
-// a password try).
+// two files of a listing or of keys/, in Vault.ended (the three cases of a
+// refresh fail, and so does the late case of an Unlock's reading; the first
+// change alone fails no case, each check between two files reading the
+// session too); or run Unlock's layout check and reading of keys/ on the
+// caller's context alone, and have that reading check only that context
+// (both cases of its reading fail); or have the reading of keys/ check only
+// its context between two files, not the session, in the stop that Refresh
+// and Unlock give keySession.read (both late cases fail); or, in
+// opener.unlockPresent, drop the check before each try; or let what an
+// Unlock read of keys/ become the session's before its tries, as Refresh's
+// reread does; or drop Unlock's check of the session once its tries are
+// over (each of the last three fails the case of a password try).
 func TestCloseEndsListing(t *testing.T) {
 	// The Unlock cases (finding close-waits-for-unlock): cut short in the
 	// reading of keys/, or before a password try.
@@ -1916,11 +1935,17 @@ func TestCloseEndsListing(t *testing.T) {
 		// unlock, when set, makes the call an Unlock, cut short as it says;
 		// otherwise it is a refresh.
 		unlock int
+		// late, when set, keeps the context the call runs on from ending
+		// with the session (Options.lateLiving; finding
+		// keys-reading-sees-close-late).
+		late bool
 	}{
-		{"log/", store.KindSegment, 0},
-		{"keys/", store.KindKey, 0},
-		{"Unlock, reading keys/", store.KindKey, unlockReading},
-		{"Unlock, password try", store.KindKey, unlockTry},
+		{"log/", store.KindSegment, 0, false},
+		{"keys/", store.KindKey, 0, false},
+		{"Unlock, reading keys/", store.KindKey, unlockReading, false},
+		{"Unlock, password try", store.KindKey, unlockTry, false},
+		{"late cancel, keys/", store.KindKey, 0, true},
+		{"late cancel, Unlock, reading keys/", store.KindKey, unlockReading, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			lv := newListingVault(t, "close ends listing "+c.name)
@@ -1938,6 +1963,8 @@ func TestCloseEndsListing(t *testing.T) {
 			} else {
 				v, s, o, clock = lv.open(t, "close ends listing "+c.name)
 			}
+			// No call of the session is in flight, so the seam is set here.
+			v.o.lateLiving = c.late
 			root := s.folder.Root()
 			// "0 junk" comes before every shard folder named by hexadecimal
 			// digits, since a space comes before every digit and letter.

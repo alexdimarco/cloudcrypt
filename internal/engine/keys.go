@@ -120,17 +120,20 @@ func (r *keyRow) misnamedRefusal() bool {
 }
 
 // listKeys hands fn each file of keys/ that a reader considers (F-016,
-// F-017, F-236). Through a store.BatchLister it never holds the listing
-// whole (the slice 4 plan's 2.6, decision Q21). It checks ctx before each
-// file, and stops with ctx's error once ctx has ended, as with an error of
-// fn: a refresh's ctx ends when Close begins too (Vault.living), so Close
-// waits for one file, not for the rest of keys/ (finding
+// F-017, F-236), listed on ctx. Through a store.BatchLister it never holds
+// the listing whole (the slice 4 plan's 2.6, decision Q21). It calls stop
+// before each file, and stops with stop's error once it gives one, as with
+// an error of fn. At Open stop gives ctx's error; for a refresh or an Unlock
+// it gives ctx's or else the session's, read directly (Vault.ended), so
+// that Close waits for one file, not for the rest of keys/ (finding
 // close-waits-for-keys-step of the second fix round of the review of slice
-// 4's part B1).
-func listKeys(ctx context.Context, s store.Store, fn func(store.Item) error) error {
+// 4's part B1), also while ctx, which ends with the session only once
+// context.AfterFunc has run (Vault.living), has not ended yet (finding
+// keys-reading-sees-close-late of its third fix round).
+func listKeys(ctx context.Context, stop func() error, s store.Store, fn func(store.Item) error) error {
 	each := func(items []store.Item) error {
 		for _, it := range items {
-			if err := ctx.Err(); err != nil {
+			if err := stop(); err != nil {
 				return err
 			}
 			if err := fn(it); err != nil {
@@ -155,10 +158,11 @@ func listKeys(ctx context.Context, s store.Store, fn func(store.Item) error) err
 // costs time, not memory (the slice 4 plan's 2.3, R5 and R8), and at most
 // the rows keep keeps within the cap of S4-11, the others counted (caps.go).
 // A file that leaves keys/ between the listing and its read is not a row.
-// The rows come in name order.
+// The rows come in name order. It is Open's reading, which stops once ctx
+// has ended.
 func readKeys(ctx context.Context, s store.Store, floor seal.Floor, keep *keyKeeper) ([]keyRow, keyOverflow, error) {
-	err := listKeys(ctx, s, func(it store.Item) error {
-		row, ok, err := readKeyRow(ctx, s, it, floor)
+	err := listKeys(ctx, ctx.Err, s, func(it store.Item) error {
+		row, ok, err := readKeyRow(ctx, ctx.Err, s, it, floor)
 		if ok {
 			keep.keep(row)
 		}
@@ -178,20 +182,23 @@ func sortRows(rows []keyRow) {
 
 // readKeyRow reads the file it and classes it in the order of F-161: the
 // size cap; for a name that fits F-015, the bytes against the name; then
-// the header and the block framing (format.ParseKeyFile). It reports false
-// for a file no longer there. A read that fails once ctx has ended, as when
-// Close begins during a refresh (Vault.living), classes nothing: it gives
-// ctx's error, so a file is never taken as not ready because the session
-// ended (finding close-waits-for-keys-step of the second fix round of the
-// review of slice 4's part B1).
-func readKeyRow(ctx context.Context, s store.Store, it store.Item, floor seal.Floor) (keyRow, bool, error) {
+// the header and the block framing (format.ParseKeyFile), read on ctx. It
+// reports false for a file no longer there. A read that fails once stop
+// gives an error (listKeys), as when Close begins during a refresh or an
+// Unlock, classes nothing: it gives stop's error, so a file is never taken
+// as not ready because the session ended (finding close-waits-for-keys-step
+// of the second fix round of the review of slice 4's part B1).
+func readKeyRow(ctx context.Context, stop func() error, s store.Store, it store.Item, floor seal.Floor) (keyRow, bool, error) {
 	row := keyRow{name: it.Name, size: it.Size, modTime: it.ModTime}
 	row.nameGen, row.nameID, row.fits = format.ParseKeyFilePath("keys/" + it.Name)
 	b, err := getCapped(ctx, s, it.Name)
+	if err != nil {
+		if serr := stop(); serr != nil {
+			return row, false, serr
+		}
+	}
 	switch {
 	case err == nil:
-	case ctx.Err() != nil:
-		return row, false, ctx.Err()
 	case errors.Is(err, fs.ErrNotExist):
 		return row, false, nil
 	case wire.ClassOf(err) == wire.TooLarge:
@@ -606,8 +613,8 @@ func (ks *keySession) file(sum [sha256.Size]byte) *fileState {
 // not by the keys held [judgement].
 //
 // The rows become the session's at once (read, then its commit).
-func (ks *keySession) reread(ctx context.Context, s store.Store, floor seal.Floor, now time.Time, fullEvery time.Duration, keep *keyKeeper) ([]keyRow, error) {
-	rows, commit, err := ks.read(ctx, s, floor, now, fullEvery, keep)
+func (ks *keySession) reread(ctx context.Context, stop func() error, s store.Store, floor seal.Floor, now time.Time, fullEvery time.Duration, keep *keyKeeper) ([]keyRow, error) {
+	rows, commit, err := ks.read(ctx, stop, s, floor, now, fullEvery, keep)
 	if err != nil {
 		return nil, err
 	}
@@ -625,7 +632,16 @@ func (ks *keySession) reread(ctx context.Context, s store.Store, floor seal.Floo
 // cut short, gives no rows and no function. Only the guard against a clock
 // that went back changes the session before the commit: it moves a next
 // try more than its wait ahead of now to now, as a later reading would.
-func (ks *keySession) read(ctx context.Context, s store.Store, floor seal.Floor, now time.Time, fullEvery time.Duration, keep *keyKeeper) ([]keyRow, func(), error) {
+//
+// Its store calls run on ctx, and stop, which a refresh and an Unlock give
+// as Vault.ended of that context, ends the reading between two files of
+// keys/ and when a read fails (listKeys, readKeyRow): it gives ctx's error,
+// or else the session's, read directly, since ctx ends with the session
+// only once context.AfterFunc has run, a moment after Close begins
+// (Vault.living; the main Claude session's decision on finding
+// keys-reading-sees-close-late of the third fix round of the review of
+// slice 4's part B1, which the owner will confirm).
+func (ks *keySession) read(ctx context.Context, stop func() error, s store.Store, floor seal.Floor, now time.Time, fullEvery time.Duration, keep *keyKeeper) ([]keyRow, func(), error) {
 	// After the clock went back, neither a retry nor the full listing is put
 	// off (design 6.4), as the listing of log/ has it (listSession.dueShards,
 	// Vault.listFolder): a next try more than its wait ahead of now is moved
@@ -652,14 +668,14 @@ func (ks *keySession) read(ctx context.Context, s store.Store, floor seal.Floor,
 	var print uint64
 	read, again := map[string]bool{}, map[string]bool{}
 	readRow := func(it store.Item, same bool) error {
-		row, ok, err := readKeyRow(ctx, s, it, floor)
+		row, ok, err := readKeyRow(ctx, stop, s, it, floor)
 		if ok {
 			keep.keep(row)
 			read[it.Name], again[it.Name] = true, same
 		}
 		return err
 	}
-	err := listKeys(ctx, s, func(it store.Item) error {
+	err := listKeys(ctx, stop, s, func(it store.Item) error {
 		p := prev[it.Name]
 		switch {
 		case p == nil && unrowed:
@@ -678,7 +694,7 @@ func (ks *keySession) read(ctx context.Context, s store.Store, floor seal.Floor,
 		return nil
 	})
 	if err == nil && unrowed && (files != ks.over.files || print != ks.over.print) {
-		err = listKeys(ctx, s, func(it store.Item) error {
+		err = listKeys(ctx, stop, s, func(it store.Item) error {
 			if prev[it.Name] == nil {
 				return readRow(it, false)
 			}
