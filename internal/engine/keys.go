@@ -604,7 +604,28 @@ func (ks *keySession) file(sum [sha256.Size]byte) *fileState {
 // S4-11 asks of the files that cannot merge: a file of keys/ is tried,
 // authenticated or Locks only from a row, and the cap gives rows by rank,
 // not by the keys held [judgement].
+//
+// The rows become the session's at once (read, then its commit).
 func (ks *keySession) reread(ctx context.Context, s store.Store, floor seal.Floor, now time.Time, fullEvery time.Duration, keep *keyKeeper) ([]keyRow, error) {
+	rows, commit, err := ks.read(ctx, s, floor, now, fullEvery, keep)
+	if err != nil {
+		return nil, err
+	}
+	commit()
+	return rows, nil
+}
+
+// read is reread without its commit: it returns the rows of keys/ and a
+// function that makes them the session's, with the count past the cap, the
+// waits of the files still arriving and the time of the last full listing,
+// as reread does at once. An Unlock calls that function only once its tries
+// are over, so that an Unlock that Close or its context cuts short changes
+// none of them (Vault.Unlock; finding close-waits-for-unlock of the third
+// fix round of the review of slice 4's part B1). A read that fails, as one
+// cut short, gives no rows and no function. Only the guard against a clock
+// that went back changes the session before the commit: it moves a next
+// try more than its wait ahead of now to now, as a later reading would.
+func (ks *keySession) read(ctx context.Context, s store.Store, floor seal.Floor, now time.Time, fullEvery time.Duration, keep *keyKeeper) ([]keyRow, func(), error) {
 	// After the clock went back, neither a retry nor the full listing is put
 	// off (design 6.4), as the listing of log/ has it (listSession.dueShards,
 	// Vault.listFolder): a next try more than its wait ahead of now is moved
@@ -666,18 +687,19 @@ func (ks *keySession) reread(ctx context.Context, s store.Store, floor seal.Floo
 		unrowed = false
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	rows, over := keep.done()
 	if unrowed {
 		over.stick(ks.over)
 	}
-	ks.rows, ks.over = rows, over
-	ks.noteRetries(read, again, now, fullEvery)
-	if full {
-		ks.lastFull = now
-	}
-	return rows, nil
+	return rows, func() {
+		ks.rows, ks.over = rows, over
+		ks.noteRetries(read, again, now, fullEvery)
+		if full {
+			ks.lastFull = now
+		}
+	}, nil
 }
 
 // due reports whether the row p, listed again at its size and time, is to

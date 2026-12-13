@@ -14,14 +14,18 @@ package engine
 // which part A's reading of keys/ (refresh.go, keys.go) answers.
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1842,13 +1846,17 @@ func TestLongMisnamedPath(t *testing.T) {
 // listing to end (design 5.1; the slice 4 plan's 2.3 and 3.3), as finding
 // close-waits-for-listing of the review of slice 4's part B1 asked, nor for
 // its step that reads keys/, as finding close-waits-for-keys-step of the
-// second fix round of that review asked: Close ends the session's context
-// before it takes the gate, a refresh runs on a context that ends with it
-// (Vault.living), and the listing and the reading of keys/ check it between
-// two files, as a merge does between two steps. In each case the vault
-// folder holds 30 junk files the refresh reads, under names that do not fit,
-// each read by content and refused (F-019, F-015), and the shard folders of
-// two segments of the vault, which the refresh lists after them.
+// second fix round of that review asked, nor for an Unlock's reading of
+// keys/ or the rest of its tries, as finding close-waits-for-unlock of the
+// third fix round asked: Close ends the session's context before it takes
+// the gate, a refresh and an Unlock run on a context that ends with it
+// (Vault.living), the listing and the reading of keys/ check it between two
+// files, as a merge does between two steps, and an Unlock checks the
+// session before each try (opener.stopped). In the first three cases the
+// vault folder holds 30 junk files the call reads, under names that do not
+// fit, each read by content and refused (F-019, F-015), and in every case
+// the shard folders of two segments of the vault, which a refresh lists
+// after them.
 //   - log/: the junk is in a shard folder listed before every other. While
 //     the refresh's read of the first junk file is held, Close begins; once
 //     that read goes on, the refresh reads no other file of log/ and gives
@@ -1858,36 +1866,111 @@ func TestLongMisnamedPath(t *testing.T) {
 //     that read goes on, the refresh reads no other file of keys/, makes no
 //     call of log/ or packs/, its shard times included, and gives
 //     context.Canceled, and Close returns.
+//   - Unlock, reading keys/: the junk is in keys/, beside the key file of
+//     K2, which replaces K1, and a key file listed but not delivered, half
+//     written (F-018), all new since Open, and the Unlock is of K2's
+//     password. While the Unlock's read of the first file of keys/ is held,
+//     Close begins; once that read goes on, the Unlock reads no other file
+//     of keys/, so it tries none, and gives context.Canceled.
+//   - Unlock, password try: keys/ holds, beside K1's key file, K2's and that
+//     of a third key of the vault at a higher fileGen, which a refresh read,
+//     and the key file not delivered, new since; the store's reads go on
+//     whatever their context, as those of a store whose calls do not stop
+//     once it ends (deafFolder). While the Unlock's read of the third key's
+//     file, which F-077 tries first, is held, Close begins; once that read
+//     goes on, its try fails, and the Unlock reads no other file of keys/,
+//     K2's included, and gives context.Canceled.
 //
-// In both, a reopen then gives the tree listing of a fresh merge (F-211),
-// the two segments merged: what the refresh cut short did not reach, the
-// next Open reads.
+// An Unlock that Close cut short changes nothing (the main Claude session's
+// decision on that finding, which the owner will confirm): the session's
+// rows of keys/, this device's timers, with no first-seen time for the file
+// not delivered, its anchors and keyfiles, with K2's key file not recorded,
+// and Status are as they were before it; Close then wipes the key ring and
+// drops the key for the keychain. In every case, a reopen then gives the
+// tree listing of a fresh merge (F-211), the two segments merged: what the
+// call cut short did not reach, the next Open reads.
 //
 // Rules: F-211.
 // Break it by: run Refresh on the caller's context alone, not one that also
 // ends with the session (Vault.living), and check only that context between
-// two files of a listing too, in Vault.ended (both cases fail; with the
-// first change alone, the case of keys/ fails).
+// two files of a listing too, in Vault.ended (both cases of a refresh fail;
+// with the first change alone, the case of keys/ fails); or run Unlock's
+// layout check and reading of keys/ on the caller's context alone (the case
+// of its reading fails); or, in opener.unlockPresent, drop the check before
+// each try; or let what an Unlock read of keys/ become the session's before
+// its tries, as Refresh's reread does; or drop Unlock's check of the
+// session once its tries are over (each of the last three fails the case of
+// a password try).
 func TestCloseEndsListing(t *testing.T) {
+	// The Unlock cases (finding close-waits-for-unlock): cut short in the
+	// reading of keys/, or before a password try.
+	const (
+		unlockReading = 1 + iota
+		unlockTry
+	)
 	for _, c := range []struct {
 		name string
 		// kind is the kind whose files the junk is among, and whose first
 		// read the case holds.
 		kind store.Kind
-	}{{"log/", store.KindSegment}, {"keys/", store.KindKey}} {
+		// unlock, when set, makes the call an Unlock, cut short as it says;
+		// otherwise it is a refresh.
+		unlock int
+	}{
+		{"log/", store.KindSegment, 0},
+		{"keys/", store.KindKey, 0},
+		{"Unlock, reading keys/", store.KindKey, unlockReading},
+		{"Unlock, password try", store.KindKey, unlockTry},
+	} {
 		t.Run(c.name, func(t *testing.T) {
 			lv := newListingVault(t, "close ends listing "+c.name)
-			v, s, o, clock := lv.open(t, "close ends listing "+c.name)
+			var v *Vault
+			var s *recordingFolder
+			var o Options
+			var clock *fakeClock
+			if c.unlock == unlockTry {
+				o, clock = testOptions(t, "close ends listing "+c.name)
+				f := newVaultFolder(t)
+				putKeyFile(t, f, 0, lv.kf0)
+				s = newRecordingFolder(f)
+				v = mustOpen(t, deafFolder{s}, lv.u, o)
+				t.Cleanup(func() { v.Close() })
+			} else {
+				v, s, o, clock = lv.open(t, "close ends listing "+c.name)
+			}
 			root := s.folder.Root()
 			// "0 junk" comes before every shard folder named by hexadecimal
 			// digits, since a space comes before every digit and letter.
 			const junk = 30
 			for i := range junk {
+				if c.unlock == unlockTry {
+					break
+				}
 				if c.kind == store.KindKey {
 					plantFile(t, root, fmt.Sprintf("keys/junk-%02d.cck", i), []byte(fmt.Sprintf("junk key file %d", i)))
 				} else {
 					plantFile(t, root, fmt.Sprintf("log/0 junk/junk-%02d.ccj", i), []byte(fmt.Sprintf("junk %d", i)))
 				}
+			}
+			// For an Unlock: K2's key file, which lists K1 and opens with p2,
+			// and half the key file of a fourth key, at its correct name; for
+			// a password try, also the key file of a third key at a higher
+			// fileGen than K2's, read with K2's by a refresh before the half
+			// file is planted.
+			const p2 = "the password of K2"
+			var name3 string
+			if c.unlock != 0 {
+				kf2 := lv.tv.keyFile(lv.tv.newKey(1), 1, p2, withHistory(lv.k1))
+				kf4 := lv.tv.keyFile(lv.tv.newKey(3), 3, "the password of a fourth key")
+				plantFile(t, root, "keys/"+keyFileName(kf2, 1), kf2)
+				if c.unlock == unlockTry {
+					kf3 := lv.tv.keyFile(lv.tv.newKey(2), 2, "the password of a third key")
+					name3 = keyFileName(kf3, 2)
+					plantFile(t, root, "keys/"+name3, kf3)
+					clock.Advance(time.Minute)
+					mustRefresh(t, v)
+				}
+				plantFile(t, root, "keys/"+keyFileName(kf4, 3), kf4[:len(kf4)/2])
 			}
 			segs := [][]byte{lv.tv.segment(lv.k1, 1), lv.tv.segment(lv.k1, 2)}
 			for _, b := range segs {
@@ -1903,6 +1986,12 @@ func TestCloseEndsListing(t *testing.T) {
 				if sc.Method != "Get" || sc.Kind != c.kind {
 					return nil
 				}
+				// For a password try, the read held is that of the try of the
+				// third key's file; the Unlock's reading of keys/ before it
+				// reads only the half file.
+				if c.unlock == unlockTry && !held.Load() && sc.Name != name3 {
+					return nil
+				}
 				if held.CompareAndSwap(false, true) {
 					close(started)
 					<-release
@@ -1912,11 +2001,19 @@ func TestCloseEndsListing(t *testing.T) {
 				return nil
 			})
 			clock.Advance(time.Minute)
-			refreshed := make(chan error, 1)
-			go func() {
+			what, call := "the refresh", func() error {
 				_, err := v.Refresh(t.Context())
-				refreshed <- err
-			}()
+				return err
+			}
+			var before keyedState
+			if c.unlock != 0 {
+				what, call = "the Unlock", func() error {
+					return v.Unlock(t.Context(), Unlocker{Password: []byte(p2), VaultID: lv.tv.ID})
+				}
+				before = keyedOf(t, v, o.StateRoot, lv.tv.ID)
+			}
+			refreshed := make(chan error, 1)
+			go func() { refreshed <- call() }()
 			<-started
 			closed := make(chan error, 1)
 			go func() { closed <- v.Close() }()
@@ -1924,16 +2021,19 @@ func TestCloseEndsListing(t *testing.T) {
 			<-v.life.Done()
 			close(release)
 			if err := <-refreshed; !errors.Is(err, context.Canceled) {
-				t.Errorf("the refresh that Close cut short gives %v, want context.Canceled", err)
+				t.Errorf("%s that Close cut short gives %v, want context.Canceled", what, err)
 			}
 			if err := <-closed; err != nil {
 				t.Fatal(err)
 			}
 			if n := after.Load(); n != 0 {
-				t.Errorf("after Close began, the refresh read %d more files of %v/, want 0: Close waited for the refresh", n, c.kind)
+				t.Errorf("after Close began, %s read %d more files of %v/, want 0: Close waited for %s", what, n, c.kind, what)
 			}
 			if n := folders.Load(); n != 0 {
-				t.Errorf("after Close began in the refresh's reading of keys/, the refresh made %d calls of log/ and packs/, want 0", n)
+				t.Errorf("after Close began in %s's reading of keys/, %s made %d calls of log/ and packs/, want 0", what, what, n)
+			}
+			if c.unlock != 0 {
+				before.unchanged(t, keyedOf(t, v, o.StateRoot, lv.tv.ID))
 			}
 
 			s.failCalls(nil)
@@ -1941,7 +2041,7 @@ func TestCloseEndsListing(t *testing.T) {
 			got := listing(t, v2)
 			for i := range segs {
 				if _, ok := v2.Snapshot().Node(format.NodeID{byte(i + 1), 1}); !ok {
-					t.Errorf("the reopen does not show the folder of segment %d, which the refresh cut short did not reach", i+1)
+					t.Errorf("the reopen does not show the folder of segment %d, which %s cut short did not reach", i+1, what)
 				}
 			}
 			v2.Close()
@@ -1953,5 +2053,149 @@ func TestCloseEndsListing(t *testing.T) {
 				t.Errorf("the reopen's tree listing is\n%s\nwant a fresh merge's\n%s", got, want)
 			}
 		})
+	}
+}
+
+// TestCloseDuringLastKeyRead checks that a key file whose read Close cut
+// short is never taken as not ready (design 5.4, "Read errors"; F-188):
+// were it, a refresh's reading of keys/ that Close cut short during the read
+// of the last file keys/ lists would end with that file classed not ready,
+// and timers would keep a first-seen time for a key file that is delivered.
+// The session holds K1; a key file of the vault, delivered at its correct
+// name, is new since Open, and the store lists it last and holds its read
+// until the refresh's context has ended (lastKeyFolder). Close begins during
+// that read: the refresh gives context.Canceled, and timers holds no
+// first-seen time for the file. Finding new-branches-survive-removal
+// (adversarial, MINOR) of the second fix round of the review of slice 4's
+// part B1, its mutation m10: no test failed when readKeyRow classed such a
+// read not ready.
+//
+// Rules: F-188.
+// Break it by: in readKeyRow, class a read that Close cut short as not
+// ready.
+func TestCloseDuringLastKeyRead(t *testing.T) {
+	lv := newListingVault(t, "close during last key read")
+	o, clock := testOptions(t, "close during last key read")
+	f := newVaultFolder(t)
+	putKeyFile(t, f, 0, lv.kf0)
+	ls := &lastKeyFolder{recordingFolder: newRecordingFolder(f)}
+	v := mustOpen(t, ls, lv.u, o)
+	defer v.Close()
+	kf := lv.tv.keyFile(lv.tv.newKey(1), 1, "another password", withHistory(lv.k1))
+	name := keyFileName(kf, 1)
+	plantFile(t, f.Root(), "keys/"+name, kf)
+	started := make(chan struct{})
+	ls.last, ls.started = name, started
+	clock.Advance(time.Minute)
+	refreshed := make(chan error, 1)
+	go func() {
+		_, err := v.Refresh(t.Context())
+		refreshed <- err
+	}()
+	<-started
+	closed := make(chan error, 1)
+	go func() { closed <- v.Close() }()
+	if err := <-refreshed; !errors.Is(err, context.Canceled) {
+		t.Errorf("the refresh that Close cut short gives %v, want context.Canceled", err)
+	}
+	if err := <-closed; err != nil {
+		t.Fatal(err)
+	}
+	if at, ok := firstSeenOf(loadTimers(t, o.StateRoot, lv.tv.ID), "keys/"+name); ok {
+		t.Errorf("Close cut the refresh short during the read of a delivered key file, and timers keeps a first-seen time for it, %v, as for a file not ready (F-188)", at)
+	}
+}
+
+// lastKeyFolder is a recordingFolder that lists keys/ with the file named
+// last at the end, as a store may list it, and, once started is set, holds
+// the first read of that file until the read's context has ended, as when
+// Close begins during it.
+type lastKeyFolder struct {
+	*recordingFolder
+	last    string
+	started chan struct{}
+	once    sync.Once
+}
+
+func (l *lastKeyFolder) Get(ctx context.Context, kind store.Kind, name string) (io.ReadCloser, error) {
+	if kind == store.KindKey && name == l.last && l.started != nil {
+		l.once.Do(func() {
+			close(l.started)
+			<-ctx.Done()
+		})
+	}
+	return l.recordingFolder.Get(ctx, kind, name)
+}
+
+func (l *lastKeyFolder) ListEach(ctx context.Context, kind store.Kind, shard string, fn func([]store.Item) error) error {
+	if kind != store.KindKey {
+		return l.recordingFolder.ListEach(ctx, kind, shard, fn)
+	}
+	var all []store.Item
+	if err := l.recordingFolder.ListEach(ctx, kind, shard, func(items []store.Item) error {
+		all = append(all, items...)
+		return nil
+	}); err != nil {
+		return err
+	}
+	slices.SortStableFunc(all, func(a, b store.Item) int {
+		switch {
+		case a.Name == l.last && b.Name != l.last:
+			return 1
+		case b.Name == l.last && a.Name != l.last:
+			return -1
+		}
+		return 0
+	})
+	return fn(all)
+}
+
+// deafFolder is a recordingFolder whose reads go on whatever their context,
+// as those of a store whose calls do not stop once it ends, so that only
+// the engine's own checks stop a call that reads through it.
+type deafFolder struct{ *recordingFolder }
+
+func (d deafFolder) Get(ctx context.Context, kind store.Kind, name string) (io.ReadCloser, error) {
+	return d.recordingFolder.Get(context.WithoutCancel(ctx), kind, name)
+}
+
+// keyedState is what an Unlock that Close or its context cut short leaves
+// as it was (Vault.Unlock; the main Claude session's decision on finding
+// close-waits-for-unlock of the third fix round of the review of slice 4's
+// part B1): the session's rows of keys/, by name, class and size; this
+// device's timers, and the bytes of its anchors and keyfiles; and Status.
+type keyedState struct {
+	rows   []string
+	timers *state.Timers
+	files  map[string][]byte
+	status Status
+}
+
+// keyedOf returns the keyedState of the session v of the vault vault, whose
+// state is under root. It reads the session's rows without the gate, so no
+// call of v may be in flight.
+func keyedOf(tb testing.TB, v *Vault, root string, vault [16]byte) keyedState {
+	tb.Helper()
+	var rows []string
+	for _, r := range v.keys.rows {
+		rows = append(rows, fmt.Sprintf("%s class %d, %d bytes", r.name, r.class, r.size))
+	}
+	return keyedState{rows: rows, timers: loadTimers(tb, root, vault), files: keyState(tb, root), status: v.Status()}
+}
+
+// unchanged fails tb unless now is k.
+func (k keyedState) unchanged(tb testing.TB, now keyedState) {
+	tb.Helper()
+	if !slices.Equal(now.rows, k.rows) {
+		tb.Errorf("the Unlock cut short changed the session's rows of keys/ from\n%q\nto\n%q", k.rows, now.rows)
+	}
+	if !reflect.DeepEqual(now.timers, k.timers) {
+		tb.Errorf("the Unlock cut short changed this device's timers from %+v to %+v", *k.timers, *now.timers)
+	}
+	if !maps.EqualFunc(now.files, k.files, bytes.Equal) {
+		tb.Error("the Unlock cut short changed this device's anchors or keyfiles")
+	}
+	if !reflect.DeepEqual(now.status, k.status) {
+		tb.Errorf("the Unlock cut short changed Status from %+v to %+v", k.status, now.status)
 	}
 }

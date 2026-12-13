@@ -548,7 +548,17 @@ func (ss *sessionState) seenEntries(ids []wire.ObjectID) (map[wire.ObjectID]stat
 // step 6): seen/tags is saved after the seen/xx files it goes with, so a
 // crash between them leaves rows of the seen set whose sequence number is
 // above the highest one seen/tags records for their tag, never the other
-// way; so may an earlier build's crash, or damage. For each such row, its
+// way; so may an earlier build's crash, or damage. A row at that highest
+// number whose object id is smaller than the first 16 bytes of the SHA-256
+// seen/tags records with it, its segment's object id (F-012), counts as
+// above it too: a fork's two segments of one tag at one sequence number,
+// the larger object id's admitted by an earlier batch of a listing, and a
+// crash after the later batch's seen/xx files and before its seen/tags,
+// leave seen/tags the larger's SHA-256, where every batch, and the repair
+// of rows above it, keeps the smaller's (tagTouch; the main Claude
+// session's decision on the second fix round's open item on that crash, a
+// residual of finding fork-tie-across-batches of the review of slice 4's
+// part B1, which the owner will confirm). For each such row, its
 // SHA-256 is read from its seen/xx file (seenEntries) and its segment read
 // again by the name it was read under (loadSegment), for its seen list
 // (F-108), and seen/tags is saved with them, as the refresh that merged them
@@ -561,9 +571,10 @@ func (ss *sessionState) seenEntries(ids []wire.ObjectID) (map[wire.ObjectID]stat
 // or not the segment can be read; a segment that cannot be read or opened
 // now, as one that left the folder, gives no seen list, and the numbers it
 // names are not counted [judgement: a row counts as above only past its
-// tag's highest number, so no later Open reads it again; a later segment of
-// the same tag names, as F-197 builds it, at least as much, and only
-// withholding reads them, warn-only].
+// tag's highest number, or at it with a smaller object id than seen/tags
+// records there, so once seen/tags is saved with it no later Open reads it
+// again; a later segment of the same tag names, as F-197 builds it, at
+// least as much, and only withholding reads them, warn-only].
 //
 // seen/tags keeps its budget here as a refresh does (tagFold.apply): past it,
 // tags are dropped and counted (Status.Overflow.SeenTags), so no save
@@ -588,8 +599,11 @@ func (v *Vault) repairSeenTags(ctx context.Context) error {
 	budget := v.o.seenTagsBudget()
 	// top holds, by the seen set's number of each tag its rows name, the
 	// highest merged sequence number seen/tags records for the tag, 0 when
-	// it does not hold the tag as merged; merged counts its merged tags.
+	// it does not hold the tag as merged, and topID the first 16 bytes of
+	// the SHA-256 it records with that number, its segment's object id
+	// (F-012); merged counts its merged tags.
 	top := make([]uint64, len(v.seen.tags))
+	topID := make([]wire.ObjectID, len(v.seen.tags))
 	merged := 0
 	for _, t := range v.ss.seenTags.Tags {
 		if t.HighestSeq == 0 {
@@ -597,16 +611,18 @@ func (v *Vault) repairSeenTags(ctx context.Context) error {
 		}
 		merged++
 		if i, ok := v.seen.tagAt[t.Tag]; ok {
-			top[i] = t.HighestSeq
+			top[i], topID[i] = t.HighestSeq, wire.ObjectID(t.HighestHash[:wire.ObjectIDSize])
 		}
 	}
 	full := merged >= budget
 	var above []wire.ObjectID
 	v.seen.each(func(r *seenRow) {
-		if r.flags&rowGone != 0 || r.seq <= top[r.tag] || full && top[r.tag] == 0 {
-			return
+		switch {
+		case r.flags&rowGone != 0, full && top[r.tag] == 0:
+		case r.seq > top[r.tag],
+			r.seq == top[r.tag] && bytes.Compare(r.id[:], topID[r.tag][:]) < 0:
+			above = append(above, r.id)
 		}
-		above = append(above, r.id)
 	})
 	var fold tagFold
 	if len(above) > 0 {
@@ -726,10 +742,12 @@ type tagFold struct {
 // review of slice 4's part B1); and merged and named, the places of the
 // last segment of the tag and of the last segment whose seen list names it,
 // -1 for none. A crash between a later batch's seen/xx files and its
-// seen/tags still leaves seen/tags the SHA-256 it held at such a tie, since
-// the repair at Open reads again only the rows above a tag's highest
-// sequence number (repairSeenTags) [judgement: a residual of forks, which
-// are slice 5's].
+// seen/tags leaves seen/tags the SHA-256 it held at such a tie only until
+// the next Open, whose repair reads again, besides the rows above a tag's
+// highest sequence number, a row at that number whose object id is smaller
+// than the one seen/tags holds there, so the smaller object id's is kept
+// then too (repairSeenTags; the main Claude session's decision on that
+// residual, which the owner will confirm).
 type tagTouch struct {
 	st            state.SeenTag
 	hashID        wire.ObjectID

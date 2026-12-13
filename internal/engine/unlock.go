@@ -33,7 +33,7 @@ var errUnlockOtherVault = errors.New("engine: the unlocker expects another vault
 // item tests-loose-ends/open-6 of the first fix round of the review of
 // slice 4's part B1, which the owner will confirm). keys/ is read again
 // then, as a refresh reads it, within the cap of
-// the plan's S4-11 (keySession.reread): a file past it keeps no row, so an
+// the plan's S4-11 (keySession.read): a file past it keeps no row, so an
 // Unlock does not try it. When a file opens,
 // its key becomes one the session holds, and the key-file pass runs as at a
 // refresh: it authenticates the files that key reaches, records them within
@@ -85,6 +85,25 @@ var errUnlockOtherVault = errors.New("engine: the unlocker expects another vault
 // folder. A failed access to this device's state stops it before it acts,
 // and Status gives its time and class as LastStateWriteFailure (design 6.3;
 // M2R-55).
+//
+// Its layout check and its reading of keys/ run, as a refresh's do, on a
+// context that ends with ctx or with the session, which Close ends before
+// it takes the gate (living), so they stop between two key files once Close
+// begins; and before each try it checks that ctx and the session have not
+// ended (opener.stopped). So Close waits for one key file or one try, not
+// for the rest of keys/ that a writer filled, nor for every try F-077
+// allows (finding close-waits-for-unlock of the third fix round of the
+// review of slice 4's part B1; the main Claude session's decision, which
+// the owner will confirm). What the reading of keys/ found becomes the
+// session's only once the tries are over (keySession.read): the rows of
+// keys/, and then their first-seen times in timers, saved before what the
+// tries found is acted on. So an Unlock that Close or ctx cuts short before
+// then gives the context's error and changes nothing: neither those rows
+// nor timers, nor the key ring, the key for the keychain or Status. Once
+// the tries are over, it runs to its end on ctx alone, as before, and Close
+// waits for it: the key-file pass of an unlocker that opened a file reads
+// those rows and times, already the session's, so a pass cut short then
+// would leave them changed [judgement].
 func (v *Vault) Unlock(ctx context.Context, u Unlocker) (err error) {
 	if err := u.check(); err != nil {
 		return err
@@ -104,36 +123,57 @@ func (v *Vault) Unlock(ctx context.Context, u Unlocker) (err error) {
 	case u.RecoveryKey != nil && !u.RecoveryKey.BelongsTo(v.vaultID):
 		return format.ErrRecoveryKeyOtherVault
 	}
-	aside, layout, err := standIns(ctx, v.s)
+	live, stop := v.living(ctx)
+	defer stop()
+	aside, layout, err := standIns(live, v.s)
 	switch {
 	case err != nil:
+		if lerr := v.ended(live); lerr != nil {
+			return lerr
+		}
 		return err
 	case aside[store.KindKey]:
 		return fmt.Errorf("%w: %w", ErrLayout, layout)
 	}
 	now := v.o.Clock.Now()
-	rows, err := v.keys.reread(ctx, v.s, v.o.Floor, now, v.o.Limits.FullListing, v.keyKeeper())
+	rows, commit, err := v.keys.read(live, v.s, v.o.Floor, now, v.o.Limits.FullListing, v.keyKeeper())
 	if err != nil {
 		return fmt.Errorf("engine: reading keys/: %w", err)
 	}
-	if err := v.ss.noteKeyFiles(rows, now); err != nil {
-		return err
-	}
 	stale := staleKeys(v.anchors)
 	budget := &tryBudget{}
-	op := &opener{ctx: ctx, s: v.s, u: &u, o: &v.o, now: now, rows: v.keys.untried(rows)}
+	op := &opener{ctx: live, life: v.life, s: v.s, u: &u, o: &v.o, now: now, rows: v.keys.untried(rows)}
 	opened, sum, err := op.unlockPresent(v.vaultID, budget, stale)
-	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		old := &opener{ctx: ctx, s: v.s, u: &u, o: &v.o, now: now, rows: v.keys.authenticatedOf(rows, stale)}
+	staleOpened := false
+	if err != nil && op.stopped() == nil {
+		old := &opener{ctx: live, life: v.life, s: v.s, u: &u, o: &v.o, now: now, rows: v.keys.authenticatedOf(rows, stale)}
 		if found, _, oerr := old.unlockPresent(v.vaultID, budget, nil); oerr == nil {
 			found.Wipe()
-			return ErrStaleKey
+			staleOpened = true
 		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
+	}
+	// The tries are over. Until now nothing of the session has changed but
+	// keySession.read's guard against a clock that went back, so an Unlock
+	// that Close or ctx ended during them, or during the reading of keys/,
+	// gives the context's error and leaves the session as it was. From here
+	// on it runs to its end on ctx, as it did before Close could cut it
+	// short.
+	if lerr := v.ended(live); lerr != nil {
+		if opened != nil {
+			opened.Wipe()
+		}
+		return lerr
+	}
+	commit()
+	if nerr := v.ss.noteKeyFiles(rows, now); nerr != nil {
+		if opened != nil {
+			opened.Wipe()
+		}
+		return nerr
+	}
+	if err != nil {
+		if staleOpened {
+			return ErrStaleKey
 		}
 		if u.VaultKey == nil && op.arriving(rows, v.vaultID, v.ss.timers, v.anchors) {
 			return waiting(errKeyFileArriving)

@@ -120,9 +120,9 @@ func (u *Unlocker) check() error {
 //     The pass also repairs what a crash between a keyfiles copy and its
 //     anchors entry leaves (the plan's 3.5): a recorded key file present
 //     whose copy is missing is copied again, and a copy of no entry dropped;
-//     and seen/tags is brought up to rows of the seen set above it, as a
-//     crash between the seen/xx files and seen/tags leaves them
-//     (repairSeenTags).
+//     and seen/tags is brought up to rows of the seen set above it, and at
+//     a fork's tie to the row of the smaller object id, as a crash between
+//     the seen/xx files and seen/tags leaves them (repairSeenTags).
 //  7. The tree of the seen set is rebuilt, each segment of it read again
 //     (rebuild; the plan's 3.1 step 7 and 3.4); loading the tree's cache
 //     instead comes with sub-step 9 of the plan. The facts files that no
@@ -357,9 +357,13 @@ func stateRecords(root string, vault [16]byte) (bool, error) {
 	return len(k.Files) > 0, nil
 }
 
-// opener is one run of Open.
+// opener is one run of Open, or the tries of an Unlock.
 type opener struct {
-	ctx  context.Context
+	ctx context.Context
+	// life is, for an Unlock, the session's context, which Close ends
+	// before it takes the gate (Vault.life), checked before each try
+	// (stopped); nil at Open.
+	life context.Context
 	s    store.Store
 	u    *Unlocker
 	o    *Options
@@ -597,6 +601,12 @@ func (op *opener) unlockOwn(ss *sessionState, vault [16]byte) (*format.OpenedKey
 // key-file pass then refuses it unless it is a key replacement]. A nil
 // stale reports no key, and a saved key needs none: every file it opens is
 // of its own key.
+//
+// Before each try it checks that the attempt has not ended (stopped): once
+// ctx has ended, or for an Unlock the session, which Close ends before it
+// takes the gate, it tries no other file and gives that error, so Close
+// waits for one try, not for the rest (finding close-waits-for-unlock of
+// the third fix round of the review of slice 4's part B1).
 func (op *opener) unlockPresent(vault [16]byte, budget *tryBudget, stale func(id [16]byte) bool) (*format.OpenedKeyFile, [sha256.Size]byte, error) {
 	if op.u.VaultKey != nil {
 		stale = nil
@@ -627,13 +637,19 @@ func (op *opener) unlockPresent(vault [16]byte, budget *tryBudget, stale func(id
 			op.u.VaultKey != nil && r.hdr.KeyID != op.u.KeyID:
 			continue
 		}
+		if serr := op.stopped(); serr != nil {
+			if held != nil {
+				held.Wipe()
+			}
+			return nil, none, serr
+		}
 		kf, _, lerr := loadKeyFile(op.ctx, op.s, r, op.o.Floor)
 		if lerr != nil {
-			if ctxErr := op.ctx.Err(); ctxErr != nil {
+			if serr := op.stopped(); serr != nil {
 				if held != nil {
 					held.Wipe()
 				}
-				return nil, none, ctxErr
+				return nil, none, serr
 			}
 			continue
 		}
@@ -659,6 +675,21 @@ func (op *opener) unlockPresent(vault [16]byte, budget *tryBudget, stale func(id
 		return nil, none, ErrStaleKey
 	}
 	return nil, none, err
+}
+
+// stopped returns the error that ends an attempt before its next try: the
+// end of ctx, or, for an Unlock, of the session (life), which Close ends
+// before it takes the gate, read directly, since the context an Unlock runs
+// on ends with the session only once context.AfterFunc has run
+// (Vault.living).
+func (op *opener) stopped() error {
+	if err := op.ctx.Err(); err != nil {
+		return err
+	}
+	if op.life != nil {
+		return op.life.Err()
+	}
+	return nil
 }
 
 // unlockOne tries u on the one key file kf: a password on its password

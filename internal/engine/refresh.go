@@ -441,7 +441,12 @@ func (v *Vault) ended(ctx context.Context) error {
 // listings of shard folders included, and each check between two files or
 // two steps, stops once Close begins, and Close waits for one file, not for
 // a whole step (findings close-waits-for-listing of the review of slice 4's
-// part B1 and close-waits-for-keys-step of its second fix round).
+// part B1 and close-waits-for-keys-step of its second fix round). An Unlock
+// runs its layout check, its reading of keys/ and its tries on it (finding
+// close-waits-for-unlock of the third fix round). It ends with the session
+// only once context.AfterFunc has run cancel, a moment after Close begins,
+// so a check that must see the session's end at once reads life too
+// (Vault.ended, opener.stopped).
 func (v *Vault) living(ctx context.Context) (context.Context, context.CancelFunc) {
 	c, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(v.life, cancel)

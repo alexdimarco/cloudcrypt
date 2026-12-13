@@ -8,15 +8,18 @@ package engine
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"maps"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
+	"github.com/alexdimarco/cloudcrypt/internal/store"
 	"github.com/alexdimarco/cloudcrypt/internal/wire"
 )
 
@@ -447,6 +450,121 @@ func TestStaleKeyFilesCountTowardPasswordCaps(t *testing.T) {
 			defer v.Close()
 			if item := v.KeyForKeychain(); item.KeyID != r.k2.ID {
 				t.Errorf("Open with the recovery key: KeyForKeychain gives key %x; want K2's", item.KeyID)
+			}
+		})
+	}
+}
+
+// TestUnlockCutShortChangesNothing checks an Unlock that its caller's
+// context cuts short (design 7.7, "Unlock"; the main Claude session's
+// decision on finding close-waits-for-unlock of the third fix round of the
+// review of slice 4's part B1, which the owner will confirm): it gives the
+// context's error and changes nothing, and the next Unlock, not cut short,
+// opens as before, so a cut leaves nothing that keeps the person out.
+// TestCloseEndsListing checks the same of Close, which then wipes the key
+// ring and drops the key for the keychain; here the session goes on, so the
+// key for the keychain is checked too. The session holds K1; keys/ gains
+// K2's key file, which replaces K1, the key file of a third key at a higher
+// fileGen, and half the key file of a fourth key at its correct name, not
+// delivered (F-018); the store's reads go on whatever their context
+// (deafFolder), so only the engine's checks stop the Unlock.
+//   - reading keys/: the context ends during the Unlock's read of the first
+//     file of keys/, all three new;
+//   - password try: a refresh read K2's and the third key's files before the
+//     half file was planted, and the context ends during the Unlock's read
+//     of the third key's file, which F-077 tries before K2's.
+//
+// In each, the Unlock of K2's password gives context.Canceled and reads no
+// other file of keys/; the session's rows of keys/, this device's timers,
+// anchors and keyfiles, Status and the key for the keychain, K1's, are as
+// they were before it. The next Unlock of K2's password opens K2's key
+// file: the key for the keychain is K2's, anchors records K2's fileGen, and
+// timers keeps a first-seen time for the half file (F-188).
+//
+// Rules: F-188, F-077.
+// Break it by: let what an Unlock read of keys/ become the session's
+// before its tries, as Refresh's reread does; or check only the session,
+// not the context, before each try and once the tries are over (each fails
+// the case of a password try).
+func TestUnlockCutShortChangesNothing(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		// try: the context ends during a password try, not during the
+		// reading of keys/.
+		try bool
+	}{{"reading keys/", false}, {"password try", true}} {
+		t.Run(c.name, func(t *testing.T) {
+			lv := newListingVault(t, "unlock cut short "+c.name)
+			o, clock := testOptions(t, "unlock cut short "+c.name)
+			f := newVaultFolder(t)
+			putKeyFile(t, f, 0, lv.kf0)
+			s := newRecordingFolder(f)
+			v := mustOpen(t, deafFolder{s}, lv.u, o)
+			defer v.Close()
+			root := f.Root()
+			const p2 = "the password of K2"
+			k2 := lv.tv.newKey(1)
+			kf2 := lv.tv.keyFile(k2, 1, p2, withHistory(lv.k1))
+			kf3 := lv.tv.keyFile(lv.tv.newKey(2), 2, "the password of a third key")
+			kf4 := lv.tv.keyFile(lv.tv.newKey(3), 3, "the password of a fourth key")
+			name3, half := keyFileName(kf3, 2), keyFileName(kf4, 3)
+			plantFile(t, root, "keys/"+keyFileName(kf2, 1), kf2)
+			plantFile(t, root, "keys/"+name3, kf3)
+			if c.try {
+				clock.Advance(time.Minute)
+				mustRefresh(t, v)
+			}
+			plantFile(t, root, "keys/"+half, kf4[:len(kf4)/2])
+			clock.Advance(time.Minute)
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var held atomic.Bool
+			var after atomic.Int32
+			s.failCalls(func(sc storeCall) error {
+				if sc.Method != "Get" || sc.Kind != store.KindKey {
+					return nil
+				}
+				if c.try && !held.Load() && sc.Name != name3 {
+					return nil
+				}
+				if held.CompareAndSwap(false, true) {
+					cancel()
+					return nil
+				}
+				after.Add(1)
+				return nil
+			})
+			before, item := keyedOf(t, v, o.StateRoot, lv.tv.ID), v.KeyForKeychain()
+			if item.KeyID != lv.k1.ID {
+				t.Fatalf("before the Unlock, KeyForKeychain gives key %x; want K1's", item.KeyID)
+			}
+			if err := v.Unlock(ctx, Unlocker{Password: []byte(p2), VaultID: lv.tv.ID}); !errors.Is(err, context.Canceled) {
+				t.Errorf("the Unlock its context cut short gives %v, want context.Canceled", err)
+			}
+			if !held.Load() {
+				t.Fatal("the Unlock did not read the file whose read ends its context")
+			}
+			if n := after.Load(); n != 0 {
+				t.Errorf("after its context ended, the Unlock read %d more files of keys/, want 0", n)
+			}
+			before.unchanged(t, keyedOf(t, v, o.StateRoot, lv.tv.ID))
+			if got := v.KeyForKeychain(); got.KeyID != item.KeyID || got.Key != item.Key {
+				t.Errorf("after the Unlock cut short, KeyForKeychain gives key %x; want K1's, as before", got.KeyID)
+			}
+
+			s.failCalls(nil)
+			if err := v.Unlock(t.Context(), Unlocker{Password: []byte(p2), VaultID: lv.tv.ID}); err != nil {
+				t.Fatalf("the next Unlock of K2's password, not cut short, gives %v", err)
+			}
+			if got := v.KeyForKeychain(); got.KeyID != k2.ID || got.Key != k2.Key {
+				t.Errorf("after the next Unlock, KeyForKeychain gives key %x; want K2's", got.KeyID)
+			}
+			if a := loadAnchors(t, o.StateRoot, lv.tv.ID); a.MarkFileGen != 1 {
+				t.Errorf("after the next Unlock, anchors records the fileGen mark %d; want K2's, 1", a.MarkFileGen)
+			}
+			if _, ok := firstSeenOf(loadTimers(t, o.StateRoot, lv.tv.ID), "keys/"+half); !ok {
+				t.Error("after the next Unlock, timers keeps no first-seen time for the half file")
 			}
 		})
 	}
