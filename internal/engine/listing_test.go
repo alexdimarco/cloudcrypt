@@ -2203,24 +2203,41 @@ func (d deafFolder) Get(ctx context.Context, kind store.Kind, name string) (io.R
 // call already in flight in a refresh or an Unlock, so that Close does not
 // wait for the call to end of itself (design 4.2: Close cancels the
 // context, then takes the gate once the holder has let it go): a refresh,
-// and an Unlock's layout check and reading of keys/, run on a context that
-// ends with the session (Vault.living). Since the fourth fix round of the
-// review of slice 4's part B1, each check between two files reads the
-// session directly, so TestCloseEndsListing no longer fails when a call
-// leaves that context; this test holds the calls to it (finding
-// living-context-unpinned-after-stop-check of the review of that round, and
-// the main Claude session's decision on it, which the owner will confirm).
+// and an Unlock's layout check, its reading of keys/ and its tries, run on a
+// context that ends with the session (Vault.living). The test holds a store
+// call of a refresh's layout check, of its reading of keys/ and of its
+// listing of log/, and of an Unlock's layout check, its reading of keys/ and
+// a try; not the refresh's shard times, its listing of packs/ or its merge.
+// Since the fourth fix round of the review of slice 4's part B1, each check
+// between two files reads the session directly, so TestCloseEndsListing no
+// longer fails when a call leaves that context; this test holds the calls
+// to it (finding living-context-unpinned-after-stop-check of the review of
+// that round, and the main Claude session's decision on it, which the owner
+// will confirm). The cases of the refresh's layout check and its listing of
+// log/, and of a try, came with the sixth fix round (finding
+// refresh-held-only-through-keys-listing of the review of the fifth, and the
+// main Claude session's decision on it, which the owner will confirm).
 // The store (holdFolder) holds one store call of the refresh or the Unlock
 // until that call's own context has ended, or until heldCallFallback, 30
 // seconds, has passed, and says which release came, so that a call whose
 // context Close does not end fails the test with a message rather than
 // hanging it. Close begins while the call is held:
+//   - Refresh, layout check: the call held is the refresh's layout check
+//     (CheckLayout), its first store call.
 //   - Refresh, listing keys/: the call held is the refresh's listing of
 //     keys/ (ListEach), the first store call of its reading of keys/.
+//   - Refresh, listing a shard folder of log/: the call held is the
+//     refresh's listing (ListEach) of the first shard folder of log/ it
+//     lists, after its reading of keys/ and its shard times of log/.
+//   - Refresh, reading a segment: the call held is the refresh's read (Get)
+//     of the first segment it reads, in that shard folder.
 //   - Unlock, layout check: the call held is the Unlock's layout check
 //     (CheckLayout), its first store call.
 //   - Unlock, reading keys/: the call held is the Unlock's read of K2's key
 //     file, new since Open, the first file of keys/ its reading reads.
+//   - Unlock, a try's read: the call held is the read of K2's key file by
+//     the try of K2's password (loadKeyFile), the Unlock's second read of
+//     that file, after its reading of keys/ read it (nthCall).
 //
 // In each, the end of the call's context lets it go, the refresh or the
 // Unlock gives context.Canceled, and Close returns. An Unlock that Close cut
@@ -2230,9 +2247,16 @@ func (d deafFolder) Get(ctx context.Context, kind store.Kind, name string) (io.R
 // Rules: F-211.
 // Break it by: run Unlock's layout check and its reading of keys/ on the
 // caller's context, not one that also ends with the session (Vault.living),
-// under which both cases of an Unlock fail, their held calls let go only by
-// the fallback (with either change alone, its own case fails); or run
-// Refresh on the caller's context alone, under which its case fails so.
+// under which the cases of the Unlock's layout check and its reading of
+// keys/ fail, their held calls let go only by the fallback (with either
+// change alone, its own case fails); or run its tries on the caller's
+// context, under which the case of a try's read fails so; or run Refresh on
+// the caller's context alone, under which each case of a refresh fails so;
+// or run only the refresh's listing of log/ and packs/ and its merge
+// (refreshFolder) on the caller's context, under which the cases of its
+// listing of a shard folder of log/ and of its read of a segment fail so;
+// or only its layout check, under which the case of its layout check fails
+// so.
 func TestCloseEndsCallInFlight(t *testing.T) {
 	const p2 = "the password of K2"
 	for _, c := range []struct {
@@ -2243,9 +2267,13 @@ func TestCloseEndsCallInFlight(t *testing.T) {
 		// hold accepts the store call the case holds.
 		hold func(storeCall) bool
 	}{
+		{"Refresh, layout check", false, func(c storeCall) bool { return c.Method == "CheckLayout" }},
 		{"Refresh, listing keys/", false, func(c storeCall) bool { return c.Method == "ListEach" && c.Kind == store.KindKey }},
+		{"Refresh, listing a shard folder of log/", false, func(c storeCall) bool { return c.Method == "ListEach" && c.Kind == store.KindSegment }},
+		{"Refresh, reading a segment", false, func(c storeCall) bool { return c.Method == "Get" && c.Kind == store.KindSegment }},
 		{"Unlock, layout check", true, func(c storeCall) bool { return c.Method == "CheckLayout" }},
 		{"Unlock, reading keys/", true, func(c storeCall) bool { return c.Method == "Get" && c.Kind == store.KindKey }},
+		{"Unlock, a try's read", true, nthCall(2, func(c storeCall) bool { return c.Method == "Get" && c.Kind == store.KindKey })},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			lv := newListingVault(t, "close ends call in flight "+c.name)
@@ -2258,7 +2286,7 @@ func TestCloseEndsCallInFlight(t *testing.T) {
 			t.Cleanup(func() { v.Close() })
 			// New since Open: K2's key file, which lists K1 and opens with p2,
 			// and two segments of the vault, which the call cut short does not
-			// reach.
+			// merge.
 			kf2 := lv.tv.keyFile(lv.tv.newKey(1), 1, p2, withHistory(lv.k1))
 			plantFile(t, root, "keys/"+keyFileName(kf2, 1), kf2)
 			segs := [][]byte{lv.tv.segment(lv.k1, 1), lv.tv.segment(lv.k1, 2)}
@@ -2306,7 +2334,7 @@ func TestCloseEndsCallInFlight(t *testing.T) {
 			got := listing(t, v2)
 			for i := range segs {
 				if _, ok := v2.Snapshot().Node(format.NodeID{byte(i + 1), 1}); !ok {
-					t.Errorf("the reopen does not show the folder of segment %d, which %s cut short did not reach", i+1, what)
+					t.Errorf("the reopen does not show the folder of segment %d, which %s cut short did not merge", i+1, what)
 				}
 			}
 			v2.Close()
@@ -2365,6 +2393,20 @@ var _ interface {
 
 func newHoldFolder(f *store.Folder) *holdFolder {
 	return &holdFolder{recordingFolder: newRecordingFolder(f), started: make(chan struct{}), released: make(chan bool, 1)}
+}
+
+// nthCall returns a hold for holdFolder that accepts the n-th call, counting
+// from 1, of those that match accepts, and no other. It counts in the calls
+// of one session, which the gate makes one at a time.
+func nthCall(n int, match func(storeCall) bool) func(storeCall) bool {
+	seen := 0
+	return func(c storeCall) bool {
+		if !match(c) {
+			return false
+		}
+		seen++
+		return seen == n
+	}
 }
 
 // wait holds the call c, made on ctx, when it is the first that hold

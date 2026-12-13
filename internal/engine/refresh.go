@@ -68,8 +68,8 @@ import (
 // context that ends with the caller's or with the session, which Close ends
 // before it takes the gate (living), so each of its store calls that checks
 // its context stops once that context ends, a moment after Close begins,
-// and its reading of keys/, its listing and its merge stop between two
-// files that the store hands over, and between two steps, so that Close
+// and its reading of keys/, its listing of log/ and its merge stop between
+// two files that the store hands over, and between two steps, so that Close
 // waits for one file or one step, not for the rest (findings
 // close-waits-for-listing of the review of slice 4's part B1 and
 // close-waits-for-keys-step of its second fix round); until that context
@@ -77,7 +77,13 @@ import (
 // they do not hand over, as that of keys/ (listKeys), and for the key-file
 // pass, which stop through that context alone (refreshKeys; finding
 // direct-check-sees-only-files-handed-over of the review of its fourth fix
-// round). The sentinel and the presence
+// round); the store's listing of a shard folder of packs/ also stops
+// through that context alone, since the listing of packs/ reads no file and
+// checks the session only between two shard folders (lister.pack). A store
+// whose calls go on whatever their context, which store.Store allows, lets
+// such a listing of packs/ go on to the end of its folder, and the key-file
+// pass to its end (finding narrowing-left-in-living-and-segment-docs of the
+// review of its fifth fix round). The sentinel and the presence
 // check of the plan's step 8 come with sub-step 8. changed says whether the
 // view changed, also when a later step then gives an error.
 //
@@ -455,12 +461,24 @@ func (v *Vault) ended(ctx context.Context) error {
 // living returns a context that ends with ctx or with the session, which
 // Close ends before it takes the gate (life), whichever ends first, and the
 // function that releases it. A refresh runs on it, so that each of its store
-// calls, the layout check, the reading of keys/, the shard times and the
-// listings of shard folders included, and each check between two files or
-// two steps, stops once Close begins, and Close waits for one file, not for
-// a whole step (findings close-waits-for-listing of the review of slice 4's
-// part B1 and close-waits-for-keys-step of its second fix round). An Unlock
-// runs its layout check, its reading of keys/ and its tries on it (finding
+// calls that checks its context, as store.Folder's do, the layout check, the
+// reading of keys/, the shard times and the listings of shard folders
+// included, stops once it ends, a moment after Close begins, and each check
+// between two files that the store hands over or two steps, which reads the
+// session directly (Vault.ended), stops the refresh once Close begins, so
+// that Close waits for one such file or one step, not for a whole step
+// (findings close-waits-for-listing of the review of slice 4's part B1 and
+// close-waits-for-keys-step of its second fix round). Until it ends, Close
+// also waits while the store's own listings read the entries they do not
+// hand over, and while the store lists a shard folder of packs/, where the
+// listing reads no file and makes no check between files (lister.pack), and
+// for a refresh's key-file pass, which checks it only after a load fails;
+// a store whose calls go on whatever their context, which store.Store
+// allows, lets such a listing of packs/ go on to the end of its folder, and
+// the pass to its end (finding narrowing-left-in-living-and-segment-docs of
+// the review of the fifth fix round of the review of slice 4's part B1). An
+// Unlock runs its layout check, its reading of keys/ and its tries on it,
+// not its key-file pass, which runs on its caller's context alone (finding
 // close-waits-for-unlock of the third fix round). It ends with the session
 // only once context.AfterFunc has run cancel, a moment after Close begins,
 // so a check that must see the session's end at once reads life too

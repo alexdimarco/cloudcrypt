@@ -1780,10 +1780,16 @@ func (l *lister) pack(store.Item) error { return nil }
 // the name a row records marks the row's file listed (markFound).
 //
 // It first stops the listing once its context or the session has ended
-// (Close), so that Close waits for one file, not for the rest of the
-// listing (finding close-waits-for-listing of the review of slice 4's part
-// B1); and once the batch holds its budget, it saves and merges the batch
-// before the next file (flush).
+// (Close), so that Close waits for one file that the store hands over, not
+// for the rest of the listing (finding close-waits-for-listing of the
+// review of slice 4's part B1). It runs only for such a file: until the
+// listing's context ends, a moment after Close begins, Close also waits
+// while the store's listing of the shard folder reads the entries it does
+// not hand over, which store.Folder reads 1,024 at a time, checking that
+// context before each read, up to the next file it hands over or to the end
+// of the folder (finding narrowing-left-in-living-and-segment-docs of the
+// review of the fifth fix round of that review). And once the batch holds
+// its budget, it saves and merges the batch before the next file (flush).
 func (l *lister) segment(it store.Item) error {
 	if err := l.v.ended(l.ctx); err != nil {
 		return err
