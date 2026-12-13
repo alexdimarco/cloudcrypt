@@ -76,15 +76,29 @@ import (
 // set records a name is kept besides, whatever that budget, as the key files
 // this device records are kept whatever the cap of keys/ (the main Claude
 // session's decision on finding far-unlistable-folder-hides-seen-rows of the
-// second fix round of that review, which the owner will confirm): each such
+// second fix round of that review, which the owner will confirm). Each such
 // folder holds the name of at least one row, so there are no more of them
-// than the rows that record a name other than their correct one, whose
-// names a writer with no key can move, by renaming their files, but not add
-// to. Each costs the session about 121 bytes besides its row's name, which
-// costs about 395, with folder names of 6 bytes, and about 350 besides about
-// 528 with names of 120; and about 262 and 477 while it cannot be listed
-// [measured once each, darwin/arm64, Go 1.26.0, the live heap after two
-// collections, with 2,000 such folders, in a scratch test not kept].
+// than the rows that record a name other than their correct one; that
+// bounds their number, not what they cost. A writer with no key can give
+// every merged row such a name, by moving its file, in a folder of its own
+// and of up to state.MaxName bytes, and the session then holds each such
+// folder's name twice besides the row's name: as a key of seenSet.folders
+// and as a key of its shard times of log/ (finding
+// seen-row-folders-cost-beyond-names of the third fix round of that review).
+// With 1,000 merged rows so moved, a row cost about 2,186 bytes more than at
+// its correct name with folder names of 599 bytes, and about 342 to 344 more
+// with folder names of 5 bytes, where a row whose file was renamed to a name
+// of 631 bytes in its own shard folder, with no folder kept for it, cost
+// about 821 to 826 more [measured once by the adversarial review of the
+// second fix round and once again in the third, darwin/arm64, Go 1.26.0, the
+// live heap after two collections, in a scratch test not kept]: about 437 MB
+// at the plan's 200,000 segments [arithmetic]. With 2,000 such folders of
+// short names, each cost the session about 121 bytes besides its row's name,
+// which cost about 395, with folder names of 6 bytes, and about 350 besides
+// about 528 with names of 120; and about 262 and 477 while it cannot be
+// listed [measured once each the same way, in the second fix round]. What
+// may bound the names seen rows record, and these folders, is the slice 4
+// plan's question Q29 (its section 8), for the owner.
 
 // tableCaps holds the caps of S4-11.
 type tableCaps struct {
