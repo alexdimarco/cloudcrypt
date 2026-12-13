@@ -12,12 +12,14 @@ package engine
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"slices"
 	"testing"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
 	"github.com/alexdimarco/cloudcrypt/internal/state"
+	"github.com/alexdimarco/cloudcrypt/internal/store"
 	"github.com/alexdimarco/cloudcrypt/internal/wire"
 )
 
@@ -270,4 +272,145 @@ func TestSeenTagsWithinBudget(t *testing.T) {
 	if err := v.Close(); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// TestSeenTagsForkTie checks which SHA-256 seen/tags keeps for a tag of
+// which two merged segments carry the highest sequence number, as a fork
+// makes (design 6.2, seen/tags; tagTouch): that of the segment of the
+// smaller object id, whatever batches of a listing admit the two in, as
+// when one batch admits both, and as the repair at Open keeps it, which
+// folds the rows it reads again in ascending order of object id
+// (repairSeenTags). seen/tags keeps a segment's SHA-256, whose first 16
+// bytes are the segment's object id (F-012), so a later batch compares
+// those with the object id of the segment its fold holds (tagFold.apply).
+// A holder of the current key K1 plants two segments of the tag 09 at
+// sequence number 1, each putting a folder of its own, in a vault folder of
+// its own for each case:
+//   - the segment of the larger object id at its correct name, and that of
+//     the smaller, misnamed, in the folder "zz other", which sorts after
+//     every shard name, so the refresh admits them in two batches, the
+//     smaller's last (lister.saveBatch, counted through
+//     Options.countBatch);
+//   - the same with the two swapped, the smaller's admitted first;
+//   - both at their correct names, through a store that lists every shard
+//     at once, so one batch admits both;
+//   - the same, with the refresh's save of seen/tags failing after the
+//     seen/xx files were saved, as a crash between the two leaves state,
+//     and then a reopen, whose repair folds both rows.
+//
+// In each, seen/tags keeps for the tag 09 the sequence number 1 and the
+// SHA-256 of the segment of the smaller object id. Finding
+// fork-tie-across-batches (fitness, NOTE) of the second fix round of the
+// review of slice 4's part B1: a later batch let the SHA-256 that seen/tags
+// held win the tie, so the first case kept the larger object id's.
+//
+// Rules: F-012.
+// Break it by: in tagFold.apply, let the SHA-256 that seen/tags holds win a
+// tie at one sequence number; or let the fold's win it.
+func TestSeenTagsForkTie(t *testing.T) {
+	lv := newListingVault(t, "seen tags fork tie")
+	tv, k1 := lv.tv, lv.k1
+	a := tv.segmentOf(k1, 9, 1, [32]byte{}, folderPut(9, 1, 1))
+	b := tv.segmentOf(k1, 9, 1, [32]byte{}, folderPut(9, 2, 1))
+	small, large := a, b
+	if ia, ib := wire.ObjectIDOf(a), wire.ObjectIDOf(b); bytes.Compare(ia[:], ib[:]) > 0 {
+		small, large = b, a
+	}
+	// kept fails t unless seen/tags, as saved under root, holds for the tag
+	// 09 the sequence number 1 and the SHA-256 of small.
+	kept := func(t *testing.T, when, root string) {
+		t.Helper()
+		want, other := sha256.Sum256(small), sha256.Sum256(large)
+		for _, st := range readState(t, root, tv.ID).tags {
+			if st.Tag != [16]byte{9} {
+				continue
+			}
+			if st.HighestSeq != 1 || st.HighestHash != want {
+				t.Errorf("%s: seen/tags keeps for the tag 09 the sequence number %d and the SHA-256 %x; want 1 and %x, the smaller object id's segment's (the larger's is %x)", when, st.HighestSeq, st.HighestHash[:4], want[:4], other[:4])
+			}
+			return
+		}
+		t.Errorf("%s: seen/tags lacks the tag 09", when)
+	}
+	// session opens a new vault folder holding K1's key file through the
+	// store that wrap makes of it, with the options o, and returns the
+	// session, the vault folder and the clock.
+	session := func(t *testing.T, o Options, clock *fakeClock, wrap func(*store.Folder) store.Store) (*Vault, *store.Folder) {
+		t.Helper()
+		f := newVaultFolder(t)
+		putKeyFile(t, f, 0, lv.kf0)
+		v := mustOpen(t, wrap(f), lv.u, o)
+		clock.Advance(o.Limits.FullListing)
+		return v, f
+	}
+	folder := func(f *store.Folder) store.Store { return f }
+	whole := func(f *store.Folder) store.Store { return newRecordingStore(f) }
+
+	for _, c := range []struct {
+		name          string
+		first, second []byte
+	}{
+		{"smaller id in the second batch", large, small},
+		{"smaller id in the first batch", small, large},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			o, clock := testOptions(t, "seen tags fork tie "+c.name)
+			var bl batchLog
+			o = bl.watch(o)
+			v, f := session(t, o, clock, folder)
+			defer v.Close()
+			plantFile(t, f.Root(), "log/"+segName(c.first), c.first)
+			plantFile(t, f.Root(), "log/zz other/"+wire.ObjectIDOf(c.second).String()+".ccj", c.second)
+			bl.most()
+			mustRefresh(t, v)
+			if n, most, _ := bl.most(); n != 2 || most != 1 {
+				t.Fatalf("the refresh saved %d batches of at most %d segments; want 2 of 1 each", n, most)
+			}
+			kept(t, "after the refresh", o.StateRoot)
+		})
+	}
+
+	t.Run("one batch", func(t *testing.T) {
+		o, clock := testOptions(t, "seen tags fork tie one batch")
+		var bl batchLog
+		o = bl.watch(o)
+		v, f := session(t, o, clock, whole)
+		defer v.Close()
+		for _, s := range [][]byte{large, small} {
+			plantFile(t, f.Root(), "log/"+segName(s), s)
+		}
+		bl.most()
+		mustRefresh(t, v)
+		if n, most, _ := bl.most(); n != 1 || most != 2 {
+			t.Fatalf("the refresh saved %d batches of at most %d segments; want 1 of 2", n, most)
+		}
+		kept(t, "after the refresh", o.StateRoot)
+	})
+
+	t.Run("repair at Open", func(t *testing.T) {
+		o, clock := testOptions(t, "seen tags fork tie repair")
+		o, dir := withFaultDir(o)
+		v, f := session(t, o, clock, whole)
+		for _, s := range [][]byte{large, small} {
+			plantFile(t, f.Root(), "log/"+segName(s), s)
+		}
+		dir().failCalls(func(call string) error {
+			if call == "SaveSeenTags" {
+				return errInjected
+			}
+			return nil
+		})
+		if _, err := v.Refresh(t.Context()); !errors.Is(err, errInjected) {
+			t.Fatalf("the refresh whose save of seen/tags fails gives %v, want the injected failure", err)
+		}
+		if err := v.Close(); err != nil {
+			t.Fatal(err)
+		}
+		v = mustOpen(t, f, lv.u, o)
+		defer v.Close()
+		if !slices.Contains(dir().Calls(), "SaveSeenTags") {
+			t.Fatal("the reopen did not repair seen/tags")
+		}
+		kept(t, "after the reopen's repair", o.StateRoot)
+	})
 }

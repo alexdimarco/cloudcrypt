@@ -248,7 +248,8 @@ func trimLog(rel string) string {
 // that already holds other facts, as an own segment's would, is kept as it
 // is (state.ErrFactsDiffer) [judgement: a facts file is written once, and
 // slice 5's own facts hold more]. A failed write stops the refresh before
-// it publishes anything (design 6.3).
+// it publishes a view that shows the segment, the views of the listing's
+// earlier batches staying published (design 6.3; Refresh).
 func (ss *sessionState) saveFacts(id wire.ObjectID, f *state.Facts) error {
 	err := ss.dir.SaveFacts(id, f)
 	if err == nil || errors.Is(err, state.ErrFactsDiffer) {

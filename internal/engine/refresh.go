@@ -75,11 +75,19 @@ import (
 // check of the plan's step 8 come with sub-step 8. changed says whether the
 // view changed, also when a later step then gives an error.
 //
-// A failed access to this device's state stops the refresh before it acts,
-// so nothing new is published, and Status gives its time and class as
-// LastStateWriteFailure (design 6.3; M2R-55); only a failed read or write of
+// A failed access to this device's state stops the refresh before it
+// publishes anything that rests on it, and Status gives its time and class
+// as LastStateWriteFailure (design 6.3; M2R-55). What the refresh published
+// before stays published: what its key-file pass decided, and the views of
+// the batches saved before the failure, each published only once state held
+// every segment it shows. So a failed save of a batch stops the refresh
+// before that batch's view but after the views of the batches before it; a
+// failed save once the listing ends, of the rows that take a copy's name or
+// of timers, comes after every batch's view; and a failed read or write of
 // the history file by a merge or a spill comes after published steps, each
-// of which state already remembers.
+// of which state already remembers (the note beside design 5.3 step 9;
+// finding failed-refresh-publishes-partial-views-undocumented of the second
+// fix round of the review of slice 4's part B1).
 func (v *Vault) Refresh(ctx context.Context) (changed bool, err error) {
 	v.gate.Lock()
 	defer v.gate.Unlock()

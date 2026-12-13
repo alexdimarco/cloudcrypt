@@ -432,12 +432,13 @@ type pendingSeg struct {
 // before it hold rows the tree does not, which the next Open's rebuild
 // merges, and the updates go to the rows in memory only, as while S4-7
 // holds (saveFresh). A failed load or save stops the refresh before it
-// publishes anything (design 6.3), and the rows in memory keep what they
-// recorded, so a later listing finds the update again. A crash between two
-// saves leaves the same, or shards that name segments seen/tags does not
-// count yet, which the repair at Open of the plan's 3.5 puts right
-// (repairSeenTags); the facts files of the segments whose rows were not
-// saved are removed at Open (cleanFacts).
+// publishes a view that shows what it saves, the views of a listing's
+// earlier batches staying published (design 6.3; Refresh), and the rows in
+// memory keep what they recorded, so a later listing finds the update
+// again. A crash between two saves leaves the same, or shards that name
+// segments seen/tags does not count yet, which the repair at Open of the
+// plan's 3.5 puts right (repairSeenTags); the facts files of the segments
+// whose rows were not saved are removed at Open (cleanFacts).
 func (v *Vault) saveSeen(add []*pendingSeg, ups map[wire.ObjectID]rowUpdate, fold *tagFold) (stopped bool, err error) {
 	byShard := map[byte][]*pendingSeg{}
 	for _, p := range add {
@@ -718,9 +719,17 @@ type tagFold struct {
 // id of the segment whose SHA-256 st.HighestHash is, so that of two segments
 // of one tag at one sequence number, as a fork makes, the one of the
 // smaller object id gives it whatever order they are folded in, as when
-// they were merged in ascending order of object id [judgement]; and merged
-// and named, the places of the last segment of the tag and of the last
-// segment whose seen list names it, -1 for none.
+// they were merged in ascending order of object id [judgement], and
+// whatever batches of a listing fold them, apply comparing hashID with the
+// first 16 bytes of the SHA-256 that seen/tags holds, its segment's object
+// id (F-012; finding fork-tie-across-batches of the second fix round of the
+// review of slice 4's part B1); and merged and named, the places of the
+// last segment of the tag and of the last segment whose seen list names it,
+// -1 for none. A crash between a later batch's seen/xx files and its
+// seen/tags still leaves seen/tags the SHA-256 it held at such a tie, since
+// the repair at Open reads again only the rows above a tag's highest
+// sequence number (repairSeenTags) [judgement: a residual of forks, which
+// are slice 5's].
 type tagTouch struct {
 	st            state.SeenTag
 	hashID        wire.ObjectID
@@ -770,9 +779,10 @@ func (f *tagFold) add(id wire.ObjectID, e *state.SeenEntry, seen []format.SeenEn
 // apply returns t with the segments f holds merged (design 6.2, seen/tags),
 // within budget tags (the plan's 5.7), and how many tags it dropped past the
 // budget. For each segment's tag it keeps the highest sequence number merged
-// and that segment's SHA-256, and for each tag its seen list names, the
-// highest sequence number named (F-108; for withholding, F-233). It changes
-// f, so a fold is applied once.
+// and that segment's SHA-256, of the segment of the smaller object id when
+// two carry that number, whether t or f holds it (tagTouch), and for each
+// tag its seen list names, the highest sequence number named (F-108; for
+// withholding, F-233). It changes f, so a fold is applied once.
 //
 // The tags are kept in the order seen/tags keeps them, the least recent
 // first (the slice 3 review's fitness/seen-tags-has-no-recency): the tags
@@ -810,8 +820,12 @@ func (f *tagFold) apply(t *state.SeenTags, budget int) (*state.SeenTags, int) {
 			namedNow = append(namedNow, i)
 		}
 	}
-	// What t holds of a tag of f came first, so its highest merged sequence
-	// number wins a tie.
+	// What t holds of a tag of f gives its highest merged sequence number
+	// and SHA-256 unless f merged a segment of the tag at a higher number,
+	// or at the same one with a smaller object id: the first 16 bytes of
+	// the SHA-256 that t holds are its segment's object id (F-012), so a
+	// tie keeps the smaller object id's whatever batches merged the two
+	// (tagTouch).
 	old := make([]bool, len(touched))
 	fresh := len(touched)
 	for _, e := range t.Tags {
@@ -820,7 +834,8 @@ func (f *tagFold) apply(t *state.SeenTags, budget int) (*state.SeenTags, int) {
 			continue
 		}
 		tc := &touched[i]
-		if e.HighestSeq >= tc.st.HighestSeq {
+		if e.HighestSeq > tc.st.HighestSeq || e.HighestSeq == tc.st.HighestSeq &&
+			(tc.merged < 0 || bytes.Compare(e.HighestHash[:wire.ObjectIDSize], tc.hashID[:]) <= 0) {
 			tc.st.HighestSeq, tc.st.HighestHash = e.HighestSeq, e.HighestHash
 		}
 		tc.st.HighestNamed = max(tc.st.HighestNamed, e.HighestNamed)
