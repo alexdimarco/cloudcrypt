@@ -2095,11 +2095,18 @@ func TestCloseEndsListing(t *testing.T) {
 // first-seen time for the file. Finding new-branches-survive-removal
 // (adversarial, MINOR) of the second fix round of the review of slice 4's
 // part B1, its mutation m10: no test failed when readKeyRow classed such a
-// read not ready.
+// read not ready. The store lets the read go on all the same once
+// heldCallFallback, 30 seconds, has passed, and the test then fails, so
+// that a refresh whose context Close does not end (Vault.living) fails it
+// with a message rather than at the test binary's time limit (finding
+// living-context-unpinned-after-stop-check of the review of the fourth fix
+// round).
 //
 // Rules: F-188.
 // Break it by: in readKeyRow, class a read that Close cut short as not
-// ready.
+// ready; or run Refresh on the caller's context alone, not one that also
+// ends with the session (Vault.living), under which the read is let go only
+// by the fallback.
 func TestCloseDuringLastKeyRead(t *testing.T) {
 	lv := newListingVault(t, "close during last key read")
 	o, clock := testOptions(t, "close during last key read")
@@ -2112,7 +2119,8 @@ func TestCloseDuringLastKeyRead(t *testing.T) {
 	name := keyFileName(kf, 1)
 	plantFile(t, f.Root(), "keys/"+name, kf)
 	started := make(chan struct{})
-	ls.last, ls.started = name, started
+	released := make(chan bool, 1)
+	ls.last, ls.started, ls.released = name, started, released
 	clock.Advance(time.Minute)
 	refreshed := make(chan error, 1)
 	go func() {
@@ -2125,6 +2133,9 @@ func TestCloseDuringLastKeyRead(t *testing.T) {
 	if err := <-refreshed; !errors.Is(err, context.Canceled) {
 		t.Errorf("the refresh that Close cut short gives %v, want context.Canceled", err)
 	}
+	if !<-released {
+		t.Errorf("the read of keys/%s, held until its context ended, was let go only by the fallback after %v: Close did not end the context the refresh runs on (Vault.living), and waited for the read", name, heldCallFallback)
+	}
 	if err := <-closed; err != nil {
 		t.Fatal(err)
 	}
@@ -2136,19 +2147,21 @@ func TestCloseDuringLastKeyRead(t *testing.T) {
 // lastKeyFolder is a recordingFolder that lists keys/ with the file named
 // last at the end, as a store may list it, and, once started is set, holds
 // the first read of that file until the read's context has ended, as when
-// Close begins during it.
+// Close begins during it, or until heldCallFallback has passed (holdCall):
+// released then gives whether the end of the read's context let it go.
 type lastKeyFolder struct {
 	*recordingFolder
-	last    string
-	started chan struct{}
-	once    sync.Once
+	last     string
+	started  chan struct{}
+	released chan bool
+	once     sync.Once
 }
 
 func (l *lastKeyFolder) Get(ctx context.Context, kind store.Kind, name string) (io.ReadCloser, error) {
 	if kind == store.KindKey && name == l.last && l.started != nil {
 		l.once.Do(func() {
 			close(l.started)
-			<-ctx.Done()
+			l.released <- holdCall(ctx)
 		})
 	}
 	return l.recordingFolder.Get(ctx, kind, name)
@@ -2184,6 +2197,201 @@ type deafFolder struct{ *recordingFolder }
 
 func (d deafFolder) Get(ctx context.Context, kind store.Kind, name string) (io.ReadCloser, error) {
 	return d.recordingFolder.Get(context.WithoutCancel(ctx), kind, name)
+}
+
+// TestCloseEndsCallInFlight checks that Close ends the context of a store
+// call already in flight in a refresh or an Unlock, so that Close does not
+// wait for the call to end of itself (design 4.2: Close cancels the
+// context, then takes the gate once the holder has let it go): a refresh,
+// and an Unlock's layout check and reading of keys/, run on a context that
+// ends with the session (Vault.living). Since the fourth fix round of the
+// review of slice 4's part B1, each check between two files reads the
+// session directly, so TestCloseEndsListing no longer fails when a call
+// leaves that context; this test holds the calls to it (finding
+// living-context-unpinned-after-stop-check of the review of that round, and
+// the main Claude session's decision on it, which the owner will confirm).
+// The store (holdFolder) holds one store call of the refresh or the Unlock
+// until that call's own context has ended, or until heldCallFallback, 30
+// seconds, has passed, and says which release came, so that a call whose
+// context Close does not end fails the test with a message rather than
+// hanging it. Close begins while the call is held:
+//   - Refresh, listing keys/: the call held is the refresh's listing of
+//     keys/ (ListEach), the first store call of its reading of keys/.
+//   - Unlock, layout check: the call held is the Unlock's layout check
+//     (CheckLayout), its first store call.
+//   - Unlock, reading keys/: the call held is the Unlock's read of K2's key
+//     file, new since Open, the first file of keys/ its reading reads.
+//
+// In each, the end of the call's context lets it go, the refresh or the
+// Unlock gives context.Canceled, and Close returns. An Unlock that Close cut
+// short changes nothing (keyedState), and a reopen gives the tree listing of
+// a fresh merge (F-211), with the two segments that arrived since Open.
+//
+// Rules: F-211.
+// Break it by: run Unlock's layout check and its reading of keys/ on the
+// caller's context, not one that also ends with the session (Vault.living),
+// under which both cases of an Unlock fail, their held calls let go only by
+// the fallback (with either change alone, its own case fails); or run
+// Refresh on the caller's context alone, under which its case fails so.
+func TestCloseEndsCallInFlight(t *testing.T) {
+	const p2 = "the password of K2"
+	for _, c := range []struct {
+		name string
+		// unlock makes the call an Unlock of K2's password; otherwise it is a
+		// refresh.
+		unlock bool
+		// hold accepts the store call the case holds.
+		hold func(storeCall) bool
+	}{
+		{"Refresh, listing keys/", false, func(c storeCall) bool { return c.Method == "ListEach" && c.Kind == store.KindKey }},
+		{"Unlock, layout check", true, func(c storeCall) bool { return c.Method == "CheckLayout" }},
+		{"Unlock, reading keys/", true, func(c storeCall) bool { return c.Method == "Get" && c.Kind == store.KindKey }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			lv := newListingVault(t, "close ends call in flight "+c.name)
+			o, clock := testOptions(t, "close ends call in flight "+c.name)
+			f := newVaultFolder(t)
+			root := f.Root()
+			putKeyFile(t, f, 0, lv.kf0)
+			s := newHoldFolder(f)
+			v := mustOpen(t, s, lv.u, o)
+			t.Cleanup(func() { v.Close() })
+			// New since Open: K2's key file, which lists K1 and opens with p2,
+			// and two segments of the vault, which the call cut short does not
+			// reach.
+			kf2 := lv.tv.keyFile(lv.tv.newKey(1), 1, p2, withHistory(lv.k1))
+			plantFile(t, root, "keys/"+keyFileName(kf2, 1), kf2)
+			segs := [][]byte{lv.tv.segment(lv.k1, 1), lv.tv.segment(lv.k1, 2)}
+			for _, b := range segs {
+				plantFile(t, root, "log/"+segName(b), b)
+			}
+			clock.Advance(time.Minute)
+			what, call := "the refresh", func() error {
+				_, err := v.Refresh(t.Context())
+				return err
+			}
+			var before keyedState
+			if c.unlock {
+				what, call = "the Unlock", func() error {
+					return v.Unlock(t.Context(), Unlocker{Password: []byte(p2), VaultID: lv.tv.ID})
+				}
+				before = keyedOf(t, v, o.StateRoot, lv.tv.ID)
+			}
+			// No call of the session is in flight, so the hold is set here.
+			s.hold = c.hold
+			done := make(chan error, 1)
+			go func() { done <- call() }()
+			select {
+			case <-s.started:
+			case err := <-done:
+				t.Fatalf("%s gave %v before it made the store call the case holds", what, err)
+			}
+			closed := make(chan error, 1)
+			go func() { closed <- v.Close() }()
+			err := <-done
+			if !<-s.released {
+				t.Errorf("the store call of %s that the case holds until its context ends was let go only by the fallback after %v: Close did not end the context the call runs on (Vault.living), and waited for it", what, heldCallFallback)
+			}
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("%s that Close cut short gives %v, want context.Canceled", what, err)
+			}
+			if err := <-closed; err != nil {
+				t.Fatal(err)
+			}
+			if c.unlock {
+				before.unchanged(t, keyedOf(t, v, o.StateRoot, lv.tv.ID))
+			}
+
+			v2 := mustOpen(t, f, lv.u, o)
+			got := listing(t, v2)
+			for i := range segs {
+				if _, ok := v2.Snapshot().Node(format.NodeID{byte(i + 1), 1}); !ok {
+					t.Errorf("the reopen does not show the folder of segment %d, which %s cut short did not reach", i+1, what)
+				}
+			}
+			v2.Close()
+			fo, _ := testOptions(t, "close ends call in flight fresh "+c.name)
+			fresh := mustOpen(t, f, lv.u, fo)
+			want := listing(t, fresh)
+			fresh.Close()
+			if got != want {
+				t.Errorf("the reopen's tree listing is\n%s\nwant a fresh merge's\n%s", got, want)
+			}
+		})
+	}
+}
+
+// heldCallFallback is how long a test's store holds a call that waits for
+// the call's context to end (holdCall) before it lets the call go on all
+// the same, so that a test whose call runs on a context that Close does not
+// end fails with a message rather than at the test binary's time limit
+// (finding living-context-unpinned-after-stop-check of the review of the
+// fourth fix round of the review of slice 4's part B1).
+const heldCallFallback = 30 * time.Second
+
+// holdCall holds its caller, a store call, until ctx has ended or
+// heldCallFallback has passed, and reports whether the end of ctx let it go.
+func holdCall(ctx context.Context) bool {
+	fallback := time.NewTimer(heldCallFallback)
+	defer fallback.Stop()
+	select {
+	case <-ctx.Done():
+		return true
+	case <-fallback.C:
+		return false
+	}
+}
+
+// holdFolder is a recordingFolder that holds the first of its calls that
+// hold accepts, given as a storeCall, until that call's own context has
+// ended or heldCallFallback has passed (holdCall), and then lets it go on:
+// started is closed as the hold begins, and released then gives whether the
+// end of the call's context let it go. hold is set while no call is in
+// flight.
+type holdFolder struct {
+	*recordingFolder
+	hold     func(storeCall) bool
+	started  chan struct{}
+	released chan bool
+	once     sync.Once
+}
+
+var _ interface {
+	store.Store
+	store.LayoutChecker
+	store.ShardTimer
+	store.BatchLister
+} = (*holdFolder)(nil)
+
+func newHoldFolder(f *store.Folder) *holdFolder {
+	return &holdFolder{recordingFolder: newRecordingFolder(f), started: make(chan struct{}), released: make(chan bool, 1)}
+}
+
+// wait holds the call c, made on ctx, when it is the first that hold
+// accepts.
+func (h *holdFolder) wait(ctx context.Context, c storeCall) {
+	if h.hold == nil || !h.hold(c) {
+		return
+	}
+	h.once.Do(func() {
+		close(h.started)
+		h.released <- holdCall(ctx)
+	})
+}
+
+func (h *holdFolder) CheckLayout(ctx context.Context) error {
+	h.wait(ctx, storeCall{Method: "CheckLayout"})
+	return h.recordingFolder.CheckLayout(ctx)
+}
+
+func (h *holdFolder) Get(ctx context.Context, kind store.Kind, name string) (io.ReadCloser, error) {
+	h.wait(ctx, storeCall{Method: "Get", Kind: kind, Name: name})
+	return h.recordingFolder.Get(ctx, kind, name)
+}
+
+func (h *holdFolder) ListEach(ctx context.Context, kind store.Kind, shard string, fn func([]store.Item) error) error {
+	h.wait(ctx, storeCall{Method: "ListEach", Kind: kind, Name: shard})
+	return h.recordingFolder.ListEach(ctx, kind, shard, fn)
 }
 
 // keyedState is what an Unlock that Close or its context cut short leaves

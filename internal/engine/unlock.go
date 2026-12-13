@@ -88,27 +88,35 @@ var errUnlockOtherVault = errors.New("engine: the unlocker expects another vault
 //
 // Its layout check and its reading of keys/ run, as a refresh's do, on a
 // context that ends with ctx or with the session, which Close ends before
-// it takes the gate (living), so they stop between two key files once Close
-// begins; and before each try it checks that ctx and the session have not
-// ended (opener.stopped). The reading of keys/ checks the session directly
-// too (Vault.ended), between two key files and when a read fails, since
-// that context ends with the session only once context.AfterFunc has run
-// (keySession.read; the main Claude session's decision on finding
-// keys-reading-sees-close-late of the third fix round of the review of
-// slice 4's part B1, which the owner will confirm). So Close waits for one
-// key file or one try, not for the rest of keys/ that a writer filled, nor
-// for every try F-077 allows (finding close-waits-for-unlock of the third
-// fix round of the review of slice 4's part B1; the main Claude session's
-// decision, which the owner will confirm). What the reading of keys/ found
-// becomes the session's only once the tries are over (keySession.read): the
-// rows of keys/, and then their first-seen times in timers, saved before
-// what the tries found is acted on. So an Unlock that Close or ctx cuts
-// short before then gives the context's error and changes nothing: neither
-// those rows nor timers, nor the key ring, the key for the keychain or
-// Status. Once the tries are over, it runs to its end on ctx alone, as
-// before, and Close waits for it: the key-file pass of an unlocker that
-// opened a file reads those rows and times, already the session's, so a
-// pass cut short then would leave them changed [judgement].
+// it takes the gate (living), so a store call they make that checks its
+// context, as store.Folder's do, stops once that context ends, a moment
+// after Close begins; and before each try it checks that ctx and the
+// session have not ended (opener.stopped). The reading of keys/ checks the
+// session directly too (Vault.ended), between two key files that the store
+// hands over and when a read fails, since that context ends with the
+// session only once context.AfterFunc has run (keySession.read; the main
+// Claude session's decision on finding keys-reading-sees-close-late of the
+// third fix round of the review of slice 4's part B1, which the owner will
+// confirm). So Close waits for one key file or one try, not for the other
+// key files of keys/ that a writer filled, nor for every try F-077 allows
+// (finding close-waits-for-unlock of the third fix round of the review of
+// slice 4's part B1; the main Claude session's decision, which the owner
+// will confirm); until that context ends, it also waits for the store call
+// in flight, as the layout check's reads of the vault folder's top level,
+// and while the store's listing of keys/ reads the entries it does not hand
+// over, up to the next key file it hands over (listKeys; finding
+// direct-check-sees-only-files-handed-over of the review of the fourth fix
+// round, and the main Claude session's decision to narrow this claim rather
+// than close that window, which the owner will confirm). What the reading
+// of keys/ found becomes the session's only once the tries are over
+// (keySession.read): the rows of keys/, and then their first-seen times in
+// timers, saved before what the tries found is acted on. So an Unlock that
+// Close or ctx cuts short before then gives the context's error and changes
+// nothing: neither those rows nor timers, nor the key ring, the key for the
+// keychain or Status. Once the tries are over, it runs to its end on ctx
+// alone, as before, and Close waits for it: the key-file pass of an
+// unlocker that opened a file reads those rows and times, already the
+// session's, so a pass cut short then would leave them changed [judgement].
 func (v *Vault) Unlock(ctx context.Context, u Unlocker) (err error) {
 	if err := u.check(); err != nil {
 		return err

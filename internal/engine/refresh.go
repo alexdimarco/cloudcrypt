@@ -66,12 +66,18 @@ import (
 // ends, and timers, then what Status reports of the listing. A shard folder
 // that cannot be listed now is not ready (listFolder). The refresh runs on a
 // context that ends with the caller's or with the session, which Close ends
-// before it takes the gate (living), so each of its store calls stops once
-// Close begins, and its reading of keys/, its listing and its merge stop
-// between two files, and between two steps, so that Close waits for one
-// file or one step, not for the rest (findings close-waits-for-listing of
-// the review of slice 4's part B1 and close-waits-for-keys-step of its
-// second fix round). The sentinel and the presence
+// before it takes the gate (living), so each of its store calls that checks
+// its context stops once that context ends, a moment after Close begins,
+// and its reading of keys/, its listing and its merge stop between two
+// files that the store hands over, and between two steps, so that Close
+// waits for one file or one step, not for the rest (findings
+// close-waits-for-listing of the review of slice 4's part B1 and
+// close-waits-for-keys-step of its second fix round); until that context
+// ends, Close also waits while the store's own listings read the entries
+// they do not hand over, as that of keys/ (listKeys), and for the key-file
+// pass, which stop through that context alone (refreshKeys; finding
+// direct-check-sees-only-files-handed-over of the review of its fourth fix
+// round). The sentinel and the presence
 // check of the plan's step 8 come with sub-step 8. changed says whether the
 // view changed, also when a later step then gives an error.
 //
@@ -175,12 +181,20 @@ func standIns(ctx context.Context, s store.Store) (aside map[store.Kind]bool, la
 // the facts Status reports change only once state holds what they rest on
 // (design 6.3). A pass whose save fails takes back what it proved and
 // authenticated, as one that ends with an error does (keyPass.undo). The
-// reading of keys/ stops between two files once ctx, which ends when Close
-// begins (living), or the session has ended, the session read directly
-// (ended), as the listing of log/ reads it (finding
-// keys-reading-sees-close-late of the third fix round of the review of
-// slice 4's part B1), and the pass does not start then. It reports whether
-// it published a view (publishKeys).
+// reading of keys/ stops between two files that the store hands over once
+// ctx, which ends a moment after Close begins (living), or the session has
+// ended, the session read directly (ended), as the listing of log/ reads it
+// between two files (finding keys-reading-sees-close-late of the third fix
+// round of the review of slice 4's part B1), and the pass does not start
+// then. The store's own listing of keys/, through the entries it does not
+// hand over (listKeys), and the key-file pass, which checks ctx only after
+// a load fails (keyPass.tryFile, tryRecovery and gatherCopies), stop through
+// ctx alone, that moment after Close begins, and a store whose reads go on
+// whatever their context, which store.Store allows, lets the pass go on to
+// its end (finding direct-check-sees-only-files-handed-over of the review
+// of the fourth fix round, and the main Claude session's decision to narrow
+// this claim rather than close that window, which the owner will confirm).
+// It reports whether it published a view (publishKeys).
 func (v *Vault) refreshKeys(ctx context.Context, now time.Time) (bool, error) {
 	stop := func() error { return v.ended(ctx) }
 	rows, err := v.keys.reread(ctx, stop, v.s, v.o.Floor, now, v.o.Limits.FullListing, v.keyKeeper())

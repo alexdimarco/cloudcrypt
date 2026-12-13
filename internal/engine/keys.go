@@ -125,11 +125,22 @@ func (r *keyRow) misnamedRefusal() bool {
 // before each file, and stops with stop's error once it gives one, as with
 // an error of fn. At Open stop gives ctx's error; for a refresh or an Unlock
 // it gives ctx's or else the session's, read directly (Vault.ended), so
-// that Close waits for one file, not for the rest of keys/ (finding
-// close-waits-for-keys-step of the second fix round of the review of slice
-// 4's part B1), also while ctx, which ends with the session only once
-// context.AfterFunc has run (Vault.living), has not ended yet (finding
-// keys-reading-sees-close-late of its third fix round).
+// that Close waits for one file, not for the files of keys/ that the store
+// hands over after it (finding close-waits-for-keys-step of the second fix
+// round of the review of slice 4's part B1), also while ctx, which ends
+// with the session only once context.AfterFunc has run (Vault.living), has
+// not ended yet (finding keys-reading-sees-close-late of its third fix
+// round). stop runs only between two files the store hands over: the
+// store's own listing stops through ctx alone. store.Folder reads the
+// entries of keys/ that a reader does not consider (anything but a regular
+// file, names that begin with ".", F-236's system names) 1,024 at a time,
+// checking ctx before each read and handing over nothing of a read that
+// holds no file a reader considers, so until ctx ends, a moment after Close
+// begins, Close also waits while it reads them, up to the next file it
+// hands over or to the end of keys/ (finding
+// direct-check-sees-only-files-handed-over of the review of the fourth fix
+// round, and the main Claude session's decision to narrow this claim rather
+// than close that window, which the owner will confirm).
 func listKeys(ctx context.Context, stop func() error, s store.Store, fn func(store.Item) error) error {
 	each := func(items []store.Item) error {
 		for _, it := range items {
@@ -635,12 +646,16 @@ func (ks *keySession) reread(ctx context.Context, stop func() error, s store.Sto
 //
 // Its store calls run on ctx, and stop, which a refresh and an Unlock give
 // as Vault.ended of that context, ends the reading between two files of
-// keys/ and when a read fails (listKeys, readKeyRow): it gives ctx's error,
-// or else the session's, read directly, since ctx ends with the session
-// only once context.AfterFunc has run, a moment after Close begins
-// (Vault.living; the main Claude session's decision on finding
-// keys-reading-sees-close-late of the third fix round of the review of
-// slice 4's part B1, which the owner will confirm).
+// keys/ that the store hands over and when a read fails (listKeys,
+// readKeyRow): it gives ctx's error, or else the session's, read directly,
+// since ctx ends with the session only once context.AfterFunc has run, a
+// moment after Close begins (Vault.living; the main Claude session's
+// decision on finding keys-reading-sees-close-late of the third fix round
+// of the review of slice 4's part B1, which the owner will confirm). The
+// store calls themselves, the store's listing of the entries of keys/ that
+// it does not hand over included, stop through ctx alone, that moment after
+// Close begins (listKeys; finding direct-check-sees-only-files-handed-over
+// of the review of the fourth fix round).
 func (ks *keySession) read(ctx context.Context, stop func() error, s store.Store, floor seal.Floor, now time.Time, fullEvery time.Duration, keep *keyKeeper) ([]keyRow, func(), error) {
 	// After the clock went back, neither a retry nor the full listing is put
 	// off (design 6.4), as the listing of log/ has it (listSession.dueShards,
