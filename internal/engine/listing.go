@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
+	"math/bits"
 	"slices"
 	"strings"
 	"time"
@@ -53,7 +54,8 @@ import (
 // steps (finding close-waits-for-listing).
 //
 // A file of log/ that is new, or whose size or time changed, is read whole
-// and identified (format.IdentifySegment): under a name that fits F-014 its
+// and identified (format.IdentifySegment), but for one listed at a size past
+// the segment cap, refused unread (F-007): under a name that fits F-014 its
 // bytes must hash to that name, or it is not delivered (F-018); under any
 // other name it is read by content (F-019). A delivered file is then
 // classified (classify; design 5.5): refused by its header or its body,
@@ -61,11 +63,14 @@ import (
 // format, under a retired key, or admitted, when the refresh merges it
 // (merge). The listing keeps what a later listing needs to tell a file it
 // read before from one that changed: the seen set's row of each segment
-// merged, with the name it records and its size and time, which a listing
-// that reads the file again at a new size or time, or finds it only under
-// another name, records in the row's seen/xx file too (rowUpdate); by
-// object id, the size, time and class of each other file read under its
-// own name; by name, the identifications
+// merged, with the name it records, its correct name or another, and its
+// size and time, so that the file there is found unread and keeps no other
+// row (rowFile), which a listing that reads the file again at a new size or
+// time, finds the segment's correctly named file delivered, or finds the
+// segment only under another name, records in the row's seen/xx file too
+// (rowUpdate; takeCorrectName; recordCopies, within the budget of the table
+// of copies a listing holds); by object id, the size, time and class of
+// each other file read under its own name; by name, the identifications
 // of misnamed files (timers.Misnamed) with their classes, the misnamed
 // files refused since the last full listing, and the files not delivered
 // or not ready, with their first-seen times (timers.NotDelivered) and their
@@ -184,6 +189,10 @@ type listSession struct {
 	rowsIn          map[string]int
 	over            map[string]*shardOver
 	overFar         shardOver
+	// overCopies counts the rows of the seen set that the last full listing
+	// found a copy of, which they would have taken the name of, but whose
+	// copy the budget of the table of copies left out (lister.copies).
+	overCopies int
 	// recheck holds the shard folders of log/ that hold the file of a seen
 	// row a merge could not read or open, listed at the next refresh so its
 	// file is classed again (Vault.merge).
@@ -324,8 +333,10 @@ type listFacts struct {
 	// in no row: segments that cannot merge, misnamed copies of others, and
 	// files whose names are too long for timers (Status.Overflow.Segments).
 	// overFolders counts the shard folders of log/ and packs/ past the
-	// budget of folders (Status.Overflow.ShardFolders).
-	overSegments, overFolders int
+	// budget of folders (Status.Overflow.ShardFolders). overCopies counts
+	// the rows whose copy the last full listing left out of its table of
+	// copies (Status.Overflow.Copies).
+	overSegments, overFolders, overCopies int
 }
 
 // listFolder lists log/ and packs/ and identifies the files of log/ that
@@ -382,7 +393,7 @@ func (v *Vault) listFolder(ctx context.Context, now time.Time, atOpen bool, asid
 		seen: v.ss.firstSeenOf("log/", "packs/"), ring: v.ring, current: current, set: v.seen, ss: v.ss,
 		keysAside: aside[store.KindKey],
 		budget:    v.o.batchBound(), pending: map[wire.ObjectID]*pendingSeg{}, ups: map[wire.ObjectID]rowUpdate{},
-		copies: map[wire.ObjectID]*rowCopy{}, foundOther: map[wire.ObjectID]bool{},
+		copies: map[wire.ObjectID]rowCopy{}, copyBound: v.o.copyBound(), foundOther: map[wire.ObjectID]bool{},
 		goneFirst: 2*ls.bytes > ls.capBytes, folderBytes: v.o.tableCaps().folderBytes,
 	}
 	l.due = ls.dueShards(now)
@@ -620,6 +631,7 @@ func (ls *listSession) facts(current map[[16]byte]bool) *listFacts {
 	for _, n := range ls.farFolders {
 		f.overFolders += n
 	}
+	f.overCopies = ls.overCopies
 	return f
 }
 
@@ -689,24 +701,80 @@ type lister struct {
 	folderBytes int
 
 	// What the listing finds of the seen set's files, for the updates of
-	// its rows that copies give (recordCopies). copies holds, for a row, the
-	// delivered copy found under a name other than the row's that F-021's
-	// order puts first (noteCopy). found marks, by the seen set's shard and
-	// the row's place in it, each row whose correct name, the one it
-	// records, the listing listed, one bit a row of a listed shard, and
-	// foundOther each row whose recorded other name it listed (F-019); a
-	// row that a batch adds is marked as its file is (flush). segShards
-	// holds the shard folders of log/ there are now, and segFolders what the
-	// listing decided of them, so which it listed whole (folderListing);
-	// allListed is set when it listed every one, as a full listing with no
-	// shard folder that cannot be listed, and a store without
-	// store.ShardTimer, do.
-	copies     map[wire.ObjectID]*rowCopy
-	found      [256][]uint64
-	foundOther map[wire.ObjectID]bool
-	segShards  map[string]time.Time
-	segFolders *folderListing
-	allListed  bool
+	// its rows that copies give (recordCopies). copies holds, for a row
+	// whose recorded file the listing has not found, the delivered copy
+	// found under another name that F-021's order puts first (noteCopy),
+	// within the budget copyBound, of which its entries take copyBytes
+	// (copyCost); a row's entry goes once the listing finds its recorded
+	// file (markFound). copyOver marks each row whose copy the budget left
+	// out, and copyPeak and copyPeakBytes are the most the table held at
+	// once (Options.countCopies). found marks each row whose correct name
+	// the listing listed, the one it records or not, and foundOther each row
+	// whose recorded other name it listed (F-019); a row that a batch adds
+	// is marked as its file is (flush). segShards holds the shard folders of
+	// log/ there are now, and segFolders what the listing decided of them,
+	// so which it listed whole (folderListing); allListed is set when it
+	// listed every one, as a full listing with no shard folder that cannot
+	// be listed, and a store without store.ShardTimer, do.
+	copies                  map[wire.ObjectID]rowCopy
+	copyBytes, copyBound    int
+	copyPeak, copyPeakBytes int
+	copyOver                rowBits
+	found                   rowBits
+	foundOther              map[wire.ObjectID]bool
+	segShards               map[string]time.Time
+	segFolders              *folderListing
+	allListed               bool
+}
+
+// rowBits holds one bit for each row of the seen set, by the first byte of
+// its object id and its place among the rows of that shard, which holds
+// until the set is changed but by adding rows (seenSet.index): about one
+// bit a row of the shards it marks rows of, so bounded by the seen set.
+type rowBits [256][]uint64
+
+// mark sets the bit of the row at place i of the shard b, which holds rows
+// rows.
+func (bs *rowBits) mark(b byte, i, rows int) {
+	words := bs[b]
+	if need := (rows + 63) / 64; len(words) < need {
+		words = append(words, make([]uint64, need-len(words))...)
+		bs[b] = words
+	}
+	words[i/64] |= 1 << (i % 64)
+}
+
+// unmark clears the bit of the row at place i of the shard b.
+func (bs *rowBits) unmark(b byte, i int) {
+	if words := bs[b]; i >= 0 && i/64 < len(words) {
+		words[i/64] &^= 1 << (i % 64)
+	}
+}
+
+// has reports whether the bit of the row at place i of the shard b is set.
+func (bs *rowBits) has(b byte, i int) bool {
+	words := bs[b]
+	return i >= 0 && i/64 < len(words) && words[i/64]&(1<<(i%64)) != 0
+}
+
+// each calls fn with the shard and place of each row whose bit is set.
+func (bs *rowBits) each(fn func(b byte, i int)) {
+	for b := range bs {
+		for w, word := range bs[b] {
+			for ; word != 0; word &= word - 1 {
+				fn(byte(b), w*64+bits.TrailingZeros64(word))
+			}
+		}
+	}
+}
+
+// copyCounts is what a listing held in its table of copies
+// (Options.countCopies): the most entries and the most bytes it held at
+// once, the entries left as the listing ended, before recordCopies, and the
+// rows whose copy its budget left out that the listing would otherwise have
+// given the copy's name.
+type copyCounts struct {
+	peak, peakBytes, left, over int
 }
 
 // batchCounts is what a batch of a listing held as it was saved
@@ -742,10 +810,12 @@ func upCost(rel string) int { return 96 + len(rel) }
 
 // rowCopy is a delivered file of a seen row's segment under a name other
 // than the row's: its name relative to the vault folder and its change
-// signal.
+// signal, and how the listing counted it past the budget of S4-11, if it
+// did, which no longer counts it once the row takes its name.
 type rowCopy struct {
-	rel string
-	sig fileSig
+	rel  string
+	sig  fileSig
+	over overCount
 }
 
 // list lists the shard folders of kind that this listing lists, one at a
@@ -1187,10 +1257,10 @@ func (l *lister) survey(shard string) (sv survey, failed, err error) {
 // listed with the change signal sig, whose name fits F-014 for the object
 // id id when fits is set, and marks it with the listing's epoch: a file not
 // delivered or not ready; one at the name and the size and time that a row
-// of the seen set records, merged; or one that a row of the budget of S4-11
-// keeps, by object id under its own name, or by name. A file kept by none
-// is new, past that budget, or of a row of the seen set that a listing reads
-// again (handle).
+// of the seen set records, merged, its correct name or another (rowFile);
+// or one that a row of the budget of S4-11 keeps, by object id under its
+// own name, or by name. A file kept by none is new, past that budget, or of
+// a row of the seen set that a listing reads again (handle).
 func (l *lister) kept(rel string, sig fileSig, id wire.ObjectID, fits bool) bool {
 	cur := l.ls.epoch
 	if a := l.ls.arriving[rel]; a != nil {
@@ -1206,6 +1276,9 @@ func (l *lister) kept(rel string, sig fileSig, id wire.ObjectID, fits bool) bool
 			return true
 		}
 		return false
+	}
+	if l.rowFile(rel, sig) {
+		return true
 	}
 	if m := l.ls.misnamed[rel]; m != nil {
 		m.epoch = cur
@@ -1383,7 +1456,11 @@ func (l *lister) flush() error {
 // view that shows them be published (mergeBatch). The rows the batch added
 // to the seen set are marked listed at the names they record, as their
 // files were, so the copies of their segments that the listing finds do not
-// take their place (recordCopies).
+// take their place (recordCopies); and a misnamed file that such a row
+// records, which the listing counted past the budget of S4-11 as it read
+// it, is counted no more, since the row keeps it (finding
+// renamed-rows-past-budget-reread-and-overflow of the second fix round of
+// the review of slice 4's part B1).
 func (l *lister) saveBatch() error {
 	if len(l.pending) == 0 && len(l.ups) == 0 {
 		return nil
@@ -1403,6 +1480,7 @@ func (l *lister) saveBatch() error {
 		if p.fresh {
 			id, fits := segmentNamed(p.rel)
 			l.markFound(p.rel, id, fits)
+			p.over.uncount()
 		}
 	}
 	l.ups, l.tags = map[wire.ObjectID]rowUpdate{}, tagFold{}
@@ -1436,11 +1514,16 @@ func (l *lister) pack(store.Item) error { return nil }
 // the tree does not hold, which is read again however it was found before
 // but while its opening rests on keys that have not changed (settled). A
 // file of a merged row of the seen set, at the name and the size and time
-// the row recorded, is not read again either. Any other is read, identified
-// and classified. A file not read again that a row's identification gives
-// as a copy of the row's segment under another name is noted as one
-// (noteCopy), and each file listed at the name a row records marks the
-// row's file listed (markFound).
+// the row recorded, its correct name or another (rowFile), is the row's
+// file: it is not read again, noted as no copy, and kept in no row of the
+// budget of S4-11 (finding renamed-rows-past-budget-reread-and-overflow of
+// the second fix round of the review of slice 4's part B1). Any other is
+// read, identified and classified. A file not read again that a row's
+// identification gives as a delivered file of the row's segment under
+// another name is handled as one (foundCopy), but for a refused one, which
+// is no copy of any row whatever its name (finding
+// junk-at-correct-name-taken-as-copy of that round); and each file listed at
+// the name a row records marks the row's file listed (markFound).
 //
 // It first stops the listing once its context or the session has ended
 // (Close), so that Close waits for one file, not for the rest of the
@@ -1486,16 +1569,24 @@ func (l *lister) handle(it store.Item) error {
 		if n := l.ls.namedOf(id); n != nil {
 			n.epoch = cur
 			if n.sig == sig && l.settled(id, n.class, n.keys) {
-				l.noteCopy(id, rel, sig)
+				// A file refused, as one past the segment cap that was refused
+				// before its bytes were hashed, was not identified as the
+				// row's object, so it is no copy of the row (F-021).
+				if !n.class.refusal() {
+					l.foundCopy(id, rel, sig, n.class, overCount{})
+				}
 				return nil
 			}
 		}
 		return l.read(it, rel, sig, id, fits)
 	}
+	if l.rowFile(rel, sig) {
+		return nil
+	}
 	if m := l.ls.misnamed[rel]; m != nil {
 		m.epoch = cur
 		if m.sig == sig && l.settled(m.id, m.class, m.keys) {
-			l.noteCopy(m.id, rel, sig)
+			l.foundCopy(m.id, rel, sig, m.class, overCount{})
 			return nil
 		}
 	}
@@ -1536,26 +1627,29 @@ func (l *lister) settled(id wire.ObjectID, c segClass, keys uint64) bool {
 
 // markFound notes that the listing lists rel, of log/, whose name fits
 // F-014 for the object id id when fits is set: when it is a row's recorded
-// name, the row's file is listed, whatever its bytes are now.
+// name, the row's file is listed, whatever its bytes are now, and the row
+// needs no copy, so its entry in the table of copies goes (dropCopy). A
+// correctly named file marks its row's place in found whatever name the row
+// records, so a row that takes that name in the listing (takeCorrectName)
+// counts as listed at it.
 func (l *lister) markFound(rel string, id wire.ObjectID, fits bool) {
 	if !fits {
 		if other, ok := l.set.byName[rel]; ok {
 			l.foundOther[other] = true
+			l.dropCopy(other)
 		}
 		return
 	}
 	i := l.set.index(id)
-	if i < 0 || l.set.shards[id[0]].rows[i].flags&rowMisnamed != 0 {
+	if i < 0 {
 		return
 	}
 	// A batch adds rows to the seen set as the listing goes, after the
 	// rows' places it marked.
-	bits := l.found[id[0]]
-	if need := (len(l.set.shards[id[0]].rows) + 63) / 64; len(bits) < need {
-		bits = append(bits, make([]uint64, need-len(bits))...)
-		l.found[id[0]] = bits
+	l.found.mark(id[0], i, len(l.set.shards[id[0]].rows))
+	if l.set.shards[id[0]].rows[i].flags&rowMisnamed == 0 {
+		l.dropCopy(id)
 	}
-	bits[i/64] |= 1 << (i % 64)
 }
 
 // listedAt reports whether the listing listed a file at the name r records.
@@ -1563,25 +1657,125 @@ func (l *lister) listedAt(r *seenRow) bool {
 	if r.flags&rowMisnamed != 0 {
 		return l.foundOther[r.id]
 	}
-	i, bits := l.set.index(r.id), l.found[r.id[0]]
-	return i >= 0 && i/64 < len(bits) && bits[i/64]&(1<<(i%64)) != 0
+	return l.found.has(r.id[0], l.set.index(r.id))
 }
 
-// noteCopy notes rel, of log/ with the change signal sig, as a delivered
-// copy of the segment of the seen set's row of id when the row records
-// another name, keeping per row the copy that F-021's order puts first: the
-// file named as its content says, else the first in byte order of name. A
-// name longer than state's cap is never recorded (state.MaxName).
-func (l *lister) noteCopy(id wire.ObjectID, rel string, sig fileSig) {
+// rowFile reports whether rel, a misnamed file of log/ listed with the
+// change signal sig, is the file of a merged row of the seen set: the name
+// the row records, which the seen set's own index of names gives
+// (seenSet.byName), at the size and time the row records. Such a file is
+// found as a correctly named one is, whatever room the budget of S4-11 has:
+// not read, noted as no copy, and kept in no row of that budget (the main
+// Claude session's decision on finding
+// renamed-rows-past-budget-reread-and-overflow of the second fix round of
+// the review of slice 4's part B1, which the owner will confirm; design
+// 5.4, "an unchanged copy is not read again"; the plan's 3.2 step 2, "check
+// the exceptions table's names in that shard"). A row gone (M2R-8) is never
+// read again either, as at its correct name.
+func (l *lister) rowFile(rel string, sig fileSig) bool {
+	id, ok := l.set.byName[rel]
+	if !ok {
+		return false
+	}
 	r := l.set.row(id)
-	if r == nil || r.flags&rowGone != 0 || l.set.name(r) == rel || len(rel) > state.MaxName {
+	return r != nil && !r.unmerged() && r.matches(sig)
+}
+
+// foundCopy handles rel, of log/ with the change signal sig and classed c,
+// a file that the listing identified as the segment of the seen set's row
+// of id, its bytes having hashed to id (F-019, F-021), under a name other
+// than the one the row records: the correctly named file of a row that
+// records another name gives the row its name (takeCorrectName), and any
+// other is a copy (noteCopy), over being how the listing counted it past the
+// budget of S4-11, if it did. A file the listing refused or could not
+// identify (past the segment cap, not a segment, of another object id, not
+// delivered, not ready) is never given here, so it is a copy of no row,
+// whatever its name, the row's correct name included (the main Claude
+// session's decision on finding junk-at-correct-name-taken-as-copy of the
+// second fix round of the review of slice 4's part B1, which the owner will
+// confirm).
+func (l *lister) foundCopy(id wire.ObjectID, rel string, sig fileSig, c segClass, over overCount) {
+	r := l.set.row(id)
+	if r == nil || r.flags&rowGone != 0 || l.set.name(r) == rel {
 		return
 	}
-	fits := func(rel string) bool { return rel == format.SegmentPath(id) }
-	if c := l.copies[id]; c != nil && (fits(c.rel) || (!fits(rel) && c.rel < rel)) {
+	if r.flags&rowMisnamed != 0 && rel == format.SegmentPath(id) {
+		l.takeCorrectName(id, rel, sig, c)
 		return
 	}
-	l.copies[id] = &rowCopy{rel: rel, sig: sig}
+	l.noteCopy(r, id, rel, sig, over)
+}
+
+// takeCorrectName gives the row of id, which records a name other than its
+// segment's correct one, the correctly named file rel that the listing
+// identified as delivered, with the change signal sig and classed c: the
+// row records rel, its size and time, saved with the listing's batch in the
+// row's seen/xx file before the batch's view, as a new size or time of the
+// row's file is (rowUpdate), since F-021's order puts the file named as its
+// content says first whatever other copies the listing finds; and the row's
+// entry in the table of copies goes. The row keeps the file from then on,
+// so the budget of S4-11 keeps no row of it, but for a row whose segment no
+// key held opens (segSeenWaiting), whose class it keeps so as not to read
+// the file again before the keys change (the main Claude session's decision
+// on finding joining-device-records-copy-names of the second fix round of
+// the review of slice 4's part B1, which the owner will confirm).
+func (l *lister) takeCorrectName(id wire.ObjectID, rel string, sig fileSig, c segClass) {
+	if _, ok := l.ups[id]; !ok {
+		l.held += upCost(rel)
+	}
+	l.ups[id] = rowUpdate{name: rel, sig: sig}
+	l.dropCopy(id)
+	if c != segSeenWaiting {
+		l.ls.dropNamed(id)
+	}
+}
+
+// noteCopy notes rel, a misnamed file of log/ with the change signal sig,
+// as a delivered copy of the segment of the seen set's row r of id, which
+// records another name, over being how the listing counted it past the
+// budget of S4-11, if it did. The table of copies keeps an entry only for a
+// row whose recorded file the listing has not found (markFound drops it once
+// it does), and not for one that takes its correct name in the listing
+// (takeCorrectName); per row, the copy that F-021's order puts first among
+// misnamed files, the first in byte order of name, the correctly named file
+// being taken apart. Its entries stay within its budget (copyBound, as
+// copyCost counts them): a row's copy past it is left out and the row marked
+// (copyOver), a row's better copy past it leaves the entry it has. A name
+// longer than state's cap is never recorded (state.MaxName).
+func (l *lister) noteCopy(r *seenRow, id wire.ObjectID, rel string, sig fileSig, over overCount) {
+	if len(rel) > state.MaxName || l.listedAt(r) {
+		return
+	}
+	if u, ok := l.ups[id]; ok && u.name == format.SegmentPath(id) {
+		return
+	}
+	cost := copyCost(rel)
+	if c, ok := l.copies[id]; ok {
+		if c.rel <= rel || l.copyBytes-copyCost(c.rel)+cost > l.copyBound {
+			return
+		}
+		l.copyBytes += cost - copyCost(c.rel)
+	} else {
+		if l.copyBytes+cost > l.copyBound {
+			l.copyOver.mark(id[0], l.set.index(id), len(l.set.shards[id[0]].rows))
+			return
+		}
+		l.copyBytes += cost
+		l.copyOver.unmark(id[0], l.set.index(id))
+	}
+	l.copies[id] = rowCopy{rel: rel, sig: sig, over: over}
+	l.copyPeak = max(l.copyPeak, len(l.copies))
+	l.copyPeakBytes = max(l.copyPeakBytes, l.copyBytes)
+}
+
+// dropCopy drops the entry of the row of id from the table of copies, and
+// its mark of a copy the table's budget left out: the row needs no copy.
+func (l *lister) dropCopy(id wire.ObjectID) {
+	if c, ok := l.copies[id]; ok {
+		l.copyBytes -= copyCost(c.rel)
+		delete(l.copies, id)
+	}
+	l.copyOver.unmark(id[0], l.set.index(id))
 }
 
 // recordCopies runs once the listing is done, and returns the updates of
@@ -1601,20 +1795,50 @@ func (l *lister) noteCopy(id wire.ObjectID, rel string, sig fileSig) {
 // copy the listing finds, so the name is known only once it ends]. A file
 // still listed at the recorded name, though not delivered, keeps the name it
 // is [judgement: the decision's "no longer listed"; the next Open then reads
-// the copy in the listing, as for any row its rebuild cannot read].
+// the copy in the listing, as for any row its rebuild cannot read], but for
+// the correctly named file, which a row takes as the listing finds it
+// delivered (takeCorrectName). A copy that the listing counted past the
+// budget of S4-11 is counted no more once its row takes its name.
+//
+// A full listing also counts the rows that would take a copy's name but
+// whose copy the table's budget left out (Status.Overflow.Copies): each
+// keeps its recorded name until a later listing finds its copy with room
+// for it, a full listing finding every copy.
 func (l *lister) recordCopies() map[wire.ObjectID]rowUpdate {
+	// gone reports whether the file at the name r records is gone: not
+	// listed, in a shard folder the listing listed whole or that is gone.
+	gone := func(r *seenRow) bool {
+		if l.listedAt(r) {
+			return false
+		}
+		shard := shardOf(l.set.name(r))
+		if l.allListed || l.segFolders != nil && l.segFolders.listedWhole(shard) {
+			return true
+		}
+		_, there := l.segShards[shard]
+		return !there
+	}
+	left := len(l.copies)
 	ups := map[wire.ObjectID]rowUpdate{}
 	for id, c := range l.copies {
-		r := l.set.row(id)
-		if r == nil || l.listedAt(r) {
+		if r := l.set.row(id); r == nil || !gone(r) {
 			continue
 		}
-		if shard := shardOf(l.set.name(r)); !l.allListed && (l.segFolders == nil || !l.segFolders.listedWhole(shard)) {
-			if _, there := l.segShards[shard]; there {
-				continue
-			}
-		}
 		ups[id] = rowUpdate{name: c.rel, sig: c.sig}
+		c.over.uncount()
+	}
+	over := 0
+	l.copyOver.each(func(b byte, i int) {
+		r := &l.set.shards[b].rows[i]
+		if _, ok := l.copies[r.id]; !ok && r.flags&rowGone == 0 && gone(r) {
+			over++
+		}
+	})
+	if l.full {
+		l.ls.overCopies = over
+	}
+	if l.v.o.countCopies != nil {
+		l.v.o.countCopies(copyCounts{peak: l.copyPeak, peakBytes: l.copyPeakBytes, left: left, over: over})
 	}
 	return ups
 }
@@ -1622,22 +1846,36 @@ func (l *lister) recordCopies() map[wire.ObjectID]rowUpdate {
 // read reads the file of log/ it, of name rel and change signal sig, and
 // identifies it (the slice 4 plan's 3.2 step 3; F-161 steps 1 to 3): claimed
 // is the object id its name claims when the name fits F-014 (fits). A file
-// gone since the listing is forgotten; one the store cannot read now is not
-// ready, as one not delivered is (design 5.4, "Read errors"), never
-// refused; one past the segment cap is refused. A misnamed file is read by
+// listed at a size past the segment cap is refused before it is read, as
+// F-007 has a decoder check a file's size before reading it, so no listing
+// reads it, at Open or in a refresh [the main Claude session's decision on
+// finding junk-at-correct-name-taken-as-copy of the second fix round of the
+// review of slice 4's part B1, that the next Open does not read such a
+// file, which the owner will confirm]. A file gone since the listing is
+// forgotten; one the store cannot read now is not ready, as one not
+// delivered is (design 5.4, "Read errors"), never refused; one that grew
+// past the segment cap as it was read is refused. A misnamed file is read by
 // content, its object id the hash of its bytes (F-019). A delivered file is
 // then classified (classify): a refusal is remembered as refuse says, and
 // any other class with the file's size and time, by object id for a file
 // under its own name and by name for a misnamed one (design 5.4), but for a
-// segment admitted now, which its row in the seen set records once the
-// refresh saved it, and a file of the seen set's row read under the row's
-// name, whose new size and time the row takes, in its seen/xx file too
-// (rowUpdate), unless no key held opens it while the row is not merged
-// (segSeenWaiting), which is remembered by object id. A file of a row read
-// under another name is noted as a copy (noteCopy).
+// segment admitted now under its own name, which its row in the seen set
+// records once the refresh saved it, and a file of the seen set's row read
+// under the row's name, its correct name or another, whose new size and
+// time the row takes, in its seen/xx file too (rowUpdate), unless no key
+// held opens it while the row is not merged (segSeenWaiting), which is
+// remembered as the file is. A misnamed segment admitted now is remembered
+// by name until a listing finds it at the name its row records (rowFile),
+// and, counted past the budget of S4-11, it is counted no more once its row
+// is saved (saveBatch). A file of a row read under another name is a
+// delivered file of the row's segment (foundCopy).
 func (l *lister) read(it store.Item, rel string, sig fileSig, claimed wire.ObjectID, fits bool) error {
 	if err := l.ctx.Err(); err != nil {
 		return err
+	}
+	if it.Size > format.SegmentMaxSize {
+		l.refuse(rel, sig, claimed, fits, nil, segRefused)
+		return nil
 	}
 	b, err := readSegment(l.ctx, l.s, it.Name)
 	switch {
@@ -1675,27 +1913,37 @@ func (l *lister) read(it store.Item, rel string, sig fileSig, claimed wire.Objec
 	cur := l.ls.epoch
 	r := l.set.row(id)
 	atRow := r != nil && l.set.name(r) == rel
-	switch {
-	case atRow && !r.matches(sig) && r.flags&rowGone == 0:
+	if atRow && !r.matches(sig) && r.flags&rowGone == 0 {
 		if _, ok := l.ups[id]; !ok {
 			l.held += upCost(rel)
 		}
 		l.ups[id] = rowUpdate{name: rel, sig: sig}
-	case !atRow:
-		l.noteCopy(id, rel, sig)
 	}
+	// own: the row keeps the file, at the name it records, or at its correct
+	// name, which a row that records another name takes (takeCorrectName).
+	own := atRow || fits && r != nil && r.flags&(rowMisnamed|rowGone) == rowMisnamed
+	var over overCount
 	if fits {
 		switch {
-		case atRow && c != segSeenWaiting, c == segAdmitted:
+		case own && c != segSeenWaiting, c == segAdmitted:
 			l.ls.dropNamed(id)
 		case !l.ls.putNamed(id, &namedFile{sig: sig, class: c, key: key, keys: l.ls.keys, epoch: cur}):
-			l.overflow(c, key, rel, sig)
+			over = counted(l.overflow(c, key, rel, sig), rel, sig)
 		}
-		return nil
+	} else {
+		l.ls.dropMisRefused(rel)
+		switch {
+		case own && c != segSeenWaiting:
+			l.ls.dropMisnamed(rel)
+		case !l.ls.putMisnamed(rel, &misnamedFile{sig: sig, id: id, class: c, key: key, keys: l.ls.keys, epoch: cur}):
+			over = counted(l.overflow(c, key, rel, sig), rel, sig)
+			if p := l.pending[id]; p != nil && p.fresh && p.entry.Name == rel {
+				p.over = over
+			}
+		}
 	}
-	l.ls.dropMisRefused(rel)
-	if !l.ls.putMisnamed(rel, &misnamedFile{sig: sig, id: id, class: c, key: key, keys: l.ls.keys, epoch: cur}) {
-		l.overflow(c, key, rel, sig)
+	if !atRow {
+		l.foundCopy(id, rel, sig, c, over)
 	}
 	return nil
 }
@@ -1709,7 +1957,9 @@ func (l *lister) read(it store.Item, rel string, sig fileSig, claimed wire.Objec
 //     named (F-019, F-021); one whose records the tree does not hold that no
 //     key held opens now is segSeenWaiting, read again once the keys held
 //     change; a copy of a segment admitted in this listing's batch, or
-//     classified before under its own name, answers as it did, one of a
+//     classified before under its own name, answers as it did, the
+//     correctly named file of a segment admitted in the batch under another
+//     name giving the segment's row its name (correctPending), one of a
 //     segment that an earlier batch saved being of the seen set now, and so
 //     does one of an object id refused before, but for a class that rests
 //     on the keys held when they changed since, so a segment is decrypted
@@ -1756,6 +2006,9 @@ func (l *lister) classify(id wire.ObjectID, rel string, sig fileSig, b []byte) (
 		return segMerged, key, nil
 	}
 	if p := l.pending[id]; p != nil {
+		if p.fresh && p.rel != rel && rel == format.SegmentPath(id) {
+			l.correctPending(p, rel, sig, len(b))
+		}
 		return segAdmitted, p.key, nil
 	}
 	if n := l.ls.namedOf(id); n != nil && n.class != segRefused && n.class != segAdmitted && n.class != segMerged && !(n.class.keyBound() && n.keys != l.ls.keys) {
@@ -1785,6 +2038,23 @@ func (l *lister) classify(id wire.ObjectID, rel string, sig fileSig, b []byte) (
 	l.keep(p, seg, len(b))
 	l.pending[id] = p
 	return segAdmitted, h.KeyID, nil
+}
+
+// correctPending gives p, a segment admitted in this batch whose row is not
+// saved yet and records a name other than its correct one, its correctly
+// named file rel, which the listing identified as delivered with the change
+// signal sig and size bytes: the row is saved recording rel, its size and
+// time, as F-021's order puts the file named as its content says first, and
+// the merge reads rel when it kept no records. The file read first is then a
+// copy, which the budget of S4-11 keeps or counts as read() left it (the
+// main Claude session's decision on finding joining-device-records-copy-names
+// of the second fix round of the review of slice 4's part B1, which the
+// owner will confirm).
+func (l *lister) correctPending(p *pendingSeg, rel string, sig fileSig, size int) {
+	l.held += len(rel) - len(p.rel)
+	p.rel = rel
+	p.entry.Name, p.entry.Size, p.entry.ModTime = rel, uint64(size), sig.mtime
+	p.over = overCount{}
 }
 
 // keep gives p the records of its segment seg, of size bytes, for the

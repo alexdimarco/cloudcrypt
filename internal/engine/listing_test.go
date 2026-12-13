@@ -866,8 +866,14 @@ var errUnlistable = errors.New("engine test: the shard folder cannot be listed n
 //     listed. Once zz cannot be listed, a full listing succeeds and the view
 //     still shows the segment's folder; and nothing in zz counts as gone:
 //     timers keeps the file's identification, and the segment's row keeps
-//     the name it records although a copy at the segment's correct name is
-//     then listed.
+//     the name it records although a delivered copy under another name, a
+//     conflict copy beside the segment's correct name, is then listed. (The
+//     first fix round of the review of slice 4's part B1 planted the copy at
+//     the segment's correct name; since the second, a row takes its correct
+//     name once the listing finds that file delivered, whatever its
+//     recorded file is (finding joining-device-records-copy-names; F-021's
+//     order), so the copy is misnamed here, for the row to keep its name
+//     only while its file counts as listed.)
 //   - Status.Waiting.NotDelivered counts each of the two folders from the
 //     first listing that could not list it, and timers keeps that first-seen
 //     time: a restart, whose Open succeeds, keeps it, and F-188's report
@@ -925,7 +931,7 @@ func TestUnlistableShardFolderNotReady(t *testing.T) {
 		seen = len(calls)
 		return n
 	}
-	plantFile(t, root, "log/"+segName(b), b)
+	plantFile(t, root, "log/"+conflictCopyName(b), b)
 	clock.Advance(o.Limits.FullListing)
 	first := clock.Now()
 	mustRefresh(t, v)

@@ -591,8 +591,9 @@ func (ls *listSession) unrefer(r *misRefusal) {
 // counted there: it keeps no row, and is read again at each full listing,
 // once the keys held change when its class rests on them, and between full
 // listings once the files that no row keeps in its shard folder have changed
-// (lister.survey).
-func (l *lister) overflow(c segClass, key [16]byte, rel string, sig fileSig) {
+// (lister.survey). It returns the record that counts the file, so that a
+// file a seen row then takes as its own is counted no more (overCount).
+func (l *lister) overflow(c segClass, key [16]byte, rel string, sig fileSig) *shardOver {
 	o := l.over
 	o.files++
 	o.print ^= sigPrint(rel, sig.size, sig.mtime)
@@ -605,4 +606,75 @@ func (l *lister) overflow(c segClass, key [16]byte, rel string, sig fileSig) {
 	if c.keyBound() {
 		o.keyBound, o.keys = true, l.ls.keys
 	}
+	return o
 }
+
+// overCount is a file of log/ of a class that rests on no key held that a
+// listing counted past the budget of S4-11 (overflow): the record that
+// counts it and its fingerprint (sigPrint). A file that a row of the seen
+// set takes as its own once it was counted, as the file of a segment
+// admitted under that name, or a copy whose name a row takes, is counted no
+// more (uncount), since the row keeps it (the main Claude session's decision
+// on finding renamed-rows-past-budget-reread-and-overflow of the second fix
+// round of the review of slice 4's part B1, which the owner will confirm).
+type overCount struct {
+	o     *shardOver
+	print uint64
+}
+
+// counted returns the overCount of the file rel, of change signal sig,
+// that overflow counted in o; none for a nil o.
+func counted(o *shardOver, rel string, sig fileSig) overCount {
+	if o == nil {
+		return overCount{}
+	}
+	return overCount{o: o, print: sigPrint(rel, sig.size, sig.mtime)}
+}
+
+// uncount takes the file out of what its record counts, once; a record
+// that a listing of its shard folder that failed set aside is changed to no
+// effect.
+func (c *overCount) uncount() {
+	if c.o == nil {
+		return
+	}
+	c.o.files--
+	c.o.print ^= c.print
+	c.o = nil
+}
+
+// The table of copies a listing holds (lister.copies; the main Claude
+// session's decision on finding listing-copies-table-outside-budget of the
+// second fix round of the review of slice 4's part B1, which the owner will
+// confirm). A listing notes, for a row of the seen set whose recorded file
+// it has not found, the delivered copy of the row's segment that F-021's
+// order puts first, so that the row takes the copy's name once the listing
+// ends (recordCopies). A writer of the folder with no key decides how many
+// such copies there are, so the table drops a row's entry as soon as the
+// listing finds the row's recorded file, and keeps what is left within a
+// budget of bytes, copyCost an entry: a row whose copy the budget leaves
+// out keeps its recorded name, and a later listing that finds the copy with
+// room for it, a full listing lists every copy, gives the row the copy's
+// name; Status.Overflow.Copies gives how many the last full listing left
+// out.
+//
+// copyCost is what an entry of the table counts toward its budget: about
+// 139 to 196 bytes with a name of 47 bytes, and 410 to 468 with one of 300,
+// the name's bytes, which the entry holds, included [measured once,
+// darwin/arm64, Go 1.26.0, the live heap after two collections, with 1,000
+// to 20,000 entries of the 48-byte rowCopy, in a scratch test not kept], so
+// 160 bytes and nine eighths of the name, 212 and 497 bytes with those
+// names, more than each measured [judgement].
+func copyCost(rel string) int { return 160 + len(rel) + len(rel)/8 }
+
+// defaultCopyBytes is the budget of the table of copies outside tests
+// (Options.copyBytes) [judgement: the 2 MiB of the budget of log/ of S4-11
+// (tableCaps.segBytes), as a budget of its own, so that a flood of junk
+// that fills the one never keeps a row from taking its copy's name. The
+// table is held only during a listing, beside a batch of at most about
+// batchBudget, and the updates recordCopies builds from it at the end, about
+// 1 MiB more at most for a moment; it holds about 9,900 entries with
+// conflict-copy names of 47 bytes, so a sync client's rename of up to that
+// many merged segments' files moves them all in one listing, and of more,
+// that many at each listing that lists their copies].
+const defaultCopyBytes = 2 << 20

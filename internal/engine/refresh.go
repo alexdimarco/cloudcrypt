@@ -54,7 +54,8 @@ import (
 // are handled in batches as the listing goes, a batch ending at the end of
 // each shard folder or once it holds about batchBudget: each batch is saved,
 // its facts files first, then its rows in the seen set, with what the
-// listing found of rows the set holds (a new size or time; rowUpdate), and
+// listing found of rows the set holds (a new size or time, or the
+// segment's correctly named file found delivered; rowUpdate), and
 // seen/tags, then timers, and only then merged in steps, each published,
 // with the rows of the seen set whose segment the listing found delivered
 // and the tree does not hold, and then dropped (merge; design 5.3 step 9;

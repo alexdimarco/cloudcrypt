@@ -221,7 +221,9 @@ type seenSet struct {
 	// under a name other than its correct one (F-019; LR-16's exceptions),
 	// and byName the row of each such name, the one recorded last when two
 	// rows record one name, so a listing can tell a row's recorded name when
-	// it lists it (listing.go, lister.segment).
+	// it lists it (listing.go, lister.segment), and finds a merged row's file
+	// there, at the size and time the row records, without reading it or
+	// keeping a row of the budget of S4-11 for it (lister.rowFile).
 	names  map[wire.ObjectID]string
 	byName map[string]wire.ObjectID
 }
@@ -319,9 +321,13 @@ func (s *seenSet) name(r *seenRow) string {
 // or time, or a delivered copy under another name while no file is listed
 // at the row's name (the main Claude session's decision on findings
 // renamed-seen-segment-dropped-after-restart and unmerged-seen-rows-reread-
-// every-refresh, which the owner will confirm). saveSeen saves it in the
-// row's seen/xx file before anything that shows it is published, and only
-// then gives it to the row in memory (update).
+// every-refresh, which the owner will confirm), or, for a row that records
+// another name, the segment's correctly named file found delivered, whether
+// or not a file is listed at the row's name (the main Claude session's
+// decision on finding joining-device-records-copy-names of the second fix
+// round of the review of slice 4's part B1, which the owner will confirm).
+// saveSeen saves it in the row's seen/xx file before anything that shows it
+// is published, and only then gives it to the row in memory (update).
 type rowUpdate struct {
 	name string
 	sig  fileSig
@@ -373,6 +379,10 @@ type pendingSeg struct {
 	fresh bool
 	entry state.SeenEntry
 	ents  []tree.Entry
+	// over is, for a fresh segment whose row records the misnamed file it
+	// was read from, that file as a listing counted it past the budget of
+	// S4-11, which no longer counts it once the row is saved (lister.saveBatch).
+	over overCount
 }
 
 // saveSeen saves the rows of the fresh segments of add, and the updates ups

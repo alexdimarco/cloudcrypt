@@ -45,8 +45,9 @@ type Options struct {
 	// Limits are the engine's times: DefaultLimits() outside tests.
 	Limits Limits
 
-	// budget, openDir, countPass, published, caps, tagBudget, batchBytes and
-	// countBatch are seams for the engine's own tests, unexported so that no
+	// budget, openDir, countPass, published, caps, tagBudget, batchBytes,
+	// countBatch, copyBytes and countCopies are seams for the engine's own
+	// tests, unexported so that no
 	// caller sets them (the slice 4 plan's 2.1 and 2.2). budget lowers the budgets of key files of
 	// the plan's section 5, so a test reaches them with a few files; nil gives
 	// defaultKeyBudget, the plan's numbers. openDir opens this device's
@@ -79,6 +80,24 @@ type Options struct {
 	// the owner will confirm).
 	batchBytes int
 	countBatch func(batchCounts)
+	// copyBytes lowers the budget of the table of copies a listing holds
+	// (defaultCopyBytes), so a test reaches it with a few rows; 0 gives
+	// defaultCopyBytes. countCopies, when set, is given what each listing
+	// held in that table as it ends, so a test bounds it with counts rather
+	// than with heap figures (the main Claude session's decision on finding
+	// listing-copies-table-outside-budget of the second fix round of the
+	// review of slice 4's part B1, which the owner will confirm).
+	copyBytes   int
+	countCopies func(copyCounts)
+}
+
+// copyBound returns the budget of the table of copies a listing of this
+// session holds.
+func (o *Options) copyBound() int {
+	if o.copyBytes > 0 {
+		return o.copyBytes
+	}
+	return defaultCopyBytes
 }
 
 // seenTagsBudget returns the most tags seen/tags keeps in this session.

@@ -202,6 +202,17 @@ type OverflowFacts struct {
 	// session's decision on finding shard-folder-flood-unbounded of the
 	// review of slice 4's part B1, which the owner will confirm).
 	ShardFolders int
+	// Copies counts the merged segments, as the last full listing found
+	// them, whose file is no longer listed at the name their row records,
+	// and of which the listing found a delivered copy under another name
+	// that the row would have taken (design 5.6, "the name the engine read
+	// it under"), but which the budget of the copies a listing holds left
+	// out: each row keeps its name, which a rebuild cannot read, until a
+	// later listing finds its copy with room for it (the slice 4 plan's
+	// S4-11; the main Claude session's decision on finding
+	// listing-copies-table-outside-budget of the second fix round of the
+	// review of slice 4's part B1, which the owner will confirm).
+	Copies int
 }
 
 // StateWriteFailure is a failure to read or write local state that stopped
@@ -298,7 +309,7 @@ func (v *Vault) Status() Status {
 	if lf != nil {
 		notDelivered = slices.Concat(notDelivered, lf.notDelivered)
 		st.NewerFiles, st.NeedsNewer.NewerFormat = lf.newerFiles, lf.held
-		st.Overflow.Segments, st.Overflow.ShardFolders = lf.overSegments, lf.overFolders
+		st.Overflow.Segments, st.Overflow.ShardFolders, st.Overflow.Copies = lf.overSegments, lf.overFolders, lf.overCopies
 	}
 	st.Waiting.NotDelivered = waitCount(notDelivered, v.o.Clock.Now(), v.o.Limits.Grace)
 	st.Stops = f.stops()
