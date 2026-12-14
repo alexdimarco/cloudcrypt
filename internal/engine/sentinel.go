@@ -497,13 +497,9 @@ func (l *lister) verdict(r *seenRow, b byte, own bool) rowVerdict {
 // could not list (neither): rowHere becomes rowAtName, or no row keeps
 // rowAtName in a folder gone; a folder the listing could not list keeps
 // rowAtName, nothing in it counting as gone, though the verdict then counts
-// its rows not delivered. A row of a folder listed whole or gone that the
-// verdict's own rule then finds missing, with what the listing knows by
-// now, sets the provisional verdict, so the views published after it are
-// report-only (the plan's 3.2 step 3).
+// its rows not delivered. The rows are then marked (markShard).
 func (l *lister) foldShard(b byte, whole, gone bool) {
 	sh := &l.set.shards[b]
-	var lost []int
 	for i := range sh.rows {
 		r := &sh.rows[i]
 		switch {
@@ -513,16 +509,47 @@ func (l *lister) foldShard(b byte, whole, gone bool) {
 			r.flags &^= rowAtName
 		}
 		r.flags &^= rowHere
-		if (whole || gone) && r.flags&(rowGone|rowAtName|rowCopy) == 0 {
-			lost = append(lost, i)
-		}
 	}
-	if l.v.sent.provisional {
+	l.markShard(b)
+}
+
+// markShard sets the provisional verdict, so that the views published
+// after it in this refresh are report-only (the plan's 3.2 step 3), when a
+// row of shard b counts toward report-only by the verdict's own rule, with
+// what the listing knows by now: missing, or not delivered past its grace
+// at the listing's time as judge counts it (clock), its first-missing time
+// Limits.Grace old or more, or none kept while its shard holds capRows
+// times. The listing marks each shard folder of log/ of seen rows as it
+// passes it in name order: once its listing ends whole or fails, as it
+// finds it gone, or as it leaves it unlisted now, its time unchanged and
+// its next try not come (lister.list), so a row whose grace ends at this
+// refresh holds the views published after its folder, as a row found
+// missing does (finding grace-expiry-views-not-report-only of the reviews
+// of the plan's sub-step 8, parts 1 to 4). A view published before the
+// row's folder is passed is not report-only, the residual decision D4
+// records; and a shard at its cap of times can be marked where judge then
+// finds room, as a row present frees it [judgement: fail closed]. Nothing
+// is marked while the last verdict already makes every view report-only.
+func (l *lister) markShard(b byte) {
+	s := l.v.sent
+	if s.provisional || s.reportOnly {
 		return
 	}
-	for _, i := range lost {
-		if l.verdict(&sh.rows[i], b, false) == rowMissing {
-			l.v.sent.provisional = true
+	sh := &l.set.shards[b]
+	own := len(sh.rows) > 0 && l.ls.unlisted[logFolders[b]] != nil
+	at, grace := max(l.now.UnixNano(), 1), int64(l.v.o.Limits.Grace)
+	for i := range sh.rows {
+		r := &sh.rows[i]
+		if r.flags&(rowGone|rowCopy) != 0 || r.flags&rowAtName != 0 && !own {
+			continue
+		}
+		vd := l.verdict(r, b, own)
+		if vd == rowPresent {
+			continue
+		}
+		first, _, past := s.clock(b, i, at)
+		if vd == rowMissing || past || at-first >= grace {
+			s.provisional = true
 			return
 		}
 	}
@@ -627,14 +654,9 @@ func (l *lister) judge() {
 				s.clear(byte(b), i)
 				continue
 			}
-			first, past := s.timeOf(byte(b), i), false
-			switch {
-			case first != 0 && first <= at:
-			case first != 0 || s.kept[b] < s.capRows:
-				first = at
+			first, fresh, past := s.clock(byte(b), i, at)
+			if fresh {
 				s.set(byte(b), i, at, len(sh.rows))
-			default:
-				first, past = at, true
 			}
 			if vd == rowWaiting && !past && at-first < grace {
 				continue
@@ -691,6 +713,22 @@ func (v *Vault) showVerdict(atOpen bool) (published bool, err error) {
 	}
 	v.sfacts.Store(&sentFacts{segs: v.sent.segs, more: v.sent.more})
 	return published, err
+}
+
+// clock returns the first-missing time of row i of shard b, not present,
+// at the listing's time at, by judge's rule: the time the row keeps; or at,
+// for a row that keeps none, or one ahead of at after the clock went back
+// (design 6.4), which judge then gives it (fresh); or, for a row that keeps
+// none while its shard holds capRows times, at with past set, the row then
+// counting as past its grace (the plan's 5.7).
+func (s *sentinel) clock(b byte, i int, at int64) (first int64, fresh, past bool) {
+	switch first = s.timeOf(b, i); {
+	case first != 0 && first <= at:
+		return first, false, false
+	case first != 0 || s.kept[b] < s.capRows:
+		return at, true, false
+	}
+	return at, false, true
 }
 
 // sentFacts is what the sentinel's last verdict gives Status: the oldest

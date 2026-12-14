@@ -1160,6 +1160,12 @@ func (l *lister) list(kind store.Kind) error {
 	}
 	for _, shard := range shards {
 		if !l.listNow(kind, shard, fl.times[shard], last, false) {
+			if kind == store.KindSegment && isShardName(shard) {
+				// The sentinel marks the rows of a shard folder this
+				// listing passes without listing it, as of one it lists
+				// (markShard).
+				l.markShard(shardByte(shard))
+			}
 			continue
 		}
 		if err := l.listOne(fl, shard, false); err != nil {

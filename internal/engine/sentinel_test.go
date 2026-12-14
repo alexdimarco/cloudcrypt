@@ -26,6 +26,7 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1152,7 +1153,12 @@ func missingVerdictBeforeFailure(t *testing.T, save bool) {
 //     refresh at 24 hours shows report-only in its view and in Status, and
 //     a restart once packs/ is listable keeps the time (findings
 //     verdict-unsaved-when-refresh-fails-after-judge and
-//     packs-failure-hides-verdict).
+//     packs-failure-hides-verdict);
+//   - the refresh at 24 hours that also merges an arrival of several steps
+//     in shard folders listed after the row's, the row's file cut short at
+//     its name, or its shard folder unlistable and tried again, or not
+//     tried, its next try not come: every view it publishes is report-only,
+//     as its end is (finding grace-expiry-views-not-report-only).
 //
 // Scenario: SC-17 (partial).
 // Rules: F-018, F-188.
@@ -1169,7 +1175,11 @@ func missingVerdictBeforeFailure(t *testing.T, save bool) {
 // cases fail at once); or count no file under another name, not ready,
 // whose name begins with a row's object id (the renamed-file cases fail at
 // once); or show the verdict, and save its first-missing times, only once
-// the refresh has listed packs/ and saved timers (the packs case fails).
+// the refresh has listed packs/ and saved timers (the packs case fails); or
+// set the provisional verdict only for a row found missing, not for one not
+// delivered past its grace (the cases of the refresh at 24 hours fail); or
+// mark no shard folder of seen rows that a listing passes without listing
+// it (the case of the folder not tried fails).
 func TestSentinelGraceForUndeliveredSeenSegment(t *testing.T) {
 	t.Run("cut short at its name, then whole again", graceCutShort)
 	for _, c := range []struct {
@@ -1199,6 +1209,9 @@ func TestSentinelGraceForUndeliveredSeenSegment(t *testing.T) {
 		{"the first-missing times of a shard at their cap", graceRowsCapped},
 		{"a save after one row's time changed, 200,000 rows waiting", graceSaveCost},
 		{"packs unlistable at every refresh", gracePacksUnlistable},
+		{"the refresh at 24 hours, its file cut short", func(t *testing.T) { graceExpiryViews(t, "cut short") }},
+		{"the refresh at 24 hours, its folder unlistable and tried", func(t *testing.T) { graceExpiryViews(t, "tried") }},
+		{"the refresh at 24 hours, its folder unlistable and not tried", func(t *testing.T) { graceExpiryViews(t, "not tried") }},
 	} {
 		t.Run(c.name, c.run)
 	}
@@ -1255,6 +1268,103 @@ func gracePacksUnlistable(t *testing.T) {
 	x.restart()
 	x.report("packs/ listable again, after a restart", true, 1)
 	x.rowTime(0, t0)
+}
+
+// graceExpiryViews is the case of TestSentinelGraceForUndeliveredSeenSegment
+// of the refresh at 24 hours that also merges an arrival of several steps in
+// shard folders listed after the row's: a seen segment cut short at its
+// name, whose folder that refresh lists whole (how "cut short"); its shard
+// folder unlistable, tried again and failing at that refresh ("tried"); or
+// its shard folder unlistable and not tried at that refresh, its time
+// unchanged and its next try not come ("not tried"). Every view the refresh
+// publishes is report-only, as its end is, the row's folder being passed
+// before the arrival's (finding grace-expiry-views-not-report-only of the
+// reviews of the sub-step's parts 1 to 4).
+func graceExpiryViews(t *testing.T, how string) {
+	lv := newListingVault(t, "grace expiry views")
+	o, clock := testOptions(t, "grace expiry views")
+	var vs views
+	o = vs.watch(o)
+	f := newVaultFolder(t)
+	root := f.Root()
+	putKeyFile(t, f, 0, lv.kf0)
+	var a []byte
+	for tag := byte(1); ; tag++ {
+		a = lv.tv.segmentOf(lv.k1, tag, 1, [32]byte{}, folderPut(tag, 1, 1))
+		if wire.ObjectIDOf(a)[0] < 0x40 {
+			break
+		}
+	}
+	ida := wire.ObjectIDOf(a)
+	rel := "log/" + segName(a)
+	plantFile(t, root, rel, a)
+	s := newRecordingFolder(f)
+	var closed atomic.Bool
+	s.failCalls(func(c storeCall) error {
+		if closed.Load() && c.Kind == store.KindSegment && c.Method == "ListEach" && c.Name == ida.Shard() {
+			return errUnlistable
+		}
+		return nil
+	})
+	tries := func() int {
+		n := 0
+		for _, c := range s.Calls() {
+			if c.Kind == store.KindSegment && c.Method == "ListEach" && c.Name == ida.Shard() {
+				n++
+			}
+		}
+		return n
+	}
+	v := mustOpen(t, s, lv.u, o)
+	defer func() { v.Close() }()
+	if how == "cut short" {
+		plantFile(t, root, rel, a[:len(a)/2])
+	} else {
+		closed.Store(true)
+	}
+	setModTime(t, root, "log/"+ida.Shard(), fakeEpoch.Add(77*time.Second))
+	clock.Advance(o.Limits.FullListing)
+	mustRefresh(t, v)
+	t0 := clock.Now()
+	wantReportOnly(t, v, how+": the row waits", false, 0)
+	if how == "not tried" {
+		// A full listing a minute before 24 hours tries the folder again,
+		// its wait doubling to 2 minutes (design 5.4), so the refresh at 24
+		// hours, a minute later and not a full listing, does not try it.
+		clock.Set(t0.Add(o.Limits.Grace - time.Minute))
+		mustRefresh(t, v)
+		wantReportOnly(t, v, how+": a minute before 24 hours", false, 0)
+	}
+	var arrival [][]byte
+	for tag := byte(40); len(arrival) < 3; tag++ {
+		var recs []format.Record
+		for n := byte(1); n <= 12; n++ {
+			recs = append(recs, folderPut(tag, n, 1))
+		}
+		b := lv.tv.segmentOf(lv.k1, tag, 1, [32]byte{}, recs...)
+		if id := wire.ObjectIDOf(b); id[0] > ida[0] && id[0] < 0xf0 {
+			arrival = append(arrival, b)
+		}
+	}
+	for _, b := range arrival {
+		plantFile(t, root, "log/"+segName(b), b)
+	}
+	vs.take()
+	before := tries()
+	clock.Set(t0.Add(o.Limits.Grace))
+	mustRefresh(t, v)
+	got := vs.take()
+	end := v.Snapshot().ReportOnly()
+	ro, disagree := viewsReportOnly(got, end)
+	tried := tries() > before
+	t.Logf("%s, at 24 hours with an arrival listed after the row's folder (tried %v): views published %v; at the end report-only %v (%d listed)", how, tried, ro, end, len(v.Status().ReportOnly.Segments))
+	if tried != (how != "not tried") {
+		t.Fatalf("%s: the refresh at 24 hours tried the row's folder: %v", how, tried)
+	}
+	if !end || len(got) < 3 || disagree > 0 {
+		t.Errorf("%s: the refresh at 24 hours published %d views, %d of them not report-only, and ends report-only %v; want at least 3, none and true", how, len(got), disagree, end)
+	}
+	wantReportOnly(t, v, how+": at 24 hours", true, 1)
 }
 
 func graceRenamedAt20h(t *testing.T) {
