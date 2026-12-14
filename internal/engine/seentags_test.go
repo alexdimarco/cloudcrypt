@@ -489,9 +489,9 @@ func TestSeenTagsForkTie(t *testing.T) {
 }
 
 // TestSeenTagsDefaultBudget checks the budget of seen/tags that the owner
-// chose on the slice 4 plan's question Q27 on 2026-12-13, "cutting it to
-// 4 MB", its option (a): 2^16 tags, so that a session, which holds seen/tags
-// whole, holds at most 4 MiB of its tags, below state's cap
+// chose on the slice 4 plan's question Q27 on 2026-12-13, its option (a),
+// 2^16 tags, so that a session, which holds seen/tags whole, holds at most
+// 4 MiB of its tags, below state's cap
 // (state.MaxSeenTags), where the 2^18 tags of the plan's 5.7 held 16 MiB,
 // more than the margin that decision Q3's limit leaves (the note of
 // 2026-12-12 beside the plan's 5.7). A session given no budget of its own

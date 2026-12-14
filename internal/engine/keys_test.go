@@ -1273,6 +1273,62 @@ func TestSupersessionIsPermanent(t *testing.T) {
 	})
 }
 
+// TestWrongKeyListingSupersedesNothing checks F-167's check of a listed key
+// where nothing else decides it: a key file that lists a current key with a
+// key under which no key file of that key authenticates supersedes nothing
+// (F-167, F-213), so a writer of the folder cannot take a current key away
+// by listing its id with junk bytes. Since the binding of a key id to its
+// key (the owner's decision on question Q24 of the slice 4 plan), two other
+// rules can decide such a listing first: the refusal of a key this device
+// records nothing of, which decides the wrong-key case of
+// TestSupersessionIsPermanent (finding wrong-key-case-decided-by-b2 of the
+// fitness review of the build of that decision), and the rule that a
+// listing of a key the person's unlocker gave in the call counts only with
+// the key the unlocker gave. Here:
+//   - a first Open with the recovery key records K1 and K2 as current keys
+//     in one pass: it opens K2's key file, which lists K1 with a wrong key,
+//     and K1's, whose password slot F-076 refuses (F-083), both key files
+//     wrapping the recovery key [judgement: a test arrangement; F-070 has
+//     each replacement draw a recovery key of its own]; the recovery key
+//     gave K1's key in that call, so the second rule decides this listing;
+//   - Open with K2's password then gives the pass K2's key alone, and no
+//     key the session holds opens K1's recorded key file, so neither rule
+//     applies: K2's key file lists K1, a key the unlocker did not give and
+//     that this device records as current, with the wrong key, and only
+//     F-167's check keeps K1 a current key, not superseded, its key file
+//     still recorded;
+//   - Open with K1's saved key then still opens the vault.
+//
+// Rules: F-167, F-213.
+// Break it by: let a listing supersede the key it lists whatever its key (in
+// keyPass.edges, count an edge whose listed key is not proven).
+func TestWrongKeyListingSupersedesNothing(t *testing.T) {
+	tv := newTestVault(t, "wrong key listing")
+	k1, k2 := tv.newKey(0), tv.newKey(1)
+	const p1, p2 = "the first password", "the second password"
+	o, _ := testOptions(t, "wrong key listing")
+	f := newVaultFolder(t)
+	below := func(s *format.KeyFileSpec) { s.Argon = belowFloor }
+	putKeyFile(t, f, 0, tv.keyFileAt(lowFloor, 1, k1, 0, p1, below))
+	wrong := testKey{ID: k1.ID, Gen: k1.Gen, Key: tv.newKey(0).Key}
+	putKeyFile(t, f, 1, tv.keyFile(k2, 1, p2, withHistory(wrong)))
+	mustOpen(t, f, Unlocker{RecoveryKey: tv.recoveryKey(), VaultID: tv.ID}, o).Close()
+	if a := loadAnchors(t, o.StateRoot, tv.ID); !recordsKey(a, k1) || !recordsKey(a, k2) || len(a.Superseded) != 0 {
+		t.Fatalf("after the first Open with the recovery key, anchors records K1's key file: %v, K2's: %v, and superseded %x; want both, and none superseded",
+			recordsKey(a, k1), recordsKey(a, k2), a.Superseded)
+	}
+
+	mustOpen(t, f, Unlocker{Password: []byte(p2), VaultID: tv.ID}, o).Close()
+	if a := loadAnchors(t, o.StateRoot, tv.ID); len(a.Superseded) != 0 || !recordsKey(a, k1) {
+		t.Errorf("after Open with K2's password, whose key file lists K1 with a wrong key, anchors records superseded %x and K1's key file: %v; want none superseded, and K1's key file", a.Superseded, recordsKey(a, k1))
+	}
+	v, err := Open(t.Context(), f, Unlocker{VaultKey: &k1.Key, KeyID: k1.ID, VaultID: tv.ID}, o)
+	if err != nil {
+		t.Fatalf("Open with K1's saved key gives %v; want nil, K1 being a current key", err)
+	}
+	v.Close()
+}
+
 // dropKeyFileCopy removes the copy of key file b from keyfiles in this
 // device's state of vault under root, through internal/state, as a crash of
 // an earlier build could leave keyfiles (the slice 4 plan's 3.5).

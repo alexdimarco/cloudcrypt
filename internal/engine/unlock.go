@@ -146,10 +146,23 @@ var errUnlockOtherVault = errors.New("engine: the unlocker expects another vault
 // the root of any other key, so a retry of the owner's own key replacement
 // goes on where the cut pass stopped. A key of the unlocker that this
 // device records nothing of keeps its root then, until Close: it becomes
-// current only through a verified key replacement, the binding wipes it
-// once its key id is bound, and its key files stop nothing (the residual of
-// the scope chosen). A pass cut once it decided keeps what it gave, its
-// files authenticated again by the next refresh.
+// current only through a verified key replacement, and the binding wipes it
+// once its key id is bound. That kept root is not harmless: a writer who
+// knew an old password can plant, for the owner's next key, which this
+// device has not met, a key file bearing that key's id under a key of the
+// writer's own that the old password opens, which a cut Unlock with that
+// password keeps as a root, and a second key file that it lists and that
+// lists it back; a later refresh with nothing typed then records that key
+// as superseded for good, the owner's correct password of it getting
+// ErrStaleKey at Unlock and at Open on this device; and keyPass.edges
+// counts a listing of a key the unlocker gave under any root the session
+// holds for that key, not only under the key the unlocker gave in the
+// call, so the owner's own Unlock of that key before the refresh is
+// refused too (finding cut-unlock-root-supersedes-unmet-key of the forgery
+// check of the build of the binding, MAJOR, recorded with no change to the
+// code beside the plan's question Q24, for the owner). A pass cut once it
+// decided keeps what it gave, its files authenticated again by the next
+// refresh.
 func (v *Vault) Unlock(ctx context.Context, u Unlocker) (err error) {
 	if err := u.check(); err != nil {
 		return err
