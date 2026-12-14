@@ -366,3 +366,127 @@ Severity is the skeptic's, not the finder's: the skeptic raised purpose-focus/re
 - **No private detail found:** the re-checker's searches found none in the design.
 
 The main Claude session corrected each problem the same day with a dated note beside the text. **These corrections have not been re-checked.** The process asks for conditions to be re-verified; a second pass was not run, to keep the number of agents small.
+
+## Addendum 4: Gate 0 spikes (a) and (c), and the check of revision 7
+
+**Date worked on:** 2026-12-08, from the machine clock. **Register:** part A reports findings from measured runs; part B, when added, reports a finding by reading. **Owner's words that started this work (verbatim, 2026-12-08):** "go with your recommendations" and "yes commit and push, then run the mac scan and lets get to building". The design's revision 7 note lists the rulings they settle. Spike (b) left Gate 0 by those rulings and now waits for Ruling C, before M5.
+
+### A. Spikes
+
+Each spike was a throwaway program run by one agent (Opus 5.5) on 2026-12-08. Every number below comes from a run the agent reported, and the main Claude session re-read each report. The design implications are now notes beside 5.4, 5.5, C10 and C11; they are [judgement] until M4's own adversarial pass.
+
+**Spike (c), the cost of the polling walk on macOS: PASS.**
+- Machine: one Apple M4 Max laptop (14 cores), macOS 26.7.3, internal SSD with APFS, on mains power. Other programs kept running (load average 2.3 to 3.5). Go 1.26.0.
+- Tree: a seeded generator made 50,000 regular files of 0 to 16 KiB in 2,000 folders, nested up to 5 levels, with a few folders of about 2,000 files; a second batch of the same shape made 100,000 files.
+- Method: processor time (user plus system, from `getrusage`) around each walk; one untimed warm-up, then 15 timed walks per variant. "walk" reads every entry's size, time, file id and mode; "poll" also compares each entry with saved state, as the poller would; "poll-fstatat" does the same with lookups relative to each open folder.
+
+| Files | Variant | Median processor seconds | Min | Max |
+|---|---|---|---|---|
+| 50,000 | walk | 0.1316 | 0.1288 | 0.1482 |
+| 50,000 | poll | 0.1375 | 0.1352 | 0.1517 |
+| 50,000 | poll-fstatat | 0.1092 | 0.1072 | 0.1115 |
+| 100,000 | walk | 0.2889 | 0.2769 | 0.3349 |
+| 100,000 | poll | 0.2994 | 0.2923 | 0.3199 |
+| 100,000 | poll-fstatat | 0.2285 | 0.2220 | 0.2599 |
+
+- Verdict: the gate (at most 0.5 seconds at 50,000 files) and the 11.4 budget (at most 1 second at 100,000) are met at default priority; a repeat run gave 0.1382 and 0.2960 for "poll". The derived idle interval is the 30-second floor (100 times 0.1375 is 13.75 seconds). Watchers stay in M9.
+- Caveats: warm caches only (a cold run needs an administrator to flush the file cache, which the agent may not do); one Mac model; energy and core placement not measured. With the process held at macOS's background priority, "poll" cost 0.9206 seconds at 50,000 files and 1.7606 at 100,000 (one 15-walk run each), so the agent must not run at that priority. Saved state took about 229 bytes per entry with full-path keys.
+
+**Spike (a), macOS half: PASS, with additions.** One Apple-silicon Mac, macOS 26.7.3, Go 1.26.0 (two runs) and 1.27.2 (one run), `golang.org/x/sys` v0.50.0.
+- Passed in all three runs: a 0700 run directory; a 0600 socket when the umask is 0177 around `Listen`; client `lstat` checks that refuse a wrong owner, mode or type and a planted symlink; `LOCAL_PEERCRED` giving the right user id on the agent's side and on the client's side; `LOCAL_PEERPID` giving the right process ids; a refusal with nothing sent when the expected user id differs (a logic check, not a second real user).
+- Measured problems that the design now answers: under the default umask Go's `Listen` makes a 0755 socket, and a `chmod` afterwards left 0755 visible to a watching process in 499 to 500 of 500 trials; Go accepts socket paths of at most 103 bytes (`bind: invalid argument` at 104), while the designed path is the home folder plus 41 bytes; a killed agent leaves its socket behind (`address already in use` on the next `Listen`); and Go's listener `Close` deletes the path by name even after a newer agent has bound it.
+- Not run: a refusal of a second real user (T2's test). It needs a second account.
+
+**Spike (a), Windows half: PASS, with conditions.** One Windows 11 x64 test PC, build 26300, a local test account, the program cross-built with Go 1.26.0 and `golang.org/x/sys` v0.50.0; the program's hash was checked on the PC before each run.
+- Final runs: elevated, 63 checks passed and 0 failed; ordinary user, 61 passed and 0 failed. Earlier versions' failures were the agent's own test mistakes, each explained in its log.
+- The AF_UNIX socket works elevated, not elevated and across Windows sessions, so the named-pipe fallback is not needed.
+- A peer-user check is possible: `SIO_AF_UNIX_GETPEERPID` returned the other end's process id on both sides, and that process's token gave the matching user SID. The call reported 0 bytes returned every time, so that count must not be tested.
+- Limits found: a non-elevated end could not open an elevated peer in another logon session (access denied), so the check must fail closed and the agent must not run elevated; an elevated agent's run directory and socket were owned by Administrators until the agent set its token owner; a low-integrity process of the same user has the same SID, so the check also reads the integrity level; connecting needed write access to the socket file (read-only access was refused); an elevated administrator with backup and restore rights connected whatever the access list said, which T2 already places outside its boundary; Go refuses paths of 108 bytes or more, while raw Winsock silently cuts a longer path.
+- The PC was left clean: the program's folders were removed, nothing was installed and no setting was changed.
+- Not tested: a second real user, an elevated process in the same desktop session, AppContainer clients, and the process-id reuse race.
+
+**Sources reached:** the three agents' structured reports, read by the main Claude session; design 5.4, 5.5, 11.4, section 12 and T2, read by the agents; the run logs, read by the agents that wrote them and not opened by the main session. **Not reached:** other Mac models and Windows builds, cold caches, a second real user on either system, Microsoft's and Apple's documentation (every platform behaviour above was measured on one machine only).
+
+**Counters (part A):** register: findings from runs, plus [judgement] implications. Borrowed lines: the owner's words above, verbatim. Drift: the scan agent added runs at utility and background priority beyond its brief; they are reported. Touched: this file (appended) and the design (notes beside 5.4, 5.5, C10 and C11). Persona: none.
+
+### B. Delta check of revision 7, and the second re-check of the 2026-11-15 corrections
+
+**Date worked on:** 2026-12-08, from the session environment. **Register:** a finding, by reading; nothing was run, and no code exists for this part. **Design:** the working copy of `docs/design-alpha-architecture.md` at revision 7 (the owner's rulings and the `rekey` cutoff record), before the correction notes this part lists. **Delta reviewed:** every note revision 7 added (beside 6.5, 7.2, 7.5, 8.5, J7, C8, SC-43, M1 item 10, the M7 row, section 12's Gate 0, section 14 and the top note) and the text they touch or contradict; the re-check covered the 2026-11-15 corrections, as the owner accepted on 2026-12-08.
+**Process:** 10 lenses in 5 pairs, a refutation-default skeptic, a rescue pass for every confirmed MAJOR, and a re-check of the earlier corrections.
+**Who ran each pass:** five lens-pair finders (`purpose-focus`, `durability-usability`, `integration-security`, `failure-migration`, `cost-honesty`); one `skeptic`; one rescue agent per unique confirmed MAJOR (nine); one re-check agent. All were Opus 5.5; the skeptic, the rescue agents and the re-check agent ran at high effort. Every pass was read-only. The main Claude session applied the results as dated notes in the design.
+
+**Counts** (severity labels are the skeptic's unless "filed"):
+- Filed: 76 findings (MAJOR 28, MINOR 41, NOTE 7). By finder: purpose-focus 12, durability-usability 13, integration-security 17, failure-migration 17, cost-honesty 17.
+- Skeptic: 74 confirmed (MAJOR 29, MINOR 35, NOTE 10) and 2 refuted (both NOTE). It raised 5 from MINOR to MAJOR, lowered 4 from MAJOR to MINOR and 7 from MINOR to NOTE (one of them then refuted), and raised 2 from NOTE to MINOR.
+- Duplicates merged: 38. Unique confirmed: 36 (MAJOR 9, MINOR 18, NOTE 9), numbered R7-1 to R7-36 below: MAJOR first, then MINOR, then NOTE, each in the order of the skeptic's verdicts.
+- Rescues: 9. Seven DISSOLVED_BY a design change (R7-1, 2, 4, 5, 6, 7, 9); two PARTIAL (R7-3, R7-8).
+- Re-check of the 2026-11-15 corrections: 13 items, 11 APPLIED and 2 PARTIAL (M1's test list after the D8 correction; the `blake2b` edge note). 8 new problems (MINOR 3, NOTE 5), numbered RC-1 to RC-8.
+
+**Verdict: GO_WITH_CONDITIONS for revision 7 as corrected.** No BLOCKER. As written, the Ruling A rules could refuse legitimate data (a fork's second branch, the history behind a missing segment) and could let a thief's change through (a forged own-tag segment, a staged predecessor, a touched copy, a fork's losing key). The MAJOR defects are dissolved by the correction beside 8.5, which moves the cutoff into the new key file and restates the rules, or deferred to M7's design as conditions. **Owner-level questions:** none new, except that the cutoff now lives in the key file, not in a `rekey` segment record. That keeps the owner's choice of a cutoff and changes only where it is stored [judgement]; the owner may object.
+
+**Conditions from the delta check.** Lens numbers: 1 purpose, 2 focus, 3 durability, 4 usability, 5 integration, 6 security, 7 failure domains, 8 migration, 9 cost, 10 honesty. Finding ids are the finders'; the merged duplicates stay in the private session record.
+
+| Condition | Finding | Lens | Section | Severity | Condition | Where applied |
+|---|---|---|---|---|---|---|
+| R7-1 | purpose-focus/row24-trusts-forgeable-tag | 1 | 7.2 row 24; 8.5 | MAJOR | Row 24 applies only to segments this device sealed, by a SHA-256 list in local state. A segment that only carries its tag goes to rows 25 and 26. | applied, correction beside 8.5; note beside 7.2; SC-43 (g) |
+| R7-2 | purpose-focus/cutoff-one-entry-per-tag-drops-fork-branch | 1 | 6.5; 8.5 | MAJOR | The cutoff names every run the replacing device merged, so both branches of a forked tag stay accepted. | applied, beside 8.5 and 6.5; SC-43 (h) |
+| R7-3 | durability-usability/missing-predecessor-hides-older-history | 3 | 8.5 | MAJOR | A gap gets its own run entry; a predecessor still missing after the 24-hour grace is reported. The exit for a segment lost after the replacement is a trade for the owner. | applied in part, beside 8.5 and 6.6; the exit: M7 design |
+| R7-4 | durability-usability/hold-never-ends-without-rekey-record | 3 | 8.5; 7.5; 6.5 | MAJOR | The key file can no longer arrive without its cutoff, and the hold has one rule that ends. Within each refresh, `keys/` is read before any segment. | applied, beside 8.5, 6.3, 6.5 and 7.5 |
+| R7-5 | integration-security/rekey-segment-deletion-reopens-old-key | 6 | 8.5; 6.5; J7; C8 | MAJOR | Retirement fails closed: every history key is retired, the cutoff travels in the key file, and local state keeps retirements across `doctor --accept-folder`. | applied, beside 8.5, 6.3 and C8 |
+| R7-6 | integration-security/staged-predecessors-and-extra-rekey-records-accepted | 6 | 8.5 | MAJOR | Accept only runs the replacing device merged, within each run's count; only the newest key file's `cutoff` blocks count; the false "cannot make a record" sentence is corrected. | applied, beside 8.5; SC-43 (j), (q); the older high-`fileGen` key-file gap: M7 design |
+| R7-7 | integration-security/fork-loser-key-never-retired | 6 | 8.5; 6.5 | MAJOR | The retired key ids are a list that takes in a chained fork loser. | applied, beside 8.5, 6.5 and 6.3 (the chaining key file's own `cutoff` block); SC-43 (k), (r) |
+| R7-8 | purpose-focus/row26-touch-commits-thief-content | 1 | 7.2 rows 24 to 26; 8.5; C8 | MAJOR | "M matches" is decided by content under Q's key, in rows 24 to 27 and 7.2.2 steps 3 and 5. An edit saved on top of the thief's content is committed and its path named. | applied, beside 8.5, 7.2, C8; SC-43 (b), (l) |
+| R7-9 | integration-security/rows-24-to-26-ignore-conflict-copy-paths | 5 | 7.2 | MAJOR | H is defined per path; a new row 27 removes a stale conflict copy with nothing committed. | applied, beside 8.5 and 7.2; SC-43 (m) |
+| R7-10 | purpose-focus/hold-never-ends-after-set-aside | 2 | 8.5; 7.5; 6.3 | MINOR | Setting the key file aside ends the hold. | applied, beside 8.5, 7.5 and 6.3; SC-43 (f) |
+| R7-11 | durability-usability/row-26-delete-removes-accepted-version | 3 | 7.2 rows 24, 26 | MINOR | A missing M whose last shown version was quarantined is planned as row 25, not committed as a delete. | applied, beside 7.2 |
+| R7-12 | durability-usability/row-24-misses-own-late-deletes | 3 | 7.2 row 24; 8.5 | MINOR | Row 24 also commits again its own refused `delete`, `discard` and `raise-min-writer` records that have no path row, only when the record's base is accepted or was sealed by this device. | applied, beside 7.2; SC-43 (n) |
+| R7-13 | durability-usability/rows-24-26-bypass-crash-recovery | 3 | 7.2 precedence | MINOR | Row 17's adoption runs before rows 24 to 27 commit. | applied, beside 7.2; SC-43 (o) |
+| R7-14 | durability-usability/refused-segments-have-no-way-out | 3 | 8.5 | MINOR | "Nothing lost" holds once the writer unlocks; `doctor` can write a refused segment's files out through `plainout`; J7 says unmerged saves are refused. | applied, beside 8.5 and J7 |
+| R7-15 | purpose-focus/refused-line-blames-good-devices-forever | 1 | 8.5; 7.5 | MINOR | The refused-changes line says its labels may be false, gives a next step and can be acknowledged. | applied, beside 8.5 and 7.5 |
+| R7-16 | durability-usability/refused-ancestor-blocks-accepted-edit | 3 | 8.5; 7.1; 7.2 | MINOR | An accepted version on a refused base counts as naming its nearest accepted ancestor. | applied, beside 8.5 |
+| R7-17 | integration-security/j7-wording-claims-more-than-8-5 | 5 | J7 | MINOR | J7 step (2) says what 8.5 gives, including that the lost device's earlier changes stay. | applied, beside J7 |
+| R7-18 | failure-migration/fork-union-unreadable | 7 | 8.5; SC-43 (e) | MINOR | While a key cannot be read, unaccepted retired-key segments wait; the fork resolver chains the loser at once. | applied, beside 8.5 and SC-43 |
+| R7-19 | purpose-focus/plan-input-space-lacks-quarantined-base | 1 | 7.2 input space | MINOR | A fourth base state, quarantined, enumerated by the property test. | applied, beside 7.2 and the M3 row |
+| R7-20 | purpose-focus/rekey-keyfile-hash-field-unused | 2 | 6.5; M1 item 10 | MINOR | The key-file hash field is dropped. | applied, beside 6.5 and M1 item 10 |
+| R7-21 | integration-security/refused-segments-still-drive-6-5-and-6-6 | 5 | 8.5; 6.5; 6.6 | MINOR | A refused segment is inert. | applied, beside 8.5; SC-43 (p) |
+| R7-22 | cost-honesty/rows-24-26-depend-on-refused-segment | 9, 10 | 7.2; 8.5 | MINOR | Local state records what rows 24 to 27 need when a segment is refused, including other writers' chunk-id digests and own refused records. | applied, beside 8.5 |
+| R7-23 | purpose-focus/stale-writer-sentence-contradicted | 1 | 8.5 stale writers | MINOR | A note beside the contradicted sentence. | applied, beside it |
+| R7-24 | purpose-focus/gate0-still-lists-unruled-decisions | 1 | 12 Gate 0 | MINOR | Say which of decisions 1, 5 and 6 still gate M1. | applied, beside Gate 0 |
+| R7-25 | purpose-focus/addendum4-claimed-and-owed-checks-unrecorded | 1 | top note; Gate 0 | MINOR | Addendum 4 must exist and the owed checks be listed. | applied: this part B; beside the top note and Gate 0 |
+| R7-26 | cost-honesty/build-plan-omits-revision-7-work | 9 | 12 M2, M3, M7 | MINOR | The M2 and M3 rows name the new work; M7 adds an adversarial pass (data loss). | applied, beside the M2, M3 and M7 rows and Ruling A |
+| R7-27 | cost-honesty/unlabelled-judgements-and-overclaims | 10 | 8.5; C8 | MINOR | Correct "cannot make a record"; qualify C8's "briefly". | applied, beside 8.5 and C8 |
+| R7-28 | durability-usability/mass-delete-guard-pauses-after-unlock | 4 | 7.2 row 25; J7 | NOTE | The guard lists replaced-key removals and duplicate conflict copies on their own lines; J7 counts the step. | applied, beside 7.2 and J7 |
+| R7-29 | durability-usability/found-lost-device-recommits-thief-changes | 4 | J7 | NOTE | A lost device that turns up is removed (J8) before it is set up again. | applied, beside J7 |
+| R7-30 | purpose-focus/option1-recorded-but-rules-differ | 1 | 8.5 | NOTE | Say the rules are this session's definition of option (1), not seen by the owner. | applied, beside 8.5 |
+| R7-31 | purpose-focus/ruling-notes-unattributed-and-paraphrase-unmarked | 1 | M7 row; C8; Rulings B, C; top note | NOTE | Name the writer of four notes; mark the paraphrase. | applied, beside each |
+| R7-32 | integration-security/threat-model-lacks-retired-key-holder | 5 | 4, T6 | NOTE | Record the retired-key-holder boundary and its test. | applied, beside T6 |
+| R7-33 | integration-security/m8-pruning-must-keep-chains-checkable | 5 | 6.6 | NOTE | M8's pruning keeps the cutoff rule checkable. | applied, beside 6.6 |
+| R7-34 | cost-honesty/simulator-invariant-1-contradicted | 9 | 11.4 | NOTE | Invariant (1) exempts refused versions. | applied, beside 11.4 |
+| R7-35 | cost-honesty/build-status-says-rulings-open | 10 | BUILD STATUS | NOTE | Say what is ruled and what stays open. | applied, beside the top revision 7 note |
+| R7-36 | cost-honesty/decision-14-not-noted | 10 | 14, decision 14 | NOTE | The promise now covers refusal; the decision stays the owner's. | applied, beside decision 14 |
+
+**New problems from the re-check.**
+
+| Condition | Source | Section | Severity | Condition | Where applied |
+|---|---|---|---|---|---|
+| RC-1 | re-check, new problem 1 | 12, M1's tests | MINOR | Only the password slot of a below-floor key file is refused; a red-first test opens one with the recovery key. | applied, beside M1's tests |
+| RC-2 | re-check, new problem 2 | 6.2, D8 note | MINOR | Once the recovery key authenticates such a file, 6.3's recording rule applies. | applied, beside the 6.2 re-check note |
+| RC-3 | re-check, new problem 3 | 11.5 | MINOR | The allowed-edges test allows the named imports inside x/crypto and x/sys. | applied, beside 11.5 |
+| RC-4 | re-check, new problem 4 | 6.2; 7.5 | NOTE | The weaker-settings Locked status offers the recovery key and holds merging. | applied, beside 7.5 |
+| RC-5 | re-check, new problem 5 | 6.9 | NOTE | Vectors use the test-only password-hashing numbers, stated with them. | applied, beside 6.9 |
+| RC-6 | re-check, new problem 6 | 11.2 | NOTE | The fixed fuzz key also covers the pack footer and the key file's `history` and `keycheck` contents. | applied, beside 6.2 and 11.2 |
+| RC-7 | re-check, new problem 7 | 9, D11 | NOTE | Give D11's account a source label. | applied, beside section 9 |
+| RC-8 | re-check, new problem 8 | 9, D3 | NOTE | `docs/provenance.md` says, without naming it, that a second company is named and gave permission. | applied, beside section 9; owed before M1 code, in `docs/provenance.md` (not changed by this check) |
+
+**Refuted.**
+
+| Finding | Lens | Filed | Skeptic's reason |
+|---|---|---|---|
+| integration-security/rekey-segment-size-reveals-tag-count | 6 | NOTE | Every segment's seen-list already shows the provider a device-tag count, and 6.7 concedes write sizes; revision 7 adds no new kind of leak. |
+| cost-honesty/chain-walk-cost-uncached | 9 | MINOR | Every segment is decrypted on merge anyway, and the merged-tree cache is keyed by merged segment names, so an unchanged accepted set is a cache hit at start-up; how acceptance state persists is an M2 or M7 detail. |
+
+**What M1 may do now:** the layout-free work (repository files, `seal`, `names`, `platform`, `store`, CI, `doctor`, the marker table), and the format items as corrected: the key file's `cutoff` block and the full 32-byte previous-segment hash, with no `rekey` record and no key-file hash field [judgement]. **What is owed:** M7's design restates the Ruling A mechanism under R7-1 and on, puts the gap exit (R7-3) to the owner, and gets its own check before M7 code; a re-check of the 2026-12-08 correction notes runs with M1's format spec. The owner may object to the cutoff's new place in the key file.
+
+**Sources reached:** the structured results of every pass (findings, the skeptic's verdicts, the rescues and the re-check), read by the main Claude session; the design text beside each note added; this review's addendum 3 and part A. **Not reached:** the agents' full working notes beyond their summaries; this session's 2026-12-08 recommendations to the owner; any code or test. The main Claude session did not re-derive each finding; the counts, severities and verdicts are the agents'.
+
+**Counters (part B):** register: findings (the agents'), and a report (this synthesis). Borrowed lines: the core correction beside 8.5 was supplied as text by the workflow that ran this check and applied verbatim; table cells shortened from the agents' text. Drift: the rescues' fixes for R7-1 to R7-9 were merged into one correction, which moves the cutoff into the key file. A checker then read this part and the notes against the results and found ten gaps (a count, a fork loser's retirement, R7-4, R7-6, R7-8, R7-12, R7-22, R7-28, RC-8 and the top note); they were closed by follow-up notes in the design and by correcting this part's own cells in place. Touched: this file (appended) and the design (dated notes only; its word diff shows no removed words). Persona: none.

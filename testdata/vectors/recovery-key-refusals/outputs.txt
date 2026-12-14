@@ -1,0 +1,6 @@
+message.1 = This is not a CloudCrypt recovery key.
+message.2 = This recovery key was made by a newer CloudCrypt.
+message.3 = This recovery key has a typing mistake; check it and try again.
+message.4 = This recovery key has a typing mistake; check it and try again.
+message.5 = This recovery key has a typing mistake; check it and try again.
+message.6 = This recovery key belongs to a different vault.

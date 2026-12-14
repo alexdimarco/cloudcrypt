@@ -1,0 +1,188 @@
+# Copyright 2026 DiMarco Technology Solutions Inc
+#
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# Required checks on every pull request and every push to main (design 11.5
+# and decision 8): GitHub's hosted Linux, macOS and Windows runners, each with
+# the oldest and the newest Go release that the Go project supports. The same
+# checks and a ten-minute run of each fuzz target also run nightly (design
+# 11.2). This
+# repository is public, so the workflow uses only GitHub's own checkout and
+# Go-setup actions, pinned to full commit ids and listed in
+# docs/dependencies.md, with a read-only token and no secrets.
+
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 6 * * *' # nightly, 06:17 UTC [judgement]
+  workflow_dispatch: # lets the maintainer start the nightly run by hand
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # A newer push replaces a pull request's run; runs on main always finish.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  GOTOOLCHAIN: local # use the Go that setup-go installed; never download one
+  GOFLAGS: '-mod=vendor' # build only from vendor/
+
+defaults:
+  run:
+    shell: bash # every run step, Windows included (Git Bash)
+
+jobs:
+  test:
+    name: ${{ matrix.os }}, Go ${{ matrix.go }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30 # [judgement]: room for the tests, the race run and the fuzz smoke
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        # The oldest and the newest Go release that the Go project supports
+        # (design 11.5). When that changes, change this list and the include row.
+        go: ['1.26.x', '1.27.x']
+        include:
+          # The gofmt check and the fuzz smoke run with the newest Go on all
+          # three systems (design 11.5); the race detector runs on Linux only.
+          # Keep this version equal to the newest in the go list above.
+          - go: '1.27.x'
+            newest: true
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ matrix.go }}
+          cache: false
+
+      - name: Go version
+        run: go version
+
+      - name: Check formatting
+        if: matrix.newest
+        run: |
+          unformatted=$(find . -path ./vendor -prune -o -name '.?*' -prune -o -name '*.go' -type f -print | xargs gofmt -l)
+          if [ -n "$unformatted" ]; then
+            printf 'gofmt would change:\n%s\n' "$unformatted" >&2
+            exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test without cgo
+        id: test
+        run: |
+          set -o pipefail # the step fails with go test, not with tee
+          CGO_ENABLED=0 go test -json -count=1 ./... | tee test.json
+
+      # Runs after failed tests too, so a skipped or missing suite is still
+      # reported; the job keeps the failure of the step above.
+      - name: Check the must-run list
+        if: ${{ !cancelled() && (steps.test.outcome == 'success' || steps.test.outcome == 'failure') }}
+        run: go run ./internal/tools/mustrun -list ci/must-run.txt test.json
+
+      # The built command on the golden vault of vector vault-small (design
+      # 12, M1 item 7), on a copy, so the checked-out vector is never touched.
+      # On the copy as written, doctor must exit 0 and print exactly the
+      # checked-in report. With one byte appended to a copied pack, that pack
+      # no longer hashes to its name, so it is "not delivered yet" (F-018) and
+      # doctor must exit 5, needs attention (design 5.1). The report is
+      # rewritten only by its Go test: go test ./cmd/cloudcrypt -run
+      # TestRunDoctorGoldenVault -args -update-golden.
+      - name: Doctor on the golden vault
+        run: |
+          work=$(mktemp -d)
+          bin="$work/cloudcrypt$(go env GOEXE)"
+          go build -o "$bin" ./cmd/cloudcrypt
+          cp -R testdata/vectors/vault-small/vault "$work/vault"
+          code=0
+          "$bin" doctor "$work/vault" > "$work/clean.txt" || code=$?
+          if [ "$code" -ne 0 ]; then
+            echo "doctor exited $code on the golden vault, want 0:" >&2
+            cat "$work/clean.txt" >&2
+            exit 1
+          fi
+          diff -u cmd/cloudcrypt/testdata/doctor-vault-small.txt "$work/clean.txt"
+          pack=
+          for p in "$work"/vault/packs/*/*.ccp; do
+            if [ -f "$p" ]; then
+              pack=$p
+              break
+            fi
+          done
+          if [ -z "$pack" ]; then
+            echo "the golden vault holds no pack to damage" >&2
+            exit 1
+          fi
+          printf 'x' >> "$pack"
+          code=0
+          "$bin" doctor "$work/vault" > "$work/damaged.txt" || code=$?
+          if [ "$code" -ne 5 ]; then
+            echo "doctor exited $code with a damaged pack, want 5:" >&2
+            cat "$work/damaged.txt" >&2
+            exit 1
+          fi
+          grep -Fx -- "${pack#"$work/vault/"} not delivered yet: its bytes do not hash to its name" "$work/damaged.txt"
+
+      - name: Test with the race detector
+        if: matrix.newest && runner.os == 'Linux'
+        run: CGO_ENABLED=1 go test -race -count=1 ./...
+
+      # The go command never compares vendor/ with go.sum when it builds with
+      # -mod=vendor. Fetching the modules again through the module proxy,
+      # where go.sum is checked, and comparing the result with the commit
+      # catches an edited vendored file (docs/dependencies.md).
+      - name: Check vendor/ against go.sum
+        if: matrix.newest && runner.os == 'Linux'
+        env:
+          GOFLAGS: '-mod=mod'
+        run: |
+          go mod vendor
+          changed=$(git status --porcelain -- vendor go.mod go.sum)
+          if [ -n "$changed" ]; then
+            printf 'go mod vendor changed:\n%s\n' "$changed" >&2
+            git diff --stat -- vendor go.mod go.sum >&2
+            exit 1
+          fi
+
+      - name: Fuzz smoke, 30 seconds per target in ci/fuzz-targets.txt
+        if: matrix.newest
+        run: bash ci/fuzz.sh 30s
+
+  # Ten minutes per fuzz target, nightly (design 11.2, [judgement] there), on
+  # Linux with the newest Go [judgement]. The nightly benchmark of design
+  # 11.4 joins this job when the benchmark exists.
+  fuzz-nightly:
+    name: Nightly fuzz, 10 minutes per target
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180 # [judgement]: room for about fifteen targets
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      - name: Fuzz, 10 minutes per target in ci/fuzz-targets.txt
+        run: bash ci/fuzz.sh 10m

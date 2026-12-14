@@ -1,0 +1,4 @@
+displayed = 18HZ1-9848-EQZH-6ET8-73SG-4FQH-TEVK-9BK5-TEKK-HR8P-MSVF-T2BF-5VDG-M9DG-Q
+fingerprint = 8HZ1
+check_character = Q
+wrapping_key = 5f0ec08e4bca5eb5c4519086c539ebe0d0cbf501dc88eac9666f855a35715914

@@ -1,0 +1,6 @@
+keys/0-31fac8aa1516411e3db106fa0839f6af.cck password slot refused: below this version's minimum password-hashing cost; the password is not tried on it; key file of vault 2a5438ad51c84a7e1b024f65b9dc1803, file generation 0, key id db60677238cae66147fd0803cbcb5e38, key generation 0, password hashing 64 KiB, 1 pass, 1 lane
+log/26/264c006548753475b325ec41ca157410.ccj ok: segment under key id db60677238cae66147fd0803cbcb5e38
+log/30/308ac6d431f6fe053d110044916e916e.ccj ok: segment under key id db60677238cae66147fd0803cbcb5e38
+log/3e/3e50427d8e99f2c8b4aa7a428de84553.ccj ok: segment under key id db60677238cae66147fd0803cbcb5e38
+packs/34/3482d714443a41e9583735d19ba36e42.ccp ok: pack under key id db60677238cae66147fd0803cbcb5e38
+summary: 1 key file, 1 pack, 3 segments; 4 ok, 1 password slot refused; nothing needs attention

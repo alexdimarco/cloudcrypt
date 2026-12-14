@@ -1,0 +1,13 @@
+# Local engineering case records; they stay on the maintainer's machine.
+.limen/
+
+# Build and test outputs.
+/bin/
+/dist/
+*.test
+*.out
+*.prof
+
+# Operating-system clutter.
+.DS_Store
+Thumbs.db
