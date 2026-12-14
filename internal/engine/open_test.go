@@ -914,11 +914,14 @@ func TestRetiredKeyForgedReplacementRefused(t *testing.T) {
 //   - Then K2's password opens the vault, K2 is not superseded, no key file
 //     of K1 is recorded, and KeyForKeychain gives K2's key.
 //
-// What becomes of Fb, a key file planted under a current key's id, is
-// question Q24 of the slice 4 plan's section 8, which the owner decides
-// (finding planted-current-id-key-file-recorded): this test asks nothing of
-// it, and lets the old recovery key open the vault or be refused with
-// ErrStaleKey.
+// What becomes of Fb, a key file planted under a current key's id, was
+// question Q24 of the slice 4 plan's section 8 (finding
+// planted-current-id-key-file-recorded). Since the owner's decision of
+// 2026-12-13 binds a key id to its key, Fb counts nowhere: its key opens
+// no key file of K2 that the device records (TestKeyFileBoundToRecordedKey
+// checks the binding). This test asks
+// nothing of it, and lets the old recovery key open the vault or be
+// refused with ErrStaleKey.
 //
 // Rules: F-213, F-083.
 // Break it by: record a key file of a key that anchors records as retired,

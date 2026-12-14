@@ -212,8 +212,8 @@ func (v *Vault) Unlock(ctx context.Context, u Unlocker) (err error) {
 	// keySession.read's guard against a clock that went back, so an Unlock
 	// that Close or ctx ended during them, or during the reading of keys/,
 	// gives the context's error and leaves the session as it was. From here
-	// on it runs to its end on ctx, as it did before Close could cut it
-	// short.
+	// on it runs on ctx, and its key-file pass stops before its next read of
+	// a key file once ctx or the session has ended (keyPass.stop).
 	if lerr := v.ended(live); lerr != nil {
 		if opened != nil {
 			opened.Wipe()
