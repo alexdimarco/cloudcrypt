@@ -245,12 +245,14 @@ func (v *Vault) refreshKeys(ctx context.Context, now time.Time) (bool, error) {
 // the merge's published steps of that batch, so that a failed save stops
 // the refresh before it publishes a view that shows a segment of the batch
 // (design 6.3), and a planner never acts on a view that state does not
-// remember. Once the listing ends, it saves timers and publishes what Status
-// reports of the listing (saveListing); and then it merges the rows whose
-// merge a refresh stopped before their step (Vault.stopped), which state
-// holds already, reading each where the stopped merge read it. It reports
-// whether it published a view; at Open (atOpen) it publishes none,
-// Open publishing once at its end (the plan's 3.1 step 9). The folders of
+// remember. Once the listing ends, it saves timers, merges the release set
+// of the orphan clock, which every merge's step is given, and publishes
+// what Status reports of the listing (saveListing; orphans.go); and then it
+// merges the rows whose merge a refresh stopped before their step
+// (Vault.stopped), which state holds already, reading each where the
+// stopped merge read it. It reports whether it published a view; at Open
+// (atOpen) it publishes none, Open publishing once at its end (the plan's
+// 3.1 step 9). The folders of
 // the kinds aside, which an entry stands in the place of (layoutStoodIn),
 // are not listed (listFolder).
 func (v *Vault) refreshFolder(ctx context.Context, now time.Time, atOpen bool, aside map[store.Kind]bool) (published bool, err error) {
@@ -258,7 +260,9 @@ func (v *Vault) refreshFolder(ctx context.Context, now time.Time, atOpen bool, a
 	if err != nil {
 		return published, err
 	}
-	if err := v.saveListing(now); err != nil {
+	released, err := v.saveListing(now, atOpen)
+	published = published || released
+	if err != nil {
 		return published, err
 	}
 	pend := map[wire.ObjectID]*pendingSeg{}
@@ -333,7 +337,9 @@ const stepRecords = 16
 //     up to stepRecords records, and always at least one whole segment, so
 //     a published step ends only at a segment boundary and every view holds
 //     each segment's records all or none (LR-2; F-116): a segment of more
-//     records, as an import, is a step of its own (LR-2's residual). A
+//     records, as an import, is a step of its own (LR-2's residual). Each
+//     step is given the whole release set the tree holds, so the orphan
+//     roots it names stay released (tree.Input; orphans.go). A
 //     segment that cannot be read or opened now stays in the seen set,
 //     unmerged, and its shard folder of log/ is listed at the next refresh
 //     (listSession.recheck), so that the listing classes its file again
@@ -383,7 +389,7 @@ func (v *Vault) merge(ctx context.Context, pend map[wire.ObjectID]*pendingSeg, a
 			return nil
 		}
 		if len(step) > 0 {
-			next, _, err := tree.Merge(cur, tree.Input{Add: step})
+			next, _, err := tree.Merge(cur, tree.Input{Add: step, Release: v.list.release})
 			if err != nil {
 				return historyFailure(fmt.Errorf("engine: merging segments: %w", err), true)
 			}

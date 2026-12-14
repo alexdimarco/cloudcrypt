@@ -51,6 +51,15 @@ type Status struct {
 	SetAside []SetAsideFact
 	// Conflicts counts the file nodes that have conflict heads.
 	Conflicts int
+	// OrphansReleasedUnread counts the orphan roots (F-207) that the orphan
+	// clock released without a whole full listing after their hour: 24
+	// hours after it first saw each, a full listing that tried every shard
+	// folder of log/ and packs/ released it while some could not be listed
+	// (design 5.3.1; the main Claude session's decision E6 of 2026-12-14).
+	// Each shows under Recovered, though its parent may sit in a folder not
+	// read; a late parent brings it home (F-210). A whole full listing ends
+	// its count, as does its parent's arrival.
+	OrphansReleasedUnread int
 	// LosingFolders counts the folder nodes whose placement lost to a later
 	// move (M2R-28). It is warn-only.
 	LosingFolders int
@@ -214,10 +223,13 @@ type OverflowFacts struct {
 	// that withholding found withheld, and the packs that the presence of
 	// packs found missing or short, past the shares of their kinds, as the
 	// last check of each found them (lister.withhold, lister.checkPacks);
-	// and the entries of the other kinds of timers that this session dropped
-	// past their shares, the newest first, but for a tag of timers.Withheld
-	// or a pack of DataMissing, which its check counts once it finds it
-	// withheld or missing again (fitTimers), so that none is counted twice.
+	// the orphan roots past the share of their kind, as the orphan clock's
+	// last run found them, which keep no time and wait (orphans.go); and the
+	// entries of the other kinds of timers that this session dropped past
+	// their shares, the newest first, but for a tag of timers.Withheld, a
+	// pack of DataMissing or a root of OrphanRoots, which its check counts
+	// once it finds it withheld, missing or an orphan root again
+	// (fitTimers), so that none is counted twice.
 	// A protected clock, the first-seen time of a key file at a recorded key
 	// file's name or of a shard folder of a shard name, and a seen segment's
 	// first-missing time, is never counted here.
@@ -350,6 +362,7 @@ func (v *Vault) Status() Status {
 		st.NewerFiles, st.NeedsNewer.NewerFormat = lf.newerFiles, lf.held
 		st.Overflow.Segments, st.Overflow.ShardFolders = lf.overSegments, lf.overFolders
 		st.Overflow.Timers += lf.overTimers
+		st.OrphansReleasedUnread = lf.releasedUnread
 	}
 	st.Waiting.NotDelivered = waitCount(notDelivered, v.o.Clock.Now(), v.o.Limits.Grace)
 	if lf != nil {

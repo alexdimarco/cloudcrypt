@@ -34,8 +34,9 @@ import (
 // the listing, and a copy of it under another name once, in the listing.
 // Rows that accepting the folder dropped (M2R-8) are not merged. Then
 // Finish derives every node once, with the
-// refused-version map, empty until slice 6, and the release set, empty
-// until the orphan clock of sub-step 8. While S4-7 holds the tree is built
+// refused-version map, empty until slice 6, and the release set of the
+// orphan clock (orphans.go), the roots that the last whole full listing
+// released (listSession.startOrphans). While S4-7 holds the tree is built
 // so too, from the seen set as loaded (the plan's 2.5).
 //
 // The old generations of the history file are then removed (layout 4,
@@ -71,7 +72,7 @@ func (v *Vault) rebuild(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	t, err := b.Finish(nil, nil)
+	t, err := b.Finish(nil, v.list.release)
 	if err != nil {
 		return fmt.Errorf("engine: rebuilding the tree: %w", err)
 	}

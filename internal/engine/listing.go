@@ -24,6 +24,7 @@ import (
 	"github.com/alexdimarco/cloudcrypt/internal/format"
 	"github.com/alexdimarco/cloudcrypt/internal/state"
 	"github.com/alexdimarco/cloudcrypt/internal/store"
+	"github.com/alexdimarco/cloudcrypt/internal/tree"
 	"github.com/alexdimarco/cloudcrypt/internal/wire"
 )
 
@@ -250,6 +251,28 @@ type listSession struct {
 	missing      map[wire.ObjectID]int64
 	missingOver  [256]int
 	listsDirty   bool
+	// The orphan clock (orphans.go): orphans holds the first-seen time of
+	// each orphan root the tree reported, by its node and the parent id
+	// that holds it back, within S4-10's share of the kind, what
+	// timers.OrphanRoots keeps across restarts, and orphanOver counts the
+	// roots the clock's last run found past the share, which keep no time.
+	// lastWhole is the time of the last whole full listing, what
+	// timers.LastFullListing keeps, and lastTried that of the last full
+	// listing that tried every shard folder, which the session alone keeps
+	// (countListing). release is the release set the tree holds, which
+	// every tree.Input and the rebuild's tree.Builder.Finish are given, and
+	// releaseNext, when not nil, the one the clock's last run decided, until
+	// the tree takes it (Vault.releaseRoots). orphanTree is the tree the
+	// clock last read, and orphansDue and orphansWhole how many roots its
+	// last run found due for release, and released by a whole full
+	// listing. A change of orphans, of lastWhole after the clock went back,
+	// or of those two counts sets listsDirty too.
+	orphans                  map[tree.Root]int64
+	orphanOver               int
+	lastWhole, lastTried     int64
+	release, releaseNext     map[tree.Root]bool
+	orphanTree               *tree.Snapshot
+	orphansDue, orphansWhole int
 }
 
 // namedFile is a file of log/ read under its own name that is not in the
@@ -390,6 +413,8 @@ func newListSession(t *state.Timers, capBytes int, sh timerShares, keyUse shareU
 	for _, m := range t.DataMissing {
 		ls.missing[m.ObjectID] = m.FirstSeen
 	}
+	// So do the orphan roots, and the last whole full listing (orphans.go).
+	ls.loadOrphans(t)
 	for _, m := range t.Misnamed {
 		if strings.HasPrefix(m.Name, "log/") {
 			ls.putMisnamed(m.Name, &misnamedFile{sig: fileSig{size: int64(m.Size), mtime: m.ModTime}, id: m.ObjectID})
@@ -483,10 +508,14 @@ type listFacts struct {
 	// overTimers counts the files of log/ that S4-10's share of unknown
 	// names passed over, as the last listing of each shard folder counted
 	// them, the shard folders of log/ and packs/ that cannot be listed and
-	// keep no first-seen time past it, and the tags found withheld and the
-	// packs found missing or short past S4-10's shares of their kinds
-	// (Status.Overflow.Timers).
+	// keep no first-seen time past it, and the tags found withheld, the
+	// packs found missing or short and the orphan roots past S4-10's shares
+	// of their kinds (Status.Overflow.Timers).
 	overTimers int
+	// releasedUnread counts the orphan roots of the tree's release set that
+	// no whole full listing released (orphans.go;
+	// Status.OrphansReleasedUnread).
+	releasedUnread int
 	// withheld holds the first-seen times of the tags withholding found
 	// withheld (F-233; Status.Waiting.Withheld), and dataMissing those of
 	// the packs found missing or short (design 5.7;
@@ -542,8 +571,14 @@ type listFacts struct {
 // updates of rows the listing found with them (rowUpdate), then seen/tags,
 // then timers, then merged in published steps, and dropped, a batch ending
 // at the end of each shard folder or once it holds batchBudget. A failed
-// save stops it as a store error does. It reports whether it published a
-// view.
+// save stops it as a store error does.
+//
+// Once both folders are listed, the orphan clock reads the tree (orphans.go;
+// the plan's 3.2 step 8): a full listing during which no folder was stood in
+// for counts as one that tried every shard folder, and as whole when it left
+// none not ready and none past the budget of folders unlisted. Its release
+// is merged once timers is saved (saveListing). It reports whether it
+// published a view.
 func (v *Vault) listFolder(ctx context.Context, now time.Time, atOpen bool, aside map[store.Kind]bool) (bool, error) {
 	ls := v.list
 	full := atOpen || ls.fullNext && len(aside) == 0 || now.Before(ls.lastFull) || !now.Before(ls.lastFull.Add(v.o.Limits.FullListing))
@@ -597,6 +632,12 @@ func (v *Vault) listFolder(ctx context.Context, now time.Time, atOpen bool, asid
 		ls.lastFull = now
 	}
 	ls.fullNext = len(aside) > 0 || ls.fullNext && !full
+	// The orphan clock (orphans.go): a full listing during which no folder
+	// was stood in for tried every shard folder, and it may be whole; the
+	// clock then reads the tree the listing merged into.
+	counted := full && len(aside) == 0
+	l.countListing(counted)
+	l.tickOrphans(counted)
 	return l.published, nil
 }
 
@@ -636,19 +677,26 @@ func (v *Vault) noteKeyFiles(rows []keyRow, now time.Time) error {
 	return v.ss.noteKeyFiles(rows, now, recordedOf(v.anchors), v.o.timerShares(), v.list.use)
 }
 
-// saveListing saves timers once a listing ends (saveTimers), and then
-// publishes what Status reports of the listing, with the packs missing or
-// short for Limits.Grace at now, the listing's time (missingData), so that
-// the facts Status reports change only once state holds what they rest on
-// (design 6.3).
-func (v *Vault) saveListing(now time.Time) error {
+// saveListing saves timers once a listing ends (saveTimers); then merges the
+// release set the orphan clock decided, publishing the view but at Open
+// (Vault.releaseRoots; orphans.go); and then publishes what Status reports
+// of the listing, with the packs missing or short for Limits.Grace at now,
+// the listing's time (missingData), and the roots of the release set that
+// no whole full listing released, so that the facts Status reports change
+// only once state holds what they rest on (design 6.3), and the view shows
+// what Status counts. A failed merge of the release set still publishes
+// those facts, of the release set the tree keeps, before it returns its
+// error. It reports whether it published a view.
+func (v *Vault) saveListing(now time.Time, atOpen bool) (published bool, err error) {
 	if err := v.saveTimers(); err != nil {
-		return err
+		return false, err
 	}
+	published, err = v.releaseRoots(atOpen)
 	f := v.list.facts(v.currentKeys())
 	f.missingData = v.missingData(now)
+	f.releasedUnread = v.list.releasedUnread(v.o.Limits)
 	v.lfacts.Store(f)
-	return nil
+	return published, err
 }
 
 // currentKeys returns the session's current keys: the key ids of the key
@@ -767,9 +815,11 @@ func (ls *listSession) dueShards(now time.Time) map[string]bool {
 // same for a folder]; and the identification of each misnamed file of log/;
 // each in name order after the entries of other folders, which are kept as
 // t holds them; and, once they changed (listsDirty), the tags withholding
-// found withheld, in byte order of tag, and the packs found missing or
-// short, in byte order of object id. It returns t itself, and false, when
-// the entries of log/ and packs/, and those lists, are those t holds.
+// found withheld, in byte order of tag, the packs found missing or short,
+// in byte order of object id, and the orphan clock's times, the orphan
+// roots in byte order of node and parent id and the last whole full
+// listing (orphans.go). It returns t itself, and false, when the entries
+// of log/ and packs/, and those lists, are those t holds.
 func (ls *listSession) timers(t *state.Timers) (*state.Timers, bool) {
 	inLog := func(name string) bool { return strings.HasPrefix(name, "log/") }
 	listed := func(name string) bool { return inLog(name) || strings.HasPrefix(name, "packs/") }
@@ -805,6 +855,8 @@ func (ls *listSession) timers(t *state.Timers) (*state.Timers, bool) {
 			out.Withheld = append(out.Withheld, state.WithheldTag{Tag: tag, Seq: w.seq, FirstSeen: w.first})
 		}
 		out.DataMissing = ls.missingTimers()
+		out.OrphanRoots = ls.orphanTimers()
+		out.LastFullListing = ls.lastWhole
 	}
 	return &out, true
 }
@@ -815,7 +867,8 @@ func (ls *listSession) timers(t *state.Timers) (*state.Timers, bool) {
 // id however many copies hold it (F-021), but past the budget of S4-11,
 // where each file counts, its object id being kept nowhere [judgement]; the
 // files counted past that budget; and what is past S4-10's share of unknown
-// names, which keeps no first-seen time (timers.go).
+// names, and of the kinds the listing fills, which keeps no first-seen time
+// (timers.go).
 func (ls *listSession) facts(current map[[16]byte]bool) *listFacts {
 	f := &listFacts{}
 	for _, a := range ls.arriving {
@@ -859,7 +912,7 @@ func (ls *listSession) facts(current map[[16]byte]bool) *listFacts {
 	f.overSegments += ls.overFar.files
 	f.newerFiles += ls.overFar.newer
 	f.held += ls.overFar.held
-	f.overTimers += ls.overFar.timers + ls.withheldOver
+	f.overTimers += ls.overFar.timers + ls.withheldOver + ls.orphanOver
 	for _, w := range ls.withheld {
 		f.withheld = append(f.withheld, time.Unix(0, w.first))
 	}
@@ -953,6 +1006,10 @@ type lister struct {
 	allWhole bool
 	idx      *places
 	nameBuf  []byte
+	// farUnread is set once the listing could not list a shard folder past
+	// the budget of folders, so it is not whole for the orphan clock
+	// (countListing).
+	farUnread bool
 	// needs is what the listing of packs/ checks of the packs kept heads
 	// name (packNeeds), taken once it is first needed.
 	needs *packNeeds
@@ -1245,6 +1302,7 @@ func (l *lister) listOne(fl *folderListing, shard string, far bool) error {
 	}
 	switch {
 	case failed != nil && far:
+		l.farUnread = true
 		if fl.refs[shard] {
 			fl.farFailed[shard] = true
 		}

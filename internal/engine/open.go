@@ -162,8 +162,11 @@ func (u *Unlocker) check() error {
 //     (refreshFolder; the plan's 3.1 step 9 as far as its 3.2 steps 2 to 7
 //     and 9), whose sentinel judges the seen set once log/ is listed, so
 //     the view Open publishes carries its verdict (sentinel.go; its 3.2
-//     step 3); the presence check of its step 8 comes with a later part of
-//     sub-step 8.
+//     step 3); the presence of packs is checked as packs/ is listed
+//     (presence.go), and the orphan clock runs once the listing ends, so
+//     the view Open publishes releases the orphan roots that are due
+//     (orphans.go; its 3.2 step 8). The rebuild of step 7 is given the
+//     release set of the roots that the last whole full listing released.
 //
 // Open publishes one view, at its end. Status lists the stops that hold.
 func Open(ctx context.Context, s store.Store, u Unlocker, o Options) (*Vault, error) {
@@ -1098,6 +1101,7 @@ func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha
 	v.hist = &sessionStore{dir: ss.dir, src: op.o.Source}
 	v.life, v.end = context.WithCancel(context.Background())
 	v.list = newListSession(ss.timers, op.o.tableCaps().segBytes, op.o.timerShares(), ss.keyUse)
+	v.list.startOrphans(op.now, op.o.Limits)
 	v.sent = newSentinel(op.o, ss)
 	if err := v.repairSeenTags(op.ctx); err != nil {
 		v.abandon()
@@ -1217,16 +1221,18 @@ func openState(o *Options, vault [16]byte) (*sessionState, error) {
 }
 
 // fitTimers returns t with each kind that slice 4 does not fill, and
-// timers.Withheld and DataMissing, within its S4-10 share (timerShares.fit),
-// counting what it dropped (timersCut), and reports whether it dropped any.
-// It counts no tag of timers.Withheld and no pack of DataMissing that it
-// drops: withholding and the presence of packs, which fill those kinds
-// (lister.withhold, lister.checkPacks), find such a tag or pack again while
-// it stays withheld or missing and count it past the share themselves, so
-// that Status counts it once.
+// timers.Withheld, DataMissing and OrphanRoots, within its S4-10 share
+// (timerShares.fit), counting what it dropped (timersCut), and reports
+// whether it dropped any. It counts no tag of timers.Withheld, no pack of
+// DataMissing and no root of OrphanRoots that it drops: withholding, the
+// presence of packs and the orphan clock, which fill those kinds
+// (lister.withhold, lister.checkPacks, lister.tickOrphans), find such a tag,
+// pack or root again while it stays withheld, missing or an orphan root and
+// count it past the share themselves, so that Status counts it once.
 func (ss *sessionState) fitTimers(t *state.Timers, sh timerShares) (*state.Timers, bool) {
 	out, n := sh.fit(t)
-	judged := len(t.Withheld) - len(out.Withheld) + len(t.DataMissing) - len(out.DataMissing)
+	judged := len(t.Withheld) - len(out.Withheld) + len(t.DataMissing) - len(out.DataMissing) +
+		len(t.OrphanRoots) - len(out.OrphanRoots)
 	ss.timersCut.Add(int64(n - judged))
 	return out, n > 0
 }

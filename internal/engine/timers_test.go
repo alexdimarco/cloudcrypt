@@ -121,7 +121,13 @@ func wantTimersShare(t *testing.T, x *sentFix, when string, count, over, keys, l
 //     junk, which those checks rightly drop (the main Claude session's
 //     decision E1 of 2026-12-14): each check keeps the two oldest, Status
 //     counting them withheld or missing, and finds the third again past
-//     the share, which Status counts once;
+//     the share, which Status counts once. The orphan clock judges
+//     OrphanRoots at Open too (design 5.3.1), so, as E1 arranges those two,
+//     its entries are three orphan roots, folders the segment puts under
+//     folders that have no version (F-207): the clock keeps the two oldest,
+//     each released at Open, an hour and Open's whole full listing having
+//     passed since its first sight, and finds the third again past the
+//     share, which keeps no time and waits, and which Status counts once;
 //   - shard folders that cannot be listed while the share, lowered to 2,
 //     is full: the fixture's shard folder keeps its first-seen time, a
 //     protected clock, which F-188's count in Status reads, past the grace
@@ -156,13 +162,17 @@ func wantTimersShare(t *testing.T, x *sentFix, when string, count, over, keys, l
 // bytes case keeps three); or drop no entry of the other kinds (the other
 // kinds' case keeps three of each); or count a withheld tag or a missing
 // pack that the share dropped at Open both as dropped and as found past
-// the share (the other kinds' case counts 8); or give a shard folder of a
-// shard name a first-seen time only within the share (the shard folders'
-// case: the fixture's folder keeps no time); or drop the entry of a shard
-// folder that cannot be listed when its time does not fit the share (the
-// shard folders' case: the renamed folder's rows are report-only at once);
-// or give a key file that keeps no first-seen time the time now when a
-// password opens nothing (the wrong-password case waits).
+// the share (the other kinds' case counts 8); or count an orphan root that
+// the share dropped at Open both so (the other kinds' case counts 7); or
+// run the orphan clock at refreshes only, not at Open (the other kinds'
+// case: the two oldest roots wait, and Status counts 5); or give a shard
+// folder of a shard name a first-seen time only within the share (the
+// shard folders' case: the fixture's folder keeps no time); or drop the
+// entry of a shard folder that cannot be listed when its time does not fit
+// the share (the shard folders' case: the renamed folder's rows are
+// report-only at once); or give a key file that keeps no first-seen time
+// the time now when a password opens nothing (the wrong-password case
+// waits).
 func TestTimersKeepSentinelClocks(t *testing.T) {
 	t.Run("the share of unknown names, a cut-short segment, a removal and a recorded key file", func(t *testing.T) {
 		x := newSentFix(t, "timers share", func(o *Options, _ string) {
@@ -260,6 +270,12 @@ func TestTimersKeepSentinelClocks(t *testing.T) {
 		// sequence number no delivered segment reaches (F-108), and a pack
 		// that a file the segment puts names, which packs/ does not hold
 		// (F-023), the packs in ascending order of object id, as timers
+		// keeps them. The orphan clock judges OrphanRoots at each listing,
+		// Open's included (design 5.3.1; sub-step 8's part 8), so, as the
+		// main Claude session's decision E1 of 2026-12-14 arranges the
+		// other two, each entry of it is an orphan root the segment makes:
+		// a folder whose parent id names a node with no version (F-207), by
+		// that node and parent id, in ascending order of node, as timers
 		// keeps them. That segment, of a tag of its own, merges at the Open
 		// below.
 		withheld := []format.SeenEntry{{Tag: [16]byte{0xf1}, Seq: 5}, {Tag: [16]byte{0xf2}, Seq: 5}, {Tag: [16]byte{0xf3}, Seq: 5}}
@@ -268,6 +284,12 @@ func TestTimersKeepSentinelClocks(t *testing.T) {
 		recs := []format.Record{folderPut(0xf0, 1, 1)}
 		for i, id := range packs {
 			recs = append(recs, packPut(0xf0, byte(2+i), id))
+		}
+		roots := make([]state.OrphanRoot, 3)
+		for i := range roots {
+			n, parent := byte(5+i), byte(0x15+i)
+			recs = append(recs, orphanPut(0xf0, n, parent))
+			roots[i] = state.OrphanRoot{Node: [16]byte{0xf0, n}, Parent: [16]byte{0xf0, parent}}
 		}
 		seg := segmentSeen(x.lv.tv, x.lv.k1, 0xf0, 1, [32]byte{}, withheld, recs...)
 		plantFile(t, x.root, "log/"+segName(seg), seg)
@@ -288,7 +310,8 @@ func TestTimersKeepSentinelClocks(t *testing.T) {
 			tm.WaitingForKey = append(tm.WaitingForKey, state.WaitingSegment{ObjectID: id, FirstSeen: at})
 			tm.DataMissing = append(tm.DataMissing, state.MissingObject{ObjectID: packs[i], FirstSeen: at})
 			tm.Withheld = append(tm.Withheld, state.WithheldTag{Tag: withheld[i].Tag, Seq: withheld[i].Seq, FirstSeen: at})
-			tm.OrphanRoots = append(tm.OrphanRoots, state.OrphanRoot{Node: id, FirstSeen: at})
+			roots[i].FirstSeen = at
+			tm.OrphanRoots = append(tm.OrphanRoots, roots[i])
 			tm.WaitingRuns = append(tm.WaitingRuns, state.WaitingRun{Tag: id, FirstSeen: at})
 			tm.UnreadableKeyFiles = append(tm.UnreadableKeyFiles, state.UnreadableKeyFile{ObjectID: id, FirstSeen: at})
 		}
@@ -336,6 +359,17 @@ func TestTimersKeepSentinelClocks(t *testing.T) {
 		}
 		if n := st.Waiting.DataMissing.Count; n != 2 {
 			t.Errorf("Status counts %d packs missing; want 2, the two whose times timers keeps", n)
+		}
+		// The orphan clock judged OrphanRoots at Open too: the two roots
+		// whose times timers keeps are released, an hour and Open's whole
+		// full listing having passed since their first sight, and the
+		// third, past the share, keeps no time and waits.
+		for i, r := range roots {
+			view, ok := x.v.Snapshot().Node(format.NodeID(r.Node))
+			t.Logf("orphan root %d: shown %v, in Recovered %v, waiting %v", i, view.Shown, view.InRecovered, view.Waiting)
+			if want := i > 0; !ok || view.InRecovered != want || view.Waiting == want {
+				t.Errorf("after Open, orphan root %d is in the view %v, in Recovered %v, waiting %v; want it released %v", i, ok, view.InRecovered, view.Waiting, want)
+			}
 		}
 	})
 
