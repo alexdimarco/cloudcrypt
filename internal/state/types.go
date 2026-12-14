@@ -555,6 +555,30 @@ type UnreadableKeyFile struct {
 	FirstSeen int64
 }
 
+// SentinelShard is the rebuildable file sentinel/xx, one for each shard of
+// the seen set (seen/xx): the first-missing time of each row of that shard
+// that the engine's sentinel found missing or not delivered and has not
+// found present and delivered since, one clock per seen segment, which no
+// rename, folder that cannot be listed or restart starts again (F-222; the
+// slice 4 plan's question Q31, choice (a), built in its sub-step 8). One
+// file a shard, so a refresh that changes one row's time writes the times
+// of that shard alone (the note of 2026-12-14 beside the plan's Q31 gives
+// the measurement). If it is lost, those 24-hour clocks start again, as
+// every timer's does (6.2).
+type SentinelShard struct {
+	// Rows holds the rows' times, in ascending order of object id, each
+	// object id beginning with the shard's byte.
+	Rows []MissingRow
+}
+
+// MissingRow is the first-missing time of one row of the seen set.
+type MissingRow struct {
+	ObjectID [16]byte
+	// Since is when the sentinel first found the row's segment missing or
+	// not delivered, in nanoseconds since the Unix epoch.
+	Since int64
+}
+
 // MisnamedFile is the identification of a misnamed file by its name, size
 // and modification time, so an unchanged copy is not read again (5.4).
 type MisnamedFile struct {

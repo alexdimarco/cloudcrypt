@@ -33,19 +33,23 @@ const (
 type fileKind uint8
 
 // The file kinds. The tree cache (12) is in cache.go and the log (13) in
-// log.go, so their code can change on its own.
+// log.go, so their code can change on its own. The sentinel's shards (14)
+// came in M2's slice 4 (sub-step 8 of its plan) as a kind of its own, so no
+// earlier file's body changed: a build of schema 1 without them never
+// writes or reads one.
 const (
-	kindManifest  fileKind = 1
-	kindAnchors   fileKind = 2
-	kindKeyFiles  fileKind = 3
-	kindSeenShard fileKind = 4
-	kindSeenTags  fileKind = 5
-	kindOwnChain  fileKind = 6
-	kindOwnShard  fileKind = 7
-	kindRefused   fileKind = 8
-	kindAccepted  fileKind = 9
-	kindFacts     fileKind = 10
-	kindTimers    fileKind = 11
+	kindManifest      fileKind = 1
+	kindAnchors       fileKind = 2
+	kindKeyFiles      fileKind = 3
+	kindSeenShard     fileKind = 4
+	kindSeenTags      fileKind = 5
+	kindOwnChain      fileKind = 6
+	kindOwnShard      fileKind = 7
+	kindRefused       fileKind = 8
+	kindAccepted      fileKind = 9
+	kindFacts         fileKind = 10
+	kindTimers        fileKind = 11
+	kindSentinelShard fileKind = 14
 )
 
 // Caps [judgement, each]. Every count and length is checked against the
@@ -155,6 +159,11 @@ const (
 	// timers: 2^20 of each kind of timer.
 	maxBodyTimers = 64 << 20
 	maxTimers     = 1 << 20
+
+	// sentinel/xx: at most one first-missing time for each row of seen/xx,
+	// so its cap is seen/xx's; 2^18 rows of 24 bytes is 6 MiB and 5 bytes.
+	maxBodySentinelShard = 8 << 20
+	maxSentinelRows      = maxSeenEntries
 )
 
 // The caps of anchors and keyfiles that the engine keeps every anchors and
@@ -181,6 +190,12 @@ const (
 	// its budget of tags below it and no save of seen/tags fails with
 	// ErrOverCap.
 	MaxSeenTags = maxSeenTags
+	// MaxSentinelRows is the most first-missing times a sentinel/xx file
+	// holds, so that the engine keeps the times of each shard of the seen
+	// set below it and no save of one fails with ErrOverCap (the slice 4
+	// plan's 5.7: a protected clock that cannot be kept counts as past its
+	// grace).
+	MaxSentinelRows = maxSentinelRows
 )
 
 // kindInfo is the name and body cap of a file kind.
@@ -201,6 +216,8 @@ var kindInfos = map[fileKind]kindInfo{
 	kindAccepted:  {"accepted", maxBodyAccepted},
 	kindFacts:     {"facts", maxBodyFacts},
 	kindTimers:    {"timers", maxBodyTimers},
+
+	kindSentinelShard: {"sentinel shard", maxBodySentinelShard},
 }
 
 func (k fileKind) name() string {

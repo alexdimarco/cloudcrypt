@@ -7,10 +7,12 @@
 package state
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -55,6 +57,10 @@ const (
 var fixedDurableNames = []string{anchorsName, keyFilesName, seenTagsName, ownChainName, refusedName, acceptedName}
 
 func seenShardName(b byte) string { return "seen/" + hex.EncodeToString([]byte{b}) }
+
+// sentinelShardName is the name of the rebuildable file that holds the
+// first-missing times of the rows of seen shard b (SentinelShard).
+func sentinelShardName(b byte) string { return "sentinel/" + hex.EncodeToString([]byte{b}) }
 
 func ownShardName(tag [16]byte, n uint32) string {
 	return "own/" + hex.EncodeToString(tag[:]) + "-" + strconv.FormatUint(uint64(n), 10)
@@ -167,6 +173,7 @@ const (
 	chunkFactSize     = 32 + 4
 	acceptedVerSize   = 32 + 16 + 1 + 1
 	acceptedSegSize   = 16 + 16 + 8
+	missingRowSize    = 16 + 8
 	otherFactSize     = 32 + 16 + 1
 	minOwnFact        = otherFactSize + 4
 )
@@ -698,4 +705,45 @@ func decodeTimers(body []byte) (*Timers, error) {
 		return nil, err
 	}
 	return t, nil
+}
+
+// A sentinel shard's body starts with its shard byte, so a file put under
+// another shard's name does not decode as that shard, and holds its rows in
+// ascending order of object id, so a value has one encoding and no object
+// id is there twice.
+func encodeSentinelShard(b byte, s *SentinelShard) ([]byte, error) {
+	e := newEncoder(kindSentinelShard)
+	// The whole file's room at once, so a save allocates the file once
+	// rather than as it grows.
+	if n := len(s.Rows); n <= maxSentinelRows {
+		e.b = slices.Grow(e.b, 1+4+n*missingRowSize+hashSize)
+	}
+	e.u8(b)
+	writeList(e, s.Rows, maxSentinelRows, "first-missing times", func(e *encoder, x MissingRow) {
+		e.raw(x.ObjectID[:])
+		e.i64(x.Since)
+	})
+	return e.finish()
+}
+
+func decodeSentinelShard(body []byte) (byte, *SentinelShard, error) {
+	r := newReader(kindSentinelShard, body)
+	b := r.u8()
+	first, last := true, [16]byte{}
+	rows := readList(r, maxSentinelRows, missingRowSize, "first-missing times", func(r *reader) MissingRow {
+		x := MissingRow{ObjectID: r.id16(), Since: r.i64()}
+		switch {
+		case r.err != nil:
+		case x.ObjectID[0] != b:
+			r.fail(fmt.Sprintf("a row of shard %02x in shard %02x", x.ObjectID[0], b))
+		case !first && bytes.Compare(x.ObjectID[:], last[:]) <= 0:
+			r.fail("the rows are not in ascending order of object id")
+		}
+		first, last = false, x.ObjectID
+		return x
+	})
+	if err := r.done(); err != nil {
+		return 0, nil, err
+	}
+	return b, &SentinelShard{Rows: rows}, nil
 }

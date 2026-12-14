@@ -961,3 +961,71 @@ func (d *Dir) SaveTimers(t *Timers) error {
 	}
 	return nil
 }
+
+// decodeSentinelShardOf returns the decoder of sentinel/xx for shard b: a
+// file that holds another shard is damaged.
+func decodeSentinelShardOf(b byte) func([]byte) (*SentinelShard, error) {
+	return func(body []byte) (*SentinelShard, error) {
+		got, s, err := decodeSentinelShard(body)
+		if err == nil && got != b {
+			return nil, &DecodeError{Kind: kindSentinelShard.name(), Offset: headerSize, Reason: fmt.Sprintf("shard %02x, at the name of shard %02x", got, b)}
+		}
+		return s, err
+	}
+}
+
+// LoadSentinelShard loads sentinel/xx, the first-missing times of the rows
+// of seen shard b, a rebuildable file of one copy, as LoadTimers loads
+// timers: a file that is missing, cannot be read, is damaged, holds another
+// shard or is of an older schema loads as empty, and those clocks start
+// again; one of a newer schema is ErrNewer and is never written (6.1).
+func (d *Dir) LoadSentinelShard(b byte) (*SentinelShard, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err := d.usable(false); err != nil {
+		return nil, err
+	}
+	name := sentinelShardName(b)
+	s, err := decodeCopy(readCopy(d.file(name), kindSentinelShard), kindSentinelShard, decodeSentinelShardOf(b))
+	switch {
+	case errors.Is(err, ErrNewer):
+		return nil, fmt.Errorf("%w (%s); it is not written", err, name)
+	case err != nil:
+		return &SentinelShard{}, nil
+	}
+	return s, nil
+}
+
+// SaveSentinelShard writes sentinel/xx for shard b in one copy, atomically.
+// Every row's object id must begin with b, and the rows must be in
+// ascending order of object id.
+func (d *Dir) SaveSentinelShard(b byte, s *SentinelShard) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err := d.usable(true); err != nil {
+		return err
+	}
+	if s == nil {
+		return errNotValue
+	}
+	name := sentinelShardName(b)
+	data, err := encodeSentinelShard(b, s)
+	if err != nil {
+		return err
+	}
+	if err := checkWritten(kindSentinelShard, data, decodeSentinelShardOf(b)); err != nil {
+		return err
+	}
+	p := d.file(name)
+	newer, err := copyNewer(p, kindSentinelShard)
+	if err != nil {
+		return err
+	}
+	if newer {
+		return fmt.Errorf("%w (%s); it is not written", ErrNewer, name)
+	}
+	if err := writeFileAtomic(p, data, fileMode); err != nil {
+		return fmt.Errorf("state: writing %s: %w", name, err)
+	}
+	return nil
+}

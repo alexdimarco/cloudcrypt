@@ -251,6 +251,15 @@ func sampleTimers() *Timers {
 	}
 }
 
+// sampleSentinelShard is a sentinel/xx of shard testShard: two rows, in
+// ascending order of object id, one time before the Unix epoch.
+func sampleSentinelShard() *SentinelShard {
+	return &SentinelShard{Rows: []MissingRow{
+		{ObjectID: objectIDOf(hashIn(testShard, 0x40)), Since: 1_700_000_400_000_000_009},
+		{ObjectID: objectIDOf(hashIn(testShard, 0x60)), Since: -2},
+	}}
+}
+
 func sampleOwnFacts() *Facts {
 	return &Facts{Own: true, Records: []RecordFact{
 		{Version: fill32(0xe1), Node: fill16(0x41), Kind: 0x03, Bytes: []byte{0x03, 0x04, 9, 9, 9, 9}},
@@ -328,12 +337,18 @@ func loadEqual(t *testing.T, d *Dir, c durableCase, want any) {
 func TestRoundTripEveryKind(t *testing.T) {
 	d, root := openTest(t)
 	saveAll(t, d)
+	if err := d.SaveSentinelShard(testShard, sampleSentinelShard()); err != nil {
+		t.Fatal(err)
+	}
 	for _, dd := range []*Dir{d, reopen(t, root)} {
 		for _, c := range durableCases() {
 			loadEqual(t, dd, c, c.want)
 		}
 		if got, err := dd.LoadTimers(); err != nil || !reflect.DeepEqual(got, sampleTimers()) {
 			t.Fatalf("timers: got %+v, %v", got, err)
+		}
+		if got, err := dd.LoadSentinelShard(testShard); err != nil || !reflect.DeepEqual(got, sampleSentinelShard()) {
+			t.Fatalf("sentinel shard: got %+v, %v", got, err)
 		}
 		if got, err := dd.LoadFacts(ownFactsID); err != nil || !reflect.DeepEqual(got, sampleOwnFacts()) {
 			t.Fatalf("own facts: got %+v, %v", got, err)
@@ -731,6 +746,86 @@ func TestRebuildableOlderOrDamagedLoadsEmpty(t *testing.T) {
 	}
 	if got, err := d.LoadTimers(); err != nil || !reflect.DeepEqual(got, sampleTimers()) {
 		t.Fatalf("after the save: %+v, %v", got, err)
+	}
+}
+
+// TestSentinelShardIsRebuildable checks sentinel/xx, the first-missing
+// times of the rows of one shard of the seen set (the slice 4 plan's
+// sub-step 8, its question Q31's choice (a)), as a rebuildable file of one
+// copy (6.1): a file of an older schema, damaged, cut short or empty, one
+// that holds another shard, and one whose rows are of another shard, out of
+// order or hold an object id twice, each loads as empty, and a Save then
+// replaces it; a Save of such rows writes nothing; a file of a newer schema
+// is ErrNewer at its Load and its Save and stays as it was; and the
+// manifest, which names durable files only, names none of them.
+// Break it by: in decodeSentinelShard, drop the check of the rows' order.
+func TestSentinelShardIsRebuildable(t *testing.T) {
+	d, root := openTest(t)
+	if err := d.SaveSentinelShard(testShard, sampleSentinelShard()); err != nil {
+		t.Fatal(err)
+	}
+	p := statePath(root, sentinelShardName(testShard))
+	good := readFile(t, p)
+	encode := func(b byte, rows ...MissingRow) []byte {
+		t.Helper()
+		data, err := encodeSentinelShard(b, &SentinelShard{Rows: rows})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	x, y := sampleSentinelShard().Rows[0], sampleSentinelShard().Rows[1]
+	foreign := MissingRow{ObjectID: objectIDOf(hashIn(testShard+1, 0x40)), Since: 5}
+	for what, data := range map[string][]byte{
+		"older":                  withSchema(good, 0),
+		"damaged":                append(bytes.Clone(good[:len(good)-1]), good[len(good)-1]^1),
+		"short":                  good[:len(good)-1],
+		"empty":                  {},
+		"another shard":          encode(testShard+1, foreign),
+		"rows out of order":      encode(testShard, y, x),
+		"a row of another shard": encode(testShard, x, foreign),
+		"one object id twice":    encode(testShard, x, x),
+	} {
+		writeFile(t, p, data)
+		if got, err := d.LoadSentinelShard(testShard); err != nil || !reflect.DeepEqual(got, &SentinelShard{}) {
+			t.Fatalf("%s: %+v, %v; want empty", what, got, err)
+		}
+	}
+	writeFile(t, p, good)
+	for what, rows := range map[string][]MissingRow{
+		"rows out of order":      {y, x},
+		"a row of another shard": {x, foreign},
+		"one object id twice":    {x, x},
+	} {
+		if err := d.SaveSentinelShard(testShard, &SentinelShard{Rows: rows}); err == nil {
+			t.Fatalf("a save of %s succeeded, want a refusal", what)
+		}
+		if !bytes.Equal(readFile(t, p), good) {
+			t.Fatalf("a save of %s wrote the file", what)
+		}
+	}
+	writeFile(t, p, good[:len(good)/2])
+	if err := d.SaveSentinelShard(testShard, sampleSentinelShard()); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := d.LoadSentinelShard(testShard); err != nil || !reflect.DeepEqual(got, sampleSentinelShard()) {
+		t.Fatalf("after the save: %+v, %v", got, err)
+	}
+
+	newer := withSchema(good, 2)
+	writeFile(t, p, newer)
+	if _, err := d.LoadSentinelShard(testShard); !errors.Is(err, ErrNewer) {
+		t.Fatalf("newer: load: %v, want ErrNewer", err)
+	}
+	if err := d.SaveSentinelShard(testShard, sampleSentinelShard()); !errors.Is(err, ErrNewer) {
+		t.Fatalf("newer: save: %v, want ErrNewer", err)
+	}
+	if !bytes.Equal(readFile(t, p), newer) {
+		t.Fatal("a sentinel/xx file of a newer schema was written")
+	}
+	names, err := d.LoadManifest()
+	if err != nil || slices.ContainsFunc(names, func(n string) bool { return strings.HasPrefix(n, "sentinel/") }) {
+		t.Fatalf("the manifest names %q, %v; want no sentinel/xx file", names, err)
 	}
 }
 

@@ -10,9 +10,11 @@
 // (own/chain, own/<tag>-<n> and their facts files), the facts of refused
 // segments (refused), the versions that left the view when the person
 // accepted the folder (accepted), first-seen times (timers), the
-// merged-tree cache (tree.cache) and the tree's history store (Log,
-// docs/design-m2-tree-layout.md). The mirror state table of design 7.2.1
-// is M3's.
+// first-missing time of each merged segment that the engine's sentinel
+// found missing or not delivered (sentinel/xx, one file for each shard of
+// the seen set), the merged-tree cache (tree.cache) and the tree's history
+// store (Log, docs/design-m2-tree-layout.md). The mirror state table of
+// design 7.2.1 is M3's.
 //
 // State is authoritative only to refuse (6.4, M2-D19): it may make the
 // device refuse, wait, hold or stop, and never makes it accept a segment or
@@ -44,8 +46,9 @@
 // Durable files hold what the vault folder cannot give back, and are
 // written twice, <name> then <name>.2. A manifest, itself in two copies,
 // names the durable files written so far, so a lost one is never taken for
-// one never written (M2R-25). Rebuildable files (timers, tree.cache, logs)
-// have one copy and load as empty, or are rebuilt, when damaged or of an
-// older schema. Facts files are written once and never rewritten. A file
-// of a newer schema is never written: its Load and Save return ErrNewer.
+// one never written (M2R-25). Rebuildable files (timers, sentinel/xx,
+// tree.cache, logs) have one copy and load as empty, or are rebuilt, when
+// damaged or of an older schema. Facts files are written once and never
+// rewritten. A file of a newer schema is never written: its Load and Save
+// return ErrNewer.
 package state

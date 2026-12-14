@@ -39,6 +39,10 @@ type (
 		id [16]byte
 		f  *Facts
 	}
+	fuzzSentinelShard struct {
+		b byte
+		s *SentinelShard
+	}
 )
 
 var fuzzKinds = []fuzzKind{
@@ -62,6 +66,10 @@ var fuzzKinds = []fuzzKind{
 		return fuzzFacts{id, f}, err
 	}, func(v any) ([]byte, error) { x := v.(fuzzFacts); return encodeFacts(x.id, x.f) }},
 	{kindTimers, func(b []byte) (any, error) { return decodeTimers(b) }, func(v any) ([]byte, error) { return encodeTimers(v.(*Timers)) }},
+	{kindSentinelShard, func(b []byte) (any, error) {
+		sb, s, err := decodeSentinelShard(b)
+		return fuzzSentinelShard{sb, s}, err
+	}, func(v any) ([]byte, error) { x := v.(fuzzSentinelShard); return encodeSentinelShard(x.b, x.s) }},
 }
 
 // frameBody returns body framed as a file of kind k of this build's
@@ -210,6 +218,7 @@ func sampleFiles(tb testing.TB) [][]byte {
 	add(encodeFacts(otherFactsID, sampleOtherFacts()))
 	add(encodeTimers(sampleTimers()))
 	files = append(files, withSchema(files[1], 2))
+	add(encodeSentinelShard(testShard, sampleSentinelShard()))
 	cache := frameBody(kindCache, []byte("an opaque tree cache"))
 	files = append(files, cache)
 	var h [logHeaderSize]byte
