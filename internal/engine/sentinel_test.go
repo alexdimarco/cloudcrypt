@@ -450,7 +450,9 @@ func sentinelIDs(n int) []wire.ObjectID {
 //     every folder is listed (the main Claude session's decision D4, the
 //     check's probe);
 //   - Status lists at most the list's cap, the oldest first-missing first,
-//     and counts the rest in More (decision D5, the cap lowered to 2);
+//     and counts the rest in More (decision D5, the cap lowered to 2), and
+//     at its default, 1,024, of 1,025 rows missing (finding
+//     report-only-list-default-unpinned);
 //   - one rule for the views within a refresh and its end: a conflict
 //     rename while the file downloads publishes no report-only view, and a
 //     deletion while a junk unreadable file sits in another folder publishes
@@ -499,7 +501,8 @@ func sentinelIDs(n int) []wire.ObjectID {
 // renamed-folder cases fail); or set the provisional verdict for each row of
 // a folder listed whole that the listing found nowhere, whatever could hold
 // it (the conflict-rename case of one rule fails); or list every seen
-// segment behind report-only (the list case fails); or count a gone row in
+// segment behind report-only (the list cases fail); or list 1 << 16 at the
+// default, not 1,024 (the default list case fails); or count a gone row in
 // judge (the gone-row cases fail); or count any place of log/ the listing
 // could not read as one that could hold every seen segment (the narrow
 // rule's cases fail); or give a row admitted from a copy rowCopy whatever
@@ -527,6 +530,7 @@ func TestSentinelMissingSeenSegment(t *testing.T) {
 		})
 	}
 	t.Run("the Status list capped", missingListCapped)
+	t.Run("the Status list at its default cap", missingListDefault)
 	t.Run("one rule: a conflict rename while the file downloads", func(t *testing.T) { missingOneRule(t, false) })
 	t.Run("one rule: a deletion with junk elsewhere", func(t *testing.T) { missingOneRule(t, true) })
 	t.Run("a gone row's file removed", func(t *testing.T) { missingGoneRow(t, false) })
@@ -811,6 +815,37 @@ func missingListCapped(t *testing.T) {
 	if !x.v.Snapshot().ReportOnly() || !hasStop(st, StopReportOnly) {
 		t.Errorf("the view is report-only %v and Status lists StopReportOnly %v; want both", x.v.Snapshot().ReportOnly(), hasStop(st, StopReportOnly))
 	}
+}
+
+// missingListDefault is the case of TestSentinelMissingSeenSegment of the
+// list's cap at its default, 1,024 (decision D5): 1,025 rows of segments
+// that are nowhere in the folder, added to the session's seen set as an
+// earlier session could have merged them, are found missing, so Status
+// lists the 1,024 whose first-missing times are oldest, then by object id,
+// and counts 1 more (finding report-only-list-default-unpinned of the
+// reviews of the sub-step's parts 1 to 4).
+func missingListDefault(t *testing.T) {
+	x := newSentFix(t, "list default", nil)
+	ids := sentinelIDs(1025)
+	for _, id := range ids {
+		e := state.SeenEntry{Tag: [16]byte{9}, Seq: 1}
+		copy(e.SHA256[:16], id[:])
+		x.v.seen.add(&e, 0)
+	}
+	x.clock.Advance(time.Minute)
+	mustRefresh(t, x.v)
+	st := x.v.Status()
+	t.Logf("%d missing, the list at its default: %d listed, %d more", len(ids), len(st.ReportOnly.Segments), st.ReportOnly.More)
+	if len(st.ReportOnly.Segments) != 1024 || st.ReportOnly.More != 1 {
+		t.Fatalf("1,025 missing: %d listed and %d more, want 1,024 and 1", len(st.ReportOnly.Segments), st.ReportOnly.More)
+	}
+	slices.SortFunc(ids, func(a, b wire.ObjectID) int { return bytes.Compare(a[:], b[:]) })
+	for i, s := range st.ReportOnly.Segments {
+		if s.ObjectID != ids[i] {
+			t.Fatalf("the list's entry %d is %v, want %v: the 1,024 lowest object ids, every first-missing time being the same", i, s.ObjectID, ids[i])
+		}
+	}
+	wantReportOnly(t, x.v, "1,025 missing", true, 1024)
 }
 
 // missingOneRule is the one-rule case of TestSentinelMissingSeenSegment:
@@ -1125,6 +1160,10 @@ func missingVerdictBeforeFailure(t *testing.T, save bool) {
 //     hours while its file is not ready;
 //   - its shard folder renamed "<xx> (1)" past the budget of folders and
 //     unlistable, also after a restart, and present again once listable;
+//     and renamed so while the device is off and never identified, the
+//     rows waiting by decision D1's clause for a shard folder past that
+//     budget that the last full listing could not list (finding
+//     far-prefix-clause-untested);
 //   - a shard folder renamed while the device is off, unlistable from the
 //     next Open, listable with its files not ready at 23 hours 11 minutes;
 //   - its shard folder renamed away and back each day: report-only at 24
@@ -1174,6 +1213,15 @@ func missingVerdictBeforeFailure(t *testing.T, save bool) {
 //     tried, its next try not come: every view it publishes is report-only,
 //     as its end is (finding grace-expiry-views-not-report-only).
 //
+// The rules it cites frame the cases above without being them: F-222, the
+// sentinel's own rule, whose 24 hours the test checks, stays in
+// ci/rules-later.txt until slice 5 shows that Commit writes nothing while
+// report-only (M2R-15), so by decision Q7 the test cites F-018, the file
+// present but not delivered that the 24 hours wait for, and F-188, whose
+// 24 hours they take, the closest it can. The 24 hours run from each row's
+// first-missing time, not from F-188's time of a file, which Status counts
+// and the test logs without checking.
+//
 // Scenario: SC-17 (partial).
 // Rules: F-018, F-188.
 // Break it by: treat a seen segment that is present but not delivered as
@@ -1185,8 +1233,12 @@ func missingVerdictBeforeFailure(t *testing.T, save bool) {
 // first-missing time past a shard's cap (the cap case fails); or save every
 // shard's file when one shard's times changed (the save case fails); or
 // count no shard folder that cannot be listed, whose name begins with a
-// row's shard name, as a place that could hold the row (the renamed-folder
-// cases fail at once); or count no file under another name, not ready,
+// row's shard name, as a place that could hold the row (the cases of a
+// shard folder renamed while the device is off, renamed and unlistable, and
+// renamed past the budget of folders and never identified fail at once); or
+// count such a folder only within the budget of folders, not one past it
+// that the last full listing could not list (the case of the folder never
+// identified fails at once); or count no file under another name, not ready,
 // whose name begins with a row's object id (the renamed-file cases fail at
 // once); or show the verdict, and save its first-missing times, only once
 // the refresh has listed packs/ and saved timers (the packs case fails); or
@@ -1204,6 +1256,7 @@ func TestSentinelGraceForUndeliveredSeenSegment(t *testing.T) {
 		{"a restart at 22 hours", graceRestartAt22h},
 		{"a renamed shard folder past the budget of folders, unlistable", graceFarFolder},
 		{"a shard folder renamed while the device is off", graceRenamedWhileOff},
+		{"a renamed shard folder past the budget of folders, unlistable, never identified", graceFarNeverIdentified},
 		{"its shard folder renamed away and back each day", graceDailyRename},
 		{"an Open that lists the folder at once, its files not ready", graceOpenListsAtOnce},
 		{"a file renamed after the folder's first listing", graceFileRenamedAfterFirstListing},
@@ -1458,6 +1511,37 @@ func graceRenamedWhileOff(t *testing.T) {
 	x.bumpFolder(renamed)
 	x.at(t0, 23*time.Hour+11*time.Minute)
 	x.outcome("a shard folder renamed while the device is off, unlistable from the next Open, listable at 23 h 11 min", t0, false, 3)
+}
+
+// graceFarNeverIdentified is the case of
+// TestSentinelGraceForUndeliveredSeenSegment of a seen segment's shard
+// folder renamed "<xx> (1)" while the device is off, past the budget of
+// folders, which a writer's folder "!junk" takes, and unlistable from the
+// next Open, so that no listing ever identified its files there: the rows
+// wait their 24 hours only by decision D1's clause for a shard folder past
+// that budget that the last full listing could not list, whose name begins
+// with their shard name (listSession.farFailedPrefix; finding
+// far-prefix-clause-untested of the reviews of the sub-step's parts 1 to
+// 4).
+func graceFarNeverIdentified(t *testing.T) {
+	var renamed string
+	x := newSentFix(t, "far never identified", func(o *Options, shard string) {
+		renamed = shard + " (1)"
+		o.caps = &tableCaps{keyRows: 4096, segBytes: 2 << 20, folderBytes: folderCost(renamed) + 4}
+	})
+	x.v.Close()
+	renameFile(t, x.root, "log/"+x.shard, "log/"+renamed)
+	plantFolder(t, x.root, "log/!junk")
+	x.set(x.closed, renamed, true)
+	x.offlineIn(renamed, true)
+	x.clock.Advance(time.Minute)
+	t0 := x.clock.Now()
+	x.v = mustOpen(t, x.wrap(), x.lv.u, x.o)
+	if n := x.v.Status().Overflow.ShardFolders; n != 1 {
+		t.Fatalf("Open counts %d shard folders past the budget of folders, want 1, the renamed one", n)
+	}
+	x.rowTimes(t0)
+	x.outcome("a renamed shard folder past the budget of folders, unlistable, never identified", t0, false, 3)
 }
 
 func graceDailyRename(t *testing.T) {
