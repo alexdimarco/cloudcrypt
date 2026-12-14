@@ -49,14 +49,15 @@ import (
 // changes, and its first-seen time is kept in timers and counted in
 // Status.Waiting.NotDelivered (lister.notReady; the main Claude session's
 // decision on finding unlistable-shard-folder-stops-open, which the owner
-// will confirm); once it can be listed, a file that the listing then finds
-// not delivered or not ready for the first time, at a seen segment's correct
-// name or at a name where the session identified a seen segment, takes the
+// will confirm); once it can be listed, a file of a seen segment that the
+// listing then reads not delivered or not ready, at the segment's correct
+// name or at a name where the session still identifies it, takes the
 // folder's first-seen time when that is earlier, one this device never saw
-// at that name included, and any other file a time of its own (lister.arrive;
-// finding not-ready-folder-clock-restarts-at-its-files of the third fix round
-// of the review of slice 4's part B1, narrowed by the owner's decision on
-// question Q31 of the slice 4 plan's section 8, its choice (a)). The
+// at that name included, and any other file a time of its own (lister.arrive,
+// whose doc gives the seen segments' files that keep a later time; finding
+// not-ready-folder-clock-restarts-at-its-files of the third fix round of the
+// review of slice 4's part B1, narrowed by the owner's decision on question
+// Q31 of the slice 4 plan's section 8, its choice (a)). The
 // first-seen time of a file of log/ not delivered or not ready is kept in
 // timers across a restart, also while its shard folder cannot be listed
 // (newListSession; F-188). A listing stops between two files once the
@@ -986,9 +987,13 @@ func (l *lister) listOne(fl *folderListing, shard string, far bool) error {
 		if failed == nil && !far {
 			fl.last[shard] = fl.times[shard].UnixNano()
 			// A folder that was not ready leaves the unlisted folders only
-			// now, the files of seen segments in it that the listing found
-			// not delivered or not ready having taken its first-seen time,
-			// when earlier than their own, as the listing went (arrive).
+			// now, the files of seen segments in it that the listing read
+			// and found not delivered or not ready having taken its
+			// first-seen time, when earlier than their own, as the listing
+			// went (arrive); a file the listing did not read, its next try
+			// not due (handle), and one at a name whose identification an
+			// earlier arrival dropped, which ofSeenSegment no longer knows,
+			// keep their own (arrive's doc).
 			delete(l.ls.unlisted, folderName(fl.kind, shard))
 			fl.listed[shard] = true
 		}
@@ -1994,37 +1999,53 @@ func (l *lister) keep(p *pendingSeg, seg *format.Segment, size int) {
 // In a shard folder that was not ready, which the listing lists now and
 // whose entry stays among the session's unlisted folders until the folder's
 // batch is saved (lister.listOne), a file of a seen segment (ofSeenSegment)
-// takes the folder's first-seen time when that is earlier than its own,
-// whether the listing finds it for the first time or found it before, so the
-// clock of a seen segment whose folder can be listed again while its file
-// cannot be read does not start again (F-188; the main Claude session's
-// decision on finding not-ready-folder-clock-restarts-at-its-files of the
-// third fix round of the review of slice 4's part B1, narrowed by the
-// owner's decision on question Q31). A seen segment's file found before has
-// a later time than its folder's when the Open after a restart lists the
-// folder, whose first-seen time timers holds, and the listing hands the file
-// over and then fails: a new session holds no unlisted folders until a
-// listing fails to list one (notReady), so the file takes the Open's time,
-// and the folder's time comes from timers only once that listing failed; the
-// next listing of the folder that hands the file over gives it the folder's
-// time (finding partial-listing-at-open-keeps-open-time-for-seen-file of the
-// review of the build of question Q31). The folder's time goes to the file
-// of any row the seen set holds when the folder is listed, one merged after
-// the folder could no longer be listed included, as from a copy in another
-// folder, for which the folder's time did not stand, so its file, even one
-// this device never saw, can be counted past F-188's 24 hours at once
-// (finding seen-row-newer-than-folder-spell-takes-folder-time of that
-// review). It goes to a seen segment whose file is at its correct name,
-// which its row records, or at a name where this device identified it in
-// that folder, but not to one whose files it never listed there under other
-// names, as in a folder renamed while the device was off that could not be
-// listed from the next Open, or a copy whose identification S4-11's budget
-// left out: those take a time of their own. A file at a seen segment's
-// correct name, or at a name where the session identified one, takes the
-// folder's time even when this device never saw a file there, so it can be
-// counted past F-188's 24 hours at once when the folder was not ready for 24
-// hours or more. Any other file keeps a time of its own, from the listing
-// that first finds it, as F-188's "since it first saw the file" says: one
+// that the listing reads takes the folder's first-seen time when that is
+// earlier than its own, whether the listing finds it for the first time or
+// found it before, so the clock of a seen segment whose folder can be
+// listed again while its file cannot be read does not start again (F-188;
+// the main Claude session's decision on finding
+// not-ready-folder-clock-restarts-at-its-files of the third fix round of
+// the review of slice 4's part B1, narrowed by the owner's decision on
+// question Q31). A seen segment's file found before has a later time than
+// its folder's when the Open after a restart lists the folder, whose
+// first-seen time timers holds, and the listing hands the file over and
+// then fails: a new session holds no unlisted folders until a listing
+// fails to list one (notReady), so the file takes the Open's time, and the
+// folder's time comes from timers only once that listing failed. The next
+// listing of the folder that reads the file gives it the folder's time when
+// the file is at the segment's correct name (finding
+// partial-listing-at-open-keeps-open-time-for-seen-file of the review of
+// the build of question Q31). In two cases the file keeps the Open's time
+// instead, and Status counts it from there. At a name where the session
+// identified the segment, ofSeenSegment knows the file only through that
+// identification, which the file's first arrival not delivered or not
+// ready drops (dropMisnamed, below), here the Open's, so a later listing
+// that finds it so again does not know it as a seen segment's file. And a
+// listing of the folder that is whole and comes before the file's next try,
+// 1 minute after the Open, as when the folder's time changed in that minute,
+// does not read the file (handle), and the folder leaves the unlisted ones
+// once its batch is saved (findings
+// partial-listing-at-open-still-open-for-identified-name and
+// whole-listing-before-file-retry-skips-hand-off of the re-check of that
+// fix, which the main Claude session leaves to the plan's sub-step 8,
+// changing this code no further). The folder's time goes to the
+// file of any row the seen set holds when the folder is listed, one merged
+// after the folder could no longer be listed included, as from a copy in
+// another folder, for which the folder's time did not stand, so its file,
+// even one this device never saw, can be counted past F-188's 24 hours at
+// once (finding seen-row-newer-than-folder-spell-takes-folder-time of the
+// review of the build of question Q31). It goes to a seen segment whose file
+// is at its correct name, which its row records, or at a name where this
+// device identified it in that folder while that identification stands, but
+// not to one whose files it never listed there under other names, as in a
+// folder renamed while the device was off that could not be listed from the
+// next Open, or a copy whose identification S4-11's budget left out: those
+// take a time of their own. A file at a seen segment's correct name, or at a
+// name where the session identified one, takes the folder's time even when
+// this device never saw a file there, so it can be counted past F-188's 24
+// hours at once when the folder was not ready for 24 hours or more. Any
+// other file keeps a time of its own, from the listing that first finds it,
+// as F-188's "since it first saw the file" says: one
 // that landed while the folder could not be listed (finding
 // handoff-reports-new-file-at-once), one that a listing of the folder handed
 // over before it failed part way (finding
@@ -2075,15 +2096,21 @@ func (l *lister) arrive(rel string, sig fileSig, claimed wire.ObjectID, fits boo
 // first-seen time when that is earlier: at the segment's correct name, the
 // one name its row records (the slice 4 plan's question Q29, (b)), or at a
 // name where the session identified the segment (misnamed, within the
-// budget of S4-11, which timers.Misnamed gives back after a restart). It
-// does not ask whether this device ever saw a file at rel, nor whether the
-// row was in the seen set while the folder could not be listed: a row
-// merged after that, as from a copy in another folder, counts too, though
-// the folder's time did not stand for its file (finding
-// seen-row-newer-than-folder-spell-takes-folder-time of the review of the
-// build of question Q31). A row that accepting the folder dropped (rowGone,
-// M2R-8) is no seen segment here, since it never counts for the sentinel
-// (the plan's 3.2 step 8).
+// budget of S4-11, which timers.Misnamed gives back after a restart), only
+// while that identification stands: arrive drops it at the file's first
+// arrival not delivered or not ready (dropMisnamed), so for a file found so
+// before at such a name it reports false, though the session identified
+// the segment there, and that file keeps a time of its own (finding
+// partial-listing-at-open-still-open-for-identified-name of the re-check of
+// the fix of finding partial-listing-at-open-keeps-open-time-for-seen-file,
+// left to the plan's sub-step 8). It does not ask whether this device ever
+// saw a file at rel, nor whether the row was in the seen set while the
+// folder could not be listed: a row merged after that, as from a copy in
+// another folder, counts too, though the folder's time did not stand for its
+// file (finding seen-row-newer-than-folder-spell-takes-folder-time of the
+// review of the build of question Q31). A row that accepting the folder
+// dropped (rowGone, M2R-8) is no seen segment here, since it never counts
+// for the sentinel (the plan's 3.2 step 8).
 func (l *lister) ofSeenSegment(rel string, claimed wire.ObjectID, fits bool) bool {
 	seen := func(id wire.ObjectID) bool {
 		r := l.set.row(id)
