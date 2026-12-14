@@ -119,3 +119,103 @@ func TestIdentifySizeCapFirst(t *testing.T) {
 	_, _, err := IdentifyPack(PackPath(wire.ObjectID{}), bigPack)
 	wantClass(t, err, wire.TooLarge)
 }
+
+// TestKeyFilePath checks the name of a key file. KeyFilePath writes
+// keys/<fileGen>-<hash32>.cck with the fileGen in decimal and no leading
+// zeros. ParseKeyFilePath reads back the fileGen and object id of exactly
+// the names KeyFilePath writes for a fileGen below 2^63: every name one
+// byte away from a valid name, by change, insertion or deletion, either
+// does not fit or is the name KeyFilePath writes for what it reads. Every
+// other name does not fit, so its file is read by content: a leading zero,
+// a fileGen of 2^63 or more, a sign, upper-case hex, a conflict suffix,
+// another folder or extension, and a name below keys/.
+// Rules: F-012, F-015, F-019, F-166.
+// Break it by: in ParseKeyFilePath, accept a fileGen with leading zeros.
+func TestKeyFilePath(t *testing.T) {
+	id := wire.ObjectIDOf([]byte("a key file"))
+	h := id.String()
+	if got, want := KeyFilePath(0, id), "keys/0-"+h+".cck"; got != want {
+		t.Fatalf("KeyFilePath(0) = %q, want %q", got, want)
+	}
+	if got, want := KeyFilePath(1<<63-1, id), "keys/9223372036854775807-"+h+".cck"; got != want {
+		t.Fatalf("KeyFilePath(2^63-1) = %q, want %q", got, want)
+	}
+	for _, gen := range []uint64{0, 1, 9, 10, 100, 1234567890, 1<<63 - 1} {
+		rel := KeyFilePath(gen, id)
+		g, got, ok := ParseKeyFilePath(rel)
+		if !ok || g != gen || got != id {
+			t.Fatalf("ParseKeyFilePath(%q) = %d, %v, %v", rel, g, got, ok)
+		}
+	}
+
+	misfits := []string{
+		"keys/00-" + h + ".cck",
+		"keys/01-" + h + ".cck",
+		"keys/0010-" + h + ".cck",
+		KeyFilePath(1<<63, id),
+		"keys/18446744073709551615-" + h + ".cck",
+		"keys/18446744073709551616-" + h + ".cck",
+		"keys/99999999999999999999999-" + h + ".cck",
+		"keys/+1-" + h + ".cck",
+		"keys/-1-" + h + ".cck",
+		"keys/1_0-" + h + ".cck",
+		"keys/0x1-" + h + ".cck",
+		"keys/ 1-" + h + ".cck",
+		"keys/1 -" + h + ".cck",
+		"keys/٣-" + h + ".cck",
+		"keys/１-" + h + ".cck",
+		"keys/-" + h + ".cck",
+		"keys/" + h + ".cck",
+		"keys/0" + h + ".cck",
+		"keys/0--" + h + ".cck",
+		"keys/0-" + strings.ToUpper(h) + ".cck",
+		"keys/0-" + h[:31] + ".cck",
+		"keys/0-" + h + "0.cck",
+		"keys/0-" + h + ".ccp",
+		"keys/0-" + h + ".CCK",
+		"keys/0-" + h,
+		"keys/0-" + h + ".cck.tmp",
+		"keys/0-" + h + " (1).cck",
+		"keys/0-" + h + ".cck/",
+		"keys/sub/0-" + h + ".cck",
+		"keys//0-" + h + ".cck",
+		"Keys/0-" + h + ".cck",
+		"0-" + h + ".cck",
+		"/keys/0-" + h + ".cck",
+		"packs/0-" + h + ".cck",
+		"keys/.0-" + h + ".cck",
+		"",
+	}
+	for _, rel := range misfits {
+		if g, got, ok := ParseKeyFilePath(rel); ok || g != 0 || got != (wire.ObjectID{}) {
+			t.Fatalf("ParseKeyFilePath(%q) = %d, %v, %v; want no fit", rel, g, got, ok)
+		}
+	}
+
+	valid := KeyFilePath(10, id)
+	try := func(rel string) {
+		g, got, ok := ParseKeyFilePath(rel)
+		if !ok {
+			if g != 0 || got != (wire.ObjectID{}) {
+				t.Fatalf("ParseKeyFilePath(%q) refused with %d, %v", rel, g, got)
+			}
+			return
+		}
+		if canon := KeyFilePath(g, got); canon != rel {
+			t.Fatalf("ParseKeyFilePath accepted %q, a name KeyFilePath writes as %q", rel, canon)
+		}
+	}
+	for i := 0; i <= len(valid); i++ {
+		for c := range 256 {
+			if i < len(valid) {
+				b := []byte(valid)
+				b[i] = byte(c)
+				try(string(b))
+			}
+			try(valid[:i] + string([]byte{byte(c)}) + valid[i:])
+		}
+		if i < len(valid) {
+			try(valid[:i] + valid[i+1:])
+		}
+	}
+}

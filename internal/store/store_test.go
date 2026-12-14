@@ -20,6 +20,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // newFolder returns the Store of a fresh, empty vault folder.
@@ -473,7 +474,9 @@ func TestPutNewFlushesFileBeforeRename(t *testing.T) {
 // vault folder itself has gone, as on an unplugged drive, and does not make
 // it again.
 // Rules: F-011, F-154.
-// Break it by: in makeFolders, create folders with os.MkdirAll.
+// Break it by: in PutNew, go on to makeFolders when lookKind cannot read the
+// vault folder, and in makeFolders, create folders with os.MkdirAll (each
+// alone leaves the other to refuse).
 func TestPutNewNeverCreatesVaultFolder(t *testing.T) {
 	f := newFolder(t)
 	if err := os.Remove(f.Root()); err != nil {
@@ -525,9 +528,9 @@ func TestListIgnoresTemporaryFiles(t *testing.T) {
 		shard string
 		want  []Item
 	}{
-		{KindKey, "", []Item{{"0-aa.cck", 1}}},
-		{KindPack, "", []Item{{"ab/x.ccp", 2}, {"cd/y (conflicted copy).ccp", 3}}},
-		{KindPack, "ab", []Item{{"ab/x.ccp", 2}}},
+		{KindKey, "", []Item{{Name: "0-aa.cck", Size: 1}}},
+		{KindPack, "", []Item{{Name: "ab/x.ccp", Size: 2}, {Name: "cd/y (conflicted copy).ccp", Size: 3}}},
+		{KindPack, "ab", []Item{{Name: "ab/x.ccp", Size: 2}}},
 		{KindPack, "ee", nil},
 		{KindSegment, "", nil},
 		{KindSegment, "ab", nil},
@@ -536,6 +539,9 @@ func TestListIgnoresTemporaryFiles(t *testing.T) {
 		got, err := f.List(ctx, c.kind, c.shard)
 		if err != nil {
 			t.Fatalf("List %v %q: %v", c.kind, c.shard, err)
+		}
+		for i := range got {
+			got[i].ModTime = time.Time{} // TestListModTime checks the times
 		}
 		if !slices.Equal(got, c.want) {
 			t.Fatalf("List %v %q = %v, want %v", c.kind, c.shard, got, c.want)

@@ -107,6 +107,34 @@ func decodeObjectHeader(file []byte, magic string) (ObjectHeader, error) {
 	return h, nil
 }
 
+// ReadPackHeader reads a pack's header from its first 42 bytes, b, with
+// the checks of F-161 step 3 in their order: the magic of a pack (F-020,
+// F-024), the format major (F-025), minReader against the minor (F-029)
+// and against the build level (F-030), then the minor (F-028); then the
+// key id and salt (F-087). It reads nothing after the 42 bytes, so b may be
+// the whole file or only its start, as a reader that reads a pack by range
+// takes it (design M2 5.7), and it derives no key. Fewer than 42 bytes is
+// refused as malformed with wire.ErrEndOfInput, which a reader that has not
+// checked the file against its name classes as not delivered (F-008,
+// F-161, F-163). A segment's header is refused for its magic: F-020 checks
+// the magic against the type of the folder the file was found in.
+func ReadPackHeader(b []byte) (ObjectHeader, error) { return readObjectHeader(b, packMagic) }
+
+// ReadSegmentHeader reads a segment's header from its first 42 bytes, b,
+// as ReadPackHeader reads a pack's, with a segment's magic (F-020, F-099).
+func ReadSegmentHeader(b []byte) (ObjectHeader, error) {
+	return readObjectHeader(b, segmentMagic)
+}
+
+// readObjectHeader reads the header of the type whose magic is given from
+// the first 42 bytes of b, refusing fewer as an end of input.
+func readObjectHeader(b []byte, magic string) (ObjectHeader, error) {
+	if len(b) < ObjectHeaderSize {
+		return ObjectHeader{}, refusal(wire.Malformed, len(b), wire.ErrEndOfInput)
+	}
+	return decodeObjectHeader(b, magic)
+}
+
 // appendObjectHeader appends the 42 bytes of h with the given magic and
 // format major 0.
 func appendObjectHeader(b []byte, magic string, h ObjectHeader) []byte {

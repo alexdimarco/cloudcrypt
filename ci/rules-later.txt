@@ -11,10 +11,12 @@
 # Device-local state, the reader's merge and the commit path (M2).
 F-081 M2 The recorded fileGen and key generation are device-local state, the anchors M2 builds in internal/state (design 12, M2; Condition 7).
 F-082 M2 The Locked state needs the fileGen F-081 records and the set-aside of doctor --accept-folder (SC-35), both M2's.
+F-084 M2 The engine's Create, which setup will call, refuses a keys/ folder holding a file a reader would consider; M2's slice 4 brings TestCreateRefusesNonEmptyKeys (M2 design 1.3, 12; M2-D38). Moved from M4; the offer to join is the setup command's explanation text (M4), no longer part of the rule (draft 5).
 F-096 M2 Reusing a chunk already in a pack is the commit path of internal/engine, M2's; M1's PackBuilder only dedups inside one pack.
 F-109 M2 Choosing inline chunks or packs for a commit's new chunks is the commit path of internal/engine, M2's; M1's EncodeSegment enforces only F-110's caps, and only the vector helper makes the choice.
 F-114 M2 Reusing an inline chunk of another segment is the commit path with inline small chunks, M2's.
 F-162 M2 What a reader remembers about refused files is local state, M2's (format-spec section 11).
+F-164 M2 The engine's Open refuses the whole vault when it authenticated no key file of it and every key file it considers is of another minor; M2's slice 4 brings TestOpenRefusesOtherBuildVault (M2 design 1.3, 5.2 step 2, 11.3; M2-D66). Moved from M4, since M2 builds the open flow.
 F-165 M2 Stopping writes after a key file of another minor uses the device's anchors and the set-aside of doctor --accept-folder (SC-35), both M2's; the status text is the agent's (M4).
 F-171 M2 The recorded vault id is device-local state beside the vault-folder sentinel (design 6.6), M2's; M1's unlock functions take the key files their caller gives, and doctor only shows each key file's vault id.
 F-185 M2 The acceptance filter for segments under retired keys is M2's (design 12, M2, condition R7-26), with M7's key-file side.
@@ -23,11 +25,53 @@ F-188 M2 Retrying a file that is not delivered, and the 24 hours before it is re
 F-189 M2 The effective minWriter needs the merged raise-min-writer records and the device's authenticated key files, M2's merge and anchors; its status text is the agent's (M4).
 F-197 M2 What a writer puts in a seen-list entry comes from its merge state, M2's commit path; no reader can check it from the bytes.
 
+# The rules M2 adds in format-spec draft 5 (M2 design 11.1). Each line names
+# the slice of M2 design section 12 whose tests bring the rule. As the M2R-15
+# note there says, a rule whose Commit-refusal half is slice 5's, or whose
+# hold half is slice 6's, keeps its line until the slice that completes it.
+# F-198 has no line: the store's tests in slice 1 cite it. F-236, added in
+# draft 6 after the owner's answer to the M2 design's question 4, has none
+# either: the store's tests cite it.
+F-207 M2 Placement by parent id, Recovered at once, orphan roots, their release by the release set, and each conflict copy's own placement are tested in internal/tree (TestMergeParentCases, TestMergeOrphans). Untested in M2: the engine's orphan clock (M2 design 5.3.1), which releases a root once 1 hour and a full listing have passed, M2's slice 4 (TestOrphanReleasedAfterHourAndFullListing). Untested after it: doctor listing a record placed by its own node or by a file, which is doctor's (M4); by the slice 4 plan's decision Q7 that test cites F-207 only beside doctor's test, so slice 4 relabels this line M4.
+F-212 M2 Reading keys/ before any segment in each refresh, with the hold recorded first, is the engine's acceptance work, M2's slice 6 (TestRefreshKeysFirst).
+F-213 M2 Supersession, current keys and refusing an older key are the engine's key-file processing, M2's slice 4 (TestOpenRefusesOlderKey); the owner accepted the rule's text on 2026-12-09 (the M2 design's question 3).
+F-214 M2 Retired keys are the engine's acceptance work, M2's slice 6 (TestRetirementSparesCurrentKey); the owner accepted the rule's text on 2026-12-09 (the M2 design's question 3).
+F-215 M2 Counting blocks and runs are the engine's acceptance work, M2's slice 6 (TestCountingBlocksFollowNewestKeyFiles); the owner accepted the rule's text on 2026-12-09 (question 3).
+F-216 M2 The walk of a run is the acceptance filter, M2's slice 6 (TestAcceptanceFilterCases); the owner accepted the rule's text on 2026-12-09 (question 3).
+F-217 M2 Waiting under a retired key, and its report, are the acceptance filter, M2's slice 6; the owner accepted the rule's text on 2026-12-09 (question 3).
+F-218 M2 Refusal and the refused facts are the acceptance filter, M2's slice 6 (TestRefusedFactsSurviveRemoval, TestReadRefusedVersion); the owner accepted the rule's text on 2026-12-09 (question 3).
+F-219 M2 Judging again, and reversal, are the acceptance filter, M2's slice 6 (TestReversalAfterUnlock, TestReversalAfterSegmentLeft); the owner accepted the rule's text on 2026-12-09 (question 3).
+F-220 M2 The merge hold is M2's slice 6 (TestHoldEnds, TestHoldWhileKeyFileArrives); the owner accepted the rule's text on 2026-12-09 (question 3).
+F-221 M2 The current key generation is the engine's key-file processing, M2's slice 4, whose tests show Locked by a higher key generation.
+# The slice-4 tests named on the lines of F-222 to F-226 add their "Rules:"
+# citation of that rule only in the slice that removes its line, since
+# TestRuleCoverage fails when a rule listed here is cited by a test.
+F-222 M2 The seen set, the sentinel and report-only are the engine's reading, M2's slice 4; the line stays until slice 5 shows that Commit then writes nothing (M2R-15). The owner accepted the 24-hour grace on 2026-12-09 (the M2 design's question 5).
+F-223 M2 An older vault is the engine's reading, M2's slice 4 (TestOlderVaultUndeliveredKeyFile, TestOpenCurrentKeyFileGone); the line stays until slice 5 shows that Commit then writes nothing (M2R-15).
+F-224 M2 Locked by a higher key generation is M2's slice 4, its Commit refusal slice 5's and its hold half slice 6's (TestHoldEnds), so the line stays until slice 6 (M2R-15); the owner accepted the rule's text on 2026-12-09 (question 3).
+F-225 M2 Setting aside is the engine's reading, M2's slice 4; that writes then resume is slice 5's, and the lapse of an absent trigger's entry is slice 6's (TestHoldEnds), so the line stays until slice 6 (M2R-15).
+F-226 M2 Accepting the folder is M2's slice 4 (the write-back and the rebuild), slice 5 (nothing sealed under a key no key file holds) and slice 6 (vanished hold triggers, TestHoldEnds), so the line stays until slice 6 (M2R-15).
+F-227 M2 Packs before the segment, each found at its full size, is the engine's commit path, M2's slice 5 (TestCommitWriteOrder).
+F-228 M2 The record of own segments and the fresh tag are the engine's commit path, M2's slice 5 (TestCommitCrashTable, TestLostStateRejoin; M2R-44).
+F-229 M2 No write against a stale view is the engine's commit path, M2's slice 5 (TestCommitStale).
+F-230 M2 A new version ending its base's whole group is the engine's commit path, M2's slice 5 (TestCommitNamesWholeGroup, TestCommitDiscardsAllIsDelete).
+F-231 M2 The batching floor is the engine's commit path, M2's slice 5 (TestCommitFloor).
+F-232 M2 One commit is one segment, and a batch too large is refused before anything is written: the engine's commit path, M2's slice 5 (TestBatchTooLargeWritesNothing, TestSplitBatchKeepsUnits).
+F-233 M2 Withholding, warn-only, is the engine's reading, M2's slice 4 (TestWithholdingWarnOnly).
+F-234 M2 Using a newer-format segment's body fields for the filter needs format.OpenSegmentChain (slice 1) and the acceptance filter, M2's slice 6, whose tests bring the test.
+F-235 M2 A segment the filter refused still supplying inline chunks is the engine's read path with the acceptance filter, M2's slice 6.
+
 # The agent, the command line and unlock (M4).
-F-084 M4 Setup is the setup command (design 5.1), M4's; M1 has no setup.
-F-164 M4 Refusing the whole vault needs the open and unlock flow over every key file a device considers (design 5.6), M4's; M1's ParseKeyFile refuses each such file (F-027), and doctor's offline refusal is F-186.
 F-190 M4 Choosing the key files whose cutoff blocks a new key file copies is the work of the commands that write one: password and recover in M4, replace-key in M7; M1's EncodeKeyFile copies the blocks its caller gives.
 F-191 M4 The Locked status text and the offer of the recovery key are the agent's and the command line's (design 5.1), M4's.
+
+# Rules M2's merge adds whose merge the tree's tests check, and whose last
+# untested clause is a record that doctor lists: layout decision L-4 gives
+# those listings to doctor's own pass, M4's, so the test of each listing
+# removes its line.
+F-200 M4 The merge's counted bases, a refused base replaced only within its node (draft 6), are tested in internal/tree (TestMergeCountedBases); untested is only the rule's last clause, doctor listing a record whose base names another node's version, which layout decision L-4 gives doctor's own pass (M4).
+F-202 M4 A move's inherited content, and its waiting and no-version cases (draft 6), are tested in internal/tree (TestMergeMoves, TestMergeMoveBaseOtherNode); untested is only doctor listing a move whose chain reaches a delete, which layout decision L-4 gives doctor's own pass (M4).
+F-203 M4 Discards, void nodes and the version that ends one are tested in internal/tree (TestMergeDiscards, TestMergeOppositeDiscardsResolvable); untested is only doctor listing a discard whose target is another node's version or all zero bytes, which layout decision L-4 gives doctor's own pass (M4).
 
 # Key replacement and key forks (M7).
 F-071 M7 Chaining a key fork's losing key is M7's fork handling (design 12, M7); M1's EncodeKeyFile seals a cutoff block its caller builds and decides nothing about forks.

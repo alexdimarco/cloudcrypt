@@ -9,6 +9,8 @@
 package platform
 
 import (
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -17,8 +19,8 @@ import (
 // TestFsyncDirCalledAfterRenameForFileFolder checks that on unix
 // WriteFileAtomic flushes the file's own folder, through the real fsyncDir,
 // and only after the rename has published the file (design 6.1 principle 1).
-// Break it by: move the fsyncDir call in WriteFileAtomic above the rename, or
-// delete it.
+// Break it by: move the fsyncDir call in WriteFileAtomicFunc above the
+// rename, or delete it.
 func TestFsyncDirCalledAfterRenameForFileFolder(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "state.bin")
@@ -70,8 +72,8 @@ func TestSyncDirFlushesFolder(t *testing.T) {
 // TestWriteFileAtomicModes checks that the published file has the requested
 // permission bits and that a missing parent folder is created with no group or
 // other access (mode 0700, design 8.6).
-// Break it by: drop tmp.Chmod(perm) in WriteFileAtomic, or create parent
-// folders with 0o755.
+// Break it by: drop tmp.Chmod(perm) in WriteFileAtomicFunc, or create
+// parent folders with 0o755.
 func TestWriteFileAtomicModes(t *testing.T) {
 	sub := filepath.Join(t.TempDir(), "new")
 	p := filepath.Join(sub, "f")
@@ -97,8 +99,8 @@ func TestWriteFileAtomicModes(t *testing.T) {
 // TestWriteFileAtomicKeepsOnlyPermissionBits checks that WriteFileAtomic sets
 // only the permission bits of perm: setuid, setgid and sticky never reach the
 // published file, whose mode is set explicitly (design 7.6).
-// Break it by: in WriteFileAtomic, pass perm to Chmod without masking it with
-// os.ModePerm.
+// Break it by: in WriteFileAtomicFunc, pass perm to Chmod without masking it
+// with os.ModePerm.
 func TestWriteFileAtomicKeepsOnlyPermissionBits(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "f")
 	if err := WriteFileAtomic(p, []byte("x"), 0o750|os.ModeSetuid|os.ModeSetgid|os.ModeSticky); err != nil {
@@ -110,5 +112,34 @@ func TestWriteFileAtomicKeepsOnlyPermissionBits(t *testing.T) {
 	}
 	if got := fi.Mode(); got != 0o750 {
 		t.Fatalf("file mode = %v, want -rwxr-x--- with no special bits", got)
+	}
+}
+
+// TestWriteFileAtomicFuncModes checks that WriteFileAtomicFunc gives the
+// published file the permission bits of perm and only those, as
+// WriteFileAtomic does: 0640 stays 0640, and setuid, setgid and sticky are
+// dropped from 0750.
+// Break it by: in WriteFileAtomicFunc, drop the tmp.Chmod call.
+func TestWriteFileAtomicFuncModes(t *testing.T) {
+	dir := t.TempDir()
+	for i, c := range []struct{ perm, want os.FileMode }{
+		{0o640, 0o640},
+		{0o750 | os.ModeSetuid | os.ModeSetgid | os.ModeSticky, 0o750},
+	} {
+		p := filepath.Join(dir, fmt.Sprintf("f%d", i))
+		err := WriteFileAtomicFunc(p, c.perm, func(w io.Writer) error {
+			_, err := io.WriteString(w, "x")
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := fi.Mode(); got != c.want {
+			t.Fatalf("perm %v: file mode = %v, want %v", c.perm, got, c.want)
+		}
 	}
 }

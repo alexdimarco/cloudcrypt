@@ -256,9 +256,9 @@ func TestSegmentRoundTrip(t *testing.T) {
 // with another vault key makes OpenSegment refuse it whole, with a typed
 // error.
 // Rules: F-008, F-009, F-048, F-099, F-100, F-116.
-// Break it by: in OpenSegment, open the sealed block with associated data
-// that leaves out the header's hash (a flipped salt or key-id byte then
-// still opens or fails only by chance).
+// Break it by: in segmentAD, leave out the header's hash, so that neither
+// the encoder nor openSegment binds the header (a flipped key-id byte then
+// still opens).
 func TestSegmentTamperEveryByte(t *testing.T) {
 	vk := objTestVaultKey()
 	file := segTestEncode(t, segTestSegment(t), segTestRecords(t))
@@ -559,5 +559,156 @@ func TestSegmentInlineData(t *testing.T) {
 			t.Fatalf("%+v: %q, %v; want ErrChunkIDMismatch", c, got, err)
 		}
 		wantClass(t, err, wire.Malformed)
+	}
+}
+
+// segTestSealBody seals body as a segment under the test key, as F-099 and
+// F-048 state, with the header segTestHeader and a fixed salt, so a test
+// can open a body the encoder refuses to write, such as one that holds an
+// unknown must-understand record.
+func segTestSealBody(t testing.TB, body []byte) []byte {
+	t.Helper()
+	h := segTestHeader
+	h.Salt = [16]byte{0x5a, 0x17}
+	header := appendObjectHeader(nil, segmentMagic, h)
+	lk, err := seal.FileKey(objTestVaultKey(), h.Salt[:], seal.PurposeLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lk.Wipe()
+	sealed, err := seal.Seal(seal.TestOnlySource("format-segment-sealed-body"), &lk, body, segmentAD(header))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return append(header, sealed...)
+}
+
+// TestOpenSegmentChain checks the reader that gives the acceptance filter
+// the chain fields of a newer-format segment (design M2 5.5.1). A segment
+// whose only refusal is an unknown must-understand record or field comes
+// back held: its header and its body fields from the writer level to the
+// seen list, exactly as written, with no inline table and no records. A
+// segment that opens normally comes back as OpenSegment gives it, not
+// held. Every other refusal is OpenSegment's, with no segment: a chain
+// field, record or inline chunk that breaks its rule beside the
+// must-understand item (F-116), any changed bit, any cut, and another
+// vault key.
+// Rules: F-008, F-036, F-102, F-103, F-104, F-108, F-111, F-116.
+// Break it by: in OpenSegmentChain, drop the held segment's seen list (set
+// its Seen to nil before returning it).
+func TestOpenSegmentChain(t *testing.T) {
+	vk := objTestVaultKey()
+	file := segTestEncode(t, segTestSegment(t), segTestRecords(t))
+	want, err := OpenSegment(file, vk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, held, err := OpenSegmentChain(file, vk)
+	if err != nil || held || !reflect.DeepEqual(got, want) {
+		t.Fatalf("a segment that opens: %+v, held %v, %v; want OpenSegment's segment, not held", got, held, err)
+	}
+
+	withField := func(tag byte) []byte {
+		return recTestFromMap(0x03, map[byte][]byte{0x01: recTestNode[:], 0x09: recTestV1[:], 0x0a: recTestI64(5), tag: {9}})
+	}
+	holds := map[string][]byte{
+		"intent record":                       {0x86, 0x00},
+		"unknown must-understand kind":        {0xc0, 0x01, 0xff},
+		"unknown must-understand field 0xff":  withField(0xff),
+		"unknown must-understand field 0x9a":  withField(0x9a),
+		"intent record before a known record": nil, // built below
+	}
+	firstOfTag := func(b *segTestBody) { b.seq, b.prev, b.seen, b.label = 1, [32]byte{}, nil, nil }
+	for _, name := range slices.Sorted(maps.Keys(holds)) {
+		for _, first := range []bool{false, true} {
+			b := segTestValidBody(t)
+			if first {
+				firstOfTag(&b)
+			}
+			if extra := holds[name]; extra != nil {
+				b.records = append(b.records, extra)
+			} else {
+				b.records = append([][]byte{{0x86, 0x00}}, b.records...)
+			}
+			file := segTestSealBody(t, b.bytes())
+			if _, err := OpenSegment(file, vk); !errors.Is(err, ErrMustUnderstand) {
+				t.Fatalf("%s: OpenSegment = %v, want ErrMustUnderstand", name, err)
+			}
+			s, held, err := OpenSegmentChain(file, vk)
+			if err != nil || !held || s == nil {
+				t.Fatalf("%s: OpenSegmentChain = %+v, held %v, %v; want a held segment", name, s, held, err)
+			}
+			h, _, err := ParseSegment(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s.Header != h || s.WriterLevel != b.level || s.DeviceTag != b.tag || s.Seq != b.seq || s.Prev != b.prev ||
+				s.Time != b.time || s.Label != string(b.label) || !slices.Equal(s.Seen, b.seen) {
+				t.Fatalf("%s: held segment %+v does not carry the body's chain fields", name, s)
+			}
+			if s.Inline != nil || s.RecordCount() != 0 {
+				t.Fatalf("%s: held segment has %d inline chunks and %d records, want none", name, len(s.Inline), s.RecordCount())
+			}
+			for i := range s.Records() {
+				t.Fatalf("%s: a held segment yields record %d", name, i)
+			}
+		}
+	}
+
+	hold := []byte{0x86, 0x00}
+	refusals := map[string]func(b *segTestBody){
+		"malformed record after the hold":   func(b *segTestBody) { b.records = append(b.records, hold, []byte{0x03, 0x00}) },
+		"malformed record before the hold":  func(b *segTestBody) { b.records = append([][]byte{{0x03, 0x00}}, append(b.records, hold)...) },
+		"record above 1 MiB after the hold": func(b *segTestBody) { b.records = append(b.records, hold, recTestBigRecord()) },
+		"inline chunk with a wrong id":      func(b *segTestBody) { b.inline[0].ID[0] ^= 1; b.records = append(b.records, hold) },
+		"writer level 0":                    func(b *segTestBody) { b.level = 0; b.records = append(b.records, hold) },
+		"zero device tag":                   func(b *segTestBody) { b.tag = [16]byte{}; b.records = append(b.records, hold) },
+		"sequence 0":                        func(b *segTestBody) { b.seq = 0; b.records = append(b.records, hold) },
+		"sequence 1 with a previous hash":   func(b *segTestBody) { b.seq = 1; b.records = append(b.records, hold) },
+		"sequence 2 with no previous hash":  func(b *segTestBody) { b.prev = [32]byte{}; b.records = append(b.records, hold) },
+		"seen list out of order":            func(b *segTestBody) { slices.Reverse(b.seen); b.records = append(b.records, hold) },
+		"own tag in the seen list":          func(b *segTestBody) { b.seen[1].Tag = b.tag; b.records = append(b.records, hold) },
+		"seen count above the entries":      func(b *segTestBody) { b.seenCount = 900; b.records = append(b.records, hold) },
+		"label of 65 bytes":                 func(b *segTestBody) { b.label = make([]byte, 65); b.records = append(b.records, hold) },
+		"raise-min-writer above the writer": func(b *segTestBody) {
+			b.records = append(b.records, hold, recTestFromMap(0x85, map[byte][]byte{0x0c: {0, 2}}))
+		},
+		"inline entry naming no table chunk": func(b *segTestBody) { b.inline = nil; b.records = append(b.records, hold) },
+	}
+	for _, name := range slices.Sorted(maps.Keys(refusals)) {
+		b := segTestValidBody(t)
+		refusals[name](&b)
+		file := segTestSealBody(t, b.bytes())
+		_, wantErr := OpenSegment(file, vk)
+		if wantErr == nil || errors.Is(wantErr, ErrMustUnderstand) {
+			t.Fatalf("%s: OpenSegment = %v; the case must be refused for another reason", name, wantErr)
+		}
+		s, held, err := OpenSegmentChain(file, vk)
+		if s != nil || held || err == nil || err.Error() != wantErr.Error() || wire.ClassOf(err) != wire.ClassOf(wantErr) {
+			t.Fatalf("%s: OpenSegmentChain = %+v, held %v, %v; want OpenSegment's refusal %v", name, s, held, err, wantErr)
+		}
+	}
+
+	b := segTestValidBody(t)
+	b.records = append(b.records, hold)
+	heldFile := segTestSealBody(t, b.bytes())
+	for i := range heldFile {
+		for _, bit := range []byte{0x01, 0x80} {
+			c := slices.Clone(heldFile)
+			c[i] ^= bit
+			_, wantErr := OpenSegment(c, vk)
+			if s, held, err := OpenSegmentChain(c, vk); s != nil || held || wire.ClassOf(err) == 0 || wantErr == nil || err.Error() != wantErr.Error() {
+				t.Fatalf("flipping bit %#x of byte %d of a held segment: %+v, held %v, %v; want OpenSegment's refusal %v", bit, i, s, held, err, wantErr)
+			}
+		}
+	}
+	for n := range len(heldFile) {
+		_, wantErr := OpenSegment(heldFile[:n], vk)
+		if s, held, err := OpenSegmentChain(heldFile[:n], vk); s != nil || held || wire.ClassOf(err) == 0 || wantErr == nil || err.Error() != wantErr.Error() {
+			t.Fatalf("held segment cut to %d bytes: %+v, held %v, %v; want OpenSegment's refusal %v", n, s, held, err, wantErr)
+		}
+	}
+	if s, held, err := OpenSegmentChain(heldFile, objTestOtherKey()); s != nil || held || !errors.Is(err, wire.NotAuthentic) {
+		t.Fatalf("held segment under another vault key: %+v, held %v, %v; want not authentic", s, held, err)
 	}
 }

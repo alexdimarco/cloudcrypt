@@ -147,25 +147,62 @@ func ParseSegment(file []byte) (ObjectHeader, []byte, error) {
 // nothing (F-116): any failure returns no segment. Offsets in the body's
 // errors count from the start of the body.
 func OpenSegment(file []byte, vaultKey *seal.Key) (*Segment, error) {
+	_, _, s, err := openSegment(file, vaultKey)
+	return s, err
+}
+
+// OpenSegmentChain is OpenSegment for the acceptance filter, which needs
+// the device tag, sequence number and previous-segment hash of every
+// segment under a retired key, a newer-format one included (design M2
+// 5.5.1). It authenticates and decodes the whole segment as OpenSegment
+// does. When the only refusal is ErrMustUnderstand, an unknown
+// must-understand record or field (F-036), the segment comes back held:
+// held is true, err is nil, and the segment holds its header and its body
+// fields from the writer level to the seen list, each checked as
+// OpenSegment checks it, with no inline table and no records, so Records
+// yields nothing and InlineData refuses every entry. No record of a held
+// segment is ever merged, and a chunk inline in one is "waiting" (F-176),
+// which the caller decides from held. A segment that opens comes back as
+// OpenSegment gives it, with held false. Any other refusal, which wins over
+// the hold (F-116), is returned as OpenSegment returns it, with no segment.
+func OpenSegmentChain(file []byte, vaultKey *seal.Key) (seg *Segment, held bool, err error) {
+	h, body, s, err := openSegment(file, vaultKey)
+	if !errors.Is(err, ErrMustUnderstand) {
+		return s, false, err
+	}
+	// The hold is the last refusal DecodeSegmentBody gives: every field
+	// before the records was read and checked, so reading them again
+	// cannot fail.
+	c := &Segment{Header: h}
+	if err := c.decodeChain(wire.NewReader(body)); err != nil {
+		return nil, false, err
+	}
+	return c, true, nil
+}
+
+// openSegment is OpenSegment that also returns the segment's header and its
+// body, the sealed block's plaintext, once the block authenticated.
+func openSegment(file []byte, vaultKey *seal.Key) (ObjectHeader, []byte, *Segment, error) {
 	h, sealed, err := ParseSegment(file)
 	if err != nil {
-		return nil, err
+		return ObjectHeader{}, nil, nil, err
 	}
 	lk, err := seal.FileKey(vaultKey, h.Salt[:], seal.PurposeLog)
 	if err != nil {
-		return nil, fmt.Errorf("format: %w", err)
+		return ObjectHeader{}, nil, nil, fmt.Errorf("format: %w", err)
 	}
 	defer lk.Wipe()
 	body, err := seal.Open(&lk, sealed, segmentAD(file[:ObjectHeaderSize]))
 	if err != nil {
-		return nil, openRefusal(ObjectHeaderSize, err)
+		return ObjectHeader{}, nil, nil, openRefusal(ObjectHeaderSize, err)
 	}
 	idk, err := seal.ChunkIDKey(vaultKey)
 	if err != nil {
-		return nil, fmt.Errorf("format: %w", err)
+		return ObjectHeader{}, nil, nil, fmt.Errorf("format: %w", err)
 	}
 	defer idk.Wipe()
-	return DecodeSegmentBody(h, body, &idk)
+	s, err := DecodeSegmentBody(h, body, &idk)
+	return h, body, s, err
 }
 
 // segmentAD returns the segment block's associated data (F-048).
@@ -182,40 +219,7 @@ func segmentAD(header []byte) []byte { return headerAD(segADLabel, header) }
 func DecodeSegmentBody(h ObjectHeader, body []byte, chunkIDKey *seal.Key) (*Segment, error) {
 	s := &Segment{Header: h}
 	r := wire.NewReader(body)
-	var err error
-	if s.WriterLevel, err = r.U16(); err != nil {
-		return nil, err
-	}
-	if s.WriterLevel < 1 || s.WriterLevel > h.Minor {
-		return nil, refusal(wire.Malformed, 0, errSegWriterLevel)
-	}
-	if err := r.Copy(s.DeviceTag[:]); err != nil {
-		return nil, err
-	}
-	if s.DeviceTag == ([16]byte{}) {
-		return nil, refusal(wire.Malformed, 2, errSegDeviceTag)
-	}
-	if s.Seq, err = r.U64(); err != nil {
-		return nil, err
-	}
-	if s.Seq == 0 {
-		return nil, refusal(wire.Malformed, 18, errSegSeq)
-	}
-	if err := r.Copy(s.Prev[:]); err != nil {
-		return nil, err
-	}
-	if (s.Seq == 1) != (s.Prev == [32]byte{}) {
-		return nil, refusal(wire.Malformed, 26, errSegPrev)
-	}
-	if s.Time, err = r.I64(); err != nil {
-		return nil, err
-	}
-	label, err := r.Prefixed(wire.LenU8, segMaxLabel)
-	if err != nil {
-		return nil, err
-	}
-	s.Label = string(label)
-	if err := s.decodeSeen(r); err != nil {
+	if err := s.decodeChain(r); err != nil {
 		return nil, err
 	}
 	inline, err := s.decodeInline(r, chunkIDKey)
@@ -247,6 +251,46 @@ func DecodeSegmentBody(h ObjectHeader, body []byte, chunkIDKey *seal.Key) (*Segm
 		return nil, hold
 	}
 	return s, nil
+}
+
+// decodeChain reads the body fields from the writer level to the seen list
+// into s, whose Header is set, and checks each (F-101 to F-104, F-107,
+// F-108): the fields a reader walks a device tag's chain by.
+func (s *Segment) decodeChain(r *wire.Reader) error {
+	var err error
+	if s.WriterLevel, err = r.U16(); err != nil {
+		return err
+	}
+	if s.WriterLevel < 1 || s.WriterLevel > s.Header.Minor {
+		return refusal(wire.Malformed, 0, errSegWriterLevel)
+	}
+	if err := r.Copy(s.DeviceTag[:]); err != nil {
+		return err
+	}
+	if s.DeviceTag == ([16]byte{}) {
+		return refusal(wire.Malformed, 2, errSegDeviceTag)
+	}
+	if s.Seq, err = r.U64(); err != nil {
+		return err
+	}
+	if s.Seq == 0 {
+		return refusal(wire.Malformed, 18, errSegSeq)
+	}
+	if err := r.Copy(s.Prev[:]); err != nil {
+		return err
+	}
+	if (s.Seq == 1) != (s.Prev == [32]byte{}) {
+		return refusal(wire.Malformed, 26, errSegPrev)
+	}
+	if s.Time, err = r.I64(); err != nil {
+		return err
+	}
+	label, err := r.Prefixed(wire.LenU8, segMaxLabel)
+	if err != nil {
+		return err
+	}
+	s.Label = string(label)
+	return s.decodeSeen(r)
 }
 
 // decodeSeen reads the seen list: at most 1,024 entries in ascending order

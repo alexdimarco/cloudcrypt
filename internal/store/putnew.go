@@ -49,6 +49,20 @@ const linkFallback = runtime.GOOS != "windows"
 // F-182). It creates the kind and shard folders it needs, flushing the
 // parent of each (F-183), but never the vault folder itself.
 //
+// It writes only in the kind's folder that List reads, the entry of the
+// vault folder named exactly keys, packs or log that is a folder and not a
+// link (proposed F-198). Where the vault folder has none and a link of that
+// name, or an entry whose name differs from it only in letter case, stands
+// in its place, PutNew writes nothing and returns ErrLayout, naming the
+// entry; so it does when an entry of exactly that name is not a folder.
+// Any other entry on the file's path that exists and is not a folder, a
+// link among them, fails the write: PutNew never writes through a link
+// that is there when it looks (F-017). It looks by name and then writes by
+// path, so a folder swapped for a link between the two is followed once,
+// and the file can land where the link leads; the commit's check that its
+// packs are present then fails, and no segment names such a pack. This is
+// a stated residual, as Inspect states its own (M2 design 13.1).
+//
 // If the name exists with the same bytes, the write has already happened and
 // PutNew succeeds; with other bytes it returns ErrNameTaken and leaves the
 // existing file as it is (F-156). A file system with neither an exclusive
@@ -61,6 +75,16 @@ func (f *Folder) PutNew(ctx context.Context, kind Kind, name string, r io.Reader
 	final, err := f.path(kind, name)
 	if err != nil {
 		return err
+	}
+	dir, _, _ := kind.folder()
+	state, entry, err := f.lookKind(dir)
+	switch {
+	case err != nil:
+		return fmt.Errorf("store: put %v %s: %w", kind, name, err)
+	case state == kindStandIn:
+		return fmt.Errorf("store: put %v %s: %s: %w", kind, name, standIn(dir, entry), ErrLayout)
+	case state == kindNotFolder:
+		return fmt.Errorf("store: put %v %s: %q is not a folder: %w", kind, name, entry, ErrLayout)
 	}
 	if err := f.makeFolders(filepath.Dir(final)); err != nil {
 		return fmt.Errorf("store: put %v %s: %w", kind, name, err)
@@ -153,7 +177,9 @@ func linkUnsupported(err error) bool {
 // parent, whether it created the folder now, an earlier flush of it failed,
 // or another process made it. Each folder costs this extra flush once per
 // Folder. It never creates the vault folder: if that has gone, the first
-// Mkdir fails.
+// Mkdir fails. A folder that exists is checked without following a link, so
+// a link in the place of a folder, or anything else that is not a folder,
+// is an error.
 func (f *Folder) makeFolders(dir string) error {
 	var missing []string
 	for d := dir; d != f.root && filepath.Dir(d) != d; d = filepath.Dir(d) {
@@ -163,8 +189,8 @@ func (f *Folder) makeFolders(dir string) error {
 		d := missing[i]
 		err := os.Mkdir(d, 0o700)
 		if errors.Is(err, fs.ErrExist) {
-			if fi, statErr := os.Stat(d); statErr != nil || !fi.IsDir() {
-				return fmt.Errorf("%s exists and is not a folder", d)
+			if fi, statErr := os.Lstat(d); statErr != nil || !fi.IsDir() {
+				return notAFolder(d)
 			}
 		} else if err != nil {
 			return err

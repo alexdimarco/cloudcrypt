@@ -6,6 +6,9 @@
 # function's name.
 # Lines starting with "#" and blank lines are ignored. A listed target that
 # does not exist fails the smoke, so a renamed target cannot pass unseen.
+# Add a new target at the end: each nightly shard runs its part of the list
+# from the end back (ci/fuzz.sh), so the newest targets, whose corpora are
+# smallest, run first.
 ./internal/seal FuzzOpen
 ./internal/names FuzzCollisionKey
 ./internal/names FuzzPortableForm
@@ -27,3 +30,7 @@
 ./internal/format FuzzRecord
 ./internal/format FuzzChunkList
 ./internal/store FuzzInspectFile
+./internal/tree FuzzMerge
+./internal/tree FuzzCacheDecode
+./internal/state FuzzDecode
+./internal/tree FuzzMergeAfterDecode

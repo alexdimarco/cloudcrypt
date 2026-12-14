@@ -27,7 +27,7 @@ import (
 )
 
 // vecVaultNames are the vault vectors of F-149.
-var vecVaultNames = []string{"vault-small", "vault-conflict", "vault-replaced-key"}
+var vecVaultNames = []string{"vault-small", "vault-conflict", "vault-replaced-key", "vault-merge"}
 
 // vecRead reads one file of a vault folder through the store, at most max
 // bytes (F-007).

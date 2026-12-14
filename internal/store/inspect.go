@@ -16,7 +16,6 @@ import (
 	"os"
 	"path"
 	"slices"
-	"strconv"
 	"strings"
 	"syscall"
 
@@ -52,8 +51,10 @@ var kindFolders = map[string]Kind{"keys": KindKey, "packs": KindPack, "log": Kin
 // Inspect reads the vault folder at root offline, as cloudcrypt doctor does
 // (design 5.1 and 12, M1 item 7), and reports on everything in it: each key
 // file, pack and segment; anything misnamed, damaged, not delivered yet or
-// made by another build; temporary files an interrupted write left; and
-// anything that is not part of the layout (F-011, F-016 to F-021, F-161).
+// made by another build; temporary files an interrupted write left; files
+// that macOS or Windows writes into keys/, packs/, log/ and the shard
+// folders, which readers skip; and anything that is not part of the layout
+// (F-011, F-016 to F-021, F-161, F-236).
 //
 // It has no key, so it authenticates nothing: it checks each file's size
 // against its type's cap, its bytes against its name, and the layout a
@@ -118,11 +119,12 @@ type inspector struct {
 	// path relative to the vault folder.
 	vault *os.Root
 	// items are the lines of everything found but the regular files of
-	// keys/ and the shard folders, which are in files.
+	// keys/ and the shard folders that a reader considers, which are in
+	// files.
 	items []item
 	files []*vaultFile
 	// counts holds, by kind, the regular files of each type's folders,
-	// every file a reader considers (F-017).
+	// every file a reader considers (F-017, F-236).
 	counts [KindSegment + 1]int
 	// keysBad is set when keys/ is something other than a folder, or a
 	// folder that could not be read, which its own item reports.
@@ -169,7 +171,10 @@ func (in *inspector) walkVault(entries []string) error {
 	return nil
 }
 
-// walkKind looks at each entry of keys/, packs/ or log/ (F-017).
+// walkKind looks at each entry of keys/, packs/ or log/ (F-017). A regular
+// file there of a name that macOS or Windows writes into folders is a note,
+// directly inside packs/ and log/ too, where a reader considers no file
+// (F-236).
 func (in *inspector) walkKind(name string, fi fs.FileInfo, kind Kind) error {
 	entries, ok := in.openFolder(name, fi)
 	if !ok {
@@ -188,6 +193,8 @@ func (in *inspector) walkKind(name string, fi fs.FileInfo, kind Kind) error {
 		switch {
 		case hiddenName(e):
 			in.hidden(rel, efi)
+		case efi.Mode().IsRegular() && systemName(e):
+			in.system(rel)
 		case kind == KindKey && efi.Mode().IsRegular():
 			in.readFile(rel, efi, kind)
 		case kind == KindKey && plainFolder(efi):
@@ -225,6 +232,8 @@ func (in *inspector) walkShard(rel string, fi fs.FileInfo, kind Kind) error {
 		switch {
 		case hiddenName(e):
 			in.hidden(frel, efi)
+		case efi.Mode().IsRegular() && systemName(e):
+			in.system(frel)
 		case efi.Mode().IsRegular():
 			in.readFile(frel, efi, kind)
 		case plainFolder(efi):
@@ -244,6 +253,15 @@ func (in *inspector) hidden(rel string, fi fs.FileInfo) {
 		return
 	}
 	in.add(folderPath(rel, fi), vHidden, kindPhrase(fi)+"; readers skip names that begin with a dot")
+}
+
+// system records a regular file of keys/, of a shard folder, or directly
+// inside packs/ or log/, whose name is one that macOS or Windows writes
+// into folders (systemName), which readers skip (F-236): a note that needs
+// no attention. doctor neither reads nor counts it, so it changes neither
+// the outcome nor F-186's refusal.
+func (in *inspector) system(rel string) {
+	in.add(rel, vSystem, "a file that macOS or Windows writes into folders; readers skip it")
 }
 
 // lstat returns what the entry rel of the vault folder is, without
@@ -444,7 +462,7 @@ func (f *vaultFile) classifyKeyFile(b []byte, floor seal.Floor) {
 		return
 	}
 	id := wire.ObjectIDOf(b)
-	named, fits := parseKeyFileName(f.path)
+	_, named, fits := format.ParseKeyFilePath(f.path)
 	f.fits = fits
 	if fits && named != id {
 		f.err = &wire.Error{Class: wire.NotDelivered, Offset: -1, Err: errNotItsName}
@@ -455,7 +473,7 @@ func (f *vaultFile) classifyKeyFile(b []byte, floor seal.Floor) {
 		f.err = err
 		return
 	}
-	f.id, f.canon = id, keyFilePath(kf.Unverified.FileGen, id)
+	f.id, f.canon = id, format.KeyFilePath(kf.Unverified.FileGen, id)
 	f.kf = &keyHeader{Unverified: kf.Unverified, refused: kf.PasswordRefused()}
 }
 
@@ -487,30 +505,6 @@ func objectKeyID(kind Kind, b []byte) ([seal.IDSize]byte, error) {
 		return [seal.IDSize]byte{}, err
 	}
 	return h.KeyID, nil
-}
-
-// parseKeyFileName returns the object id that rel names when rel is
-// exactly keys/<fileGen>-<hash32>.cck (F-015): a fileGen in decimal with no
-// leading zero and below 2^63 (F-166), and 32 lower-case hex characters.
-func parseKeyFileName(rel string) (wire.ObjectID, bool) {
-	name, ok := strings.CutPrefix(rel, "keys/")
-	if ok {
-		name, ok = strings.CutSuffix(name, ".cck")
-	}
-	gen, hash, cut := strings.Cut(name, "-")
-	if !ok || !cut || gen == "" || (gen[0] == '0' && len(gen) > 1) {
-		return wire.ObjectID{}, false
-	}
-	if _, err := strconv.ParseUint(gen, 10, 63); err != nil {
-		return wire.ObjectID{}, false
-	}
-	return wire.ParseHash32(hash)
-}
-
-// keyFilePath returns the name of the key file of fileGen whose object id
-// is id, relative to the vault folder: keys/<fileGen>-<hash32>.cck (F-015).
-func keyFilePath(fileGen uint64, id wire.ObjectID) string {
-	return "keys/" + strconv.FormatUint(fileGen, 10) + "-" + id.String() + ".cck"
 }
 
 // objectName returns the name the file's content gives it, if the file
@@ -607,9 +601,12 @@ func capOf(kind Kind) int {
 // (F-016, F-017).
 func hiddenName(name string) bool { return strings.HasPrefix(name, ".") }
 
-// plainFolder reports whether fi is a folder and nothing else: not a link,
-// and not a Windows junction or other reparse point.
-func plainFolder(fi fs.FileInfo) bool { return fi.Mode().Type() == fs.ModeDir }
+// plainFolder reports whether fi, from Lstat, is a folder and not a link
+// (F-017, proposed F-198), as store.Folder takes one. Go never gives a
+// symbolic link, a Windows junction or another name surrogate the folder
+// bit, so a folder that is also another kind of reparse point, such as a
+// cloud-file folder on Windows, counts as a folder.
+func plainFolder(fi fs.FileInfo) bool { return fi.IsDir() }
 
 // folderPath returns rel as a report line shows it: ending in "/" for a
 // plain folder.

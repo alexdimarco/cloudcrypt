@@ -71,10 +71,19 @@ func vecTable() []vecVector {
 		{"vault-small", vecVaultSmall},
 		{"vault-conflict", vecVaultConflict},
 		{"vault-replaced-key", vecVaultReplacedKey},
+		{"vault-merge", vecVaultMerge},
 		{"recovery-key", vecRecoveryKey},
 		{"recovery-key-refusals", vecRecoveryKeyRefusals},
 	}
 }
+
+// vecTreeListing is the one file of a vector that the reference code of
+// this package does not write: a vault vector's tree listing (F-211), which
+// comes from the reference merge in internal/tree, above this package
+// (design 5.2). internal/tree's TestMergeGoldenVaults writes it (make
+// vectors) and checks it; anywhere but at the top of a vault vector's
+// folder it is an extra file here (F-148).
+const vecTreeListing = "expected-tree.txt"
 
 // TestVectors checks the golden test vectors of section 9. It regenerates
 // every vector of the table from the reference code, in memory and, for a
@@ -82,16 +91,18 @@ func vecTable() []vecVector {
 // any byte that differs from the files under testdata/vectors, naming the
 // vector, the file and the first differing offset. It also fails on a file
 // the reference code writes that is missing, and on a file or a vector
-// folder it does not write. With -update-vectors (make vectors) it first
-// rewrites testdata/vectors, so the check that follows also shows that two
-// generations give the same bytes. It also reads docs/format-spec.md and
-// fails unless the reference code's vectors are exactly the rows of the
-// table of section 9, in its order, and its input names exactly the
-// section's list of input names (F-149).
+// folder it does not write, except a vault vector's expected-tree.txt,
+// which internal/tree's TestMergeGoldenVaults writes and checks. With
+// -update-vectors (make vectors) it first rewrites testdata/vectors, so the
+// check that follows also shows that two generations give the same bytes.
+// It also reads docs/format-spec.md and fails unless the reference code's
+// vectors are exactly the rows of the table of section 9, in its order, and
+// its input names exactly the section's list of input names (F-149).
 // Rules: F-148, F-149, F-151, F-179.
 // Break it by: in EncodeSegment, draw the segment's salt from
 // seal.SystemSource() instead of src (or change any byte of a file under
-// testdata/vectors, or add a row to the vector table of section 9).
+// testdata/vectors other than an expected-tree.txt, or add a row to the
+// vector table of section 9).
 func TestVectors(t *testing.T) {
 	names, inputs := vecSpecTable(t)
 	var table []string
@@ -109,7 +120,11 @@ func TestVectors(t *testing.T) {
 	}
 	golden := vecReadGolden(t)
 	for _, v := range vecTable() {
-		vecCompare(t, v.name, vecGenerate(t, v), golden[v.name])
+		want := golden[v.name]
+		if slices.Contains(vecVaultNames, v.name) {
+			delete(want, vecTreeListing)
+		}
+		vecCompare(t, v.name, vecGenerate(t, v), want)
 		delete(golden, v.name)
 	}
 	for _, name := range slices.Sorted(maps.Keys(golden)) {

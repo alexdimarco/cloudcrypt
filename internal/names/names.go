@@ -29,6 +29,18 @@ import (
 // id; an id is never reused.
 const ProfileID = 1
 
+// UnicodeTables names the Unicode versions of the tables CollisionKey uses,
+// as "norm <version>, unicode <version>": the norm package's, for the NFD
+// form, which the Go toolchain picks by build tag (norm.Version), and the
+// standard library's, which unicode.SimpleFold and the Mn category follow
+// (unicode.Version). ProfileID does not pin them, so two builds can give
+// different keys under one id. A cache of collision keys, such as the
+// tree's (design M2 6.2), records this string beside ProfileID and is
+// rebuilt when either differs.
+func UnicodeTables() string {
+	return "norm " + norm.Version + ", unicode " + unicode.Version
+}
+
 // NFC returns name in Unicode Normalization Form C, the composed form in
 // which names are stored (design 6.5). Bytes that are not valid UTF-8 are
 // kept as they are.

@@ -8,14 +8,16 @@ package platform
 
 import (
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"syscall"
 )
 
 // syncFile flushes a file's bytes and mode to stable storage. It is a
-// package var so a test can check that WriteFileAtomic flushes the temporary
-// file after setting its mode and before the rename, and can make it fail.
+// package var so a test can check that WriteFileAtomicFunc flushes the
+// temporary file after setting its mode and before the rename, and can make
+// it fail.
 var syncFile = (*os.File).Sync
 
 // SyncDir flushes a folder's entries to stable storage, so a file renamed or
@@ -45,7 +47,23 @@ func FlushUnsupported(err error) bool {
 // a crash. A folder flush that fails is an error, unless the file system says
 // it cannot flush a folder at all (FlushUnsupported). A path whose last
 // element is empty, "." or ".." is refused before anything is created.
+// It is WriteFileAtomicFunc with a write function that writes data.
 func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
+	return WriteFileAtomicFunc(path, perm, func(w io.Writer) error {
+		_, err := w.Write(data)
+		return err
+	})
+}
+
+// WriteFileAtomicFunc is WriteFileAtomic with the bytes written by write, so
+// a large file is never held in memory twice (M2 design 6.1). write is
+// called once, with the temporary file, and must not keep it after it
+// returns. An error from write fails the write: the temporary file is
+// removed, nothing is renamed and the file at path is left as it was.
+// Everything else (the temporary name, the folders, the flushes and the
+// rename) is as WriteFileAtomic says: WriteFileAtomic calls this function,
+// so the two cannot drift apart.
+func WriteFileAtomicFunc(path string, perm os.FileMode, write func(io.Writer) error) error {
 	if path == "" || os.IsPathSeparator(path[len(path)-1]) {
 		return errFolderPath
 	}
@@ -76,7 +94,7 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 			os.Remove(tmpName)
 		}
 	}()
-	if _, err := tmp.Write(data); err != nil {
+	if err := write(tmp); err != nil {
 		return err
 	}
 	if err := tmp.Chmod(perm & os.ModePerm); err != nil {

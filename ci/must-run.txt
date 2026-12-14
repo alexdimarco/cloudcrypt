@@ -13,6 +13,8 @@ github.com/alexdimarco/cloudcrypt/internal/plainout
 github.com/alexdimarco/cloudcrypt/internal/platform
 github.com/alexdimarco/cloudcrypt/internal/seal
 github.com/alexdimarco/cloudcrypt/internal/specdecoder
+github.com/alexdimarco/cloudcrypt/internal/state
 github.com/alexdimarco/cloudcrypt/internal/store
 github.com/alexdimarco/cloudcrypt/internal/tools/mustrun
+github.com/alexdimarco/cloudcrypt/internal/tree
 github.com/alexdimarco/cloudcrypt/internal/wire

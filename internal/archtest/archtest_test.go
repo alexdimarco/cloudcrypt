@@ -813,6 +813,37 @@ func TestArchSimOnlyInTests(t *testing.T) {
 	archReport(t, "design 5.2 (internal/sim is test-only)", v)
 }
 
+// TestArchTreePure fails when a non-test file of internal/tree imports os,
+// io/fs, path/filepath, syscall or time (M2 tree layout, decision L-13):
+// the merge does no I/O of its own and reads no clock, and reads and
+// appends its history only through the Store the engine passes in, as
+// Encode writes through an io.Writer. It also fails when the folder holds
+// no non-test Go file, so a moved package cannot pass unseen.
+//
+// Break it by: adding `_ "time"` to an import block of a non-test file of
+// internal/tree.
+func TestArchTreePure(t *testing.T) {
+	forbidden := []string{"os", "io/fs", "path/filepath", "syscall", "time"}
+	files, _ := archScan(t, archRoot(t))
+	var v []string
+	seen := 0
+	for _, f := range files {
+		if f.test || f.dir != "internal/tree" {
+			continue
+		}
+		seen++
+		for _, imp := range f.imports {
+			if slices.Contains(forbidden, imp) {
+				v = append(v, fmt.Sprintf("%s imports %s; the tree does no I/O of its own and reads no clock", f.rel, imp))
+			}
+		}
+	}
+	if seen == 0 {
+		v = append(v, "internal/tree holds no non-test .go file")
+	}
+	archReport(t, "layout decision L-13 (internal/tree does no I/O and reads no clock)", v)
+}
+
 // TestArchSpecDecoderIndependent fails when any .go file of
 // internal/specdecoder, the independent decoder, imports a package of this
 // module: it is written from docs/format-spec.md alone, so it shares no code
