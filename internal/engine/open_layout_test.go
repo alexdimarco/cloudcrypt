@@ -439,3 +439,83 @@ func caseSensitiveDisk(t *testing.T) bool {
 	t.Log("the temporary folders' disk ignores letter case: a name and its case variant cannot both exist, so only keys/ is there")
 	return false
 }
+
+// TestCreateRefusesLayout checks that Create asks the store's layout check
+// before it lists keys/ and writes the vault's first key file (F-198;
+// design 5.1; the owner's decision on the slice 4 plan's Q30, by which a
+// store call looks up only the exact name keys): with a folder KEYS/ in
+// place of keys/, or a link in its place to an empty folder (a symbolic
+// link on Unix, a junction on Windows), Create gives ErrLayout naming the
+// entry and writes nothing, neither in the vault folder, nor behind the
+// link, nor in the state root, and keeps the draft, so that Create may be
+// asked again once the layout is put right. On a disk that ignores letter
+// case, a store call reaches KEYS/ by the name keys and would write the key
+// file in it; only the check, which reads the vault folder's own entries,
+// names it. With KEYS/ renamed to keys, Create then makes the vault.
+//
+// Rules: F-198, F-084.
+// Break it by: remove the layout check from Create (with a link in place of
+// keys/, and with KEYS/ on a disk that tells letter case apart, Create then
+// gives the store's ErrLayout from its write, not ErrLayout; with KEYS/ on
+// a disk that ignores letter case, it writes the key file in KEYS/, records
+// the new vault in the state root and wipes the draft).
+func TestCreateRefusesLayout(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		plant func(t *testing.T, root, elsewhere string)
+		entry string // what the error names
+		mend  func(t *testing.T, root string)
+	}{
+		{"KEYS/ in place of keys/", func(t *testing.T, root, _ string) {
+			plantFolder(t, root, "KEYS")
+		}, `"KEYS"`, func(t *testing.T, root string) {
+			rename(t, root, "KEYS", "keys, moved aside")
+			rename(t, root, "keys, moved aside", "keys")
+		}},
+		{"a link in place of keys/", func(t *testing.T, root, elsewhere string) {
+			plantLink(t, filepath.Join(root, "keys"), elsewhere)
+		}, `"keys"`, func(t *testing.T, root string) {
+			rename(t, root, "keys", "keys, a link moved aside")
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			o, _ := testOptions(t, "create layout "+c.name)
+			f := newVaultFolder(t)
+			root, elsewhere := f.Root(), t.TempDir()
+			c.plant(t, root, elsewhere)
+			vault, behind := filesUnder(t, root), filesUnder(t, elsewhere)
+			s := newRecordingFolder(f)
+			d, err := NewVault(o)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer d.Wipe()
+			confirmTwoGroups(t, d)
+			_, err = d.Create(t.Context(), s, []byte("a password"), testArgon)
+			if !errors.Is(err, ErrLayout) || !errors.Is(err, store.ErrLayout) || !strings.Contains(err.Error(), c.entry) {
+				t.Fatalf("Create with %s gives %v; want ErrLayout naming %s", c.name, err, c.entry)
+			}
+			if n := countCalls(s.Calls(), "PutNew"); n != 0 {
+				t.Errorf("Create with %s made %d PutNew calls, want none", c.name, n)
+			}
+			if got := filesUnder(t, root); !slices.Equal(got, vault) {
+				t.Errorf("Create with %s left the vault folder holding %q, want %q as before", c.name, got, vault)
+			}
+			if got := filesUnder(t, elsewhere); !slices.Equal(got, behind) {
+				t.Errorf("Create with %s left the folder behind the link holding %q, want %q as before", c.name, got, behind)
+			}
+			if got := filesUnder(t, o.StateRoot); len(got) != 0 {
+				t.Errorf("Create with %s left the state root holding %q, want nothing", c.name, got)
+			}
+			if d.RecoveryKeyText() == "" {
+				t.Fatalf("Create with %s wiped the draft", c.name)
+			}
+			c.mend(t, root)
+			v, err := d.Create(t.Context(), s, []byte("a password"), testArgon)
+			if err != nil {
+				t.Fatalf("Create once the layout is put right: %v", err)
+			}
+			v.Close()
+		})
+	}
+}

@@ -143,7 +143,9 @@ func (d *VaultDraft) ConfirmGroup(group int, typed string) bool {
 // (F-061).
 //
 // Create refuses with ErrReadBack, writing nothing, until two different key
-// groups of the recovery key were confirmed (M2-D59), and with ErrNotEmpty,
+// groups of the recovery key were confirmed (M2-D59); with ErrLayout,
+// writing nothing, when the store's layout check names an entry standing in
+// the place of keys/ (F-198), as Unlock does; and with ErrNotEmpty,
 // writing nothing, when keys/ holds any file a reader would consider
 // (F-084): files whose names begin with ".", and the system files F-236
 // names, do not count (F-016, F-017). Once the key file is written, the
@@ -189,6 +191,21 @@ func (d *VaultDraft) Create(ctx context.Context, s store.Store, password []byte,
 	h := opened.Header
 	now := o.Clock.Now()
 
+	// The store's layout check comes just before keys/ is listed, as at the
+	// start of Open, a refresh and Unlock: a store call looks up only the
+	// exact name keys, which on a disk that ignores letter case reaches a
+	// case variant standing in its place, as it reaches an entry of another
+	// name that the disk takes for keys, so without the check the first key
+	// file would be written in it (F-198; the owner's decision on the slice 4
+	// plan's Q30). While only packs/ or log/ is stood in for, Create goes
+	// on, since it writes in keys/ alone, and Open then gives ErrLayout.
+	aside, layout, err := standIns(ctx, s)
+	if err != nil {
+		return nil, err
+	}
+	if aside[store.KindKey] {
+		return nil, fmt.Errorf("%w: %w", ErrLayout, layout)
+	}
 	// keys/ is listed just before the write, after the slow key derivation,
 	// so that the time in which another device could make a vault in the
 	// same folder unseen is short (the slice 4 plan's Q22).

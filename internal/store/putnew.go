@@ -51,17 +51,28 @@ const linkFallback = runtime.GOOS != "windows"
 //
 // It writes only in the kind's folder that List reads, the entry of the
 // vault folder named exactly keys, packs or log that is a folder and not a
-// link (proposed F-198). Where the vault folder has none and a link of that
-// name, or an entry whose name differs from it only in letter case, stands
-// in its place, PutNew writes nothing and returns ErrLayout, naming the
-// entry; so it does when an entry of exactly that name is not a folder.
-// Any other entry on the file's path that exists and is not a folder, a
-// link among them, fails the write: PutNew never writes through a link
-// that is there when it looks (F-017). It looks by name and then writes by
-// path, so a folder swapped for a link between the two is followed once,
-// and the file can land where the link leads; the commit's check that its
-// packs are present then fails, and no segment names such a pack. This is
-// a stated residual, as Inspect states its own (M2 design 13.1).
+// link (proposed F-198), which it looks up by that name (lookKind). Where a
+// link of that name stands in its place, PutNew writes nothing and returns
+// ErrLayout, naming it; so it does when an entry of exactly that name is
+// not a folder. Where nothing answers to that name, PutNew reads the vault
+// folder's own entries before it makes the folder (readLayout), at each
+// call that finds the folder absent, and when an entry whose name differs
+// from it only in letter case stands there, it writes nothing and returns
+// ErrLayout, naming that entry. On a disk that ignores letter case, the
+// exact name reaches such an entry, as it reaches an entry of another name
+// that the disk takes for the folder, and PutNew writes in it as in the
+// folder, before the layout check names it (CheckLayout) and after: what
+// stops the writes there is the engine, which asks that check at the start
+// of each of its operations and then writes nothing in that folder, a
+// stated residual beside proposed F-198 (the owner's decision on the slice
+// 4 plan's Q30). Any other entry on the file's path that exists and is not
+// a folder, a link among them, fails the write: PutNew never writes through
+// a link that is there when it looks (F-017). It looks by name and then
+// writes by path, so a folder swapped for a link between the two is
+// followed once, and the file can land where the link leads; the commit's
+// check that its packs are present then fails, and no segment names such a
+// pack. This is a stated residual, as Inspect states its own (M2 design
+// 13.1).
 //
 // If the name exists with the same bytes, the write has already happened and
 // PutNew succeeds; with other bytes it returns ErrNameTaken and leaves the
@@ -77,14 +88,22 @@ func (f *Folder) PutNew(ctx context.Context, kind Kind, name string, r io.Reader
 		return err
 	}
 	dir, _, _ := kind.folder()
-	state, entry, err := f.lookKind(dir)
+	state, err := f.lookKind(dir)
+	stood := layoutEntry{state: state, entry: dir}
+	if err == nil && state == kindAbsent {
+		// Before it makes the folder: a case variant in its place, which a
+		// folder made beside it would split the vault from on a disk that
+		// tells letter case apart.
+		var layout map[Kind]layoutEntry
+		if layout, err = f.readLayout(ctx); err == nil {
+			stood = layout[kind]
+		}
+	}
 	switch {
 	case err != nil:
 		return fmt.Errorf("store: put %v %s: %w", kind, name, err)
-	case state == kindStandIn:
-		return fmt.Errorf("store: put %v %s: %s: %w", kind, name, standIn(dir, entry), ErrLayout)
-	case state == kindNotFolder:
-		return fmt.Errorf("store: put %v %s: %q is not a folder: %w", kind, name, entry, ErrLayout)
+	case stood.state == kindStandIn, stood.state == kindNotFolder:
+		return fmt.Errorf("store: put %v %s: %s: %w", kind, name, standIn(dir, stood), ErrLayout)
 	}
 	if err := f.makeFolders(filepath.Dir(final)); err != nil {
 		return fmt.Errorf("store: put %v %s: %w", kind, name, err)

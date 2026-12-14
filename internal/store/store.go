@@ -50,7 +50,12 @@ type Store interface {
 	// the same bytes is success (F-156); one with other bytes gives
 	// ErrNameTaken and is left as it is. Where the kind's folder that
 	// readers use is missing and a case variant or a link stands in its
-	// place, PutNew writes nothing and gives ErrLayout (proposed F-198).
+	// place, PutNew writes nothing and gives ErrLayout (proposed F-198). A
+	// store may tell a case variant, or an entry of another name that its
+	// disk takes for the folder, from the folder only at its layout check
+	// (LayoutChecker), and write in it before that check and after, as
+	// Folder does on a disk that ignores letter case: the engine, which asks
+	// the check, then writes nothing in that folder.
 	PutNew(ctx context.Context, kind Kind, name string, r io.Reader) error
 }
 
@@ -188,8 +193,9 @@ var (
 	// holds no real folder named exactly keys, packs or log, as the file
 	// needs, while an entry whose name differs from it only in letter case,
 	// a link of that name, or an entry of that name that is not a folder
-	// stands where it would be (proposed F-198). Nothing is written until
-	// the vault folder is put right. CheckLayout reports the same.
+	// stands where it would be (proposed F-198); PutNew writes nothing when
+	// it gives it. CheckLayout reports the same, and also an entry of
+	// another name that the disk takes for the folder.
 	ErrLayout = errors.New("the vault folder's keys/, packs/ or log/ is not a real folder of exactly that name")
 )
 
@@ -197,14 +203,22 @@ var (
 // whether the vault folder breaks proposed F-198: where keys/, packs/ or
 // log/ would be, the vault folder holds no real folder of exactly that name
 // but a link of that name, an entry whose name differs from it only in
-// letter case, or an entry of that name that is not a folder. CheckLayout
+// letter case, an entry of that name that is not a folder, or, on a disk
+// that takes one for the folder, an entry of another name. CheckLayout
 // returns nil when nothing stands in the place of any of the three, or an
 // error that satisfies errors.Is(err, ErrLayout) and names, for each of the
 // three, the entry standing in its place (the first one found, if there are
 // several); Folder's joins one *LayoutError for each, which says which
 // folder it is. A kind folder that does not exist yet is not an error. The engine
-// asks it when it opens a vault (design M2 5.2 step 1), so the person is
-// told why a vault waits, rather than shown one that waits for ever.
+// asks it at the start of each Open, refresh, Unlock and Create (design M2
+// 5.2 step 1; the slice 4 plan's 3.2 step 0 and Q30), so the person is told
+// why a vault waits, rather than shown one that waits for ever. On a disk
+// that ignores letter case, it is where Folder finds a case variant that
+// stands in a folder's place, or an entry of another name that the disk
+// takes for the folder, which Folder's other calls, looking up only the
+// exact name, take for the folder, before the check names it and after:
+// the engine, which the check tells, then sets that folder aside or
+// refuses.
 type LayoutChecker interface {
 	CheckLayout(ctx context.Context) error
 }
