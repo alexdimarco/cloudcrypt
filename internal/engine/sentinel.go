@@ -711,7 +711,7 @@ func (v *Vault) showVerdict(atOpen bool) (published bool, err error) {
 		v.publishView(s.Snapshot)
 		published = true
 	}
-	v.sfacts.Store(&sentFacts{segs: v.sent.segs, more: v.sent.more})
+	v.sfacts.Store(&sentFacts{segs: v.sent.segs, more: v.sent.more, reportOnly: v.sent.reportOnly})
 	return published, err
 }
 
@@ -732,10 +732,13 @@ func (s *sentinel) clock(b byte, i int, at int64) (first int64, fresh, past bool
 }
 
 // sentFacts is what the sentinel's last verdict gives Status: the oldest
-// seen segments behind report-only, and how many more there are.
+// seen segments behind report-only, how many more there are, and whether
+// it holds the view report-only, for StopReportOnly (the main Claude
+// session's decision E5 of 2026-12-14).
 type sentFacts struct {
-	segs []SegmentRef
-	more int
+	segs       []SegmentRef
+	more       int
+	reportOnly bool
 }
 
 // shardPrefix returns the first byte of the object ids whose shard name the

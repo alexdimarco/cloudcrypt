@@ -360,10 +360,15 @@ func (v *Vault) Status() Status {
 			st.MissingData = append(st.MissingData, m)
 		}
 	}
+	seen := false
 	if sf := v.sfacts.Load(); sf != nil {
 		st.ReportOnly.Segments, st.ReportOnly.More = slices.Clone(sf.segs), sf.more
+		seen = sf.reportOnly
 	}
 	st.Stops = f.stops()
+	if seen || f.otherVault {
+		st.Stops = append(st.Stops, WriteStop{Reason: StopReportOnly, Detail: reportOnlyDetail(seen, f.otherVault)})
+	}
 	if lf != nil && lf.held > 0 {
 		st.Stops = append(st.Stops, WriteStop{Reason: StopNewerFormat, Detail: "an admitted segment holds a change from a newer CloudCrypt"})
 	}
@@ -439,6 +444,26 @@ func (f *keyFacts) stops() []WriteStop {
 		}
 	}
 	return stops
+}
+
+// reportOnlyDetail returns the Detail of StopReportOnly, which Status lists
+// once, while the vault-folder sentinel holds the view report-only (F-222:
+// the seen set "with the vault id"; the main Claude session's decision E5
+// of 2026-12-14): a seen segment missing, or not delivered for
+// Limits.Grace (seen), or keys/ holding another vault's key files and none
+// of this vault's (other; M2R-26). It names no file (5.8).
+func reportOnlyDetail(seen, other bool) string {
+	const (
+		segs  = "a segment this device merged is missing from the vault folder, or not delivered for 24 hours"
+		vault = "the vault folder holds another vault's key files and none of this vault's"
+	)
+	switch {
+	case seen && other:
+		return segs + "; " + vault
+	case seen:
+		return segs
+	}
+	return vault
 }
 
 // waitCount counts first-seen times (5.8): how many, the oldest, and how

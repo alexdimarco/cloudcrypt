@@ -32,7 +32,11 @@ const (
 	// authenticated a key file of the vault (F-165).
 	StopLockedOtherBuild
 	// StopReportOnly: a seen segment is missing, or the folder holds
-	// another vault, so planning is report-only (F-222; 5.6).
+	// another vault, so planning is report-only (F-222; 5.6). Status lists
+	// it while the sentinel's verdict or the other-vault fact holds the view
+	// report-only (the main Claude session's decision E5 of 2026-12-14); a
+	// local state file damaged or newer, which also holds it report-only,
+	// has stops of its own.
 	StopReportOnly
 	// StopOlderVault: an older vault is being served (F-223; 7.1).
 	StopOlderVault

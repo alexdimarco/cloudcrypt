@@ -87,12 +87,16 @@ func removeFile(tb testing.TB, root, rel string) {
 }
 
 // wantReportOnly fails t unless v's view is report-only as want says and
-// Status lists n seen segments behind it.
+// Status lists n seen segments behind it, with StopReportOnly among its
+// stops exactly while it lists one or says the folder holds another vault
+// (the main Claude session's decision E5 of 2026-12-14).
 func wantReportOnly(t *testing.T, v *Vault, when string, want bool, n int) {
 	t.Helper()
-	got, segs := v.Snapshot().ReportOnly(), v.Status().ReportOnly.Segments
-	if got != want || len(segs) != n {
-		t.Errorf("%s: report-only %v with %d segments listed; want %v and %d", when, got, len(segs), want, n)
+	st := v.Status()
+	got, segs := v.Snapshot().ReportOnly(), st.ReportOnly.Segments
+	stop, wantStop := hasStop(st, StopReportOnly), n > 0 || st.ReportOnly.OtherVault
+	if got != want || len(segs) != n || stop != wantStop {
+		t.Errorf("%s: report-only %v with %d segments listed, StopReportOnly listed %v; want %v, %d and %v", when, got, len(segs), stop, want, n, wantStop)
 	}
 }
 
@@ -326,19 +330,25 @@ func (x *sentFix) rowTimes(want time.Time) {
 // refresh after it having run: the view is report-only at once when atOnce,
 // and otherwise not until 24 hours (Limits.Grace) after event, the rows'
 // first-missing time, a minute before which it is as at once; at 24 hours
-// it is, with n segments listed.
+// it is, with n segments listed; and Status lists StopReportOnly exactly
+// when the view is report-only (the main Claude session's decision E5 of
+// 2026-12-14).
 func (x *sentFix) outcome(name string, event time.Time, atOnce bool, n int) {
 	x.t.Helper()
-	now, listedNow := x.v.Snapshot().ReportOnly(), len(x.v.Status().ReportOnly.Segments)
+	stops := func() bool { return hasStop(x.v.Status(), StopReportOnly) }
+	now, listedNow, stopNow := x.v.Snapshot().ReportOnly(), len(x.v.Status().ReportOnly.Segments), stops()
 	x.clock.Set(event.Add(x.o.Limits.Grace - time.Minute))
 	mustRefresh(x.t, x.v)
-	before := x.v.Snapshot().ReportOnly()
+	before, stopBefore := x.v.Snapshot().ReportOnly(), stops()
 	x.clock.Set(event.Add(x.o.Limits.Grace))
 	mustRefresh(x.t, x.v)
-	at, listed := x.v.Snapshot().ReportOnly(), len(x.v.Status().ReportOnly.Segments)
+	at, listed, stopAt := x.v.Snapshot().ReportOnly(), len(x.v.Status().ReportOnly.Segments), stops()
 	x.t.Logf("%s: report-only at once %v (%d listed); a minute before 24 h %v; at 24 h %v (%d listed)", name, now, listedNow, before, at, listed)
 	if now != atOnce || before != atOnce || !at || listed != n {
 		x.t.Errorf("%s: report-only at once %v, a minute before 24 h %v, at 24 h %v with %d listed; want %v, %v, true with %d", name, now, before, at, listed, atOnce, atOnce, n)
+	}
+	if stopNow != now || stopBefore != before || stopAt != at {
+		x.t.Errorf("%s: Status lists StopReportOnly at once %v, a minute before 24 h %v, at 24 h %v; want it exactly while the view is report-only: %v, %v and %v", name, stopNow, stopBefore, stopAt, now, before, at)
 	}
 }
 
@@ -417,12 +427,14 @@ func sentinelIDs(n int) []wire.ObjectID {
 // TestSentinelMissingSeenSegment checks the sentinel's "missing" (F-222;
 // design 5.6; the slice 4 plan's 3.2 steps 3 and 8): a merged segment's
 // file removed gives report-only at once, with its tag and sequence number
-// in Status and its first-missing time in this device's state; a renamed
-// copy in its shard folder keeps it present; a second copy keeps it present
-// after the first goes; report-only ends when it returns; and a refresh
-// that finds it missing and merges an arrival of several steps in shard
-// folders it lists after the missing segment's publishes no view that is
-// not report-only (6.6's row). Its cases:
+// in Status, StopReportOnly among its stops (the main Claude session's
+// decision E5 of 2026-12-14, checked with each report-only of the
+// sentinel's tests), and its first-missing time in this device's state; a
+// renamed copy in its shard folder keeps it present; a second copy keeps it
+// present after the first goes; report-only ends when it returns; and a
+// refresh that finds it missing and merges an arrival of several steps in
+// shard folders it lists after the missing segment's publishes no view that
+// is not report-only (6.6's row). Its cases:
 //   - a seen segment whose key the session does not hold, merged by an
 //     earlier session, is present while its file is at its correct name at
 //     its recorded size, across listings of its folder, full listings and a
@@ -496,7 +508,9 @@ func sentinelIDs(n int) []wire.ObjectID {
 // next listing (the partial-listing case fails); or show the verdict, and
 // save its first-missing times, only once the refresh has listed packs/
 // and saved timers (the cases of a refresh that fails once the verdict is
-// judged fail).
+// judged fail); or list no StopReportOnly in Status.Stops while the
+// sentinel's verdict holds the view report-only (every case that wants
+// report-only fails on Status.Stops).
 func TestSentinelMissingSeenSegment(t *testing.T) {
 	t.Run("removal, copies, return and an arrival", missingRemovalCopiesArrival)
 	for _, past := range []bool{false, true} {
@@ -758,8 +772,8 @@ func missingRenamedFolderBesideArrival(t *testing.T, unlistable bool) {
 	end := x.v.Snapshot().ReportOnly()
 	ro, disagree := viewsReportOnly(got, end)
 	t.Logf("views published %v; at the end report-only %v (%d listed)", ro, end, len(x.v.Status().ReportOnly.Segments))
-	if end || len(got) < 3 || disagree > 0 {
-		t.Errorf("the refresh published %d views, %d of them disagreeing with its end, report-only %v; want at least 3, none, and false: a renamed folder could hold the rows", len(got), disagree, end)
+	if end || len(got) < 3 || disagree > 0 || hasStop(x.v.Status(), StopReportOnly) {
+		t.Errorf("the refresh published %d views, %d of them disagreeing with its end, report-only %v, StopReportOnly listed %v; want at least 3, none, false and false: a renamed folder could hold the rows", len(got), disagree, end, hasStop(x.v.Status(), StopReportOnly))
 	}
 }
 
@@ -794,8 +808,8 @@ func missingListCapped(t *testing.T) {
 	if got := st.ReportOnly.Segments; got[0].ObjectID != x.ids[0] || got[1].ObjectID != later[0] {
 		t.Errorf("the list holds %v and %v, want the oldest first-missing, %v, then the lower object id of the two found missing later, %v", got[0].ObjectID, got[1].ObjectID, x.ids[0], later[0])
 	}
-	if !x.v.Snapshot().ReportOnly() {
-		t.Error("the view is not report-only")
+	if !x.v.Snapshot().ReportOnly() || !hasStop(st, StopReportOnly) {
+		t.Errorf("the view is report-only %v and Status lists StopReportOnly %v; want both", x.v.Snapshot().ReportOnly(), hasStop(st, StopReportOnly))
 	}
 }
 
@@ -873,8 +887,8 @@ func missingOneRule(t *testing.T, deletion bool) {
 	end := v.Snapshot().ReportOnly()
 	ro, disagree := viewsReportOnly(got, end)
 	t.Logf("views published %v; at the end report-only %v (%d listed)", ro, end, len(v.Status().ReportOnly.Segments))
-	if end != deletion {
-		t.Errorf("at the end, report-only %v, want %v", end, deletion)
+	if stop := hasStop(v.Status(), StopReportOnly); end != deletion || stop != deletion {
+		t.Errorf("at the end, report-only %v and StopReportOnly listed %v, want %v and %v", end, stop, deletion, deletion)
 	}
 	if len(got) < 3 || disagree > 0 {
 		t.Errorf("of the %d views the refresh published, %d disagree with the verdict at its end, want at least 3 views and none", len(got), disagree)
@@ -1892,8 +1906,10 @@ func graceSaveCost(t *testing.T) {
 // note beside "The vault id"; the slice 4 plan's 3.2 step 8, built in its
 // sub-step 8): while no key file of keys/ carries the vault id this device
 // records, by its unverified header, and at least one carries another,
-// Status says so (Status.ReportOnly.OtherVault) and every view is
-// report-only; both end once a key file of the vault is back. Its cases:
+// Status says so (Status.ReportOnly.OtherVault, with StopReportOnly among
+// its stops: the main Claude session's decision E5 of 2026-12-14) and
+// every view is report-only; both end once a key file of the vault is
+// back. Its cases:
 //   - another vault's key file beside the vault's gives neither, and does not
 //     Lock the vault though its unverified fileGen, 9, is above the recorded
 //     mark (F-171: such a file is ignored for F-082);
@@ -1925,7 +1941,9 @@ func graceSaveCost(t *testing.T) {
 // report-only (every case that wants the fact fails on the view); or count
 // a key file whose header was not read as one of the vault (the cut-short
 // case fails); or keep no vault id of the key files past the cap of S4-11
-// (the cap case fails).
+// (the cap case fails); or list StopReportOnly in Status.Stops for the
+// sentinel's verdict only, not while the fact holds (every case that wants
+// the fact fails on Status.Stops).
 func TestSentinelOtherVault(t *testing.T) {
 	lv := newListingVault(t, "other vault")
 	nb := newTestVault(t, "other vault, a neighbour")
@@ -1942,10 +1960,11 @@ func TestSentinelOtherVault(t *testing.T) {
 	t.Cleanup(func() { v.Close() })
 	check := func(when string, want bool) {
 		t.Helper()
-		got, view := v.Status().ReportOnly.OtherVault, v.Snapshot().ReportOnly()
-		t.Logf("%s: Status.ReportOnly.OtherVault %v, the view report-only %v", when, got, view)
-		if got != want || view != want {
-			t.Errorf("%s: Status.ReportOnly.OtherVault %v, the view report-only %v; want %v and %v", when, got, view, want, want)
+		st := v.Status()
+		got, stop, view := st.ReportOnly.OtherVault, hasStop(st, StopReportOnly), v.Snapshot().ReportOnly()
+		t.Logf("%s: Status.ReportOnly.OtherVault %v, StopReportOnly listed %v, the view report-only %v", when, got, stop, view)
+		if got != want || stop != want || view != want {
+			t.Errorf("%s: Status.ReportOnly.OtherVault %v, StopReportOnly listed %v, the view report-only %v; want %v, %v and %v", when, got, stop, view, want, want, want)
 		}
 	}
 	refresh := func() {
