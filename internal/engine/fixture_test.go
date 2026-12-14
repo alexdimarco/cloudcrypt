@@ -744,6 +744,20 @@ func (d *faultDir) SaveTimers(t *state.Timers) error {
 	return d.inner.SaveTimers(t)
 }
 
+func (d *faultDir) LoadSentinelShard(b byte) (*state.SentinelShard, error) {
+	if err := d.enter("LoadSentinelShard", false); err != nil {
+		return nil, err
+	}
+	return d.inner.LoadSentinelShard(b)
+}
+
+func (d *faultDir) SaveSentinelShard(b byte, s *state.SentinelShard) error {
+	if err := d.enter("SaveSentinelShard", true); err != nil {
+		return err
+	}
+	return d.inner.SaveSentinelShard(b, s)
+}
+
 func (d *faultDir) LoadAccepted() (*state.Accepted, error) {
 	if err := d.enter("LoadAccepted", false); err != nil {
 		return nil, err

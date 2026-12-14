@@ -1,0 +1,715 @@
+// Copyright 2026 DiMarco Technology Solutions Inc
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+package engine
+
+import (
+	"bytes"
+	"container/heap"
+	"encoding/hex"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/alexdimarco/cloudcrypt/internal/format"
+	"github.com/alexdimarco/cloudcrypt/internal/state"
+	"github.com/alexdimarco/cloudcrypt/internal/wire"
+)
+
+// The sentinel of the seen set (F-222; design 5.6; the slice 4 plan's 3.2
+// steps 3 and 8, built in its sub-step 8). It keeps one first-missing time
+// for each seen row (the owner's choice (a) on the plan's question Q31):
+// set when the sentinel first finds the row's segment missing or not
+// delivered, under any name and whether or not its folder can be listed,
+// and cleared only once it finds the segment present, so that no rename,
+// shard folder that cannot be listed, or restart starts it again. The times
+// are kept in this device's state in one rebuildable file for each shard of
+// the seen set (state.SentinelShard, sentinel/xx), each written only when
+// its times changed.
+//
+// Once a listing of log/ ends, each seen row that accepting the folder did
+// not drop (gone rows, M2R-8, never count) is, by the narrow rule of the
+// main Claude session's decision D1 of 2026-12-14 (verdict):
+//   - present: its file at its correct name, as the last listing that listed
+//     its shard folder whole found it, delivered or at the size and time the
+//     row records, whatever the row's merge state or key (F-222: "a file at
+//     its correct name ... has its recorded size"), that folder still
+//     listable; or a copy that a listing identified by its object id under
+//     another name (F-019, F-021) in a folder it can list, or past the budget
+//     of S4-11 at the last full listing, which keeps no identification;
+//   - not delivered, waiting its 24 hours (Limits.Grace) from its
+//     first-missing time, only when a place that could hold that very
+//     segment cannot be read: its own place (its shard folder cannot be
+//     listed now, or its file at its correct name is not delivered or not
+//     ready); a file of log/ under another name, not ready, whose file name
+//     begins with its object id in lower-case hexadecimal, as every sync
+//     client's conflict or rename name keeps it; a sync client's placeholder
+//     whose file name wraps its file name, as iCloud's "<name>.icloud" stub
+//     does, whatever the placeholder reads as (placeholderOf); a shard folder
+//     of log/ that cannot be listed now (not ready, or past the budget of
+//     folders and failed at the last full listing) whose name begins with its
+//     shard name, as a sync client's "<xx> (1)" does; or a copy the session
+//     identified in a folder that cannot be listed now;
+//   - missing otherwise: report-only at once.
+//
+// The name hints only grant the wait, and fail closed: a copy renamed to a
+// name without its object id, a file moved into another shard's folder, a
+// placeholder past the budget of S4-11, and a placeholder whose name begins
+// with ".", which no listing gives the engine (F-017), count as missing
+// (the dated notes beside F-222 and beside the plan's sub-step 8).
+//
+// While a listing goes, each shard folder of log/ that it lists whole, or
+// finds gone, is folded (lister.foldShard): a row of it that the same rule
+// finds missing, with what the listing knows by then, sets the provisional
+// verdict, so every view published after it in that refresh is report-only
+// (the plan's 3.2 step 3); its folders found gone are folded before the
+// first batch, but those beside which another folder's name begins with
+// their shard name, as a sync client's rename gives, which are folded once
+// every folder is listed (decision D4). The view is report-only while a
+// row is missing, or has been not delivered for Limits.Grace since its
+// first-missing time; Status lists the oldest of them, at most listCap,
+// with a count of the rest (decision D5).
+
+// The flags of a seenRow that the sentinel keeps, beside rowGone and
+// rowUnmerged.
+const (
+	// rowAtName: the last listing that listed the row's shard folder whole
+	// found its file at its correct name, delivered or at the size and time
+	// the row records (rowHere at that listing's end).
+	rowAtName uint16 = 1 << (iota + 2)
+	// rowHere: this listing found it so; foldShard makes it rowAtName once
+	// the folder's listing ends whole, and each listing starts with none
+	// (listFolder), so what a listing that stopped or failed part way found
+	// counts for no later one.
+	rowHere
+	// rowCopy: a listing identified a file of the row's object id under
+	// another name and kept no identification of it, past the budget of
+	// S4-11, since the last full listing; rowCopyNow: this full listing did.
+	// A full listing's end makes rowCopyNow the new rowCopy, and each full
+	// listing starts with none.
+	rowCopy
+	rowCopyNow
+)
+
+// here marks that this listing found the row's file at its correct name,
+// delivered or as the row records it (F-222), whatever the row's merge
+// state or key, unless accepting the folder dropped the row (M2R-8).
+func (r *seenRow) here() {
+	if r.flags&rowGone == 0 {
+		r.flags |= rowHere
+	}
+}
+
+// defaultReportOnlyList is the most seen segments Status.ReportOnly lists,
+// the oldest first-missing first; the rest are counted in More (decision
+// D5 of the main Claude session) [judgement].
+const defaultReportOnlyList = 1024
+
+// sentinelCaps lowers the sentinel's bounds, so a test reaches them with a
+// few rows: the length of Status.ReportOnly.Segments (list), and the
+// first-missing times kept for one shard of the seen set (rows).
+type sentinelCaps struct {
+	list, rows int
+}
+
+// sentinelList returns the most seen segments Status.ReportOnly lists.
+func (o *Options) sentinelList() int {
+	if o.sentCaps != nil && o.sentCaps.list > 0 {
+		return o.sentCaps.list
+	}
+	return defaultReportOnlyList
+}
+
+// sentinelRows returns the most first-missing times the session keeps for
+// one shard of the seen set: state's cap of a sentinel/xx file, which is
+// seen/xx's, outside tests.
+func (o *Options) sentinelRows() int {
+	if o.sentCaps != nil && o.sentCaps.rows > 0 {
+		return o.sentCaps.rows
+	}
+	return state.MaxSentinelRows
+}
+
+// sentinel is what the session keeps of the seen set's check. It is read and
+// changed only under the gate.
+type sentinel struct {
+	// first holds, for each shard of the seen set, the first-missing time of
+	// each of its rows by the row's place (seenShard.rows, to which rows are
+	// only ever added), in nanoseconds since the Unix epoch, 0 for none:
+	// plain arrays, not a map, allocated only while a row of the shard has a
+	// time. kept counts the times each holds, at most capRows (the slice 4
+	// plan's 5.7: a protected clock that cannot be kept counts as past its
+	// grace); dirty marks the shards whose times changed since their
+	// sentinel/xx file was saved, and newer those whose file is of a newer
+	// schema, never written (design 6.1).
+	first        [256][]int64
+	kept         [256]int
+	dirty, newer [256]bool
+	capRows      int
+	// reportOnly, segs and more are the last verdict (judge): report-only
+	// while a seen segment is missing, or not delivered for Limits.Grace;
+	// segs the oldest of them by first-missing time, at most listCap, and
+	// more the count of the rest. provisional is set during a listing once a
+	// row of a shard folder it listed whole, or found gone, is missing by
+	// the same rule, so the views published after it are report-only.
+	reportOnly, provisional bool
+	segs                    []SegmentRef
+	more, listCap           int
+}
+
+// newSentinel returns the sentinel of a session whose options are o and
+// whose state ss loaded: the first-missing times that ss's sentinel/xx files
+// hold for rows the seen set holds, not gone, at most capRows a shard, those
+// it drops marking their shard for a save.
+func newSentinel(o *Options, ss *sessionState) *sentinel {
+	s := &sentinel{capRows: o.sentinelRows(), listCap: o.sentinelList()}
+	for b := range ss.sentinel {
+		s.newer[b] = ss.sentinelNewer[b]
+		sh := &ss.seen.shards[b]
+		for _, m := range ss.sentinel[b] {
+			i := sh.find(m.ObjectID)
+			if i < 0 || sh.rows[i].flags&rowGone != 0 || s.kept[b] >= s.capRows {
+				s.dirty[b] = true
+				continue
+			}
+			// A time at or before the Unix epoch, which no clock of this
+			// device gives, is kept as the earliest the session can.
+			s.put(byte(b), i, max(m.Since, 1), len(sh.rows))
+		}
+		ss.sentinel[b] = nil
+	}
+	return s
+}
+
+// timeOf returns the first-missing time of row i of shard b, or 0.
+func (s *sentinel) timeOf(b byte, i int) int64 {
+	if f := s.first[b]; i < len(f) {
+		return f[i]
+	}
+	return 0
+}
+
+// put gives row i of shard b, whose rows are n, the time t, which is not 0.
+func (s *sentinel) put(b byte, i int, t int64, n int) {
+	f := s.first[b]
+	if len(f) < n {
+		f = append(f, make([]int64, n-len(f))...)
+		s.first[b] = f
+	}
+	if f[i] == 0 {
+		s.kept[b]++
+	}
+	f[i] = t
+}
+
+// set gives row i of shard b, whose rows are n, the time t, and marks the
+// shard for a save.
+func (s *sentinel) set(b byte, i int, t int64, n int) {
+	s.put(b, i, t, n)
+	s.dirty[b] = true
+}
+
+// clear drops the time of row i of shard b, if it has one.
+func (s *sentinel) clear(b byte, i int) {
+	f := s.first[b]
+	if i >= len(f) || f[i] == 0 {
+		return
+	}
+	f[i] = 0
+	s.dirty[b] = true
+	if s.kept[b]--; s.kept[b] == 0 {
+		s.first[b] = nil
+	}
+}
+
+// save writes the sentinel/xx file of each shard whose times changed, but
+// one of a newer schema (design 6.1), as timers is saved: with each batch of
+// a listing and once it ends (Vault.saveTimers). A failed save stops the
+// refresh before it publishes a view that rests on it (design 6.3), and the
+// shard is saved at the next save.
+func (s *sentinel) save(d stateDir, set *seenSet) error {
+	for b := range s.dirty {
+		if !s.dirty[b] || s.newer[b] {
+			continue
+		}
+		if err := d.SaveSentinelShard(byte(b), &state.SentinelShard{Rows: s.rowsOf(byte(b), set)}); err != nil {
+			return failed(fmt.Errorf("engine: saving sentinel/%02x: %w", b, err), false)
+		}
+		s.dirty[b] = false
+	}
+	return nil
+}
+
+// rowsOf returns the first-missing times of shard b as its sentinel/xx file
+// keeps them, in ascending order of object id.
+func (s *sentinel) rowsOf(b byte, set *seenSet) []state.MissingRow {
+	rows := make([]state.MissingRow, 0, s.kept[b])
+	for i, t := range s.first[b] {
+		if t != 0 {
+			rows = append(rows, state.MissingRow{ObjectID: set.shards[b].rows[i].id, Since: t})
+		}
+	}
+	slices.SortFunc(rows, func(x, y state.MissingRow) int { return bytes.Compare(x.ObjectID[:], y.ObjectID[:]) })
+	return rows
+}
+
+// logFolders holds the name of the shard folder of log/ of each first byte
+// of an object id, relative to the vault folder with a final "/", as the
+// session keeps a folder that is not ready (listSession.unlisted), so the
+// sentinel looks a row's own folder up without building its name.
+var logFolders = func() (names [256]string) {
+	for b := range names {
+		names[b] = "log/" + shardNames[b] + "/"
+	}
+	return names
+}()
+
+// places is what one listing of log/ knows of the places of log/ that it
+// could not read and that could hold a given seen segment (the narrow rule,
+// decision D1), beside the row's own place, which the verdict looks up in
+// the listing state at once: it is built from the session's listing state
+// the first time the listing needs it, and added to as the listing goes
+// (lister.places), not built again at each fold. Each entry names a
+// candidate only, and the verdict reads the listing state it names again
+// (lister.copyOf, lister.namedOut, lister.foldersOut): an entry whose file
+// the listing has since read, refused, dropped or found gone counts no
+// more, nor does one of a file that a shard folder listed whole in this
+// listing no longer holds, which the listing sweeps only once that kind is
+// listed (lister.stale).
+type places struct {
+	// copies holds, by object id, the names of the identifications of
+	// misnamed files of log/ with that object id (listSession.misnamed).
+	copies map[wire.ObjectID][]string
+	// named holds, by object id, the names of the files of log/ under
+	// another name that could hold that segment: one not ready
+	// (listSession.arriving) whose file name begins with the object id, and
+	// a placeholder whose file name wraps the segment's (placeholderOf),
+	// not ready or refused (listSession.misRefused).
+	named map[wire.ObjectID][]string
+	// folders holds, for each first byte of an object id, the names of the
+	// shard folders of log/ that could not be listed (listSession.unlisted),
+	// relative to the vault folder with a final "/", whose names begin with
+	// that byte's shard name and are not it.
+	folders [256][]string
+}
+
+// places returns what the listing knows of the places of log/ it could not
+// read, built once.
+func (l *lister) places() *places {
+	if l.idx != nil {
+		return l.idx
+	}
+	p := &places{copies: map[wire.ObjectID][]string{}, named: map[wire.ObjectID][]string{}}
+	l.idx = p
+	for rel, m := range l.ls.misnamed {
+		l.addCopy(rel, m.id)
+	}
+	for rel := range l.ls.arriving {
+		l.addArriving(rel)
+	}
+	for rel := range l.ls.misRefused {
+		l.addRefused(rel)
+	}
+	for name := range l.ls.unlisted {
+		l.addFolder(name)
+	}
+	return p
+}
+
+// addCopy notes, once the places are built, the identification of the
+// misnamed file rel of log/ as a copy of id.
+func (l *lister) addCopy(rel string, id wire.ObjectID) {
+	if p := l.idx; p != nil {
+		p.copies[id] = append(p.copies[id], rel)
+	}
+}
+
+// addArriving notes, once the places are built, the file rel of log/ not
+// delivered or not ready: under another name, as one that could hold the
+// segment whose object id its file name begins with, or that its file name
+// wraps as a placeholder's.
+func (l *lister) addArriving(rel string) {
+	p := l.idx
+	if p == nil {
+		return
+	}
+	if _, fits := segmentNamed(rel); fits {
+		return
+	}
+	id, ok := idPrefix(rel)
+	if !ok {
+		id, ok = placeholderOf(rel)
+	}
+	if ok {
+		p.named[id] = append(p.named[id], rel)
+	}
+}
+
+// addRefused notes, once the places are built, the misnamed file rel of
+// log/ that a listing refused: a placeholder of the segment whose file name
+// its name wraps.
+func (l *lister) addRefused(rel string) {
+	if p := l.idx; p != nil {
+		if id, ok := placeholderOf(rel); ok {
+			p.named[id] = append(p.named[id], rel)
+		}
+	}
+}
+
+// addFolder notes, once the places are built, the shard folder of log/
+// name, relative to the vault folder with a final "/", that cannot be
+// listed: one whose name begins with a shard name and is not it.
+func (l *lister) addFolder(name string) {
+	p := l.idx
+	if p == nil {
+		return
+	}
+	folder, ok := strings.CutPrefix(name, "log/")
+	if !ok {
+		return
+	}
+	folder = strings.TrimSuffix(folder, "/")
+	if b, ok := shardPrefix(folder); ok && !isShardName(folder) {
+		p.folders[b] = append(p.folders[b], name)
+	}
+}
+
+// stale reports whether an entry of the file rel of log/, marked with the
+// listing epoch epoch, names a file that a shard folder listed whole in this
+// listing no longer holds: the listing drops such entries once every shard
+// folder is listed (sweep), and the sentinel counts them gone at once.
+func (l *lister) stale(rel string, epoch uint64) bool {
+	return epoch != l.ls.epoch && (l.allWhole || l.whole[shardOf(rel)])
+}
+
+// folderOut reports whether the shard folder of log/ shard cannot be listed
+// now: not ready (listSession.unlisted), or past the budget of folders and
+// failed at the last full listing (listSession.farFailed).
+func (l *lister) folderOut(shard string) bool {
+	l.nameBuf = append(append(append(l.nameBuf[:0], "log/"...), shard...), '/')
+	return l.ls.unlisted[string(l.nameBuf)] != nil || l.ls.farFailed[shard]
+}
+
+// copyOf reports whether the listing holds an identification of a copy of
+// id in a folder it can list now (present), and whether it holds one in a
+// folder that it cannot list now (out).
+func (l *lister) copyOf(p *places, id wire.ObjectID) (present, out bool) {
+	for _, rel := range p.copies[id] {
+		m := l.ls.misnamed[rel]
+		if m == nil || m.id != id || l.stale(rel, m.epoch) {
+			continue
+		}
+		if !l.folderOut(shardOf(rel)) {
+			return true, out
+		}
+		out = true
+	}
+	return false, out
+}
+
+// namedOut reports whether a file of log/ under another name that could
+// hold the segment id cannot be read now (places.named).
+func (l *lister) namedOut(p *places, id wire.ObjectID) bool {
+	for _, rel := range p.named[id] {
+		if a := l.ls.arriving[rel]; a != nil && !l.stale(rel, a.epoch) {
+			return true
+		}
+		if _, ok := placeholderOf(rel); !ok {
+			continue
+		}
+		if r := l.ls.misRefused[rel]; r != nil && !l.stale(rel, r.epoch) {
+			return true
+		}
+	}
+	return false
+}
+
+// foldersOut reports whether a shard folder of log/ whose name begins with
+// the shard name of b, and is not it, cannot be listed now: one not ready,
+// or one past the budget of folders that the last full listing could not
+// list (listSession.farFailedPrefix).
+func (l *lister) foldersOut(p *places, b byte) bool {
+	if l.ls.farFailedPrefix[b] {
+		return true
+	}
+	for _, name := range p.folders[b] {
+		if l.ls.unlisted[name] != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// ownArriving reports whether the file at the correct name of the segment
+// id, in its shard folder b, was not delivered or not ready when the
+// listing last read it, and is still there as far as the listing knows.
+func (l *lister) ownArriving(id wire.ObjectID) bool {
+	// log/<xx>/<32 hexadecimal characters>.ccj, built in place.
+	l.nameBuf = append(l.nameBuf[:0], logFolders[id[0]]...)
+	l.nameBuf = hex.AppendEncode(l.nameBuf, id[:])
+	l.nameBuf = append(l.nameBuf, ".ccj"...)
+	a := l.ls.arriving[string(l.nameBuf)]
+	return a != nil && !(a.epoch != l.ls.epoch && (l.allWhole || l.whole[shardNames[id[0]]]))
+}
+
+// rowVerdict is what the sentinel finds of a seen row.
+type rowVerdict uint8
+
+const (
+	rowPresent rowVerdict = iota
+	rowWaiting
+	rowMissing
+)
+
+// verdict gives the seen row r of shard b, not gone, by the narrow rule
+// (the sentinel's comment above), with what the listing knows now: present,
+// not delivered (waiting) or missing. own says whether the row's shard
+// folder cannot be listed now (listSession.unlisted).
+func (l *lister) verdict(r *seenRow, b byte, own bool) rowVerdict {
+	if r.flags&rowCopy != 0 || r.flags&rowAtName != 0 && !own {
+		return rowPresent
+	}
+	p := l.places()
+	present, out := l.copyOf(p, r.id)
+	switch {
+	case present:
+		return rowPresent
+	case own, out, l.ownArriving(r.id), l.namedOut(p, r.id), l.foldersOut(p, b):
+		return rowWaiting
+	}
+	return rowMissing
+}
+
+// foldShard ends this listing's look at the rows of shard b, whose
+// correct-name folder it listed whole (whole) or found gone (gone), or
+// could not list (neither): rowHere becomes rowAtName, or no row keeps
+// rowAtName in a folder gone; a folder the listing could not list keeps
+// rowAtName, nothing in it counting as gone, though the verdict then counts
+// its rows not delivered. A row of a folder listed whole or gone that the
+// verdict's own rule then finds missing, with what the listing knows by
+// now, sets the provisional verdict, so the views published after it are
+// report-only (the plan's 3.2 step 3).
+func (l *lister) foldShard(b byte, whole, gone bool) {
+	sh := &l.set.shards[b]
+	var lost []int
+	for i := range sh.rows {
+		r := &sh.rows[i]
+		switch {
+		case whole && r.flags&rowHere != 0:
+			r.flags |= rowAtName
+		case whole, gone:
+			r.flags &^= rowAtName
+		}
+		r.flags &^= rowHere
+		if (whole || gone) && r.flags&(rowGone|rowAtName|rowCopy) == 0 {
+			lost = append(lost, i)
+		}
+	}
+	if l.v.sent.provisional {
+		return
+	}
+	for _, i := range lost {
+		if l.verdict(&sh.rows[i], b, false) == rowMissing {
+			l.v.sent.provisional = true
+			return
+		}
+	}
+}
+
+// admitted returns the sentinel's flags of the row of p, a segment this
+// listing admitted now: one read at its correct name is found there
+// (rowHere), which the end of its shard folder's listing makes rowAtName;
+// one read from a copy under another name counts through that copy's
+// identification, which the listing keeps, or, past the budget of S4-11,
+// keeps none of (rowCopy, and rowCopyNow at a full listing, so that it
+// counts until the next full listing, as for a row's copy found past that
+// budget in read), not up to the next full listing whatever became of a
+// copy that the listing identified (finding copy-admission-delays-deletion
+// of the check of the revised design of sub-step 8).
+func (l *lister) admitted(p *pendingSeg) uint16 {
+	switch m := l.ls.misnamed[p.rel]; {
+	case p.rel == format.SegmentPath(p.id):
+		return rowHere
+	case m != nil && m.id == p.id:
+		return 0
+	case l.full:
+		return rowCopy | rowCopyNow
+	}
+	return rowCopy
+}
+
+// endCopies makes, at the end of a full listing of log/, the copies past the
+// budget of S4-11 that it identified (rowCopyNow) the ones that count until
+// the next (rowCopy).
+func (l *lister) endCopies() {
+	l.set.each(func(r *seenRow) {
+		f := r.flags &^ (rowCopy | rowCopyNow)
+		if r.flags&rowCopyNow != 0 {
+			f |= rowCopy
+		}
+		r.flags = f
+	})
+}
+
+// pick is a seen segment behind report-only with its first-missing time.
+type pick struct {
+	first int64
+	ref   SegmentRef
+}
+
+// before orders picks: the older first-missing time first, then by object
+// id.
+func (a pick) before(b pick) bool {
+	if a.first != b.first {
+		return a.first < b.first
+	}
+	return bytes.Compare(a.ref.ObjectID[:], b.ref.ObjectID[:]) < 0
+}
+
+// picks keeps the oldest picks, at most listCap of them: a heap whose top is
+// the newest, so a selection never holds a list of every row.
+type picks []pick
+
+func (h picks) Len() int           { return len(h) }
+func (h picks) Less(i, j int) bool { return h[j].before(h[i]) }
+func (h picks) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *picks) Push(x any)        { *h = append(*h, x.(pick)) }
+func (h *picks) Pop() any {
+	old := *h
+	x := old[len(old)-1]
+	*h = old[:len(old)-1]
+	return x
+}
+
+// judge is the sentinel's verdict once a listing of log/ ends (the plan's
+// 3.2 steps 3 and 8; F-222; Q31 (a)), by verdict's rule: a row present loses
+// its first-missing time; any other keeps the one it has, or takes the
+// listing's time now, unless its shard holds capRows times already, when it
+// counts as past the grace (the plan's 5.7); a time ahead of now, after the
+// clock went back, is set to now (design 6.4). A gone row (M2R-8) never
+// counts and keeps no time. The view is report-only while a row is
+// missing, or not delivered for Limits.Grace since its first-missing time;
+// the oldest listCap of those rows are kept for Status, by a bounded
+// selection, and the rest counted.
+func (l *lister) judge() {
+	s := l.v.sent
+	at := max(l.now.UnixNano(), 1)
+	grace := int64(l.v.o.Limits.Grace)
+	h := make(picks, 0, min(s.listCap, 64))
+	total := 0
+	for b := range l.set.shards {
+		sh := &l.set.shards[b]
+		own := len(sh.rows) > 0 && l.ls.unlisted[logFolders[b]] != nil
+		for i := range sh.rows {
+			r := &sh.rows[i]
+			if r.flags&rowGone != 0 {
+				s.clear(byte(b), i)
+				continue
+			}
+			vd := l.verdict(r, byte(b), own)
+			if vd == rowPresent {
+				s.clear(byte(b), i)
+				continue
+			}
+			first, past := s.timeOf(byte(b), i), false
+			switch {
+			case first != 0 && first <= at:
+			case first != 0 || s.kept[b] < s.capRows:
+				first = at
+				s.set(byte(b), i, at, len(sh.rows))
+			default:
+				first, past = at, true
+			}
+			if vd == rowWaiting && !past && at-first < grace {
+				continue
+			}
+			total++
+			pk := pick{first: first, ref: SegmentRef{Tag: l.set.tag(r), Seq: r.seq, ObjectID: r.id}}
+			switch {
+			case len(h) < s.listCap:
+				heap.Push(&h, pk)
+			case pk.before(h[0]):
+				h[0] = pk
+				heap.Fix(&h, 0)
+			}
+		}
+	}
+	slices.SortFunc(h, func(a, b pick) int {
+		switch {
+		case a.before(b):
+			return -1
+		case b.before(a):
+			return 1
+		}
+		return 0
+	})
+	s.segs = make([]SegmentRef, len(h))
+	for i, pk := range h {
+		s.segs[i] = pk.ref
+	}
+	s.more = total - len(h)
+	s.reportOnly, s.provisional = total > 0, false
+}
+
+// sentFacts is what the sentinel's last verdict gives Status: the oldest
+// seen segments behind report-only, and how many more there are.
+type sentFacts struct {
+	segs []SegmentRef
+	more int
+}
+
+// shardPrefix returns the first byte of the object ids whose shard name the
+// folder name begins with: two lower-case hexadecimal characters.
+func shardPrefix(folder string) (byte, bool) {
+	if len(folder) < 2 || !isShardName(folder[:2]) {
+		return 0, false
+	}
+	return shardByte(folder[:2]), true
+}
+
+// shardByte returns the first byte of the object ids of the shard name
+// shard (isShardName).
+func shardByte(shard string) byte {
+	nibble := func(c byte) byte {
+		if c <= '9' {
+			return c - '0'
+		}
+		return c - 'a' + 10
+	}
+	return nibble(shard[0])<<4 | nibble(shard[1])
+}
+
+// idPrefix returns the object id that the file name of rel, a name of log/
+// relative to the vault folder, begins with, in lower-case hexadecimal.
+func idPrefix(rel string) (wire.ObjectID, bool) {
+	base := rel[strings.LastIndexByte(rel, '/')+1:]
+	if len(base) < 32 {
+		return wire.ObjectID{}, false
+	}
+	return wire.ParseHash32(base[:32])
+}
+
+// placeholderOf returns the object id of the segment whose file name
+// "<32 lower-case hexadecimal characters>.ccj" the file name of rel, a name
+// of log/ relative to the vault folder, wraps as a sync client's placeholder
+// that renames the file: iCloud's stub "<name>.icloud", with or without the
+// "." that hides it (docs/sync-root-markers.md, iCloud Drive on macOS: "a
+// hidden stub whose name ends in .icloud" [recall, as that file marks it];
+// the main Claude session's decision D1). A listing never gives the engine a
+// name that begins with "." (F-016, F-017; store.Store.List), so only the
+// other form reaches it.
+func placeholderOf(rel string) (wire.ObjectID, bool) {
+	base := rel[strings.LastIndexByte(rel, '/')+1:]
+	inner, ok := strings.CutSuffix(strings.TrimPrefix(base, "."), ".icloud")
+	if !ok {
+		return wire.ObjectID{}, false
+	}
+	hash, ok := strings.CutSuffix(inner, ".ccj")
+	if !ok || len(hash) != 32 {
+		return wire.ObjectID{}, false
+	}
+	return wire.ParseHash32(hash)
+}

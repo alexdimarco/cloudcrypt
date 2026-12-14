@@ -91,8 +91,13 @@ type LockedFact struct {
 // also report-only while the tree is rebuilt (Status.Rebuilding).
 type ReportOnlyFact struct {
 	// Segments lists each seen segment that is missing, or that has been
-	// present but not delivered for Limits.Grace, 24 hours (F-222, M2-D18).
+	// present but not delivered for Limits.Grace, 24 hours (F-222, M2-D18):
+	// at most 1,024 of them, those whose first-missing times are oldest
+	// first, then by object id; More counts the rest (the main Claude
+	// session's decision D5 of 2026-12-14, against decision Q3's memory
+	// limit).
 	Segments []SegmentRef
+	More     int
 	// OtherVault is true when no key file present carries the recorded
 	// vault id and at least one carries another, by its unverified header
 	// (M2R-26).
@@ -305,6 +310,9 @@ func (v *Vault) Status() Status {
 		st.Overflow.Segments, st.Overflow.ShardFolders = lf.overSegments, lf.overFolders
 	}
 	st.Waiting.NotDelivered = waitCount(notDelivered, v.o.Clock.Now(), v.o.Limits.Grace)
+	if sf := v.sfacts.Load(); sf != nil {
+		st.ReportOnly.Segments, st.ReportOnly.More = slices.Clone(sf.segs), sf.more
+	}
 	st.Stops = f.stops()
 	if lf != nil && lf.held > 0 {
 		st.Stops = append(st.Stops, WriteStop{Reason: StopNewerFormat, Detail: "an admitted segment holds a change from a newer CloudCrypt"})

@@ -218,6 +218,15 @@ type listSession struct {
 	// last tried, not ready (design 5.4, "Read errors"): its time as the
 	// store last gave it, its first-seen time and its next try (notReady).
 	unlisted map[string]*arrival
+	// farFailed names the shard folders of log/ past the budget of folders
+	// that the session keeps anything of and that the last full listing could
+	// not list, and farFailedPrefix marks each first byte of an object id
+	// whose shard name begins the name of a shard folder of log/ past that
+	// budget that the last full listing could not list: places that could
+	// hold a seen segment, for the sentinel (lister.folderOut,
+	// lister.foldersOut).
+	farFailed       map[string]bool
+	farFailedPrefix [256]bool
 }
 
 // namedFile is a file of log/ read under its own name that is not in the
@@ -313,6 +322,7 @@ func newListSession(t *state.Timers, capBytes int) *listSession {
 		over:       map[string]*shardOver{},
 		recheck:    map[string]bool{},
 		unlisted:   map[string]*arrival{},
+		farFailed:  map[string]bool{},
 	}
 	for _, m := range t.Misnamed {
 		if strings.HasPrefix(m.Name, "log/") {
@@ -401,6 +411,12 @@ type listFacts struct {
 // [judgement: a listing during which a folder was stood in for is not a
 // full listing, the plan's 3.2 step 0 says].
 //
+// Once log/ is listed, before packs/ is, the sentinel judges the seen set
+// (lister.judge; the plan's 3.2 step 3, built in its sub-step 8): each
+// shard folder of a seen row having been folded as its listing ended whole,
+// or as the listing began when it was gone (foldShard), a row found missing
+// as the listing went made the views it published after it report-only.
+//
 // Each delivered file of log/ it reads is classified (classify; design 5.5;
 // the plan's 3.2 step 4). The segments admitted under a current key, each
 // with its facts file written (M2R-9), and the rows of the seen set whose
@@ -424,14 +440,32 @@ func (v *Vault) listFolder(ctx context.Context, now time.Time, atOpen bool, asid
 		keysAside: aside[store.KindKey],
 		budget:    v.o.batchBound(), pending: map[wire.ObjectID]*pendingSeg{}, ups: map[wire.ObjectID]rowUpdate{},
 		goneFirst: 2*ls.bytes > ls.capBytes, folderBytes: v.o.tableCaps().folderBytes,
+		whole: map[string]bool{},
 	}
 	l.due = ls.dueShards(now)
+	// What a listing that stopped or failed part way marked found counts no
+	// more: rowHere is folded only at the end of a folder listed whole, and
+	// rowCopyNow only at the end of a full listing (foldShard, endCopies).
+	marks := rowHere
+	if full {
+		marks |= rowCopyNow
+	}
+	v.seen.each(func(r *seenRow) { r.flags &^= marks })
 	for _, kind := range listedKinds {
 		if aside[kind] {
 			continue
 		}
 		if err := l.list(kind); err != nil {
 			return l.published, err
+		}
+		if kind == store.KindSegment {
+			// The sentinel's verdict, once log/ is listed (the plan's 3.2
+			// step 3), before packs/ is: a refresh whose listing of packs/
+			// fails still judges the seen set.
+			if full {
+				l.endCopies()
+			}
+			l.judge()
 		}
 	}
 	if full {
@@ -443,10 +477,14 @@ func (v *Vault) listFolder(ctx context.Context, now time.Time, atOpen bool, asid
 
 // saveTimers saves timers, when what the listing holds of log/ and packs/
 // changed and timers is not of a newer schema (design 6.1; S4-7 leaves
-// timers written). A listing saves them with each batch, before the batch's
-// first published step (design 5.3 step 9), so a failed save of timers
-// stops the refresh before it publishes a view showing the batch; and once
-// it ends (saveListing). The next listing saves what a failed save left.
+// timers written), and then the sentinel/xx file of each shard of the seen
+// set whose first-missing times changed (sentinel.save), each written only
+// then, so a save that changes one row's time writes one shard's file (the
+// note of 2026-12-14 beside the plan's question Q31). A listing saves them
+// with each batch, before the batch's first published step (design 5.3
+// step 9), so a failed save stops the refresh before it publishes a view
+// showing the batch; and once it ends (saveListing), after the sentinel's
+// verdict. The next listing saves what a failed save left.
 func (v *Vault) saveTimers() error {
 	t, changed := v.list.timers(v.ss.timers)
 	if changed && !v.ss.timersNewer {
@@ -455,7 +493,7 @@ func (v *Vault) saveTimers() error {
 		}
 	}
 	v.ss.timers = t
-	return nil
+	return v.sent.save(v.ss.dir, v.seen)
 }
 
 // saveListing saves timers once a listing ends (saveTimers), and then
@@ -734,6 +772,17 @@ type lister struct {
 	exempt      bool
 	goneFirst   bool
 	folderBytes int
+	// whole names the shard folders of log/ that this listing listed whole
+	// so far, and allWhole is set once it listed every shard at once
+	// (listWhole), so the sentinel counts gone the entries of the files they
+	// no longer hold before the listing sweeps them (stale). idx is what the
+	// listing knows of the places it could not read (places), built once it
+	// is needed and added to as the listing goes, and nameBuf a buffer in
+	// which the sentinel builds the names it looks up.
+	whole    map[string]bool
+	allWhole bool
+	idx      *places
+	nameBuf  []byte
 }
 
 // folderCounts is what a listing of the shard folders of one kind held of
@@ -883,6 +932,19 @@ func (l *lister) list(kind store.Kind) error {
 		if l.full {
 			ls.overFar = shardOver{}
 		}
+		// The shard folders of seen rows that have gone, as the folder list
+		// shows before any folder is listed, lose their files' entries now,
+		// and are folded now, so the provisional verdict covers their rows
+		// before the first batch is published; but one beside which another
+		// folder's name begins with its shard name, as a sync client's
+		// "<xx> (1)" does, which could hold its files, is folded once every
+		// folder is listed, below (the main Claude session's decision D4).
+		l.sweep(kind, func(shard string) bool { return !fl.there(shard) })
+		for b := range l.set.shards {
+			if len(l.set.shards[b].rows) > 0 && !fl.there(shardNames[b]) && !fl.prefixed[b] {
+				l.foldShard(byte(b), false, true)
+			}
+		}
 	}
 	shards := slices.Sorted(maps.Keys(fl.times))
 	// The shard folders of log/ to survey are surveyed before any is
@@ -945,6 +1007,18 @@ func (l *lister) list(kind store.Kind) error {
 			return fmt.Errorf("engine: listing %v/: %w", kind, err)
 		}
 	}
+	if kind == store.KindSegment {
+		// What a full listing found of the folders past the budget of
+		// folders is the sentinel's from now, the late folds below included.
+		if l.full {
+			ls.farFailed, ls.farFailedPrefix = fl.farFailed, fl.farFailedPrefix
+		}
+		for b := range l.set.shards {
+			if fl.prefixed[b] && len(l.set.shards[b].rows) > 0 && !fl.there(shardNames[b]) {
+				l.foldShard(byte(b), false, true)
+			}
+		}
+	}
 	ls.farFolders[kind] = fl.far
 	if l.v.o.countFolders != nil {
 		l.v.o.countFolders(folderCounts{kind: kind, peak: fl.peak, kept: len(fl.times), far: fl.far, print: fl.farPrint})
@@ -980,6 +1054,9 @@ func (l *lister) listOne(fl *folderListing, shard string, far bool) error {
 		if fl.refs[shard] {
 			fl.farFailed[shard] = true
 		}
+		if b, ok := shardPrefix(shard); ok {
+			fl.farFailedPrefix[b] = true
+		}
 	case failed != nil:
 		l.notReady(fl.kind, shard, fl.times[shard])
 	}
@@ -996,6 +1073,21 @@ func (l *lister) listOne(fl *folderListing, shard string, far bool) error {
 			// keep their own (arrive's doc).
 			delete(l.ls.unlisted, folderName(fl.kind, shard))
 			fl.listed[shard] = true
+		}
+		if fl.kind == store.KindSegment {
+			// The sentinel looks at the rows of the folder's shard once its
+			// batch is saved, so a segment the batch admitted at its correct
+			// name counts as found there when the folder is listed whole;
+			// when its listing failed part way, nothing it found at a seen
+			// row's correct name counts, the batch's admitted rows included,
+			// and the rows keep what the folder's last whole listing found
+			// (foldShard).
+			if failed == nil {
+				l.whole[shard] = true
+			}
+			if isShardName(shard) {
+				l.foldShard(shardByte(shard), failed == nil, false)
+			}
 		}
 	})
 }
@@ -1027,7 +1119,14 @@ func (l *lister) listWhole(kind store.Kind) error {
 	case failed != nil:
 		return fmt.Errorf("engine: listing %v/: %w", kind, failed)
 	}
-	if err := l.endShard(nil); err != nil {
+	if err := l.endShard(func() {
+		if kind == store.KindSegment {
+			l.allWhole = true
+			for b := range l.set.shards {
+				l.foldShard(byte(b), true, false)
+			}
+		}
+	}); err != nil {
 		return err
 	}
 	l.sweep(kind, func(string) bool { return true })
@@ -1070,6 +1169,12 @@ type folderListing struct {
 	surveys           map[string]bool
 	failed            map[string]error
 	listed, farFailed map[string]bool
+	// prefixed marks, of log/, each first byte of an object id whose shard
+	// name begins the name of a folder of the list that is not a shard name,
+	// within the budget of folders or past it; and farFailedPrefix each one
+	// whose shard name begins the name of a folder past that budget that this
+	// listing could not list (the sentinel's renamed folders).
+	prefixed, farFailedPrefix [256]bool
 }
 
 // newFolderListing returns the folder listing of kind, the times the
@@ -1114,6 +1219,9 @@ func (l *lister) newFolderListing(kind store.Kind, last map[string]int64) *folde
 // while it is not ready, is longer than state's cap on a name
 // (state.MaxName), which is past the budget whatever its room.
 func (fl *folderListing) note(shard string, t time.Time) error {
+	if b, ok := shardPrefix(shard); ok && !isShardName(shard) {
+		fl.prefixed[b] = true
+	}
 	_, before := fl.last[shard]
 	if !before {
 		_, before = fl.l.ls.unlisted[folderName(fl.kind, shard)]
@@ -1569,6 +1677,7 @@ func (l *lister) notReady(kind store.Kind, shard string, t time.Time) {
 		l.ls.unlisted[name] = a
 	}
 	l.backOff(a, fileSig{mtime: t.UnixNano()})
+	l.addFolder(name)
 }
 
 // backOff sets the next try of a, a file not delivered or not ready or a
@@ -1622,6 +1731,11 @@ func (l *lister) saveBatch() error {
 	l.published = l.published || published
 	if err != nil {
 		return err
+	}
+	for id, p := range l.pending {
+		if r := l.set.row(id); p.fresh && r != nil {
+			r.flags |= l.admitted(p)
+		}
 	}
 	if err := l.v.saveTimers(); err != nil {
 		return err
@@ -1705,6 +1819,9 @@ func (l *lister) handle(it store.Item) error {
 	cur := l.ls.epoch
 	if l.stick && !l.kept(rel, sig, id, fits) {
 		if r := l.set.row(id); !fits || r == nil || r.matches(sig) {
+			if fits && r != nil {
+				r.here()
+			}
 			return nil
 		}
 		l.exempt = true
@@ -1718,12 +1835,20 @@ func (l *lister) handle(it store.Item) error {
 		return l.read(it, rel, sig, id, fits)
 	}
 	if fits {
-		if r := l.set.row(id); r != nil && !r.unmerged() && r.matches(sig) {
+		// The file at a seen row's correct name, at the size and time the
+		// row records, is the row's (F-222), for the sentinel whatever the
+		// row's merge state or key (here).
+		r := l.set.row(id)
+		if r != nil && !r.unmerged() && r.matches(sig) {
+			r.here()
 			return nil
 		}
 		if n := l.ls.namedOf(id); n != nil {
 			n.epoch = cur
 			if n.sig == sig && l.settled(id, n.class, n.keys) {
+				if r != nil && r.matches(sig) {
+					r.here()
+				}
 				return nil
 			}
 		}
@@ -1839,14 +1964,30 @@ func (l *lister) read(it store.Item, rel string, sig fileSig, claimed wire.Objec
 	cur := l.ls.epoch
 	if !fits {
 		l.ls.dropMisRefused(rel)
-		if !l.ls.putMisnamed(rel, &misnamedFile{sig: sig, id: id, class: c, key: key, keys: l.ls.keys, epoch: cur}) {
-			l.overflow(c, key)
+		if l.ls.putMisnamed(rel, &misnamedFile{sig: sig, id: id, class: c, key: key, keys: l.ls.keys, epoch: cur}) {
+			l.addCopy(rel, id)
+			return nil
+		}
+		l.overflow(c, key)
+		// A copy of a seen segment past the budget of S4-11 keeps no
+		// identification, so its row counts it present until the next full
+		// listing, which finds it again (rowCopy; the plan's question Q29,
+		// (b): "a record per row that holds no name").
+		if r := l.set.row(id); r != nil && r.flags&rowGone == 0 {
+			r.flags |= rowCopy
+			if l.full {
+				r.flags |= rowCopyNow
+			}
 		}
 		return nil
 	}
 	// The file is at its correct name, which the segment's row records, when
-	// the seen set holds one (F-014).
+	// the seen set holds one (F-014), and is the row's for the sentinel
+	// whatever the row's merge state or key (here).
 	r := l.set.row(id)
+	if r != nil {
+		r.here()
+	}
 	if r != nil && r.flags&rowGone == 0 && !r.matches(fileSig{size: int64(len(b)), mtime: sig.mtime}) {
 		if _, ok := l.ups[id]; !ok {
 			l.held += upCost
@@ -2051,8 +2192,9 @@ func (l *lister) keep(p *pendingSeg, seg *format.Segment, size int) {
 // over before it failed part way (finding
 // own-time-choice-unpinned-partial-listing), and one that this device read
 // before but that is no seen segment's file, as a copy of a segment under a
-// key it does not hold. Left to the plan's sub-step 8, whose sentinel keeps
-// one first-missing time for each seen row (question Q31's choice (a)): the
+// key it does not hold. For the sentinel's 24 hours, the first-missing time
+// it keeps for each seen row (sentinel.go; question Q31's choice (a), built
+// in the plan's sub-step 8) covers what these per-file times do not: the
 // seen segments that take a time of their own above; a file renamed after
 // that listing, which starts a time of its own, F-188's clock being per
 // name, also each time the folder is renamed away and back; and a folder
@@ -2088,6 +2230,7 @@ func (l *lister) arrive(rel string, sig fileSig, claimed wire.ObjectID, fits boo
 	if fits {
 		l.ls.dropNamed(claimed)
 	}
+	l.addArriving(rel)
 }
 
 // ofSeenSegment reports whether rel, a file of log/ whose name fits F-014
@@ -2146,7 +2289,9 @@ func (l *lister) refuse(rel string, sig fileSig, claimed wire.ObjectID, fits boo
 	}
 	if !l.ls.putMisRefused(rel, r) {
 		l.overflow(c, [16]byte{})
+		return
 	}
+	l.addRefused(rel)
 }
 
 // forget drops what the listing keeps of the file rel, gone from log/.

@@ -1,0 +1,1654 @@
+// Copyright 2026 DiMarco Technology Solutions Inc
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+package engine
+
+// The sentinel's two tests of the slice 4 plan's 6.6 (its sub-step 8):
+// TestSentinelMissingSeenSegment and TestSentinelGraceForUndeliveredSeenSegment,
+// with the cases that the notes beside sub-step 8 and beside 6.6 list for
+// the first-missing time kept per seen row (the owner's choice (a) on the
+// plan's question Q31), and the cases of the narrow rule of the main Claude
+// session's decision D1.
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/alexdimarco/cloudcrypt/internal/format"
+	"github.com/alexdimarco/cloudcrypt/internal/state"
+	"github.com/alexdimarco/cloudcrypt/internal/store"
+	"github.com/alexdimarco/cloudcrypt/internal/wire"
+)
+
+// sentinelTimeOf returns the first-missing time that this device's state of
+// vault under root holds for the seen row id (its sentinel/xx file), and
+// whether it holds one.
+func sentinelTimeOf(tb testing.TB, root string, vault [16]byte, id wire.ObjectID) (time.Time, bool) {
+	tb.Helper()
+	d, err := state.OpenReadOnly(root, vault)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	defer d.Close()
+	sh, err := d.LoadSentinelShard(id[0])
+	if err != nil {
+		tb.Fatal(err)
+	}
+	for _, m := range sh.Rows {
+		if m.ObjectID == id {
+			return time.Unix(0, m.Since).UTC(), true
+		}
+	}
+	return time.Time{}, false
+}
+
+// sentinelTimes returns how many first-missing times this device's state of
+// vault under root holds, over every shard of the seen set.
+func sentinelTimes(tb testing.TB, root string, vault [16]byte) int {
+	tb.Helper()
+	d, err := state.OpenReadOnly(root, vault)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	defer d.Close()
+	n := 0
+	for b := range 256 {
+		sh, err := d.LoadSentinelShard(byte(b))
+		if err != nil {
+			tb.Fatal(err)
+		}
+		n += len(sh.Rows)
+	}
+	return n
+}
+
+// removeFile removes the file rel of the vault folder root.
+func removeFile(tb testing.TB, root, rel string) {
+	tb.Helper()
+	if err := os.Remove(filepath.Join(root, filepath.FromSlash(rel))); err != nil {
+		tb.Fatal(err)
+	}
+}
+
+// wantReportOnly fails t unless v's view is report-only as want says and
+// Status lists n seen segments behind it.
+func wantReportOnly(t *testing.T, v *Vault, when string, want bool, n int) {
+	t.Helper()
+	got, segs := v.Snapshot().ReportOnly(), v.Status().ReportOnly.Segments
+	if got != want || len(segs) != n {
+		t.Errorf("%s: report-only %v with %d segments listed; want %v and %d", when, got, len(segs), want, n)
+	}
+}
+
+// sentFix is a vault folder whose three segments, of one shard, merged from
+// their shard folder, each at its correct name, as a sync client's folder
+// holds them, and a session of it, with a store whose calls the test fails:
+// Get of the files marked offline, the listing of the shard folders marked
+// closed, or, for a folder marked partial, a listing that hands one file
+// over and fails.
+type sentFix struct {
+	t       *testing.T
+	lv      *listingVault
+	o       Options
+	clock   *fakeClock
+	root    string
+	s       *recordingFolder
+	segs    [][]byte
+	ids     []wire.ObjectID
+	tags    []byte
+	shard   string
+	v       *Vault
+	mu      sync.Mutex
+	offline map[string]bool // file names relative to log/
+	closed  map[string]bool // shard folders of log/
+	partial map[string]bool // shard folders whose ListEach hands one file over and fails
+	n       int
+}
+
+// newSentFix returns the fixture, its session opened; edit, when set, is
+// given the options and the shard's name before the first Open.
+func newSentFix(t *testing.T, name string, edit func(*Options, string)) *sentFix {
+	x := &sentFix{t: t, lv: newListingVault(t, name), offline: map[string]bool{}, closed: map[string]bool{}, partial: map[string]bool{}}
+	x.o, x.clock = testOptions(t, name)
+	f := newVaultFolder(t)
+	x.root = f.Root()
+	putKeyFile(t, f, 0, x.lv.kf0)
+	byShard := map[byte][]int{}
+	var all [][]byte
+	for tag := byte(1); len(x.segs) == 0; tag++ {
+		if tag == 0 {
+			t.Fatal("no three segments of one shard among 255")
+		}
+		b := x.lv.tv.segmentOf(x.lv.k1, tag, 1, [32]byte{}, folderPut(tag, 1, 1))
+		all = append(all, b)
+		first := wire.ObjectIDOf(b)[0]
+		byShard[first] = append(byShard[first], len(all)-1)
+		if len(byShard[first]) == 3 {
+			for _, i := range byShard[first] {
+				x.segs, x.ids, x.tags = append(x.segs, all[i]), append(x.ids, wire.ObjectIDOf(all[i])), append(x.tags, byte(i+1))
+			}
+		}
+	}
+	x.shard = x.ids[0].Shard()
+	for i, id := range x.ids {
+		plantFile(t, x.root, "log/"+x.shard+"/"+id.String()+".ccj", x.segs[i])
+	}
+	if edit != nil {
+		edit(&x.o, x.shard)
+	}
+	x.s = newRecordingFolder(f)
+	x.s.failCalls(func(c storeCall) error {
+		x.mu.Lock()
+		defer x.mu.Unlock()
+		if c.Kind != store.KindSegment {
+			return nil
+		}
+		switch {
+		case c.Method == "Get" && x.offline[c.Name]:
+			return errOffline
+		case (c.Method == "List" || c.Method == "ListEach") && x.closed[c.Name]:
+			return errUnlistable
+		}
+		return nil
+	})
+	x.v = mustOpen(t, x.wrap(), x.lv.u, x.o)
+	t.Cleanup(func() { x.v.Close() })
+	if n := x.shows(); n != 3 {
+		t.Fatalf("Open shows %d of the 3 folders, want 3", n)
+	}
+	return x
+}
+
+// partialStore hands one file of a shard folder marked partial over and
+// then fails, as a store whose listing breaks part way does.
+type partialStore struct {
+	*recordingFolder
+	x *sentFix
+}
+
+func (p *partialStore) ListEach(ctx context.Context, kind store.Kind, shard string, fn func([]store.Item) error) error {
+	p.x.mu.Lock()
+	part := kind == store.KindSegment && p.x.partial[shard]
+	p.x.mu.Unlock()
+	if !part {
+		return p.recordingFolder.ListEach(ctx, kind, shard, fn)
+	}
+	var first []store.Item
+	_ = p.recordingFolder.folder.ListEach(ctx, kind, shard, func(items []store.Item) error {
+		if len(first) == 0 && len(items) > 0 {
+			first = items[:1]
+		}
+		return nil
+	})
+	if len(first) > 0 {
+		if err := fn(first); err != nil {
+			return err
+		}
+	}
+	return errUnlistable
+}
+
+func (x *sentFix) wrap() store.Store { return &partialStore{recordingFolder: x.s, x: x} }
+
+func (x *sentFix) set(m map[string]bool, name string, on bool) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	m[name] = on
+}
+
+// file returns the name, relative to log/, of segment i's file at its
+// correct name.
+func (x *sentFix) file(i int) string { return x.shard + "/" + x.ids[i].String() + ".ccj" }
+
+// touch gives the three files in folder, and folder, new times, so a
+// listing reads them, as a provider's placeholder that replaces a file does.
+func (x *sentFix) touch(folder string) {
+	x.n++
+	for _, id := range x.ids {
+		setModTime(x.t, x.root, "log/"+folder+"/"+id.String()+".ccj", fakeEpoch.Add(time.Duration(1000+10*x.n)*time.Second))
+	}
+	setModTime(x.t, x.root, "log/"+folder, fakeEpoch.Add(time.Duration(1000+10*x.n+9)*time.Second))
+}
+
+// touchFiles gives the files of log/ named new times, so a listing reads
+// them again.
+func (x *sentFix) touchFiles(names ...string) {
+	for _, name := range names {
+		x.n++
+		setModTime(x.t, x.root, "log/"+name, fakeEpoch.Add(time.Duration(7000+x.n)*time.Second))
+	}
+}
+
+// bumpFolder gives the folder of log/ a new time, so a listing lists it.
+func (x *sentFix) bumpFolder(folder string) {
+	x.n++
+	setModTime(x.t, x.root, "log/"+folder, fakeEpoch.Add(time.Duration(5000+x.n)*time.Second))
+}
+
+// offlineIn marks the three files in folder offline, or not.
+func (x *sentFix) offlineIn(folder string, on bool) {
+	for _, id := range x.ids {
+		x.set(x.offline, folder+"/"+id.String()+".ccj", on)
+	}
+}
+
+// shows returns how many of the three segments' folders the view shows.
+func (x *sentFix) shows() int {
+	n := 0
+	for _, tag := range x.tags {
+		if _, ok := x.v.Snapshot().Node(format.NodeID{tag, 1}); ok {
+			n++
+		}
+	}
+	return n
+}
+
+func (x *sentFix) restart() {
+	x.v.Close()
+	x.v = mustOpen(x.t, x.wrap(), x.lv.u, x.o)
+}
+
+// at sets the clock to t0 and d, and refreshes.
+func (x *sentFix) at(t0 time.Time, d time.Duration) {
+	x.clock.Set(t0.Add(d))
+	mustRefresh(x.t, x.v)
+}
+
+// report checks report-only as wantReportOnly does, logging F-188's count.
+func (x *sentFix) report(when string, want bool, n int) {
+	x.t.Helper()
+	w := x.v.Status().Waiting.NotDelivered
+	x.t.Logf("%s: view shows %d of 3; report-only %v (%d listed); F-188's count %d, past grace %d", when, x.shows(), x.v.Snapshot().ReportOnly(), len(x.v.Status().ReportOnly.Segments), w.Count, w.PastGrace)
+	wantReportOnly(x.t, x.v, when, want, n)
+}
+
+// rowTime fails unless this device's state gives row i the first-missing
+// time want.
+func (x *sentFix) rowTime(i int, want time.Time) {
+	x.t.Helper()
+	if got, ok := sentinelTimeOf(x.t, x.o.StateRoot, x.lv.tv.ID, x.ids[i]); !ok || !got.Equal(want) {
+		x.t.Errorf("state gives row %d the first-missing time %v (%v), want %v", i, got, ok, want)
+	}
+}
+
+// rowTimes fails unless this device's state gives each of the three rows
+// the first-missing time want.
+func (x *sentFix) rowTimes(want time.Time) {
+	x.t.Helper()
+	for i := range x.ids {
+		x.rowTime(i, want)
+	}
+}
+
+// outcome checks the outcome of a case whose event happened at event, the
+// refresh after it having run: the view is report-only at once when atOnce,
+// and otherwise not until 24 hours (Limits.Grace) after event, the rows'
+// first-missing time, a minute before which it is as at once; at 24 hours
+// it is, with n segments listed.
+func (x *sentFix) outcome(name string, event time.Time, atOnce bool, n int) {
+	x.t.Helper()
+	now, listedNow := x.v.Snapshot().ReportOnly(), len(x.v.Status().ReportOnly.Segments)
+	x.clock.Set(event.Add(x.o.Limits.Grace - time.Minute))
+	mustRefresh(x.t, x.v)
+	before := x.v.Snapshot().ReportOnly()
+	x.clock.Set(event.Add(x.o.Limits.Grace))
+	mustRefresh(x.t, x.v)
+	at, listed := x.v.Snapshot().ReportOnly(), len(x.v.Status().ReportOnly.Segments)
+	x.t.Logf("%s: report-only at once %v (%d listed); a minute before 24 h %v; at 24 h %v (%d listed)", name, now, listedNow, before, at, listed)
+	if now != atOnce || before != atOnce || !at || listed != n {
+		x.t.Errorf("%s: report-only at once %v, a minute before 24 h %v, at 24 h %v with %d listed; want %v, %v, true with %d", name, now, before, at, listed, atOnce, atOnce, n)
+	}
+}
+
+// newSegmentElsewhere returns a segment of the vault, of a node no other
+// case uses, whose shard is not the fixture's.
+func (x *sentFix) newSegmentElsewhere(tag byte) ([]byte, wire.ObjectID) {
+	for ; ; tag++ {
+		b := x.lv.tv.segmentOf(x.lv.k1, tag, 1, [32]byte{}, folderPut(tag, 2, 1))
+		if id := wire.ObjectIDOf(b); id.Shard() != x.shard {
+			return b, id
+		}
+	}
+}
+
+// arrival plants, in shard folders other than the fixture's whose first
+// byte keep says to keep, three segments of 12 folder puts each, of fresh
+// tags from tag on, so the refresh that merges them publishes a view for
+// each.
+func (x *sentFix) arrival(tag byte, keep func(b byte) bool) {
+	x.t.Helper()
+	used := map[byte]bool{}
+	for _, t := range x.tags {
+		used[t] = true
+	}
+	for n := 0; n < 3; tag++ {
+		if used[tag] {
+			continue
+		}
+		var recs []format.Record
+		for k := byte(1); k <= 12; k++ {
+			recs = append(recs, folderPut(tag, k, 1))
+		}
+		b := x.lv.tv.segmentOf(x.lv.k1, tag, 1, [32]byte{}, recs...)
+		if id := wire.ObjectIDOf(b); id.Shard() != x.shard && keep(id[0]) {
+			plantFile(x.t, x.root, "log/"+segName(b), b)
+			n++
+		}
+	}
+}
+
+// watched reopens the fixture's session with the views it publishes
+// recorded in the returned views.
+func (x *sentFix) watched() *views {
+	vs := &views{}
+	x.v.Close()
+	x.o = vs.watch(x.o)
+	x.v = mustOpen(x.t, x.wrap(), x.lv.u, x.o)
+	vs.take()
+	return vs
+}
+
+// viewsReportOnly returns whether each view of got is report-only, and how
+// many of them disagree with end.
+func viewsReportOnly(got []*Snapshot, end bool) (ro []bool, disagree int) {
+	for _, s := range got {
+		ro = append(ro, s.ReportOnly())
+		if s.ReportOnly() != end {
+			disagree++
+		}
+	}
+	return ro, disagree
+}
+
+// sentinelIDs returns n object ids, spread over the shards as hashes are.
+func sentinelIDs(n int) []wire.ObjectID {
+	ids := make([]wire.ObjectID, n)
+	for i := range ids {
+		var b [8]byte
+		binary.BigEndian.PutUint64(b[:], uint64(i))
+		sum := sha256.Sum256(b[:])
+		copy(ids[i][:], sum[:16])
+	}
+	return ids
+}
+
+// TestSentinelMissingSeenSegment checks the sentinel's "missing" (F-222;
+// design 5.6; the slice 4 plan's 3.2 steps 3 and 8): a merged segment's
+// file removed gives report-only at once, with its tag and sequence number
+// in Status and its first-missing time in this device's state; a renamed
+// copy in its shard folder keeps it present; a second copy keeps it present
+// after the first goes; report-only ends when it returns; and a refresh
+// that finds it missing and merges an arrival of several steps in shard
+// folders it lists after the missing segment's publishes no view that is
+// not report-only (6.6's row). Its cases:
+//   - a seen segment whose key the session does not hold, merged by an
+//     earlier session, is present while its file is at its correct name at
+//     its recorded size, across listings of its folder, full listings and a
+//     restart, within S4-11's budget and past it (its folder's files left
+//     unread between full listings), and report-only at once when removed
+//     (the revision's blocker);
+//   - a seen segment's whole shard folder gone, with an arrival in folders
+//     listed before it: every view the refresh publishes is report-only,
+//     the folder being folded before the first batch;
+//   - a sync client's rename of a seen segment's shard folder to
+//     "<xx> (1)", listable or not, with an arrival elsewhere: no view the
+//     refresh publishes is report-only, the gone folder being folded once
+//     every folder is listed (the main Claude session's decision D4, the
+//     check's probe);
+//   - Status lists at most the list's cap, the oldest first-missing first,
+//     and counts the rest in More (decision D5, the cap lowered to 2);
+//   - one rule for the views within a refresh and its end: a conflict
+//     rename while the file downloads publishes no report-only view, and a
+//     deletion while a junk unreadable file sits in another folder publishes
+//     report-only views from the missing row's folder on, each agreeing with
+//     the refresh's end;
+//   - a row that accepting the folder dropped (M2R-8) never counts: its
+//     file removed, and its folder unlistable for 25 hours (the check's
+//     finding gone-rows-unpinned);
+//   - by the narrow rule (decision D1), a deletion while a junk unreadable
+//     file sits elsewhere, and one while another row's copy in the same
+//     folder downloads, are report-only at once; and so are its two costs, a
+//     copy renamed by hand to a name without its object id while it
+//     downloads, and a seen segment whose only file sat in another shard's
+//     folder, that folder then renamed and unlistable;
+//   - a segment admitted from a copy whose identification the listing
+//     keeps, the copy then removed, is report-only at once (the check's
+//     finding copy-admission-delays-deletion);
+//   - a segment admitted from its shard folder's listing that handed its
+//     file over and then failed, its file then removed, is report-only at
+//     once when the folder is next listed whole: what a listing that failed
+//     part way found counts for no later listing.
+//
+// The rules it cites frame the cases above without being them: F-222, the
+// sentinel's own rule, stays in ci/rules-later.txt until slice 5 shows that
+// Commit writes nothing while report-only (M2R-15), so by decision Q7 the
+// test cites the rules of presence the sentinel applies, F-019 (a misnamed
+// file read by content) and F-021 (copies are one object), the closest it
+// can.
+//
+// Scenario: SC-28 (partial).
+// Rules: F-019, F-021.
+// Break it by: count a seen segment present only when its file is at its
+// correct name, never through an identified copy (the 6.6 table's "key the
+// seen set by the name read", which since question Q29's (b) is the same
+// thing; the copy steps fail); or count a seen row present at its correct
+// name only while its records are merged (the key cases fail); or fold the
+// shard folders found gone once every folder is listed (the gone-folder
+// case fails); or fold every one of them before the first batch (the
+// renamed-folder cases fail); or set the provisional verdict for each row of
+// a folder listed whole that the listing found nowhere, whatever could hold
+// it (the conflict-rename case of one rule fails); or list every seen
+// segment behind report-only (the list case fails); or count a gone row in
+// judge (the gone-row cases fail); or count any place of log/ the listing
+// could not read as one that could hold every seen segment (the narrow
+// rule's cases fail); or give a row admitted from a copy rowCopy whatever
+// became of the copy's identification (the admission case fails); or keep
+// what a listing that failed part way found at a row's correct name for the
+// next listing (the partial-listing case fails).
+func TestSentinelMissingSeenSegment(t *testing.T) {
+	t.Run("removal, copies, return and an arrival", missingRemovalCopiesArrival)
+	for _, past := range []bool{false, true} {
+		name := "a seen segment whose key the session does not hold, within S4-11's budget"
+		if past {
+			name = "a seen segment whose key the session does not hold, past S4-11's budget"
+		}
+		t.Run(name, func(t *testing.T) { missingKeyNotHeld(t, past) })
+	}
+	t.Run("a shard folder gone before an arrival", missingGoneFolderBeforeArrival)
+	for _, unlistable := range []bool{false, true} {
+		t.Run(fmt.Sprintf("a shard folder renamed beside an arrival, unlistable %v", unlistable), func(t *testing.T) {
+			missingRenamedFolderBesideArrival(t, unlistable)
+		})
+	}
+	t.Run("the Status list capped", missingListCapped)
+	t.Run("one rule: a conflict rename while the file downloads", func(t *testing.T) { missingOneRule(t, false) })
+	t.Run("one rule: a deletion with junk elsewhere", func(t *testing.T) { missingOneRule(t, true) })
+	t.Run("a gone row's file removed", func(t *testing.T) { missingGoneRow(t, false) })
+	t.Run("a gone row's folder unlistable for 25 hours", func(t *testing.T) { missingGoneRow(t, true) })
+	t.Run("a deletion while one junk unreadable file sits elsewhere", missingDeletionJunkElsewhere)
+	t.Run("a deletion while another row's copy downloads", missingDeletionOtherCopyDownloading)
+	t.Run("a copy renamed without its object id (a cost)", missingCopyWithoutID)
+	t.Run("a file in another shard's folder, that folder renamed (a cost)", missingMisplacedInRenamedFolder)
+	t.Run("a segment admitted from a copy, the copy removed", missingAdmittedFromCopy)
+	t.Run("a segment admitted from a listing that failed part way, its file removed", missingAdmittedInPartialListing)
+}
+
+// missingRemovalCopiesArrival is 6.6's row of TestSentinelMissingSeenSegment.
+func missingRemovalCopiesArrival(t *testing.T) {
+	lv := newListingVault(t, "sentinel missing")
+	o, clock := testOptions(t, "sentinel missing")
+	var vs views
+	o = vs.watch(o)
+	f := newVaultFolder(t)
+	root := f.Root()
+	putKeyFile(t, f, 0, lv.kf0)
+	// a's shard sorts in the first half, so the arrival can sort after it.
+	var a []byte
+	for tag := byte(1); ; tag++ {
+		a = lv.tv.segmentOf(lv.k1, tag, 1, [32]byte{}, folderPut(tag, 1, 1))
+		if wire.ObjectIDOf(a)[0] < 0x80 {
+			break
+		}
+	}
+	ida := wire.ObjectIDOf(a)
+	plantFile(t, root, "log/"+segName(a), a)
+	s := newRecordingFolder(f)
+	v := mustOpen(t, s, lv.u, o)
+	defer func() { v.Close() }()
+	wantReportOnly(t, v, "at Open, every seen segment present", false, 0)
+	tagA := v.seen.tag(v.seen.row(ida))
+
+	removeFile(t, root, "log/"+segName(a))
+	clock.Advance(time.Minute)
+	removedAt := clock.Now()
+	mustRefresh(t, v)
+	wantReportOnly(t, v, "the seen segment's file removed", true, 1)
+	if got := v.Status().ReportOnly.Segments; len(got) == 1 && !reflect.DeepEqual(got[0], SegmentRef{Tag: tagA, Seq: 1, ObjectID: ida}) {
+		t.Errorf("Status lists %+v, want its tag, sequence number 1 and object id", got[0])
+	}
+	if got, ok := sentinelTimeOf(t, o.StateRoot, lv.tv.ID, ida); !ok || !got.Equal(removedAt) {
+		t.Errorf("state gives the missing segment's row the first-missing time %v (%v), want the refresh's, %v", got, ok, removedAt)
+	}
+
+	plantFile(t, root, "log/"+conflictCopyName(a), a)
+	clock.Advance(time.Minute)
+	mustRefresh(t, v)
+	wantReportOnly(t, v, "a renamed copy in its shard folder", false, 0)
+	if _, ok := sentinelTimeOf(t, o.StateRoot, lv.tv.ID, ida); ok {
+		t.Error("state still holds a first-missing time once the segment is present")
+	}
+
+	plantFile(t, root, "log/zz/"+ida.String()+".ccj", a)
+	clock.Advance(time.Minute)
+	mustRefresh(t, v)
+	removeFile(t, root, "log/"+conflictCopyName(a))
+	clock.Advance(time.Minute)
+	mustRefresh(t, v)
+	wantReportOnly(t, v, "the first copy gone, a second copy in another folder", false, 0)
+
+	plantFile(t, root, "log/"+segName(a), a)
+	removeFile(t, root, "log/zz/"+ida.String()+".ccj")
+	clock.Advance(time.Minute)
+	mustRefresh(t, v)
+	wantReportOnly(t, v, "back at its name, the copies gone", false, 0)
+
+	// The arrival: three segments of 12 folder puts each, in shard folders
+	// after a's, so each is a step of its own.
+	var arrival [][]byte
+	for tag := byte(40); len(arrival) < 3; tag++ {
+		var recs []format.Record
+		for n := byte(1); n <= 12; n++ {
+			recs = append(recs, folderPut(tag, n, 1))
+		}
+		b := lv.tv.segmentOf(lv.k1, tag, 1, [32]byte{}, recs...)
+		if wire.ObjectIDOf(b)[0] > ida[0] {
+			arrival = append(arrival, b)
+		}
+	}
+	for _, b := range arrival {
+		plantFile(t, root, "log/"+segName(b), b)
+	}
+	removeFile(t, root, "log/"+segName(a))
+	vs.take()
+	clock.Advance(time.Minute)
+	mustRefresh(t, v)
+	got := vs.take()
+	if len(got) < 3 {
+		t.Fatalf("the refresh published %d views, want at least 3 (one a segment)", len(got))
+	}
+	for i, view := range got {
+		if !view.ReportOnly() {
+			t.Errorf("view %d of %d that the refresh published is not report-only, while it knew a seen segment missing", i+1, len(got))
+		}
+	}
+	wantReportOnly(t, v, "after the refresh with the arrival", true, 1)
+}
+
+// missingKeyNotHeld is the key case of TestSentinelMissingSeenSegment: a
+// seen segment merged under K2, in a session that holds only K1's key
+// (segSeenWaiting), its file whole at its correct name with its recorded
+// size, within S4-11's budget (its table entry settled) or past it (its
+// folder's files left unread between full listings) when past.
+func missingKeyNotHeld(t *testing.T, past bool) {
+	lv := newListingVault(t, "seen row without its key")
+	k2 := lv.tv.newKey(0)
+	o, clock := testOptions(t, "seen row without its key")
+	if past {
+		o.caps = &tableCaps{keyRows: 4096, segBytes: 1, folderBytes: 128 << 10}
+	}
+	f := newVaultFolder(t)
+	root := f.Root()
+	below := func(s *format.KeyFileSpec) { s.Argon = belowFloor }
+	putKeyFile(t, f, 0, lv.tv.keyFileAt(lowFloor, 1, lv.k1, 0, "a weak password", below))
+	putKeyFile(t, f, 1, lv.tv.keyFile(k2, 1, "the second password"))
+	b := lv.tv.segmentOf(k2, 7, 1, [32]byte{}, folderPut(7, 1, 1))
+	id := wire.ObjectIDOf(b)
+	rel := "log/" + segName(b)
+	plantFile(t, root, rel, b)
+	s := newRecordingFolder(f)
+	v := mustOpen(t, s, Unlocker{RecoveryKey: lv.tv.recoveryKey(), VaultID: lv.tv.ID}, o)
+	if _, ok := v.Snapshot().Node(format.NodeID{7, 1}); !ok {
+		t.Fatal("setup: the segment under K2 did not merge in the session that holds K2's key")
+	}
+	v.Close()
+	k1 := Unlocker{VaultKey: &lv.k1.Key, KeyID: lv.k1.ID, VaultID: lv.tv.ID}
+	v = mustOpen(t, s, k1, o)
+	defer func() { v.Close() }()
+	if r := v.seen.row(id); r == nil || !r.unmerged() {
+		t.Fatal("setup: the row is not an unmerged seen row")
+	}
+	wantReportOnly(t, v, "Open with K1's key alone", false, 0)
+	n := 0
+	between := func(when string) {
+		t.Helper()
+		n++
+		setModTime(t, root, "log/"+id.Shard(), fakeEpoch.Add(time.Duration(40+n)*time.Second))
+		clock.Advance(time.Minute)
+		mustRefresh(t, v)
+		wantReportOnly(t, v, when, false, 0)
+	}
+	between("a listing of its folder between full listings")
+	clock.Advance(o.Limits.FullListing)
+	mustRefresh(t, v)
+	wantReportOnly(t, v, "a full listing", false, 0)
+	between("again between full listings")
+	v.Close()
+	v = mustOpen(t, s, k1, o)
+	wantReportOnly(t, v, "after a restart", false, 0)
+	clock.Advance(o.Limits.FullListing)
+	mustRefresh(t, v)
+	wantReportOnly(t, v, "after a restart, a full listing", false, 0)
+	between("after a restart, between full listings")
+
+	removeFile(t, root, rel)
+	setModTime(t, root, "log/"+id.Shard(), fakeEpoch.Add(99*time.Second))
+	clock.Advance(time.Minute)
+	mustRefresh(t, v)
+	wantReportOnly(t, v, "its file removed", true, 1)
+}
+
+// missingGoneFolderBeforeArrival is the gone-folder case of
+// TestSentinelMissingSeenSegment: a seen segment's whole shard folder gone,
+// with three 12-record arrivals in shard folders listed before it.
+func missingGoneFolderBeforeArrival(t *testing.T) {
+	lv := newListingVault(t, "gone folder first")
+	o, clock := testOptions(t, "gone folder first")
+	var vs views
+	o = vs.watch(o)
+	f := newVaultFolder(t)
+	root := f.Root()
+	putKeyFile(t, f, 0, lv.kf0)
+	var a []byte
+	for tag := byte(1); ; tag++ {
+		a = lv.tv.segmentOf(lv.k1, tag, 1, [32]byte{}, folderPut(tag, 1, 1))
+		if wire.ObjectIDOf(a)[0] >= 0xc0 {
+			break
+		}
+	}
+	ida := wire.ObjectIDOf(a)
+	plantFile(t, root, "log/"+segName(a), a)
+	s := newRecordingFolder(f)
+	v := mustOpen(t, s, lv.u, o)
+	defer func() { v.Close() }()
+	var arrival [][]byte
+	for tag := byte(40); len(arrival) < 3; tag++ {
+		var recs []format.Record
+		for n := byte(1); n <= 12; n++ {
+			recs = append(recs, folderPut(tag, n, 1))
+		}
+		b := lv.tv.segmentOf(lv.k1, tag, 1, [32]byte{}, recs...)
+		if wire.ObjectIDOf(b)[0] < ida[0] {
+			arrival = append(arrival, b)
+		}
+	}
+	for _, b := range arrival {
+		plantFile(t, root, "log/"+segName(b), b)
+	}
+	removeFile(t, root, "log/"+segName(a))
+	removeFile(t, root, "log/"+ida.Shard())
+	vs.take()
+	clock.Advance(time.Minute)
+	mustRefresh(t, v)
+	got := vs.take()
+	if len(got) < 3 {
+		t.Fatalf("the refresh published %d views, want at least 3", len(got))
+	}
+	ro, not := viewsReportOnly(got, true)
+	t.Logf("views published %v", ro)
+	if not > 0 {
+		t.Errorf("%d of the %d views the refresh published are not report-only, though the seen segment's shard folder was gone before the refresh began", not, len(got))
+	}
+	wantReportOnly(t, v, "after the refresh", true, 1)
+}
+
+// missingRenamedFolderBesideArrival is the renamed-folder case of
+// TestSentinelMissingSeenSegment, the check's probe of decision D4: a sync
+// client renames the fixture's shard folder to "<xx> (1)", its files whole,
+// or the folder not downloaded yet (unlistable), while an arrival lands in
+// other shard folders.
+func missingRenamedFolderBesideArrival(t *testing.T, unlistable bool) {
+	x := newSentFix(t, "renamed folder beside an arrival", nil)
+	vs := x.watched()
+	x.clock.Advance(x.o.Limits.FullListing)
+	mustRefresh(t, x.v)
+	renamed := x.shard + " (1)"
+	renameFile(t, x.root, "log/"+x.shard, "log/"+renamed)
+	if unlistable {
+		x.set(x.closed, renamed, true)
+	}
+	x.arrival(150, func(byte) bool { return true })
+	vs.take()
+	x.clock.Advance(time.Minute)
+	mustRefresh(t, x.v)
+	got := vs.take()
+	end := x.v.Snapshot().ReportOnly()
+	ro, disagree := viewsReportOnly(got, end)
+	t.Logf("views published %v; at the end report-only %v (%d listed)", ro, end, len(x.v.Status().ReportOnly.Segments))
+	if end || len(got) < 3 || disagree > 0 {
+		t.Errorf("the refresh published %d views, %d of them disagreeing with its end, report-only %v; want at least 3, none, and false: a renamed folder could hold the rows", len(got), disagree, end)
+	}
+}
+
+// missingListCapped is the list case of TestSentinelMissingSeenSegment:
+// with the list lowered to 2 and the fixture's three seen segments missing,
+// Status lists the 2 whose first-missing times are oldest, then by object
+// id, and counts 1 more.
+func missingListCapped(t *testing.T) {
+	x := newSentFix(t, "list capped", func(o *Options, _ string) { o.sentCaps = &sentinelCaps{list: 2} })
+	removeFile(t, x.root, "log/"+x.file(0))
+	x.bumpFolder(x.shard)
+	x.clock.Advance(time.Minute)
+	mustRefresh(t, x.v)
+	st := x.v.Status()
+	if len(st.ReportOnly.Segments) != 1 || st.ReportOnly.More != 0 {
+		t.Errorf("one missing: %d listed and %d more, want 1 and 0", len(st.ReportOnly.Segments), st.ReportOnly.More)
+	}
+	removeFile(t, x.root, "log/"+x.file(1))
+	removeFile(t, x.root, "log/"+x.file(2))
+	x.bumpFolder(x.shard)
+	x.clock.Advance(time.Minute)
+	mustRefresh(t, x.v)
+	st = x.v.Status()
+	t.Logf("three missing, the list capped at 2: %d listed, %d more", len(st.ReportOnly.Segments), st.ReportOnly.More)
+	if len(st.ReportOnly.Segments) != 2 || st.ReportOnly.More != 1 {
+		t.Fatalf("three missing: %d listed and %d more, want 2 and 1", len(st.ReportOnly.Segments), st.ReportOnly.More)
+	}
+	later := []wire.ObjectID{x.ids[1], x.ids[2]}
+	if bytes.Compare(later[1][:], later[0][:]) < 0 {
+		later[0], later[1] = later[1], later[0]
+	}
+	if got := st.ReportOnly.Segments; got[0].ObjectID != x.ids[0] || got[1].ObjectID != later[0] {
+		t.Errorf("the list holds %v and %v, want the oldest first-missing, %v, then the lower object id of the two found missing later, %v", got[0].ObjectID, got[1].ObjectID, x.ids[0], later[0])
+	}
+	if !x.v.Snapshot().ReportOnly() {
+		t.Error("the view is not report-only")
+	}
+}
+
+// missingOneRule is the one-rule case of TestSentinelMissingSeenSegment:
+// the provisional verdict, which makes the views a refresh publishes
+// report-only from a missing row's folder on, follows the rule of the
+// refresh's end. A seen file renamed into a conflict name while it still
+// downloads (deletion false), or removed while a junk unreadable file sits
+// in a folder listed after it (deletion true), with an arrival listed after
+// the row's folder.
+func missingOneRule(t *testing.T, deletion bool) {
+	lv := newListingVault(t, "one rule")
+	o, clock := testOptions(t, "one rule")
+	var vs views
+	o = vs.watch(o)
+	f := newVaultFolder(t)
+	root := f.Root()
+	putKeyFile(t, f, 0, lv.kf0)
+	var a []byte
+	for tag := byte(1); ; tag++ {
+		a = lv.tv.segmentOf(lv.k1, tag, 1, [32]byte{}, folderPut(tag, 1, 1))
+		if wire.ObjectIDOf(a)[0] < 0x40 {
+			break
+		}
+	}
+	ida := wire.ObjectIDOf(a)
+	plantFile(t, root, "log/"+segName(a), a)
+	s := newRecordingFolder(f)
+	var mu sync.Mutex
+	offline := map[string]bool{}
+	s.failCalls(func(c storeCall) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if c.Method == "Get" && c.Kind == store.KindSegment && offline[c.Name] {
+			return errOffline
+		}
+		return nil
+	})
+	v := mustOpen(t, s, lv.u, o)
+	defer func() { v.Close() }()
+	mu.Lock()
+	if deletion {
+		plantFolder(t, root, "log/zz")
+		plantFile(t, root, "log/zz/junk of a writer.ccj", []byte("junk"))
+		offline["zz/junk of a writer.ccj"] = true
+	} else {
+		to := ida.Shard() + "/" + ida.String() + " (conflicted copy).ccj"
+		offline[to] = true
+		renameFile(t, root, "log/"+segName(a), "log/"+to)
+	}
+	mu.Unlock()
+	if deletion {
+		clock.Advance(o.Limits.FullListing)
+		mustRefresh(t, v)
+		removeFile(t, root, "log/"+segName(a))
+	}
+	var arrival [][]byte
+	for tag := byte(40); len(arrival) < 3; tag++ {
+		var recs []format.Record
+		for n := byte(1); n <= 12; n++ {
+			recs = append(recs, folderPut(tag, n, 1))
+		}
+		b := lv.tv.segmentOf(lv.k1, tag, 1, [32]byte{}, recs...)
+		if id := wire.ObjectIDOf(b); id[0] > ida[0] && id[0] < 0xf0 {
+			arrival = append(arrival, b)
+		}
+	}
+	for _, b := range arrival {
+		plantFile(t, root, "log/"+segName(b), b)
+	}
+	vs.take()
+	clock.Advance(time.Minute)
+	mustRefresh(t, v)
+	got := vs.take()
+	end := v.Snapshot().ReportOnly()
+	ro, disagree := viewsReportOnly(got, end)
+	t.Logf("views published %v; at the end report-only %v (%d listed)", ro, end, len(v.Status().ReportOnly.Segments))
+	if end != deletion {
+		t.Errorf("at the end, report-only %v, want %v", end, deletion)
+	}
+	if len(got) < 3 || disagree > 0 {
+		t.Errorf("of the %d views the refresh published, %d disagree with the verdict at its end, want at least 3 views and none", len(got), disagree)
+	}
+}
+
+// missingGoneRow is the gone-row case of TestSentinelMissingSeenSegment: a
+// segment of the vault merges from its shard folder, and accepting the
+// folder then drops it, its row kept gone (M2R-8), which the test writes
+// into this device's state. Its file is removed (folder false), or its shard
+// folder cannot be listed nor its file read (folder true); neither ever
+// gives report-only, 25 hours on included, nor a first-missing time.
+func missingGoneRow(t *testing.T, folder bool) {
+	lv := newListingVault(t, "gone row")
+	o, clock := testOptions(t, "gone row")
+	f := newVaultFolder(t)
+	root := f.Root()
+	putKeyFile(t, f, 0, lv.kf0)
+	b := lv.tv.segmentOf(lv.k1, 1, 1, [32]byte{}, folderPut(1, 1, 1))
+	id := wire.ObjectIDOf(b)
+	plantFile(t, root, "log/"+segName(b), b)
+	s := newRecordingFolder(f)
+	v := mustOpen(t, s, lv.u, o)
+	v.Close()
+	markSeenGone(t, o.StateRoot, lv.tv.ID, id)
+	if folder {
+		s.failCalls(func(c storeCall) error {
+			switch {
+			case c.Kind != store.KindSegment:
+			case (c.Method == "List" || c.Method == "ListEach") && c.Name == id.Shard(),
+				c.Method == "Get" && c.Name == segName(b):
+				return errUnlistable
+			}
+			return nil
+		})
+	}
+	v = mustOpen(t, s, lv.u, o)
+	defer func() { v.Close() }()
+	wantReportOnly(t, v, "at Open, the row gone", false, 0)
+	if !folder {
+		removeFile(t, root, "log/"+segName(b))
+	}
+	clock.Advance(time.Minute)
+	t0 := clock.Now()
+	mustRefresh(t, v)
+	wantReportOnly(t, v, "a minute on", false, 0)
+	clock.Set(t0.Add(25 * time.Hour))
+	mustRefresh(t, v)
+	wantReportOnly(t, v, "25 hours on", false, 0)
+	if _, ok := sentinelTimeOf(t, o.StateRoot, lv.tv.ID, id); ok {
+		t.Error("state gives the gone row a first-missing time")
+	}
+}
+
+// missingDeletionJunkElsewhere is a case of the narrow rule: a seen
+// segment's file deleted while one junk unreadable file sits in another
+// folder, which could not hold it.
+func missingDeletionJunkElsewhere(t *testing.T) {
+	x := newSentFix(t, "deletion junk elsewhere", nil)
+	plantFolder(t, x.root, "log/zz")
+	plantFile(t, x.root, "log/zz/junk of a writer.ccj", []byte("junk"))
+	x.set(x.offline, "zz/junk of a writer.ccj", true)
+	x.bumpFolder("zz")
+	x.clock.Advance(time.Minute)
+	mustRefresh(t, x.v)
+	removeFile(t, x.root, "log/"+x.file(0))
+	x.bumpFolder(x.shard)
+	x.clock.Advance(time.Minute)
+	event := x.clock.Now()
+	mustRefresh(t, x.v)
+	x.outcome("a deletion while one junk unreadable file sits elsewhere", event, true, 1)
+}
+
+// missingDeletionOtherCopyDownloading is a case of the narrow rule: a seen
+// segment's file deleted while another row's file, renamed in the same
+// folder, still downloads, which can hold that other row only.
+func missingDeletionOtherCopyDownloading(t *testing.T) {
+	x := newSentFix(t, "deletion other copy", nil)
+	to := x.shard + "/" + x.ids[1].String() + " (1).ccj"
+	renameFile(t, x.root, "log/"+x.file(1), "log/"+to)
+	x.set(x.offline, to, true)
+	removeFile(t, x.root, "log/"+x.file(0))
+	x.bumpFolder(x.shard)
+	x.clock.Advance(time.Minute)
+	event := x.clock.Now()
+	mustRefresh(t, x.v)
+	x.outcome("a deletion while a renamed copy of another row, in the same folder, is still downloading", event, true, 2)
+}
+
+// missingCopyWithoutID is the narrow rule's first cost: a copy renamed by
+// hand to a name without its object id, still downloading, holds no hint
+// of its segment, so the segment is missing at once.
+func missingCopyWithoutID(t *testing.T) {
+	x := newSentFix(t, "copy without id", nil)
+	to := x.shard + "/copy of a seen segment.ccj"
+	renameFile(t, x.root, "log/"+x.file(0), "log/"+to)
+	x.set(x.offline, to, true)
+	x.bumpFolder(x.shard)
+	x.clock.Advance(time.Minute)
+	event := x.clock.Now()
+	mustRefresh(t, x.v)
+	x.outcome("a copy renamed to a name without its object id, still downloading", event, true, 1)
+}
+
+// missingMisplacedInRenamedFolder is the narrow rule's second cost: a seen
+// segment Z whose only file sat in another shard's folder, that folder then
+// renamed and unlistable, which can hold its own shard's rows only.
+func missingMisplacedInRenamedFolder(t *testing.T) {
+	x := newSentFix(t, "misplaced", nil)
+	z, idz := x.newSegmentElsewhere(220)
+	x.v.Close()
+	plantFile(t, x.root, "log/"+x.shard+"/"+idz.String()+".ccj", z)
+	x.v = mustOpen(t, x.wrap(), x.lv.u, x.o)
+	if r := x.v.seen.row(idz); r == nil {
+		t.Fatal("setup: Z did not merge from its file in another shard's folder")
+	}
+	x.v.Close()
+	renamed := x.shard + " (1)"
+	renameFile(t, x.root, "log/"+x.shard, "log/"+renamed)
+	x.set(x.closed, renamed, true)
+	x.clock.Advance(time.Minute)
+	event := x.clock.Now()
+	x.v = mustOpen(t, x.wrap(), x.lv.u, x.o)
+	x.outcome("a seen segment whose only file sat in another shard's folder, that folder renamed and unlistable", event, true, 4)
+}
+
+// missingAdmittedFromCopy: a segment Y of another device arrives as a sync
+// client's conflict copy only, in its shard folder, and the listing admits
+// it from that copy, whose identification it keeps; the copy is then
+// removed, and the next listing, a minute later and no full listing, finds
+// Y missing.
+func missingAdmittedFromCopy(t *testing.T) {
+	x := newSentFix(t, "admitted from a copy", nil)
+	y, idy := x.newSegmentElsewhere(230)
+	copyName := idy.Shard() + "/" + idy.String() + " (1).ccj"
+	plantFile(t, x.root, "log/"+copyName, y)
+	x.clock.Advance(time.Minute)
+	mustRefresh(t, x.v)
+	if x.v.seen.row(idy) == nil {
+		t.Fatal("setup: Y did not merge from its copy")
+	}
+	x.report("Y admitted from its copy", false, 0)
+	removeFile(t, x.root, "log/"+copyName)
+	x.bumpFolder(idy.Shard())
+	x.clock.Advance(time.Minute)
+	mustRefresh(t, x.v)
+	x.report("a minute later, its copy removed", true, 1)
+}
+
+// missingAdmittedInPartialListing: a segment Y of another device lands in
+// its shard folder, whose listing hands Y's file over and then fails, so Y
+// is admitted from it and the folder is not ready; then the folder is
+// listed whole, Y's file gone.
+func missingAdmittedInPartialListing(t *testing.T) {
+	x := newSentFix(t, "admitted in a partial listing", nil)
+	y, idy := x.newSegmentElsewhere(240)
+	sh := idy.Shard()
+	rel := "log/" + sh + "/" + idy.String() + ".ccj"
+	plantFile(t, x.root, rel, y)
+	x.set(x.partial, sh, true)
+	x.clock.Advance(time.Minute)
+	mustRefresh(t, x.v)
+	if x.v.seen.row(idy) == nil {
+		t.Fatal("setup: Y was not admitted from the listing that failed part way")
+	}
+	x.report("Y admitted, its folder's listing failed part way", false, 0)
+	x.set(x.partial, sh, false)
+	removeFile(t, x.root, rel)
+	x.bumpFolder(sh)
+	x.clock.Advance(time.Minute)
+	mustRefresh(t, x.v)
+	x.report("its folder listed whole, Y's file gone", true, 1)
+}
+
+// TestSentinelGraceForUndeliveredSeenSegment checks the sentinel's "present
+// but not delivered" (F-222, the grace the owner accepted on 2026-12-09;
+// design 5.6; F-018, F-188): a merged segment cut short at its name is not
+// report-only at 23 hours and is at 24, ending when it is whole again
+// (M2R-19; 6.6's row). Its 24 hours run from the first-missing time that the
+// sentinel keeps for its row in this device's state (the owner's choice (a)
+// on the plan's question Q31), which no rename, shard folder that cannot be
+// listed, or restart starts again; the cases of the notes beside sub-step 8
+// and beside 6.6, each not report-only a minute before 24 hours after the
+// rows' first-missing time and report-only at 24:
+//   - a seen segment's unreadable file renamed at 20 hours; a restart at 22
+//     hours while its file is not ready;
+//   - its shard folder renamed "<xx> (1)" past the budget of folders and
+//     unlistable, also after a restart, and present again once listable;
+//   - a shard folder renamed while the device is off, unlistable from the
+//     next Open, listable with its files not ready at 23 hours 11 minutes;
+//   - its shard folder renamed away and back each day: report-only at 24
+//     hours on each day;
+//   - an Open after a restart that lists the folder at once, its files not
+//     ready; a file renamed after the folder's first listing;
+//   - copies past S4-11's budget, their folder unlistable, then listable
+//     with its files not ready, from the full listing that first missed
+//     them;
+//   - a file never seen before at a seen row's correct name, or at a name
+//     where the session identified the segment, landing in a folder that
+//     could not be listed for 30 hours, report-only from the rows' times;
+//   - a seen row merged from a copy elsewhere while its shard folder could
+//     not be listed, that copy then gone, its own file not ready;
+//   - a copy under another name in its shard folder, and its file in a
+//     renamed shard folder, handed over by the listing of an Open after a
+//     restart that then fails; a whole listing of that folder within the
+//     minute after such an Open;
+//   - a file first seen in a listing that failed part way, or at a restart's
+//     Open, that later counts as a seen segment's file;
+//   - a folder that cannot be listed while its files can be read by name, a
+//     file then deleted: report-only 24 hours after the folder's first
+//     failed listing, a restart no longer starting the clock (the main
+//     Claude session's decision D3: no "read by name" presence);
+//   - by the narrow rule (decision D1), a sync client renaming a seen file
+//     into a conflict name while it downloads, which publishes no view
+//     report-only, and a shard folder renamed and unlistable while the device
+//     runs; and the decision's addition, a seen file replaced by a sync
+//     client's placeholder whose name wraps the file's ("<name>.icloud"),
+//     which reads as no segment;
+//   - with the first-missing times of a shard lowered to 2, three rows not
+//     delivered: two keep times and the third counts as past the grace (the
+//     plan's 5.7), so no save passes state's cap;
+//   - with 200,000 rows waiting, a save after one row's time changed writes
+//     one shard's sentinel/xx file and allocates under 1 MiB, and a save
+//     with no change writes none (the note of 2026-12-14 beside the plan's
+//     question Q31).
+//
+// Scenario: SC-17 (partial).
+// Rules: F-018, F-188.
+// Break it by: treat a seen segment that is present but not delivered as
+// missing (the 6.6 table's break; the cases fail at once); or start a row's
+// first-missing time again at each Open, its sentinel/xx file not loaded
+// (the restart cases fail); or give a row that waits the listing's time at
+// each refresh (the cases fail at 24 hours); or drop the placeholder clause
+// of placeholderOf (the placeholder case fails at once); or keep a
+// first-missing time past a shard's cap (the cap case fails); or save every
+// shard's file when one shard's times changed (the save case fails); or
+// count no shard folder that cannot be listed, whose name begins with a
+// row's shard name, as a place that could hold the row (the renamed-folder
+// cases fail at once); or count no file under another name, not ready,
+// whose name begins with a row's object id (the renamed-file cases fail at
+// once).
+func TestSentinelGraceForUndeliveredSeenSegment(t *testing.T) {
+	t.Run("cut short at its name, then whole again", graceCutShort)
+	for _, c := range []struct {
+		name string
+		run  func(*testing.T)
+	}{
+		{"its unreadable file renamed at 20 hours", graceRenamedAt20h},
+		{"a restart at 22 hours", graceRestartAt22h},
+		{"a renamed shard folder past the budget of folders, unlistable", graceFarFolder},
+		{"a shard folder renamed while the device is off", graceRenamedWhileOff},
+		{"its shard folder renamed away and back each day", graceDailyRename},
+		{"an Open that lists the folder at once, its files not ready", graceOpenListsAtOnce},
+		{"a file renamed after the folder's first listing", graceFileRenamedAfterFirstListing},
+		{"copies past S4-11's budget", graceCopiesPastBudget},
+		{"a file never seen before at a seen row's correct name", graceNeverSeenAtCorrectName},
+		{"a file never seen before at a name where the segment was identified", graceNeverSeenAtIdentifiedName},
+		{"a seen row merged from a copy elsewhere", graceMergedFromCopyElsewhere},
+		{"a copy handed over by an Open whose listing fails", graceCopyHandedOverAtOpen},
+		{"a renamed folder handed over by an Open whose listing fails", graceRenamedFolderHandedOverAtOpen},
+		{"a whole listing within the minute after such an Open", graceWholeListingBeforeRetry},
+		{"a file first seen in a listing that failed part way", func(t *testing.T) { graceFirstSeenThenSeen(t, false) }},
+		{"a file first seen at a restart's Open", func(t *testing.T) { graceFirstSeenThenSeen(t, true) }},
+		{"a folder unlistable, its files read by name, a file then deleted", graceReadByName},
+		{"a conflict rename while the file downloads", graceConflictRenameDownloading},
+		{"a shard folder renamed and unlistable", graceFolderRenamedUnlistable},
+		{"a placeholder in place of its file", gracePlaceholder},
+		{"the first-missing times of a shard at their cap", graceRowsCapped},
+		{"a save after one row's time changed, 200,000 rows waiting", graceSaveCost},
+	} {
+		t.Run(c.name, c.run)
+	}
+}
+
+// graceCutShort is 6.6's row of TestSentinelGraceForUndeliveredSeenSegment.
+func graceCutShort(t *testing.T) {
+	x := newSentFix(t, "cut short", nil)
+	plantFile(t, x.root, "log/"+x.file(0), x.segs[0][:len(x.segs[0])/2])
+	x.touch(x.shard)
+	x.clock.Advance(time.Minute)
+	t0 := x.clock.Now()
+	mustRefresh(t, x.v)
+	x.report("cut short at its name", false, 0)
+	x.rowTime(0, t0)
+	x.at(t0, x.o.Limits.Grace-time.Hour)
+	x.report("cut short, at 23 hours", false, 0)
+	x.at(t0, x.o.Limits.Grace)
+	x.report("cut short, at 24 hours", true, 1)
+	plantFile(t, x.root, "log/"+x.file(0), x.segs[0])
+	x.touch(x.shard)
+	x.at(t0, x.o.Limits.Grace+time.Minute)
+	x.report("whole again", false, 0)
+	if _, ok := sentinelTimeOf(t, x.o.StateRoot, x.lv.tv.ID, x.ids[0]); ok {
+		t.Error("state still holds a first-missing time once the segment is whole")
+	}
+}
+
+func graceRenamedAt20h(t *testing.T) {
+	x := newSentFix(t, "renamed at 20h", nil)
+	to := x.shard + "/" + x.ids[0].String() + " (1).ccj"
+	x.set(x.offline, x.file(0), true)
+	x.touch(x.shard)
+	x.clock.Advance(time.Minute)
+	t0 := x.clock.Now()
+	mustRefresh(t, x.v)
+	x.clock.Set(t0.Add(20 * time.Hour))
+	renameFile(t, x.root, "log/"+x.file(0), "log/"+to)
+	x.set(x.offline, to, true)
+	x.bumpFolder(x.shard)
+	mustRefresh(t, x.v)
+	x.outcome("its unreadable file renamed at 20 h", t0, false, 1)
+}
+
+func graceRestartAt22h(t *testing.T) {
+	x := newSentFix(t, "restart at 22h", nil)
+	x.set(x.offline, x.file(0), true)
+	x.touch(x.shard)
+	x.clock.Advance(time.Minute)
+	t0 := x.clock.Now()
+	mustRefresh(t, x.v)
+	x.rowTime(0, t0)
+	x.clock.Set(t0.Add(22 * time.Hour))
+	x.restart()
+	x.outcome("a restart at 22 h", t0, false, 1)
+}
+
+func graceFarFolder(t *testing.T) {
+	var renamed string
+	x := newSentFix(t, "far", func(o *Options, shard string) {
+		renamed = shard + " (1)"
+		o.caps = &tableCaps{keyRows: 4096, segBytes: 2 << 20, folderBytes: folderCost(renamed) + 4}
+	})
+	x.v.Close()
+	renameFile(t, x.root, "log/"+x.shard, "log/"+renamed)
+	x.v = mustOpen(t, x.wrap(), x.lv.u, x.o)
+	if n := x.shows(); n != 3 {
+		t.Fatalf("after the rename, Open shows %d of 3", n)
+	}
+	x.v.Close()
+	plantFolder(t, x.root, "log/!junk")
+	x.set(x.closed, renamed, true)
+	x.offlineIn(renamed, true)
+	x.clock.Advance(time.Minute)
+	t0 := x.clock.Now()
+	x.v = mustOpen(t, x.wrap(), x.lv.u, x.o)
+	x.rowTimes(t0)
+	x.outcome("a renamed shard folder past the budget of folders, unlistable", t0, false, 3)
+	x.restart()
+	x.report("after a restart", true, 3)
+	x.set(x.closed, renamed, false)
+	x.offlineIn(renamed, false)
+	x.at(t0, x.o.Limits.Grace+x.o.Limits.FullListing+time.Minute)
+	x.report("once listable and readable, at the next full listing", false, 0)
+	if n := sentinelTimes(t, x.o.StateRoot, x.lv.tv.ID); n != 0 {
+		t.Errorf("state keeps %d first-missing times once every row is present, want 0", n)
+	}
+}
+
+func graceRenamedWhileOff(t *testing.T) {
+	x := newSentFix(t, "renamed off", nil)
+	renamed := x.shard + " (1)"
+	x.v.Close()
+	renameFile(t, x.root, "log/"+x.shard, "log/"+renamed)
+	x.set(x.closed, renamed, true)
+	x.offlineIn(renamed, true)
+	x.clock.Advance(time.Minute)
+	t0 := x.clock.Now()
+	x.v = mustOpen(t, x.wrap(), x.lv.u, x.o)
+	x.report("the next Open, the renamed folder unlistable", false, 0)
+	x.rowTimes(t0)
+	x.set(x.closed, renamed, false)
+	x.bumpFolder(renamed)
+	x.at(t0, 23*time.Hour+11*time.Minute)
+	x.outcome("a shard folder renamed while the device is off, unlistable from the next Open, listable at 23 h 11 min", t0, false, 3)
+}
+
+func graceDailyRename(t *testing.T) {
+	x := newSentFix(t, "daily", nil)
+	away := x.shard + " (1)"
+	x.offlineIn(x.shard, true)
+	x.offlineIn(away, true)
+	x.touch(x.shard)
+	x.clock.Advance(time.Minute)
+	t0 := x.clock.Now()
+	mustRefresh(t, x.v)
+	x.rowTimes(t0)
+	var days []bool
+	for day := 0; day < 3; day++ {
+		base := time.Duration(day) * 24 * time.Hour
+		renameFile(t, x.root, "log/"+x.shard, "log/"+away)
+		x.at(t0, base+20*time.Hour)
+		renameFile(t, x.root, "log/"+away, "log/"+x.shard)
+		x.at(t0, base+21*time.Hour)
+		if day == 0 {
+			x.at(t0, base+24*time.Hour-time.Minute)
+			days = append(days, x.v.Snapshot().ReportOnly())
+		}
+		x.at(t0, base+24*time.Hour)
+		days = append(days, x.v.Snapshot().ReportOnly())
+	}
+	t.Logf("a minute before 24 h %v; at 24 h on days 0, 1, 2: %v", days[0], days[1:])
+	if days[0] || !days[1] || !days[2] || !days[3] {
+		t.Errorf("daily rename: a minute before 24 h %v, then %v; want false, then true each day", days[0], days[1:])
+	}
+	x.rowTimes(t0)
+}
+
+func graceOpenListsAtOnce(t *testing.T) {
+	x := newSentFix(t, "open lists at once", nil)
+	x.set(x.closed, x.shard, true)
+	x.offlineIn(x.shard, true)
+	x.touch(x.shard)
+	x.clock.Advance(time.Minute)
+	t0 := x.clock.Now()
+	mustRefresh(t, x.v)
+	x.rowTimes(t0)
+	x.clock.Set(t0.Add(10 * time.Hour))
+	x.set(x.closed, x.shard, false)
+	x.restart()
+	x.outcome("an Open after a restart that lists the folder at once, its files not ready", t0, false, 3)
+}
+
+func graceFileRenamedAfterFirstListing(t *testing.T) {
+	x := newSentFix(t, "renamed file", nil)
+	x.set(x.closed, x.shard, true)
+	x.offlineIn(x.shard, true)
+	x.touch(x.shard)
+	x.clock.Advance(time.Minute)
+	t0 := x.clock.Now()
+	mustRefresh(t, x.v)
+	x.set(x.closed, x.shard, false)
+	x.at(t0, 20*time.Hour)
+	to := x.shard + "/" + x.ids[1].String() + " (1).ccj"
+	x.set(x.offline, to, true)
+	renameFile(t, x.root, "log/"+x.file(1), "log/"+to)
+	x.bumpFolder(x.shard)
+	x.at(t0, 23*time.Hour+22*time.Minute)
+	x.outcome("a file renamed after the folder's first listing", t0, false, 3)
+}
+
+func graceCopiesPastBudget(t *testing.T) {
+	var renamed string
+	x := newSentFix(t, "copies past s4-11", func(o *Options, shard string) {
+		renamed = shard + " (1)"
+		o.caps = &tableCaps{keyRows: 4096, segBytes: 1, folderBytes: 128 << 10}
+	})
+	x.v.Close()
+	renameFile(t, x.root, "log/"+x.shard, "log/"+renamed)
+	x.v = mustOpen(t, x.wrap(), x.lv.u, x.o)
+	if n := len(loadTimers(t, x.o.StateRoot, x.lv.tv.ID).Misnamed); n != 0 || x.shows() != 3 {
+		t.Fatalf("setup: timers keeps %d identifications, the view shows %d of 3; want 0 and 3", n, x.shows())
+	}
+	x.set(x.closed, renamed, true)
+	x.offlineIn(renamed, true)
+	x.touch(renamed)
+	x.clock.Advance(time.Minute)
+	t0 := x.clock.Now()
+	mustRefresh(t, x.v)
+	x.report("the folder cannot be listed, between full listings", false, 0)
+	full := t0.Add(x.o.Limits.FullListing)
+	x.at(t0, x.o.Limits.FullListing)
+	x.rowTimes(full)
+	x.set(x.closed, renamed, false)
+	x.at(t0, 23*time.Hour+11*time.Minute)
+	x.outcome("copies past S4-11's budget, their folder unlistable, then listable with its files not ready", full, false, 3)
+}
+
+func graceNeverSeenAtCorrectName(t *testing.T) {
+	x := newSentFix(t, "never seen at correct name", nil)
+	x.set(x.closed, x.shard, true)
+	x.offlineIn(x.shard, true)
+	x.touch(x.shard)
+	x.clock.Advance(time.Minute)
+	t0 := x.clock.Now()
+	mustRefresh(t, x.v)
+	x.rowTimes(t0)
+	x.at(t0, x.o.Limits.Grace-time.Minute)
+	before := x.v.Snapshot().ReportOnly()
+	x.at(t0, x.o.Limits.Grace)
+	at := x.v.Snapshot().ReportOnly()
+	x.clock.Set(t0.Add(30 * time.Hour))
+	x.restart()
+	removeFile(t, x.root, "log/"+x.file(0))
+	plantFile(t, x.root, "log/"+x.file(0), x.segs[0][:10])
+	x.offlineIn(x.shard, false)
+	x.set(x.offline, x.file(0), true)
+	x.set(x.closed, x.shard, false)
+	x.touch(x.shard)
+	x.at(t0, 30*time.Hour+2*time.Minute)
+	later, listed := x.v.Snapshot().ReportOnly(), len(x.v.Status().ReportOnly.Segments)
+	t.Logf("a minute before 24 h %v; at 24 h %v; at 30 h 2 min, a file never seen before at its correct name, %v (%d listed)", before, at, later, listed)
+	if before || !at || !later || listed != 1 {
+		t.Errorf("never seen: %v, %v, %v with %d listed; want false, true, true with 1", before, at, later, listed)
+	}
+	x.rowTime(0, t0)
+}
+
+func graceNeverSeenAtIdentifiedName(t *testing.T) {
+	x := newSentFix(t, "never seen at identified name", nil)
+	copyName := x.shard + "/" + x.ids[0].String() + " (1).ccj"
+	renameFile(t, x.root, "log/"+x.file(0), "log/"+copyName)
+	x.bumpFolder(x.shard)
+	x.clock.Advance(time.Minute)
+	mustRefresh(t, x.v)
+	if _, ok := misnamedIn(loadTimers(t, x.o.StateRoot, x.lv.tv.ID), "log/"+copyName); !ok || x.v.Snapshot().ReportOnly() {
+		t.Fatalf("setup: the copy is identified %v, report-only %v; want true and false", ok, x.v.Snapshot().ReportOnly())
+	}
+	x.set(x.closed, x.shard, true)
+	x.offlineIn(x.shard, true)
+	x.set(x.offline, copyName, true)
+	x.bumpFolder(x.shard)
+	x.clock.Advance(time.Minute)
+	t0 := x.clock.Now()
+	mustRefresh(t, x.v)
+	x.rowTimes(t0)
+	x.at(t0, x.o.Limits.Grace-time.Minute)
+	before := x.v.Snapshot().ReportOnly()
+	x.at(t0, x.o.Limits.Grace)
+	at := x.v.Snapshot().ReportOnly()
+	x.clock.Set(t0.Add(30 * time.Hour))
+	x.restart()
+	removeFile(t, x.root, "log/"+copyName)
+	plantFile(t, x.root, "log/"+copyName, x.segs[0][:10])
+	x.offlineIn(x.shard, false)
+	x.set(x.closed, x.shard, false)
+	x.touchFiles(x.file(1), x.file(2), copyName)
+	x.bumpFolder(x.shard)
+	x.at(t0, 30*time.Hour+2*time.Minute)
+	later, listed := x.v.Snapshot().ReportOnly(), len(x.v.Status().ReportOnly.Segments)
+	t.Logf("a minute before 24 h %v; at 24 h %v; at 30 h 2 min, a file never seen before at the identified name, not ready, %v (%d listed)", before, at, later, listed)
+	if before || !at || !later || listed != 1 {
+		t.Errorf("never seen at an identified name: %v, %v, %v with %d listed; want false, true, true with 1", before, at, later, listed)
+	}
+	x.rowTime(0, t0)
+}
+
+func graceMergedFromCopyElsewhere(t *testing.T) {
+	x := newSentFix(t, "merged from a copy", nil)
+	y, idy := x.newSegmentElsewhere(200)
+	sh := idy.Shard()
+	plantFolder(t, x.root, "log/"+sh)
+	x.set(x.closed, sh, true)
+	x.clock.Advance(time.Minute)
+	t0 := x.clock.Now()
+	mustRefresh(t, x.v)
+	plantFile(t, x.root, "log/zz/"+idy.String()+".ccj", y)
+	x.at(t0, 25*time.Hour)
+	if x.v.seen.row(idy) == nil {
+		t.Fatal("Y did not merge from its copy")
+	}
+	yname := sh + "/" + idy.String() + ".ccj"
+	x.set(x.offline, yname, true)
+	plantFile(t, x.root, "log/"+yname, y)
+	x.set(x.closed, sh, false)
+	x.at(t0, 25*time.Hour+2*time.Minute)
+	x.report("25 h 2 min: Y's folder listed, Y's file never seen before, not ready, its copy present", false, 0)
+	// The copy goes while Y's file still cannot be read: Y's row takes its
+	// first-missing time from this listing.
+	removeFile(t, x.root, "log/zz/"+idy.String()+".ccj")
+	x.bumpFolder("zz")
+	x.clock.Set(t0.Add(25*time.Hour + 4*time.Minute))
+	event := x.clock.Now()
+	mustRefresh(t, x.v)
+	if got, ok := sentinelTimeOf(t, x.o.StateRoot, x.lv.tv.ID, idy); !ok || !got.Equal(event) {
+		t.Errorf("state gives Y's row the first-missing time %v (%v), want %v, the listing that found its copy gone", got, ok, event)
+	}
+	x.outcome("a seen row merged from a copy elsewhere while its shard folder could not be listed, the copy then gone", event, false, 1)
+}
+
+func graceCopyHandedOverAtOpen(t *testing.T) {
+	x := newSentFix(t, "copy handed over", nil)
+	copyName := x.shard + "/" + x.ids[0].String() + " (1).ccj"
+	renameFile(t, x.root, "log/"+x.file(0), "log/"+copyName)
+	x.bumpFolder(x.shard)
+	x.clock.Advance(time.Minute)
+	mustRefresh(t, x.v)
+	x.set(x.closed, x.shard, true)
+	x.offlineIn(x.shard, true)
+	x.set(x.offline, copyName, true)
+	x.bumpFolder(x.shard)
+	x.clock.Advance(time.Minute)
+	t0 := x.clock.Now()
+	mustRefresh(t, x.v)
+	x.rowTimes(t0)
+	x.set(x.closed, x.shard, false)
+	x.set(x.partial, x.shard, true)
+	x.clock.Set(t0.Add(20 * time.Hour))
+	x.restart()
+	x.set(x.partial, x.shard, false)
+	x.at(t0, 21*time.Hour)
+	x.outcome("a seen segment's copy under another name in its shard folder, handed over by an Open's listing that fails", t0, false, 3)
+}
+
+func graceRenamedFolderHandedOverAtOpen(t *testing.T) {
+	x := newSentFix(t, "renamed folder handed over", nil)
+	renamed := x.shard + " (1)"
+	x.v.Close()
+	renameFile(t, x.root, "log/"+x.shard, "log/"+renamed)
+	x.v = mustOpen(t, x.wrap(), x.lv.u, x.o)
+	x.set(x.closed, renamed, true)
+	x.offlineIn(renamed, true)
+	x.bumpFolder(renamed)
+	x.clock.Advance(time.Minute)
+	t0 := x.clock.Now()
+	mustRefresh(t, x.v)
+	x.rowTimes(t0)
+	x.set(x.closed, renamed, false)
+	x.set(x.partial, renamed, true)
+	x.clock.Set(t0.Add(20 * time.Hour))
+	x.restart()
+	x.set(x.partial, renamed, false)
+	x.at(t0, 21*time.Hour)
+	x.outcome("its file in a renamed shard folder, handed over by an Open's listing that fails", t0, false, 3)
+}
+
+func graceWholeListingBeforeRetry(t *testing.T) {
+	x := newSentFix(t, "whole before retry", nil)
+	x.set(x.closed, x.shard, true)
+	x.offlineIn(x.shard, true)
+	x.touch(x.shard)
+	x.clock.Advance(time.Minute)
+	t0 := x.clock.Now()
+	mustRefresh(t, x.v)
+	x.rowTimes(t0)
+	x.set(x.closed, x.shard, false)
+	x.set(x.partial, x.shard, true)
+	x.clock.Set(t0.Add(20 * time.Hour))
+	x.restart()
+	x.set(x.partial, x.shard, false)
+	x.bumpFolder(x.shard)
+	x.at(t0, 20*time.Hour+30*time.Second)
+	x.outcome("a whole listing within the minute after an Open whose listing handed a file over and failed", t0, false, 3)
+}
+
+// graceFirstSeenThenSeen is the note's "a file first seen in a listing that
+// failed part way, or at a restart's Open, that later counts as a seen
+// segment's file" (atOpen picks the second).
+func graceFirstSeenThenSeen(t *testing.T, atOpen bool) {
+	name := "a file first seen in a listing that failed part way, later a seen segment's file"
+	if atOpen {
+		name = "a file first seen at a restart's Open, later a seen segment's file"
+	}
+	x := newSentFix(t, "first seen", nil)
+	y, idy := x.newSegmentElsewhere(210)
+	sh := idy.Shard()
+	yname := sh + "/" + idy.String() + ".ccj"
+	plantFile(t, x.root, "log/"+yname, y)
+	x.set(x.offline, yname, true)
+	x.set(x.closed, sh, true)
+	x.clock.Advance(time.Minute)
+	t0 := x.clock.Now()
+	mustRefresh(t, x.v)
+	if atOpen {
+		x.set(x.closed, sh, false)
+		x.clock.Set(t0.Add(23 * time.Hour))
+		x.restart()
+	} else {
+		x.set(x.closed, sh, false)
+		x.set(x.partial, sh, true)
+		x.bumpFolder(sh)
+		x.at(t0, 23*time.Hour)
+		x.set(x.partial, sh, false)
+	}
+	if _, ok := firstSeenOf(loadTimers(t, x.o.StateRoot, x.lv.tv.ID), "log/"+yname); !ok {
+		t.Fatal("setup: Y's file has no first-seen time of its own")
+	}
+	plantFile(t, x.root, "log/zz/"+idy.String()+".ccj", y)
+	x.at(t0, 24*time.Hour)
+	if x.v.seen.row(idy) == nil {
+		t.Fatal("Y did not merge from its copy")
+	}
+	x.bumpFolder(sh)
+	x.at(t0, 25*time.Hour)
+	x.report("Y's file at its correct name not ready, its copy present", false, 0)
+	removeFile(t, x.root, "log/zz/"+idy.String()+".ccj")
+	x.bumpFolder("zz")
+	x.clock.Set(t0.Add(26 * time.Hour))
+	event := x.clock.Now()
+	mustRefresh(t, x.v)
+	x.outcome(name, event, false, 1)
+}
+
+// graceReadByName is the case of decision D3: a shard folder that cannot be
+// listed while its files can be read by name, as permissions can give, and
+// a restart an hour on, whose rebuild reads the three files; a file then
+// deleted. No presence rests on that read, so the rows keep the
+// first-missing time of the folder's first failed listing across the
+// restart, and the view turns report-only 24 hours after it.
+func graceReadByName(t *testing.T) {
+	x := newSentFix(t, "read by name", nil)
+	x.set(x.closed, x.shard, true)
+	x.touch(x.shard)
+	x.clock.Advance(time.Minute)
+	t0 := x.clock.Now()
+	mustRefresh(t, x.v)
+	x.rowTimes(t0)
+	x.clock.Set(t0.Add(time.Hour))
+	x.restart()
+	if n := x.shows(); n != 3 {
+		t.Fatalf("setup: the restart's rebuild shows %d of 3 folders, want 3, its files read by name", n)
+	}
+	x.report("restart, the folder unlistable, its files read by name", false, 0)
+	removeFile(t, x.root, "log/"+x.file(0))
+	x.at(t0, time.Hour+x.o.Limits.FullListing)
+	x.rowTimes(t0)
+	x.outcome("a folder that cannot be listed while its files can be read by name, a file then deleted", t0, false, 3)
+}
+
+func graceConflictRenameDownloading(t *testing.T) {
+	x := newSentFix(t, "conflict rename", nil)
+	vs := x.watched()
+	to := x.shard + "/" + x.ids[0].String() + " (conflicted copy).ccj"
+	renameFile(t, x.root, "log/"+x.file(0), "log/"+to)
+	x.set(x.offline, to, true)
+	x.bumpFolder(x.shard)
+	x.clock.Advance(time.Minute)
+	event := x.clock.Now()
+	mustRefresh(t, x.v)
+	if ro, _ := viewsReportOnly(vs.take(), false); slices.Contains(ro, true) {
+		t.Errorf("the refresh published views %v, some report-only, its end finding the row not delivered", ro)
+	}
+	x.outcome("a sync client renaming a seen file into a conflict name while it is still downloading", event, false, 1)
+}
+
+func graceFolderRenamedUnlistable(t *testing.T) {
+	x := newSentFix(t, "folder renamed", nil)
+	renamed := x.shard + " (1)"
+	renameFile(t, x.root, "log/"+x.shard, "log/"+renamed)
+	x.set(x.closed, renamed, true)
+	x.clock.Advance(time.Minute)
+	event := x.clock.Now()
+	mustRefresh(t, x.v)
+	x.outcome("a folder renamed and unlistable", event, false, 3)
+}
+
+// gracePlaceholder is the addition of decision D1: a sync client replaces a
+// seen segment's file with a placeholder whose name wraps the file's, as
+// iCloud's stub "<name>.icloud" does (in the form a listing gives the
+// engine: the hidden ".<name>.icloud" begins with "." and is never listed,
+// F-017), holding a few bytes of its own, which the listing reads by
+// content and refuses (F-019): it counts as a renamed copy of the segment.
+func gracePlaceholder(t *testing.T) {
+	x := newSentFix(t, "placeholder", nil)
+	removeFile(t, x.root, "log/"+x.file(0))
+	plantFile(t, x.root, "log/"+x.file(0)+".icloud", []byte("a placeholder's few bytes"))
+	x.bumpFolder(x.shard)
+	x.clock.Advance(time.Minute)
+	event := x.clock.Now()
+	mustRefresh(t, x.v)
+	x.outcome("its file replaced by a placeholder that wraps its name", event, false, 1)
+}
+
+// graceRowsCapped is the cap case: with the first-missing times kept for a
+// shard lowered to 2 (state's cap, seen/xx's 2^18, outside tests), the
+// fixture's three rows not delivered: two keep times and the third counts
+// as past the grace (the plan's 5.7).
+func graceRowsCapped(t *testing.T) {
+	x := newSentFix(t, "rows capped", func(o *Options, _ string) { o.sentCaps = &sentinelCaps{rows: 2} })
+	x.offlineIn(x.shard, true)
+	x.touch(x.shard)
+	x.clock.Advance(time.Minute)
+	mustRefresh(t, x.v)
+	n := sentinelTimes(t, x.o.StateRoot, x.lv.tv.ID)
+	t.Logf("three not delivered, the cap at 2: state keeps %d first-missing times; report-only %v with %d listed", n, x.v.Snapshot().ReportOnly(), len(x.v.Status().ReportOnly.Segments))
+	if n != 2 {
+		t.Errorf("state keeps %d first-missing times, want 2", n)
+	}
+	x.report("the third without a time counts as past the grace", true, 1)
+}
+
+// graceSaveCost is the save case: 200,000 rows, as many as the plan's
+// benchmark holds, each with a first-missing time, saved once; then a save
+// after one row's time changed, and one with no change, each measured by
+// the bytes it allocates (runtime.MemStats.TotalAlloc), which do not depend
+// on the machine's load.
+func graceSaveCost(t *testing.T) {
+	x := newSentFix(t, "save cost", nil)
+	for _, id := range sentinelIDs(200_000) {
+		e := state.SeenEntry{Tag: [16]byte{9}, Seq: 1}
+		copy(e.SHA256[:16], id[:])
+		x.v.seen.add(&e, 0)
+	}
+	s, at := x.v.sent, fakeEpoch.UnixNano()
+	for b := range x.v.seen.shards {
+		for i := range x.v.seen.shards[b].rows {
+			s.set(byte(b), i, at, len(x.v.seen.shards[b].rows))
+		}
+	}
+	if err := x.v.saveTimers(); err != nil {
+		t.Fatal(err)
+	}
+	if n := sentinelTimes(t, x.o.StateRoot, x.lv.tv.ID); n != 200_003 {
+		t.Fatalf("state keeps %d first-missing times, want 200,003", n)
+	}
+	saved := func(change bool) uint64 {
+		t.Helper()
+		var m0, m1 runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&m0)
+		if change {
+			s.set(x.ids[0][0], 0, at+1, len(x.v.seen.shards[x.ids[0][0]].rows))
+		}
+		if err := x.v.saveTimers(); err != nil {
+			t.Fatal(err)
+		}
+		runtime.ReadMemStats(&m1)
+		return m1.TotalAlloc - m0.TotalAlloc
+	}
+	changed, unchanged := saved(true), saved(false)
+	t.Logf("200,003 first-missing times: a save after one changed allocated %d bytes, one with no change %d", changed, unchanged)
+	if changed > 1<<20 || unchanged > 64<<10 {
+		t.Errorf("a save after one first-missing time changed allocated %d bytes, one with no change %d; want under 1 MiB and 64 KiB", changed, unchanged)
+	}
+	if got, ok := sentinelTimeOf(t, x.o.StateRoot, x.lv.tv.ID, x.v.seen.shards[x.ids[0][0]].rows[0].id); !ok || got.UnixNano() != at+1 {
+		t.Errorf("state gives the changed row %v (%v), want the new time", got, ok)
+	}
+}

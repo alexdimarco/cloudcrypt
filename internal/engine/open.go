@@ -159,7 +159,9 @@ func (u *Unlocker) check() error {
 //     reads, identifies and classifies each file of log/, and merges the
 //     segments admitted under a current key, saved in the seen set first
 //     (refreshFolder; the plan's 3.1 step 9 as far as its 3.2 steps 2 to 7
-//     and 9). The sentinel and the presence check of its step 8 come with
+//     and 9), whose sentinel judges the seen set once log/ is listed, so
+//     the view Open publishes carries its verdict (sentinel.go; its 3.2
+//     step 3); the presence check of its step 8 comes with a later part of
 //     sub-step 8.
 //
 // Open publishes one view, at its end. Status lists the stops that hold.
@@ -1079,6 +1081,7 @@ func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha
 	v.hist = &sessionStore{dir: ss.dir, src: op.o.Source}
 	v.life, v.end = context.WithCancel(context.Background())
 	v.list = newListSession(ss.timers, op.o.tableCaps().segBytes)
+	v.sent = newSentinel(op.o, ss)
 	if err := v.repairSeenTags(op.ctx); err != nil {
 		v.abandon()
 		return nil, err
@@ -1156,6 +1159,12 @@ type sessionState struct {
 	// loaded damaged or newer gives no row.
 	seen     *seenSet
 	seenTags *state.SeenTags
+	// sentinel holds, for each shard of the seen set that has rows, the
+	// first-missing times its sentinel/xx file held, until the sentinel
+	// takes them (newSentinel), and sentinelNewer the shards whose file is
+	// of a newer schema, never written (design 6.1).
+	sentinel      [256][]state.MissingRow
+	sentinelNewer [256]bool
 }
 
 // openState opens this device's state of the vault vault under o.StateRoot,
@@ -1204,7 +1213,9 @@ func (ss *sessionState) reportOnly() bool { return len(ss.damaged) > 0 || len(ss
 // loadState loads the state files Open reads (the slice 4 plan's 3.1 step
 // 4): the manifest, anchors, keyfiles, the 256 seen shards, seen/tags,
 // own/chain with the own shard of its latest line, refused, timers and
-// accepted. A file of a newer schema, or a durable one damaged in both
+// accepted, and the sentinel/xx file of each shard of the seen set that has
+// rows (the first-missing times of sub-step 8's sentinel), a rebuildable
+// file that loads as empty but for one of a newer schema, as timers does. A file of a newer schema, or a durable one damaged in both
 // copies, is noted, and Open goes on read-only and report-only (design 6.1,
 // M2R-25, S4-7); any other error, such as a copy that cannot be read now,
 // stops Open (design 6.3). Own, refused and accepted are loaded so that a
@@ -1281,6 +1292,19 @@ func loadState(d stateDir) (*sessionState, error) {
 	}
 	if ss.timers == nil {
 		ss.timers = &state.Timers{}
+	}
+	for b := range ss.seen.shards {
+		if len(ss.seen.shards[b].rows) == 0 {
+			continue
+		}
+		sh, err := d.LoadSentinelShard(byte(b))
+		ss.sentinelNewer[b] = errors.Is(err, state.ErrNewer)
+		if err := note(fmt.Sprintf("sentinel/%02x", b), false, err); err != nil {
+			return nil, err
+		}
+		if sh != nil {
+			ss.sentinel[b] = sh.Rows
+		}
 	}
 	return ss, nil
 }

@@ -47,7 +47,7 @@ type Options struct {
 	Limits Limits
 
 	// budget, openDir, countPass, published, caps, tagBudget, batchBytes,
-	// countBatch, countFolders and lateLiving are
+	// countBatch, countFolders, lateLiving and sentCaps are
 	// seams for the engine's own tests, unexported so that no
 	// caller sets them (the slice 4 plan's 2.1 and 2.2). budget lowers the budgets of key files of
 	// the plan's section 5, so a test reaches them with a few files; nil gives
@@ -97,6 +97,11 @@ type Options struct {
 	// keys-reading-sees-close-late of the third fix round of the review of
 	// slice 4's part B1, which the owner will confirm).
 	lateLiving bool
+	// sentCaps lowers the sentinel's bounds, so a test reaches them with a
+	// few rows: the length of Status.ReportOnly.Segments, and the
+	// first-missing times kept for one shard of the seen set (sentinelCaps);
+	// nil gives the defaults.
+	sentCaps *sentinelCaps
 }
 
 // seenTagsBudget returns the most tags seen/tags keeps in this session.
@@ -292,6 +297,12 @@ type Vault struct {
 	// KeyForKeychain gives no key for the rest of the session. It is read
 	// and changed only under the gate.
 	blind bool
+	// sent is the sentinel of the seen set (sentinel.go), read and changed
+	// only under the gate, and sfacts what its last verdict gives Status,
+	// replaced whole once state holds the first-missing times it rests on
+	// (saveListing).
+	sent   *sentinel
+	sfacts atomic.Pointer[sentFacts]
 }
 
 // KeychainItem is the key M4 stores in the keychain after an unlock
@@ -457,12 +468,17 @@ func (v *Vault) boundKeyOf(res *passResult) *ringKey {
 }
 
 // viewReportOnly reports whether a view the session publishes now is
-// report-only (design 5.6): so far, while a state file of this device
-// loaded damaged in both copies, or of a newer schema, at Open or during
-// the session (design 6.1, "Versions"; S4-7), which only accepting the
-// folder or a newer build ends. Every view takes its report-only from here
-// when it is published.
-func (v *Vault) viewReportOnly() bool { return v.ss.reportOnly() }
+// report-only (design 5.6): while a state file of this device loaded
+// damaged in both copies, or of a newer schema, at Open or during the
+// session (design 6.1, "Versions"; S4-7), which only accepting the folder
+// or a newer build ends; and while the sentinel's last verdict says so, a
+// seen segment missing or not delivered for Limits.Grace (F-222), or the
+// listing under way found one missing (sentinel.provisional; the slice 4
+// plan's 3.2 step 3). Every view takes its report-only from here when it is
+// published.
+func (v *Vault) viewReportOnly() bool {
+	return v.ss.reportOnly() || v.sent != nil && (v.sent.reportOnly || v.sent.provisional)
+}
 
 // publishView publishes the view of the tree t, report-only as
 // viewReportOnly says now.
@@ -494,6 +510,8 @@ type stateDir interface {
 	LoadRefused() (*state.Refused, error)
 	LoadTimers() (*state.Timers, error)
 	SaveTimers(t *state.Timers) error
+	LoadSentinelShard(b byte) (*state.SentinelShard, error)
+	SaveSentinelShard(b byte, s *state.SentinelShard) error
 	LoadAccepted() (*state.Accepted, error)
 	SaveAccepted(a *state.Accepted) error
 	LoadFacts(id [16]byte) (*state.Facts, error)
