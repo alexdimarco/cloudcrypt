@@ -54,17 +54,16 @@ import (
 // are handled in batches as the listing goes, a batch ending at the end of
 // each shard folder or once it holds about batchBudget: each batch is saved,
 // its facts files first, then its rows in the seen set, with what the
-// listing found of rows the set holds (a new size or time, or the
-// segment's correctly named file found delivered; rowUpdate), and
-// seen/tags, then timers, and only then merged in steps, each published,
-// with the rows of the seen set whose segment the listing found delivered
-// and the tree does not hold, and then dropped (merge; design 5.3 step 9;
-// the plan's 3.2 steps 6, 7 and 9, its 3.3 and its 3.5; layout LR-10 and
-// LR-18), so no view is published before state holds every segment it
-// shows; a shard folder's time is kept only once its batch is saved. What
-// the listing found of copies of rows under other names is saved once it
-// ends, and timers, then what Status reports of the listing. A shard folder
-// that cannot be listed now is not ready (listFolder). The refresh runs on a
+// listing found of rows the set holds (a new size or time of a row's file
+// at its correct name; rowUpdate), and seen/tags, then timers, and only
+// then merged in steps, each published, with the rows of the seen set
+// whose segment the listing found delivered and the tree does not hold,
+// and then dropped (merge; design 5.3 step 9; the plan's 3.2 steps 6, 7
+// and 9, its 3.3 and its 3.5; layout LR-10 and LR-18), so no view is
+// published before state holds every segment it shows; a shard folder's
+// time is kept only once its batch is saved. Once the listing ends, timers
+// is saved, then what Status reports of the listing. A shard folder that
+// cannot be listed now is not ready (listFolder). The refresh runs on a
 // context that ends with the caller's or with the session, which Close ends
 // before it takes the gate (living), so each of its store calls that checks
 // its context stops once that context ends, a moment after Close begins,
@@ -94,10 +93,10 @@ import (
 // the batches saved before the failure, each published only once state held
 // every segment it shows. So a failed save of a batch stops the refresh
 // before that batch's view but after the views of the batches before it; a
-// failed save once the listing ends, of the rows that take a copy's name or
-// of timers, comes after every batch's view; and a failed read or write of
-// the history file by a merge or a spill comes after published steps, each
-// of which state already remembers (the note beside design 5.3 step 9;
+// failed save of timers once the listing ends comes after every batch's
+// view; and a failed read or write of the history file by a merge or a
+// spill comes after published steps, each of which state already
+// remembers (the note beside design 5.3 step 9;
 // finding failed-refresh-publishes-partial-views-undocumented of the second
 // fix round of the review of slice 4's part B1).
 func (v *Vault) Refresh(ctx context.Context) (changed bool, err error) {
@@ -232,33 +231,26 @@ func (v *Vault) refreshKeys(ctx context.Context, now time.Time) (bool, error) {
 // the merge's published steps of that batch, so that a failed save stops
 // the refresh before it publishes a view that shows a segment of the batch
 // (design 6.3), and a planner never acts on a view that state does not
-// remember. Once the listing ends, it saves the rows that take a copy's
-// name (rowUpdate), then timers, and publishes what Status reports of the
-// listing (saveListing); and then it merges the rows whose merge a refresh
-// stopped before their step (Vault.stopped), which state holds already. It
-// reports whether it published a view; at Open (atOpen) it publishes none,
+// remember. Once the listing ends, it saves timers and publishes what Status
+// reports of the listing (saveListing); and then it merges the rows whose
+// merge a refresh stopped before their step (Vault.stopped), which state
+// holds already, reading each where the stopped merge read it. It reports
+// whether it published a view; at Open (atOpen) it publishes none,
 // Open publishing once at its end (the plan's 3.1 step 9). The folders of
 // the kinds aside, which an entry stands in the place of (layoutStoodIn),
 // are not listed (listFolder).
 func (v *Vault) refreshFolder(ctx context.Context, now time.Time, atOpen bool, aside map[store.Kind]bool) (published bool, err error) {
-	ups, published, err := v.listFolder(ctx, now, atOpen, aside)
+	published, err = v.listFolder(ctx, now, atOpen, aside)
 	if err != nil {
 		return published, err
-	}
-	if len(ups) > 0 {
-		saved, err := v.saveFresh(nil, ups, nil, atOpen)
-		published = published || saved
-		if err != nil {
-			return published, err
-		}
 	}
 	if err := v.saveListing(); err != nil {
 		return published, err
 	}
 	pend := map[wire.ObjectID]*pendingSeg{}
-	for id := range v.stopped {
+	for id, rel := range v.stopped {
 		if r := v.seen.row(id); r != nil && r.unmerged() {
-			pend[id] = &pendingSeg{id: id, rel: v.seen.name(r), key: v.seen.keyID(r)}
+			pend[id] = &pendingSeg{id: id, rel: rel, key: v.seen.keyID(r), size: r.size}
 		}
 	}
 	clear(v.stopped)
@@ -361,7 +353,7 @@ func (v *Vault) merge(ctx context.Context, pend map[wire.ObjectID]*pendingSeg, a
 		}
 		for _, p := range all {
 			if r := v.seen.row(p.id); r != nil && r.unmerged() && !unread[p.id] {
-				v.stopped[p.id] = true
+				v.stopped[p.id] = p.rel
 			}
 		}
 	}()

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/alexdimarco/cloudcrypt/internal/format"
 	"github.com/alexdimarco/cloudcrypt/internal/tree"
 )
 
@@ -19,16 +20,20 @@ import (
 // does with no cache; loading the cache, and the cut of the history file
 // back to its length, come with sub-step 9 of the plan. A tree.Builder over
 // a new generation of the history file (sessionStore) is given the records
-// of every row of the seen set, each segment read again by the name it was
-// read under and opened under its key, whatever that key is now (S4-2):
-// one that cannot be read or opened now, as a segment that left the folder,
-// is recorded as not merged, stays out of the tree and is merged once it is
-// delivered again (layout LR-10): Open's listing, which follows, reads its
-// file under any name it lists, a copy under another name included, merges
-// it if it is delivered, and otherwise gives it its first-seen time and
-// back-off, so Open reads such a segment at most twice by its recorded
-// name, here and in the listing. Rows that accepting the folder dropped
-// (M2R-8) are not merged. Then Finish derives every node once, with the
+// of every row of the seen set, each segment read again at its correct
+// name, which its row records (F-014; the slice 4 plan's question Q29,
+// (b)), at most its length, which the row records, and one byte
+// (loadSegment), and opened under its key, whatever that key is now (S4-2):
+// one that cannot be read or opened now, as a segment that left the folder
+// or whose file sits only under another name, is recorded as not merged,
+// stays out of the tree and is merged once it is delivered again (layout
+// LR-10): Open's listing, which follows and is full, reads its file under
+// any name it lists, a copy under another name included, merges it if it is
+// delivered, and otherwise gives it its first-seen time and back-off, so
+// Open reads such a segment at most twice at its correct name, here and in
+// the listing, and a copy of it under another name once, in the listing.
+// Rows that accepting the folder dropped (M2R-8) are not merged. Then
+// Finish derives every node once, with the
 // refused-version map, empty until slice 6, and the release set, empty
 // until the orphan clock of sub-step 8. While S4-7 holds the tree is built
 // so too, from the seen set as loaded (the plan's 2.5).
@@ -48,7 +53,7 @@ func (v *Vault) rebuild(ctx context.Context) error {
 		if err = ctx.Err(); err != nil {
 			return
 		}
-		p := &pendingSeg{id: r.id, rel: v.seen.name(r), key: v.seen.keyID(r)}
+		p := &pendingSeg{id: r.id, rel: format.SegmentPath(r.id), key: v.seen.keyID(r), size: r.size}
 		ents, ok, lerr := v.loadEntries(ctx, p)
 		switch {
 		case lerr != nil:

@@ -55,16 +55,18 @@ func readsOf(calls []storeCall, kind store.Kind, names []string) []int {
 //   - A refresh before the next full listing reads none of them again, also
 //     once a writer has added a file to each shard folder of log/ that holds
 //     a planted segment and removed it again, which changes each folder's
-//     time, so the refresh lists it: the files that no row keeps in a shard
-//     folder are the ones its last listing counted past the cap, as their
-//     count and a fingerprint of their names, sizes and times tell (findings
+//     time, so the refresh lists it: no file of log/ past the cap is read
+//     again between full listings (S4-11's rule as written, the plan's
+//     question Q28, (b), as the owner decided on 2026-12-13; findings
 //     pastcap-log-files-reread-per-shard-listing and
 //     past-cap-files-reread-every-shard-listing of the review of slice 4's
-//     part B1). At the next full listing (Limits.FullListing) each file past
-//     a cap is read again once, and no file a row keeps. K1's key file,
-//     recorded since Open, keeps its row besides the cap, so the full
-//     listing keeps the file of fileGen 13 within it, and counts 4 files of
-//     keys/.
+//     part B1), and no file of keys/ past it while the files that no row
+//     keeps in keys/ are those the last reading counted, as their count and
+//     a fingerprint of their names, sizes and times tell. At the next full
+//     listing (Limits.FullListing) each file past a cap is read again once,
+//     and no file a row keeps. K1's key file, recorded since Open, keeps its
+//     row besides the cap, so the full listing keeps the file of fileGen 13
+//     within it, and counts 4 files of keys/.
 //   - K2's key file arrives, so the files of keys/ that no row keeps are no
 //     longer those past the cap before, and Unlock with K2's password,
 //     reading keys/ as a refresh does, reads each of them again; K2's key
@@ -375,4 +377,78 @@ func TestPlantedFilesBounded(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestKeyFileLandingPastCapReadAtRefresh checks that keys/ keeps the
+// reading the fix round of the review of slice 4's part B1 gave it, where
+// the owner's decision of 2026-12-13 on the slice 4 plan's question Q28,
+// S4-11's rule as written, is for the shard folders of log/: a file that
+// lands in a keys/ past its cap between full listings is read at the next
+// refresh, with the files past the cap, which are read again since the
+// files that no row keeps are no longer those the last reading counted
+// (their count and fingerprint), because keys/ is read before any segment
+// (F-212) and decides which keys are current and whether the vault is
+// Locked [the main Claude session's choice on Q28 for keys/]. With the cap
+// of keys/ lowered through Options to 3 rows besides the key files this
+// device records, keys/ holds K1's key file, recorded, and six files at
+// names that fit F-015, of fileGens 10 to 15, that are no key files: Open,
+// which ranks K1's key file among them since this device records it only
+// once Open has read it, keeps two of them and counts four past the cap.
+// The owner's replacement of K1 by K2 then lands, a key file of K2 at
+// fileGen 1, above the recorded mark, that lists K1 with K1's key: the next
+// refresh, before
+// the next full listing, reads it once and each file past the cap once
+// more; K2's key file, which parses, ranks within the cap, and Locks the
+// vault, since this device cannot authenticate it (F-081); and an Unlock
+// with K2's password then makes K2 the key for the keychain.
+//
+// Rules: F-081, F-015.
+// Break it by: at a refresh, leave the files of keys/ that no row keeps
+// unread between full listings while the last reading counted files past
+// the cap, reading them again only at an Unlock (keySession.read).
+func TestKeyFileLandingPastCapReadAtRefresh(t *testing.T) {
+	lv := newListingVault(t, "key file past cap")
+	tv, k1 := lv.tv, lv.k1
+	k2 := tv.newKey(1)
+	const p2 = "the replacement's password"
+	o, clock := testOptions(t, "key file past cap")
+	o.caps = &tableCaps{keyRows: 3, segBytes: 2 << 20, folderBytes: 128 << 10}
+	f := newVaultFolder(t)
+	root := f.Root()
+	putKeyFile(t, f, 0, lv.kf0)
+	var junk []string
+	for i := range 6 {
+		b := []byte(fmt.Sprintf("planted, no key file %d", i))
+		name := keyFileName(b, uint64(10+i))
+		plantFile(t, root, "keys/"+name, b)
+		junk = append(junk, name)
+	}
+	s := newRecordingFolder(f)
+	v := mustOpen(t, s, lv.u, o)
+	defer v.Close()
+	if n := v.Status().Overflow.KeyFiles; n != 4 {
+		t.Fatalf("after Open, Status.Overflow counts %d files of keys/, want 4 past the cap", n)
+	}
+	before := readsOf(s.Calls(), store.KindKey, junk)
+	replacement := tv.keyFile(k2, 1, p2, withHistory(k1))
+	name := putKeyFile(t, f, 1, replacement)
+	clock.Advance(time.Minute)
+	mustRefresh(t, v)
+	if n := gets(s.Calls(), store.KindKey, name); n != 1 {
+		t.Errorf("the refresh after K2's key file landed read it %d times, want 1", n)
+	}
+	for i, n := range readsOf(s.Calls(), store.KindKey, junk) {
+		if want := map[bool]int{true: 1, false: 0}[i < 4]; n-before[i] != want {
+			t.Errorf("the refresh read keys/%s %d times more, want %d: the files past the cap once more", junk[i], n-before[i], want)
+		}
+	}
+	if !lockedOnly(v.Status(), StopLockedNewKey, wire.ObjectIDOf(replacement)) {
+		t.Errorf("after the refresh, Status.Locked is %+v; want K2's key file, which this device cannot authenticate (F-081)", v.Status().Locked)
+	}
+	if err := v.Unlock(t.Context(), Unlocker{Password: []byte(p2), VaultID: tv.ID}); err != nil {
+		t.Fatalf("Unlock with K2's password: %v", err)
+	}
+	if item := v.KeyForKeychain(); item.KeyID != k2.ID {
+		t.Errorf("after Unlock with K2's password, KeyForKeychain gives key %x, want K2's", item.KeyID)
+	}
 }

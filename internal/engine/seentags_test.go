@@ -16,6 +16,7 @@ import (
 	"errors"
 	"slices"
 	"testing"
+	"unsafe"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
 	"github.com/alexdimarco/cloudcrypt/internal/state"
@@ -63,9 +64,10 @@ import (
 //     within it, as for a seen/tags that an earlier build saved past the
 //     budget: the 3 merged tags and the last 2 of those six, counting 4.
 //
-// Each save of seen/tags holds at most the budget, and the plan's budget of
-// 2^18 tags is below state's cap, so no save of seen/tags fails with
-// state.ErrOverCap.
+// Each save of seen/tags holds at most the budget, and the owner's budget of
+// 2^16 tags (the plan's question Q27, decided on 2026-12-13;
+// TestSeenTagsDefaultBudget) is below state's cap, so no save of seen/tags
+// fails with state.ErrOverCap.
 //
 // Rules: F-108.
 // Break it by: rank a tag that seen lists only name with the tags of merged
@@ -484,4 +486,33 @@ func TestSeenTagsForkTie(t *testing.T) {
 		}
 		kept(t, "after a second reopen", o.StateRoot)
 	})
+}
+
+// TestSeenTagsDefaultBudget checks the budget of seen/tags that the owner
+// chose on the slice 4 plan's question Q27 on 2026-12-13, "cutting it to
+// 4 MB", its option (a): 2^16 tags, so that a session, which holds seen/tags
+// whole, holds at most 4 MiB of its tags, below state's cap
+// (state.MaxSeenTags), where the 2^18 tags of the plan's 5.7 held 16 MiB,
+// more than the margin that decision Q3's limit leaves (the note of
+// 2026-12-12 beside the plan's 5.7). A session given no budget of its own
+// keeps the owner's. F-108, which lets each seen list name up to 1,024
+// tags, is why seen/tags needs a budget; no rule of the specification gives
+// the number, so the test cites F-108, as TestSeenTagsWithinBudget does.
+//
+// Rules: F-108.
+// Break it by: set defaultSeenTagsBudget back to 1 << 18.
+func TestSeenTagsDefaultBudget(t *testing.T) {
+	if defaultSeenTagsBudget != 1<<16 {
+		t.Errorf("the default budget of seen/tags is %d tags, want the owner's %d (question Q27)", defaultSeenTagsBudget, 1<<16)
+	}
+	if held := defaultSeenTagsBudget * int(unsafe.Sizeof(state.SeenTag{})); held > 4<<20 {
+		t.Errorf("seen/tags at its default budget holds %d bytes of tags, want at most 4 MiB", held)
+	}
+	if defaultSeenTagsBudget >= state.MaxSeenTags {
+		t.Errorf("the default budget of seen/tags is %d tags, at or past state's cap of %d", defaultSeenTagsBudget, state.MaxSeenTags)
+	}
+	var o Options
+	if got := o.seenTagsBudget(); got != defaultSeenTagsBudget {
+		t.Errorf("a session given no budget of seen/tags keeps %d tags, want the default %d", got, defaultSeenTagsBudget)
+	}
 }

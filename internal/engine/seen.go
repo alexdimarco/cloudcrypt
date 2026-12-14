@@ -14,7 +14,6 @@ import (
 	"hash/maphash"
 	"maps"
 	"slices"
-	"strings"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
 	"github.com/alexdimarco/cloudcrypt/internal/state"
@@ -32,9 +31,10 @@ import (
 // keeps the object id, the first 16 bytes of the SHA-256 (F-012), and not
 // the rest of the SHA-256 or the previous-segment hash, which stay in the
 // seen/xx files: what reads them (the acceptance walk of slice 6, the fork
-// rule of slice 5) reads the shard file. Names read under a name other than
-// the segment's correct one are kept apart (names), with the row of each
-// such name (byName), as are the tags and key ids, each once (LR-16).
+// rule of slice 5) reads the shard file. A row records its segment's correct
+// name (F-014) and no other, whatever name a listing found its file under
+// (the slice 4 plan's question Q29, (b), the owner's decision of
+// 2026-12-13); the tags and key ids are kept apart, each once (LR-16).
 
 // seenRow is one segment of the seen set: 16 + 8 + 4 + 4 + 2 + 2 + 4 = 40
 // bytes.
@@ -58,12 +58,9 @@ type seenRow struct {
 
 // The flags of a seenRow.
 const (
-	// rowMisnamed: the segment was read under a name other than its correct
-	// one (F-019), which seenSet.names holds.
-	rowMisnamed uint16 = 1 << iota
 	// rowGone: accepting the folder dropped the segment; its row keeps its
 	// chain fields for walks and never counts for the sentinel (M2R-8).
-	rowGone
+	rowGone uint16 = 1 << iota
 	// rowUnmerged: the segment is in the seen set but its records are not
 	// in the tree: a rebuild could not read it, or a refresh saved its row
 	// and stopped before its step (layout LR-2 and LR-10; the plan's 3.3).
@@ -218,54 +215,13 @@ type seenSet struct {
 	keys  [][16]byte
 	keyAt map[[16]byte]uint16
 	far   map[wire.ObjectID][16]byte
-	// names holds the name, relative to the vault folder, of each row read
-	// under a name other than its correct one (F-019; LR-16's exceptions),
-	// and byName the row of each such name, the one recorded last when two
-	// rows record one name, so a listing can tell a row's recorded name when
-	// it lists it (listing.go, lister.segment), and finds a merged row's file
-	// there, at the size and time the row records, without reading it or
-	// keeping a row of the budget of S4-11 for it (lister.rowFile).
-	names  map[wire.ObjectID]string
-	byName map[string]wire.ObjectID
-	// folders counts, for each shard folder of log/ whose name is not a
-	// shard name (F-013, F-014), the rows that record a name in it, so that
-	// a listing keeps such a folder whatever the budget of folders, and one
-	// that cannot be listed is not ready (folderListing.recorded; the main
-	// Claude session's decision on finding
-	// far-unlistable-folder-hides-seen-rows of the second fix round of the
-	// review of slice 4's part B1, which the owner will confirm). It has at
-	// most one entry for each name of names.
-	folders map[string]int
 }
 
 func newSeenSet() *seenSet {
 	return &seenSet{
-		tagAt:   map[[16]byte]uint32{},
-		keyAt:   map[[16]byte]uint16{},
-		far:     map[wire.ObjectID][16]byte{},
-		names:   map[wire.ObjectID]string{},
-		byName:  map[string]wire.ObjectID{},
-		folders: map[string]int{},
-	}
-}
-
-// noteFolder counts in folders a row that records the name name, which is
-// not its segment's correct one, d being 1 for a row that records it and -1
-// for one that no longer does; a name in a shard folder of a shard name is
-// not counted, since a listing keeps every such folder.
-func (s *seenSet) noteFolder(name string, d int) {
-	shard := shardOf(name)
-	if isShardName(shard) {
-		return
-	}
-	switch n, ok := s.folders[shard]; {
-	case n+d <= 0:
-		delete(s.folders, shard)
-	case ok:
-		s.folders[shard] = n + d
-	default:
-		// A key of its own, so that the map does not keep the whole name.
-		s.folders[strings.Clone(shard)] = n + d
+		tagAt: map[[16]byte]uint32{},
+		keyAt: map[[16]byte]uint16{},
+		far:   map[wire.ObjectID][16]byte{},
 	}
 }
 
@@ -289,19 +245,15 @@ func (s *seenSet) reserve(b byte, n int) { s.shards[b].reserve(n) }
 // add adds the row of the seen entry e, with flags, and returns it, valid
 // until the next add; a row the set holds for e's object id is kept as it
 // is and returned. A size past 32 bits, which no segment has (F-117), is
-// kept as the largest.
+// kept as the largest. The row records the segment's correct name (F-014)
+// whatever name e holds, as an entry that an earlier build saved under the
+// name of a copy may (the slice 4 plan's question Q29, (b)).
 func (s *seenSet) add(e *state.SeenEntry, flags uint16) *seenRow {
 	id := wire.ObjectID(e.ObjectID())
 	if r := s.row(id); r != nil {
 		return r
 	}
 	r := seenRow{id: id, seq: e.Seq, size: uint32(min(e.Size, 1<<32-1)), mtime: mtimeCheck(e.ModTime), flags: flags}
-	if e.Name != format.SegmentPath(id) {
-		r.flags |= rowMisnamed
-		s.names[id] = e.Name
-		s.byName[e.Name] = id
-		s.noteFolder(e.Name, 1)
-	}
 	if e.Gone {
 		r.flags |= rowGone
 	}
@@ -339,50 +291,20 @@ func (s *seenSet) keyID(r *seenRow) [16]byte {
 // tag returns the device tag of r.
 func (s *seenSet) tag(r *seenRow) [16]byte { return s.tags[r.tag] }
 
-// name returns the name, relative to the vault folder, that r was read
-// under.
-func (s *seenSet) name(r *seenRow) string {
-	if r.flags&rowMisnamed != 0 {
-		return s.names[r.id]
-	}
-	return format.SegmentPath(r.id)
-}
-
 // rowUpdate is what a listing found of a seen row's segment that the row
-// does not record: its file read again under the row's name at a new size
-// or time, or a delivered copy under another name while no file is listed
-// at the row's name (the main Claude session's decision on findings
-// renamed-seen-segment-dropped-after-restart and unmerged-seen-rows-reread-
-// every-refresh, which the owner will confirm), or, for a row that records
-// another name, the segment's correctly named file found delivered, whether
-// or not a file is listed at the row's name (the main Claude session's
-// decision on finding joining-device-records-copy-names of the second fix
-// round of the review of slice 4's part B1, which the owner will confirm).
-// saveSeen saves it in the row's seen/xx file before anything that shows it
-// is published, and only then gives it to the row in memory (update).
+// does not record: its file read again at its correct name, which the row
+// records, at a new size or time, the size being the length of the bytes
+// the listing read and identified as the segment (F-012), so that a row's
+// size is always its segment's length. A copy of the segment under another
+// name updates no row (the slice 4 plan's question Q29, (b)). saveSeen
+// saves it in the row's seen/xx file before anything that shows it is
+// published, and only then gives it to the row in memory (update).
 type rowUpdate struct {
-	name string
-	sig  fileSig
+	sig fileSig
 }
 
-// update gives r the name, size and time of u: it records u.name as the
-// name it was read under, apart when that is not its correct one (F-019).
+// update gives r the size and time of u.
 func (s *seenSet) update(r *seenRow, u rowUpdate) {
-	if r.flags&rowMisnamed != 0 {
-		old := s.names[r.id]
-		if s.byName[old] == r.id {
-			delete(s.byName, old)
-		}
-		delete(s.names, r.id)
-		s.noteFolder(old, -1)
-		r.flags &^= rowMisnamed
-	}
-	if u.name != format.SegmentPath(r.id) {
-		r.flags |= rowMisnamed
-		s.names[r.id] = u.name
-		s.byName[u.name] = r.id
-		s.noteFolder(u.name, 1)
-	}
 	r.size, r.mtime = uint32(min(u.sig.size, 1<<32-1)), mtimeCheck(u.sig.mtime)
 }
 
@@ -411,12 +333,22 @@ type pendingSeg struct {
 	// session's decision on finding pending-holds-whole-arrival of the review
 	// of slice 4's part B1, which the owner will confirm).
 	fresh bool
+	// size is the segment's length: that of the bytes a listing read and
+	// identified as the segment, or the size its row of the seen set
+	// records, which is that length, since every place that sets a row's
+	// size sets the length of the bytes read (F-012). loadSegment reads at
+	// most that and one byte, so a file past it at the segment's name, as
+	// junk a writer with no key puts there, is not read whole (the main
+	// Claude session's decision on finding rebuild-reads-junk-at-row-name of
+	// the third fix round of the review of slice 4's part B1, built with the
+	// owner's decision on the slice 4 plan's question Q29, (b), which met
+	// its condition). It sits in the padding after fresh, so a pendingSeg
+	// is no larger for it (pendingCost) [measured once with unsafe.Sizeof
+	// on darwin/arm64, Go 1.26.0, in a scratch test not kept: 224 bytes with
+	// it and without it].
+	size  uint32
 	entry state.SeenEntry
 	ents  []tree.Entry
-	// over is, for a fresh segment whose row records the misnamed file it
-	// was read from, that file as a listing counted it past the budget of
-	// S4-11, which no longer counts it once the row is saved (lister.saveBatch).
-	over overCount
 }
 
 // saveSeen saves the rows of the fresh segments of add, and the updates ups
@@ -474,7 +406,7 @@ func (v *Vault) saveSeen(add []*pendingSeg, ups map[wire.ObjectID]rowUpdate, fol
 			e := &out.Entries[i]
 			have[e.ObjectID()] = true
 			if u, ok := ups[wire.ObjectID(e.ObjectID())]; ok {
-				e.Name, e.Size, e.ModTime = u.name, uint64(u.sig.size), u.sig.mtime
+				e.Name, e.Size, e.ModTime = format.SegmentPath(wire.ObjectID(e.ObjectID())), uint64(u.sig.size), u.sig.mtime
 			}
 		}
 		for _, p := range byShard[b] {
@@ -560,8 +492,8 @@ func (ss *sessionState) seenEntries(ids []wire.ObjectID) (map[wire.ObjectID]stat
 // residual of finding fork-tie-across-batches of the review of slice 4's
 // part B1, which the owner will confirm). For each such row, its
 // SHA-256 is read from its seen/xx file (seenEntries) and its segment read
-// again by the name it was read under (loadSegment), for its seen list
-// (F-108), and seen/tags is saved with them, as the refresh that merged them
+// again at its correct name, which its row records (loadSegment), for its
+// seen list (F-108), and seen/tags is saved with them, as the refresh that merged them
 // would have saved it (tagFold), the rows folded in ascending order of
 // object id and their seen lists not kept: each tag's highest merged sequence
 // number and its SHA-256, and the highest sequence number of each tag its
@@ -569,9 +501,13 @@ func (ss *sessionState) seenEntries(ids []wire.ObjectID) (map[wire.ObjectID]stat
 // read current numbers. The row alone gives its tag's highest merged
 // number and its SHA-256, so seen/tags goes with the seen/xx files whether
 // or not the segment can be read; a segment that cannot be read or opened
-// now, as one that left the folder, gives no seen list, and the numbers it
-// names are not counted [judgement: a row counts as above only past its
-// tag's highest number, or at it with a smaller object id than seen/tags
+// now at its correct name, as one that left the folder or whose file sits
+// only under another name (the slice 4 plan's question Q29, (b); finding
+// repair-loses-named-numbers-copy-rows of the adversarial check of its
+// design, a residual the main Claude session recorded rather than fixed),
+// gives no seen list, and the numbers it names are not counted [judgement:
+// a row counts as above only past its tag's highest number, or at it with
+// a smaller object id than seen/tags
 // records there, so once seen/tags is saved with it no later Open reads it
 // again; a later segment of the same tag names, as F-197 builds it, at
 // least as much, and only withholding reads them, warn-only].
@@ -636,7 +572,7 @@ func (v *Vault) repairSeenTags(ctx context.Context) error {
 			if !ok {
 				continue
 			}
-			p := &pendingSeg{id: id, rel: e.Name, key: e.KeyID, fresh: true, entry: e}
+			p := &pendingSeg{id: id, rel: format.SegmentPath(id), key: e.KeyID, fresh: true, size: uint32(min(e.Size, 1<<32-1)), entry: e}
 			seg, ok, err := v.loadSegment(ctx, p)
 			if err != nil {
 				return err
@@ -703,13 +639,15 @@ func (v *Vault) cleanFacts(ctx context.Context) error {
 }
 
 // defaultSeenTagsBudget is the most tags seen/tags keeps (the slice 4 plan's
-// 5.7) [judgement, the plan's number]: half of state's cap
-// (state.MaxSeenTags), so that no save of seen/tags fails with
-// state.ErrOverCap however many tags the seen lists of merged segments
-// name, up to 1,024 a segment (F-108). A session holds seen/tags whole,
-// 64 bytes a tag, so 16 MiB at the budget (the note of 2026-12-12 beside
-// the plan's 5.7).
-const defaultSeenTagsBudget = 1 << 18
+// 5.7): 2^16 tags, as the owner decided on the plan's question Q27 on
+// 2026-12-13, an eighth of state's cap (state.MaxSeenTags), so that no save
+// of seen/tags fails with state.ErrOverCap however many tags the seen lists
+// of merged segments name, up to 1,024 a segment (F-108). A session holds
+// seen/tags whole, 64 bytes a tag, so 4 MiB at the budget, and a save of it
+// at the budget raised the process's peak resident size by about 20 MiB
+// (the note of 2026-12-12 beside the plan's 5.7) [judgement: a vault's real
+// device tags number in the tens or hundreds].
+const defaultSeenTagsBudget = 1 << 16
 
 // tagFold is what segments merged now give seen/tags (design 6.2, seen/tags;
 // the slice 4 plan's 5.7), folded in one segment at a time (add): for each

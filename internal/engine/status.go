@@ -184,10 +184,14 @@ type OverflowFacts struct {
 	KeyFiles int
 	// Segments counts the delivered segments that cannot merge past the cap
 	// of their table, misnamed copies of other segments past it, and files
-	// whose names are too long for this device's state to keep (S4-11). Each
-	// is read again at each full listing, when the keys held change, and
-	// between full listings only once the files that no row keeps in its
-	// shard folder have changed.
+	// whose names are too long for this device's state to keep (S4-11), as
+	// the last listing of each shard folder counted them. Each is read again
+	// at each full listing and when the keys held change; between full
+	// listings, no file that no row keeps in its shard folder is read, a new
+	// one included, which waits for the next full listing (S4-11's rule as
+	// written; the slice 4 plan's question Q28, (b)), but for the file at a
+	// seen row's correct name whose size or time differs from the row's,
+	// which is read and counted no more than that listing counted it.
 	Segments int
 	// SeenTags counts the tags this session dropped from seen/tags past its
 	// budget, at Open and at each refresh: tags that seen lists only name
@@ -200,22 +204,8 @@ type OverflowFacts struct {
 	// keeps of such folders between listings, as the last listing found
 	// them: each is listed only at full listings (S4-11; the main Claude
 	// session's decision on finding shard-folder-flood-unbounded of the
-	// review of slice 4's part B1, which the owner will confirm). A folder
-	// of log/ in which a seen row records a name is never past that budget
-	// (finding far-unlistable-folder-hides-seen-rows of its second fix
-	// round).
-	ShardFolders int
-	// Copies counts the merged segments, as the last full listing found
-	// them, whose file is no longer listed at the name their row records,
-	// and of which the listing found a delivered copy under another name
-	// that the row would have taken (design 5.6, "the name the engine read
-	// it under"), but which the budget of the copies a listing holds left
-	// out: each row keeps its name, which a rebuild cannot read, until a
-	// later listing finds its copy with room for it (the slice 4 plan's
-	// S4-11; the main Claude session's decision on finding
-	// listing-copies-table-outside-budget of the second fix round of the
 	// review of slice 4's part B1, which the owner will confirm).
-	Copies int
+	ShardFolders int
 }
 
 // StateWriteFailure is a failure to read or write local state that stopped
@@ -312,7 +302,7 @@ func (v *Vault) Status() Status {
 	if lf != nil {
 		notDelivered = slices.Concat(notDelivered, lf.notDelivered)
 		st.NewerFiles, st.NeedsNewer.NewerFormat = lf.newerFiles, lf.held
-		st.Overflow.Segments, st.Overflow.ShardFolders, st.Overflow.Copies = lf.overSegments, lf.overFolders, lf.overCopies
+		st.Overflow.Segments, st.Overflow.ShardFolders = lf.overSegments, lf.overFolders
 	}
 	st.Waiting.NotDelivered = waitCount(notDelivered, v.o.Clock.Now(), v.o.Limits.Grace)
 	st.Stops = f.stops()

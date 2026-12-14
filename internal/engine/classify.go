@@ -163,30 +163,23 @@ func factsOf(seg *format.Segment) *state.Facts {
 	return f
 }
 
-// seenEntryOf returns the seen set's row of the segment b, opened as seg
-// and read under rel, relative to the vault folder, with its modification
-// time mtime (design 6.2; the notes of 2026-12-09 beside its seen row).
-func seenEntryOf(b []byte, seg *format.Segment, rel string, mtime int64) state.SeenEntry {
+// seenEntryOf returns the seen set's row of the segment b, of object id id,
+// opened as seg, with the modification time mtime of the file it was read
+// from (design 6.2; the notes of 2026-12-09 beside its seen row). The row
+// records the segment's correct name (F-014), whatever name the file was
+// read under, so that no row records a name a writer of the folder chose:
+// a seen segment whose file sits under another name is read again at each
+// Open, whose rebuild finds no file at its correct name, and identified at
+// listings as any misnamed file is (F-019, F-021; the slice 4 plan's
+// question Q29, (b), as the owner decided on 2026-12-13, which also keeps
+// a name longer than this device's state keeps, state.MaxName, out of each
+// seen/xx file, finding long-misnamed-path-over-state-name-cap of the
+// review of slice 4's part B1).
+func seenEntryOf(b []byte, id wire.ObjectID, seg *format.Segment, mtime int64) state.SeenEntry {
 	return state.SeenEntry{
-		SHA256: sha256.Sum256(b), Size: uint64(len(b)), ModTime: mtime, Name: rel,
+		SHA256: sha256.Sum256(b), Size: uint64(len(b)), ModTime: mtime, Name: format.SegmentPath(id),
 		Tag: seg.DeviceTag, Seq: seg.Seq, Prev: seg.Prev, KeyID: seg.Header.KeyID,
 	}
-}
-
-// seenName returns the name that the seen row of the segment of object id
-// id, first read under rel, relative to the vault folder, records: rel, or,
-// when rel is longer than this device's state keeps of a name
-// (state.MaxName), the segment's correct name (F-014), so that no save of
-// its seen/xx file fails (finding long-misnamed-path-over-state-name-cap of
-// the review of slice 4's part B1). A rebuild cannot read the segment
-// there, so the row stays unmerged until a listing reads the file under rel
-// by content and merges it, as it does any copy of an unmerged row (F-019,
-// F-021).
-func seenName(id wire.ObjectID, rel string) string {
-	if len(rel) > state.MaxName {
-		return format.SegmentPath(id)
-	}
-	return rel
 }
 
 // errSegmentChanged: a segment the merge read again no longer hashes to the
@@ -206,14 +199,20 @@ func (v *Vault) loadEntries(ctx context.Context, p *pendingSeg) (ents []tree.Ent
 	return entriesOf(p.id, seg), true, nil
 }
 
-// loadSegment reads the segment of p again, by the name it was read under,
-// and opens it: its bytes must have the object id p names (F-012), its
-// header must name p.key, and it must open under a key the ring holds for
-// it, as when it merged; a segment of the seen set is read whatever its key
-// is now (S4-2). It reports false, with no error, when the segment cannot
-// be read or opened now. Only the context's end is an error.
+// loadSegment reads the segment of p again, at p.rel, and opens it: for a
+// row of the seen set, its correct name, which the row records, or the name
+// a listing found it under. It reads at most the segment's length,
+// p.size, and one byte, so a file there past that length, which cannot be
+// the segment (F-012), is not read whole (the main Claude session's
+// decision on finding rebuild-reads-junk-at-row-name of the third fix round
+// of the review of slice 4's part B1). Its bytes must have the object id p
+// names (F-012), its header must name p.key, and it must open under a key
+// the ring holds for it, as when it merged; a segment of the seen set is
+// read whatever its key is now (S4-2). It reports false, with no error,
+// when the segment cannot be read or opened now. Only the context's end is
+// an error.
 func (v *Vault) loadSegment(ctx context.Context, p *pendingSeg) (*format.Segment, bool, error) {
-	b, rerr := readSegment(ctx, v.s, trimLog(p.rel))
+	b, rerr := readSegment(ctx, v.s, trimLog(p.rel), int(min(p.size, format.SegmentMaxSize)))
 	if rerr != nil {
 		if cerr := ctx.Err(); cerr != nil {
 			return nil, false, cerr

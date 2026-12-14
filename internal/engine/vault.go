@@ -46,7 +46,7 @@ type Options struct {
 	Limits Limits
 
 	// budget, openDir, countPass, published, caps, tagBudget, batchBytes,
-	// countBatch, copyBytes, countCopies, countFolders and lateLiving are
+	// countBatch, countFolders and lateLiving are
 	// seams for the engine's own tests, unexported so that no
 	// caller sets them (the slice 4 plan's 2.1 and 2.2). budget lowers the budgets of key files of
 	// the plan's section 5, so a test reaches them with a few files; nil gives
@@ -80,15 +80,6 @@ type Options struct {
 	// the owner will confirm).
 	batchBytes int
 	countBatch func(batchCounts)
-	// copyBytes lowers the budget of the table of copies a listing holds
-	// (defaultCopyBytes), so a test reaches it with a few rows; 0 gives
-	// defaultCopyBytes. countCopies, when set, is given what each listing
-	// held in that table as it ends, so a test bounds it with counts rather
-	// than with heap figures (the main Claude session's decision on finding
-	// listing-copies-table-outside-budget of the second fix round of the
-	// review of slice 4's part B1, which the owner will confirm).
-	copyBytes   int
-	countCopies func(copyCounts)
 	// countFolders, when set, is given what each listing of the shard
 	// folders of log/ or packs/ held of their times as it ends, so a test
 	// bounds it with counts rather than with heap figures (the main Claude
@@ -105,15 +96,6 @@ type Options struct {
 	// keys-reading-sees-close-late of the third fix round of the review of
 	// slice 4's part B1, which the owner will confirm).
 	lateLiving bool
-}
-
-// copyBound returns the budget of the table of copies a listing of this
-// session holds.
-func (o *Options) copyBound() int {
-	if o.copyBytes > 0 {
-		return o.copyBytes
-	}
-	return defaultCopyBytes
 }
 
 // seenTagsBudget returns the most tags seen/tags keeps in this session.
@@ -262,9 +244,15 @@ type Vault struct {
 	// history file the session's trees read (the plan's 2.4). stopped holds
 	// the rows of the seen set whose merge a refresh stopped, or a tree's
 	// error ended, before their step, which the next refresh's merge reads
-	// again (the plan's 3.3).
+	// again (the plan's 3.3), each with the name, relative to the vault
+	// folder, that the stopped merge read its segment from: a copy under
+	// another name, for a segment admitted from one, since its row records
+	// only its correct name (the main Claude session's decision on finding
+	// stopped-merge-copy-waits-full-listing of the adversarial check of the
+	// design of the slice 4 plan's question Q29, (b)). It is held in memory
+	// only, until the next refresh's merge.
 	seen    *seenSet
-	stopped map[wire.ObjectID]bool
+	stopped map[wire.ObjectID]string
 	tree    *tree.Snapshot
 	hist    *sessionStore
 	// staleLogs counts the old generations of the history file that Open

@@ -26,17 +26,22 @@ import (
 // decision reads it: a key file of keys/ still Locks the vault (keyOverflow;
 // design 7.1), and a segment still counts among the files of another build
 // or the segments held for a newer format (shardOver). And it is read again
-// at each full listing, and when the keys held change: for keys/ at each
-// Unlock, and for log/ once the keys held or current change, as a file whose
-// row rests on them is. Between full listings it is read again only once the
-// files that no row keeps have changed, in keys/ or in its shard folder of
-// log/, which their count and a fingerprint of their names, sizes and times
-// tell (sigPrint): a file added to, removed from or changed in that folder
-// that keeps no row, as a new segment does until it is read (findings
-// pastcap-log-files-reread-per-shard-listing and
+// at each full listing, and when the keys held change: for keys/ once the
+// files that no row keeps in it have changed, as at an Unlock after a key
+// file arrives, and for log/ once the keys held or current change, as a
+// file whose row rests on them is. Between full listings, a file of keys/
+// past the cap is read again only once the files that no row keeps in keys/
+// have changed, which their count and a fingerprint of their names, sizes
+// and times tell (sigPrint), as when a file is added to keys/
+// (keySession.read; findings pastcap-log-files-reread-per-shard-listing and
 // past-cap-files-reread-every-shard-listing of the review of slice 4's part
-// B1, the main Claude session's decision, which the owner will confirm). So
-// such a writer costs this device time, not memory.
+// B1, the main Claude session's decision, which the owner will confirm); a
+// file of log/ past the budget is not read again, whatever changed in its
+// shard folder, and a file new to that folder that no row keeps waits for
+// the next full listing too, as a new segment of another device would
+// (folderListing.stick; S4-11's rule as written, as the owner decided on the
+// slice 4 plan's question Q28 on 2026-12-13, its option (b), for the shard
+// folders of log/). So such a writer costs this device time, not memory.
 //
 // The caps are sized by what their rows cost in memory [judgement for both
 // numbers, against the margin that decision Q3's limit leaves, which the
@@ -72,33 +77,17 @@ import (
 // are listed only at full listings, and are counted in
 // Status.Overflow.ShardFolders (the main Claude session's decision on
 // finding shard-folder-flood-unbounded of the review of slice 4's part B1,
-// which the owner will confirm). A folder of log/ in which a row of the seen
-// set records a name is kept besides, whatever that budget, as the key files
-// this device records are kept whatever the cap of keys/ (the main Claude
-// session's decision on finding far-unlistable-folder-hides-seen-rows of the
-// second fix round of that review, which the owner will confirm). Each such
-// folder holds the name of at least one row, so there are no more of them
-// than the rows that record a name other than their correct one; that
-// bounds their number, not what they cost. A writer with no key can give
-// every merged row such a name, by moving its file, in a folder of its own
-// and of up to state.MaxName bytes, and the session then holds each such
-// folder's name twice besides the row's name: as a key of seenSet.folders
-// and as a key of its shard times of log/ (finding
-// seen-row-folders-cost-beyond-names of the third fix round of that review).
-// With 1,000 merged rows so moved, a row cost about 2,186 bytes more than at
-// its correct name with folder names of 599 bytes, and about 342 to 344 more
-// with folder names of 5 bytes, where a row whose file was renamed to a name
-// of 631 bytes in its own shard folder, with no folder kept for it, cost
-// about 821 to 826 more [measured once by the adversarial review of the
-// second fix round and once again in the third, darwin/arm64, Go 1.26.0, the
-// live heap after two collections, in a scratch test not kept]: about 437 MB
-// at the plan's 200,000 segments [arithmetic]. With 2,000 such folders of
-// short names, each cost the session about 121 bytes besides its row's name,
-// which cost about 395, with folder names of 6 bytes, and about 350 besides
-// about 528 with names of 120; and about 262 and 477 while it cannot be
-// listed [measured once each the same way, in the second fix round]. What
-// may bound the names seen rows record, and these folders, is the slice 4
-// plan's question Q29 (its section 8), for the owner.
+// which the owner will confirm). No folder is kept besides for the seen
+// set's rows: a row records its segment's correct name only, so a writer
+// with no key who moves merged rows' files under other names, in folders of
+// their own and of up to state.MaxName bytes, adds nothing to what the
+// session holds of the rows, and each Open reads such a file again to merge
+// it (the slice 4 plan's question Q29, (b), as the owner decided on
+// 2026-12-13, which ends finding seen-row-folders-cost-beyond-names of the
+// third fix round of that review: before it, with 1,000 merged rows so
+// moved, a row cost about 2,186 bytes more than at its correct name with
+// folder names of 599 bytes, measured by the adversarial review of the
+// second fix round).
 
 // tableCaps holds the caps of S4-11.
 type tableCaps struct {
@@ -455,21 +444,20 @@ func boolIndex(b bool) int {
 // budget of folders, what the last full listing counted in all of them
 // (listSession.overFar): the files, those of another build (F-028, F-030)
 // and those held for a newer format under a current key (F-036), which
-// count toward Status as a row's do, but by file, not by object id; whether
-// any rests on the keys held (segClass.keyBound), with the keys epoch they
-// were classed at, so the shard is listed again once those change; and the
-// fingerprint of the files (sigPrint), which the next listing of the shard
-// folder compares with the files it finds no row of, so that it reads them
-// again only once they have changed (lister.survey).
+// count toward Status as a row's do, but by file, not by object id; and
+// whether any rests on the keys held (segClass.keyBound), with the keys
+// epoch they were classed at, so the shard is listed again, and those files
+// read, once those change. Between full listings, a listing of the folder
+// otherwise leaves them unread and counts them as p did
+// (folderListing.stick).
 type shardOver struct {
 	files, newer, held int
 	keyBound           bool
 	keys               uint64
-	print              uint64
 }
 
 // add counts in o what p counted too: the files past the budget that a
-// listing left unread, found as p counted them (lister.listShard).
+// listing left unread, as p counted them (lister.listShard).
 func (o *shardOver) add(p *shardOver) {
 	o.files += p.files
 	o.newer += p.newer
@@ -477,7 +465,6 @@ func (o *shardOver) add(p *shardOver) {
 	if p.keyBound {
 		o.keyBound, o.keys = true, p.keys
 	}
-	o.print ^= p.print
 }
 
 // rows returns how many rows the listing keeps of files of log/ that are
@@ -611,18 +598,19 @@ func (ls *listSession) unrefer(r *misRefusal) {
 	}
 }
 
-// overflow counts the file rel of log/, of change signal sig and class c
-// resting on the key id key, past the budget of S4-11 in the shard folder
-// being listed, with its name, size and time in the fingerprint of the files
-// counted there: it keeps no row, and is read again at each full listing,
-// once the keys held change when its class rests on them, and between full
-// listings once the files that no row keeps in its shard folder have changed
-// (lister.survey). It returns the record that counts the file, so that a
-// file a seen row then takes as its own is counted no more (overCount).
-func (l *lister) overflow(c segClass, key [16]byte, rel string, sig fileSig) *shardOver {
+// overflow counts a file of log/ of class c resting on the key id key past
+// the budget of S4-11 in the shard folder being listed: it keeps no row,
+// and is read again at each full listing and once the keys held change when
+// its class rests on them, but not between full listings otherwise
+// (folderListing.stick; S4-11's rule as written). A file that the listing
+// reads under stick, as exempt marks it, is not counted: the folder's
+// record carries what its last listing counted.
+func (l *lister) overflow(c segClass, key [16]byte) {
+	if l.exempt {
+		return
+	}
 	o := l.over
 	o.files++
-	o.print ^= sigPrint(rel, sig.size, sig.mtime)
 	switch {
 	case c == segNewer:
 		o.newer++
@@ -632,75 +620,4 @@ func (l *lister) overflow(c segClass, key [16]byte, rel string, sig fileSig) *sh
 	if c.keyBound() {
 		o.keyBound, o.keys = true, l.ls.keys
 	}
-	return o
 }
-
-// overCount is a file of log/ of a class that rests on no key held that a
-// listing counted past the budget of S4-11 (overflow): the record that
-// counts it and its fingerprint (sigPrint). A file that a row of the seen
-// set takes as its own once it was counted, as the file of a segment
-// admitted under that name, or a copy whose name a row takes, is counted no
-// more (uncount), since the row keeps it (the main Claude session's decision
-// on finding renamed-rows-past-budget-reread-and-overflow of the second fix
-// round of the review of slice 4's part B1, which the owner will confirm).
-type overCount struct {
-	o     *shardOver
-	print uint64
-}
-
-// counted returns the overCount of the file rel, of change signal sig,
-// that overflow counted in o; none for a nil o.
-func counted(o *shardOver, rel string, sig fileSig) overCount {
-	if o == nil {
-		return overCount{}
-	}
-	return overCount{o: o, print: sigPrint(rel, sig.size, sig.mtime)}
-}
-
-// uncount takes the file out of what its record counts, once; a record
-// that a listing of its shard folder that failed set aside is changed to no
-// effect.
-func (c *overCount) uncount() {
-	if c.o == nil {
-		return
-	}
-	c.o.files--
-	c.o.print ^= c.print
-	c.o = nil
-}
-
-// The table of copies a listing holds (lister.copies; the main Claude
-// session's decision on finding listing-copies-table-outside-budget of the
-// second fix round of the review of slice 4's part B1, which the owner will
-// confirm). A listing notes, for a row of the seen set whose recorded file
-// it has not found, the delivered copy of the row's segment that F-021's
-// order puts first, so that the row takes the copy's name once the listing
-// ends (recordCopies). A writer of the folder with no key decides how many
-// such copies there are, so the table drops a row's entry as soon as the
-// listing finds the row's recorded file, and keeps what is left within a
-// budget of bytes, copyCost an entry: a row whose copy the budget leaves
-// out keeps its recorded name, and a later listing that finds the copy with
-// room for it, a full listing lists every copy, gives the row the copy's
-// name; Status.Overflow.Copies gives how many the last full listing left
-// out.
-//
-// copyCost is what an entry of the table counts toward its budget: about
-// 139 to 196 bytes with a name of 47 bytes, and 410 to 468 with one of 300,
-// the name's bytes, which the entry holds, included [measured once,
-// darwin/arm64, Go 1.26.0, the live heap after two collections, with 1,000
-// to 20,000 entries of the 48-byte rowCopy, in a scratch test not kept], so
-// 160 bytes and nine eighths of the name, 212 and 497 bytes with those
-// names, more than each measured [judgement].
-func copyCost(rel string) int { return 160 + len(rel) + len(rel)/8 }
-
-// defaultCopyBytes is the budget of the table of copies outside tests
-// (Options.copyBytes) [judgement: the 2 MiB of the budget of log/ of S4-11
-// (tableCaps.segBytes), as a budget of its own, so that a flood of junk
-// that fills the one never keeps a row from taking its copy's name. The
-// table is held only during a listing, beside a batch of at most about
-// batchBudget, and the updates recordCopies builds from it at the end, about
-// 1 MiB more at most for a moment; it holds about 9,900 entries with
-// conflict-copy names of 47 bytes, so a sync client's rename of up to that
-// many merged segments' files moves them all in one listing, and of more,
-// that many at each listing that lists their copies].
-const defaultCopyBytes = 2 << 20

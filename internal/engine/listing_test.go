@@ -666,10 +666,13 @@ func TestReadErrorIsNotReady(t *testing.T) {
 // correct name has, is read by content and identified (F-019;
 // timers.Misnamed), as is a conflict copy new in a shard of log/; the
 // listing does not read either again while its name, size and time stay
-// the same, also after a restart (design 5.4). Open with no cache of the
-// tree reads each segment of the seen set once more to rebuild the tree
-// (design 5.2 step 6 and 5.4.1; the plan's 3.1 step 7 and 3.4), so after a
-// restart each has been read twice, and the rebuilt tree holds both. Open
+// the same within a session (design 5.4). Open with no cache of the tree
+// reads each segment of the seen set once more to rebuild the tree, at the
+// correct name its row records (design 5.2 step 6 and 5.4.1; the plan's 3.1
+// step 7 and 3.4); a segment whose only file is misnamed is not there, so
+// that Open's listing reads its file once more by content and merges it
+// (the plan's question Q29, (b), as the owner decided on 2026-12-13), and
+// after a restart each has been read twice, the tree holding both. Open
 // lists every shard of both; a refresh lists
 // only the shards whose time changed; every Limits.FullListing, and after
 // the clock went back, every shard again. A store that lists in batches
@@ -795,10 +798,11 @@ func TestListingOneShardAtATime(t *testing.T) {
 			want("after the clock went back", segShards, packShards)
 
 			// The misnamed files' identifications are kept by name, size and
-			// time, across a restart too, so the listing does not read
-			// either again. The second Open, with no cache of the tree,
-			// reads each once to rebuild the tree, which then holds the
-			// folder each segment puts (testVault.segment).
+			// time, across a restart too. The second Open, with no cache of
+			// the tree, finds no file at either segment's correct name,
+			// which its row records, so its listing reads each once to merge
+			// it, and the tree then holds the folder each segment puts
+			// (testVault.segment).
 			v.Close()
 			v = mustOpen(t, s, lv.u, o)
 			want("at a second Open", segShards, packShards)
@@ -807,7 +811,7 @@ func TestListingOneShardAtATime(t *testing.T) {
 				tag  byte
 			}{{oddName, 3}, {lateName, 4}} {
 				if got := gets(s.Calls(), store.KindSegment, c.name); got != 2 {
-					t.Errorf("after three full listings and a restart, log/%s was read %d times, want 2: once by the first Open's listing, once by the second Open's rebuild of the tree", c.name, got)
+					t.Errorf("after three full listings and a restart, log/%s was read %d times, want 2: once by the first Open's listing, once by the second Open's listing, its rebuild finding no file at the correct name", c.name, got)
 				}
 				if _, ok := v.Snapshot().Node(format.NodeID{c.tag, 1}); !ok {
 					t.Errorf("after a restart, the rebuilt tree does not hold the folder that log/%s puts", c.name)
@@ -872,17 +876,14 @@ var errUnlistable = errors.New("engine test: the shard folder cannot be listed n
 // and which root ignores.
 //   - log/zz holds a segment of the vault under a name that does not fit it,
 //     read by content (F-019), merged and identified while zz could be
-//     listed. Once zz cannot be listed, a full listing succeeds and the view
-//     still shows the segment's folder; and nothing in zz counts as gone:
-//     timers keeps the file's identification, and the segment's row keeps
-//     the name it records although a delivered copy under another name, a
-//     conflict copy beside the segment's correct name, is then listed. (The
-//     first fix round of the review of slice 4's part B1 planted the copy at
-//     the segment's correct name; since the second, a row takes its correct
-//     name once the listing finds that file delivered, whatever its
-//     recorded file is (finding joining-device-records-copy-names; F-021's
-//     order), so the copy is misnamed here, for the row to keep its name
-//     only while its file counts as listed.)
+//     listed; its row records its correct name (F-014; the plan's question
+//     Q29, (b), as the owner decided on 2026-12-13). Once zz cannot be
+//     listed, a full listing succeeds and the view still shows the segment's
+//     folder; and nothing in zz counts as gone: timers keeps the file's
+//     identification. A conflict copy of the segment beside its correct name
+//     is listed too, which the Open after a restart, whose rebuild finds no
+//     file at the correct name, merges, so that Open's view shows the
+//     segment while zz cannot be listed.
 //   - Status.Waiting.NotDelivered counts each of the two folders from the
 //     first listing that could not list it, and timers keeps that first-seen
 //     time: a restart, whose Open succeeds, keeps it, and F-188's report
@@ -896,20 +897,25 @@ var errUnlistable = errors.New("engine test: the shard folder cannot be listed n
 //     still fails the refresh.
 //   - The far case (unlistableFarFolder; finding
 //     far-unlistable-folder-hides-seen-rows of the second fix round of the
-//     review of slice 4's part B1, and the main Claude session's decision on
-//     it, which the owner will confirm): a shard folder in which seen rows
-//     record names, behind a folder that takes the whole budget of folders,
-//     is kept whatever that budget, so once it cannot be listed it is not
-//     ready as above: Open succeeds, Status counts it from that Open on and
-//     counts no folder past the budget, timers keeps its first-seen time
-//     across a restart, it is tried again after design 5.4's back-off, F-188's
-//     report comes 24 hours after it, and once it can be listed and its files
-//     read, the next try lists it, the segments merge and the count goes.
+//     review of slice 4's part B1, as the owner's decision on question Q29,
+//     its option (b), changes it): a renamed shard folder that holds the
+//     files of seen segments, behind a folder that takes the whole budget of
+//     folders, is past that budget, since no folder is kept for the seen
+//     set's rows: Open succeeds, Status counts the folder past the budget,
+//     it is tried again only at full listings, and once it can be listed and
+//     its files read, the next full listing lists it and the segments merge.
+//     While it cannot be listed, the view lacks the segments and nothing
+//     counts them as not delivered, which the test asserts: the residual
+//     that Q29 records, which sub-step 8's per-row clock (the owner's answer
+//     (a) to question Q31) is to cover, so that the change that covers it
+//     changes these checks by name.
 //   - The hand-off case (unlistableFolderHandOff; finding
 //     not-ready-folder-clock-restarts-at-its-files of the third fix round of
 //     the review of slice 4's part B1, and the main Claude session's decision
-//     on it, which the owner will confirm): a shard folder in which seen rows
-//     record names cannot be listed nor its files read, and later can be
+//     on it, which the owner will confirm): a shard folder that holds the
+//     files of seen segments under names that do not fit them, a sync
+//     client's renamed copy of their shard folder, cannot be listed nor its
+//     files read, and later can be
 //     listed while its files still cannot be read, a file that no row
 //     records having landed in it just before. The first listing that lists
 //     the folder gives each of its files that is not ready the folder's
@@ -919,13 +925,12 @@ var errUnlistable = errors.New("engine test: the shard folder cannot be listed n
 //     the folder cannot be listed again, and once they can be read the
 //     segments merge and the count goes.
 //
-// Rules: F-188, F-023, F-017.
+// Rules: F-188, F-023, F-017, F-014.
 // Break it by: stop the listing with the store's error when a shard folder
-// cannot be listed; or put past the budget of folders a shard folder in
-// which a seen row records a name (the far case fails); or give a file of a
-// shard folder that was not ready a first-seen time of its own when a
-// listing first lists the folder, not the folder's (lister.arrive; the
-// hand-off case fails).
+// cannot be listed; or list a shard folder past the budget of folders at no
+// listing (the far case fails); or give a file of a shard folder that was
+// not ready a first-seen time of its own when a listing first lists the
+// folder, not the folder's (lister.arrive; the hand-off case fails).
 func TestUnlistableShardFolderNotReady(t *testing.T) {
 	lv := newListingVault(t, "unlistable shard")
 	o, clock := testOptions(t, "unlistable shard")
@@ -985,8 +990,8 @@ func TestUnlistableShardFolderNotReady(t *testing.T) {
 	if _, ok := misnamedIn(tm, odd); !ok {
 		t.Error("timers dropped the identification of a file in a shard folder that was not listed")
 	}
-	if e, ok := recordedEntry(t, o.StateRoot, lv.tv.ID, id); !ok || e.Name != odd {
-		t.Errorf("the segment's row records the name %q (%v), want %q: a file in a shard folder not listed counts as gone", e.Name, ok, odd)
+	if e, ok := recordedEntry(t, o.StateRoot, lv.tv.ID, id); !ok || e.Name != format.SegmentPath(id) {
+		t.Errorf("the segment's row records the name %q (%v), want its correct name %q", e.Name, ok, format.SegmentPath(id))
 	}
 	if _, ok := v.Snapshot().Node(format.NodeID{3, 1}); !ok {
 		t.Error("once zz cannot be listed, the view lacks the folder of the segment in it")
@@ -1067,9 +1072,10 @@ func TestUnlistableShardFolderNotReady(t *testing.T) {
 
 	// The far case, ported from the scratch test of finding
 	// far-unlistable-folder-hides-seen-rows of the second fix round of the
-	// review of slice 4's part B1: a folder in which seen rows record names,
-	// behind a folder that takes the whole budget of folders.
-	t.Run("a folder past the budget of folders in which seen rows record names", func(t *testing.T) {
+	// review of slice 4's part B1: a renamed folder that holds seen
+	// segments' files, behind a folder that takes the whole budget of
+	// folders.
+	t.Run("a folder past the budget of folders that holds seen segments' files", func(t *testing.T) {
 		unlistableFarFolder(t, lv)
 	})
 	// The hand-off case, ported from the scratch test of finding
@@ -1085,8 +1091,10 @@ func TestUnlistableShardFolderNotReady(t *testing.T) {
 // not-ready-folder-clock-restarts-at-its-files): three segments of the
 // vault merge from one shard folder, two of them under names that do not fit
 // it (F-019); a sync client renames the folder "<xx> (1)" while the device
-// is off, and the next Open's rows record the names in it (F-021). The
-// folder then can no longer be listed nor its files read; 23 hours on, a
+// is off, and the next Open reads its files by content and merges them
+// (F-021), each row recording its segment's correct name (the slice 4
+// plan's question Q29, (b)). The folder then can no longer be listed nor
+// its files read; 23 hours on, a
 // file that no row records lands in it, and the folder can be listed again
 // while its files still cannot be read, as online-only placeholders or a
 // writer's permissions give.
@@ -1120,14 +1128,17 @@ func unlistableFolderHandOff(t *testing.T, lv *listingVault) {
 	v.Close()
 	renameFile(t, root, "log/"+shard, "log/"+renamed)
 	v = mustOpen(t, s, lv.u, o)
+	if n := shows(v, 3); n != 3 {
+		t.Fatalf("after %s/ was renamed, Open shows %d of the 3 folders, want 3", shard, n)
+	}
 	v.Close()
 	var files []string
 	for _, b := range segs {
-		e, _ := recordedEntry(t, o.StateRoot, lv.tv.ID, wire.ObjectIDOf(b))
-		if !strings.HasPrefix(e.Name, "log/"+renamed+"/") {
-			t.Fatalf("a row records %q, want a name in log/%s/", e.Name, renamed)
+		id := wire.ObjectIDOf(b)
+		if e, _ := recordedEntry(t, o.StateRoot, lv.tv.ID, id); e.Name != format.SegmentPath(id) {
+			t.Fatalf("a row records %q, want its correct name %q", e.Name, format.SegmentPath(id))
 		}
-		files = append(files, e.Name)
+		files = append(files, "log/"+renamed+"/"+id.String()+".ccj")
 	}
 
 	var unlistable, unreadable atomic.Bool
@@ -1198,14 +1209,26 @@ func unlistableFolderHandOff(t *testing.T, lv *listingVault) {
 }
 
 // unlistableFarFolder is the far case of TestUnlistableShardFolderNotReady
-// (finding far-unlistable-folder-hides-seen-rows): the budget of folders,
-// lowered through Options, holds one folder whose name is not a shard
-// name. Three segments of the vault merge from one shard folder, two of
-// them under names that do not fit it (F-019); a sync client renames the
-// folder "<xx> (1)" while the device is off, and the next Open's rows
-// record the names in it (F-021). A writer with no key then makes an empty
-// folder "!junk", which comes first in name order and takes the budget,
-// and the renamed folder can no longer be listed nor its files read.
+// (finding far-unlistable-folder-hides-seen-rows, as the owner's decision
+// on the slice 4 plan's question Q29, its option (b), changes it): the
+// budget of folders, lowered through Options, holds one folder whose name
+// is not a shard name. Three segments of the vault merge from one shard
+// folder, two of them under names that do not fit it (F-019); a sync
+// client renames the folder "<xx> (1)" while the device is off, and the
+// next Open, whose rebuild finds no file at the rows' correct names, reads
+// the files in it by content and merges them (F-021). A writer with no key
+// then makes an empty folder "!junk", which comes first in name order and
+// takes the budget, and the renamed folder can no longer be listed nor its
+// files read. No folder is kept for the seen set's rows, so the renamed one
+// is past the budget of folders: it keeps nothing, is tried only at full
+// listings, and is counted in Status.Overflow.ShardFolders; while it cannot
+// be listed, at Open, 24 hours on and after a restart, the view lacks the
+// three segments and Status counts nothing not delivered or past the grace,
+// which the test asserts: the residual that question Q29 records (finding
+// far-unlistable-folder-hides-seen-rows again), which sub-step 8's per-row
+// clock, the owner's answer (a) to question Q31, is to cover, so that the
+// change that covers it changes these checks by name. Once the folder can
+// be listed and its files read, the next full listing merges them.
 func unlistableFarFolder(t *testing.T, lv *listingVault) {
 	o, clock := testOptions(t, "unlistable shard far")
 	f := newVaultFolder(t)
@@ -1243,8 +1266,9 @@ func unlistableFarFolder(t *testing.T, lv *listingVault) {
 	}
 	v.Close()
 	for _, b := range segs {
-		if e, _ := recordedEntry(t, o.StateRoot, lv.tv.ID, wire.ObjectIDOf(b)); !strings.HasPrefix(e.Name, "log/"+renamed+"/") {
-			t.Fatalf("a row records %q, want a name in log/%s/", e.Name, renamed)
+		id := wire.ObjectIDOf(b)
+		if e, _ := recordedEntry(t, o.StateRoot, lv.tv.ID, id); e.Name != format.SegmentPath(id) {
+			t.Fatalf("a row records %q, want its correct name %q", e.Name, format.SegmentPath(id))
 		}
 	}
 
@@ -1275,50 +1299,52 @@ func unlistableFarFolder(t *testing.T, lv *listingVault) {
 	folder := "log/" + renamed + "/"
 	v = mustOpen(t, s, lv.u, o)
 	defer func() { v.Close() }()
-	t.Logf("with log/%s/ unlistable behind log/!junk, the view shows %d of the 3 folders", renamed, shows(v))
-	wantWait(t, "once the renamed folder cannot be listed", v.Status().Waiting.NotDelivered, 1, 0, first)
-	if got, ok := firstSeenOf(loadTimers(t, o.StateRoot, lv.tv.ID), folder); !ok || !got.Equal(first) {
-		t.Errorf("timers gives %s the first-seen time %v (%v), want %v", folder, got, ok, first)
+	// residual fails t unless the view lacks the three folders and Status
+	// counts nothing not delivered: question Q29's residual, until sub-step
+	// 8's per-row clock covers it.
+	residual := func(when string) {
+		t.Helper()
+		w := v.Status().Waiting.NotDelivered
+		if n := shows(v); n != 0 || w.Count != 0 || w.PastGrace != 0 {
+			t.Errorf("%s, with log/%s/ unlistable behind log/!junk: the view shows %d of the 3 folders, and Status counts %d not delivered, %d past the grace; want 0, 0 and 0, question Q29's residual until sub-step 8's per-row clock covers it", when, renamed, n, w.Count, w.PastGrace)
+		}
+	}
+	residual("at Open")
+	if _, ok := firstSeenOf(loadTimers(t, o.StateRoot, lv.tv.ID), folder); ok {
+		t.Errorf("timers gives %s a first-seen time; want none, a folder past the budget of folders keeping nothing", folder)
 	}
 	if _, others := keptFolders(v, store.KindSegment); !slices.Equal(others, []string{"!junk"}) {
-		t.Errorf("the session keeps the times of the other folders %q of log/, want \"!junk\" only, the renamed one being not ready", others)
+		t.Errorf("the session keeps the times of the other folders %q of log/, want \"!junk\" only", others)
 	}
-	if n := v.Status().Overflow.ShardFolders; n != 0 {
-		t.Errorf("Status.Overflow counts %d shard folders, want none past the budget: a folder in which seen rows record names is kept whatever the budget", n)
+	if n := v.Status().Overflow.ShardFolders; n != 1 {
+		t.Errorf("Status.Overflow counts %d shard folders, want 1: the renamed folder past the budget of folders", n)
 	}
-	// Design 5.4's back-off, as for any folder that cannot be listed, not
-	// the next full listing.
+	// Tried again only at full listings, not after design 5.4's back-off.
 	tries()
 	for _, step := range []struct {
 		at    time.Duration
 		tries int
-	}{{30 * time.Second, 0}, {time.Minute, 1}, {2 * time.Minute, 0}, {3 * time.Minute, 1}} {
+	}{{30 * time.Second, 0}, {time.Minute, 0}, {3 * time.Minute, 0}, {o.Limits.FullListing, 1}} {
 		clock.Set(first.Add(step.at))
 		mustRefresh(t, v)
 		if n := tries(); n != step.tries {
-			t.Fatalf("%v after the first failed listing, the refresh tried to list log/%s/ %d times, want %d (design 5.4's back-off)", step.at, renamed, n, step.tries)
+			t.Fatalf("%v after Open, the refresh tried to list log/%s/ %d times, want %d: a folder past the budget of folders is listed at full listings only", step.at, renamed, n, step.tries)
 		}
 	}
-	clock.Set(first.Add(o.Limits.Grace - time.Hour))
-	mustRefresh(t, v)
-	wantWait(t, "at 23 hours", v.Status().Waiting.NotDelivered, 1, 0, first)
 	clock.Set(first.Add(o.Limits.Grace))
 	mustRefresh(t, v)
-	wantWait(t, "at 24 hours", v.Status().Waiting.NotDelivered, 1, 1, first)
+	residual("at 24 hours")
 	v.Close()
 	v = mustOpen(t, s, lv.u, o)
-	wantWait(t, "after a restart", v.Status().Waiting.NotDelivered, 1, 1, first)
+	residual("after a restart")
 
 	s.failCalls(nil)
 	clock.Set(first.Add(o.Limits.Grace + o.Limits.FullListing + time.Minute))
 	mustRefresh(t, v)
 	if n := shows(v); n != 3 {
-		t.Errorf("once log/%s/ can be listed and read, the view shows %d of the 3 folders, want 3", renamed, n)
+		t.Errorf("once log/%s/ can be listed and read, the next full listing shows %d of the 3 folders, want 3", renamed, n)
 	}
 	wantWait(t, "once the renamed folder can be listed", v.Status().Waiting.NotDelivered, 0, 0, time.Time{})
-	if _, ok := firstSeenOf(loadTimers(t, o.StateRoot, lv.tv.ID), folder); ok {
-		t.Errorf("once log/%s/ can be listed, timers still holds a first-seen time for it", renamed)
-	}
 }
 
 // keptFolders returns, sorted, the names of the shard folders of kind whose
@@ -1350,34 +1376,26 @@ func keptFolders(v *Vault, kind store.Kind) (shards, others []string) {
 //   - Open lists every folder, and the segment in "zz other" merges. The
 //     session keeps the time of the shard folder of a correct name, whatever
 //     the budget, and of the 3 others of each kind that come first in name
-//     order; Status.Overflow.ShardFolders counts the 15 others.
-//   - From the next listing on, the session also keeps the time of "zz
-//     other", in which the merged segment's row records its name, whatever
-//     the budget, and Status counts 14 others (finding
-//     far-unlistable-folder-hides-seen-rows of the second fix round of the
-//     review of slice 4's part B1, and the main Claude session's decision on
-//     it, which the owner will confirm).
+//     order; Status.Overflow.ShardFolders counts the 15 others, "zz other"
+//     among them, at Open and after: the merged segment's row records its
+//     correct name, and no folder is kept for the seen set's rows (the slice
+//     4 plan's question Q29, (b), as the owner decided on 2026-12-13).
 //   - A refresh before the next full listing lists the folders kept whose
-//     time changed, "zz other" among them, and none of the others, whose
-//     times changed too, so a segment copied into the last planted folder of
-//     log/, past the budget, does not merge; the full listing lists every
-//     folder again, still a shard folder whose files are read by content,
-//     and merges it.
+//     time changed and none of the others, whose times changed too, so a
+//     segment copied into the last planted folder of log/, past the budget,
+//     does not merge; the full listing lists every folder again, still a
+//     shard folder whose files are read by content, and merges it.
 //   - Once the 3 folders of log/ kept within the budget have gone, the next
-//     refresh keeps the next 3 in name order, and lists them, with the
-//     folder in which the second segment's row now records its name.
+//     refresh keeps the next 3 in name order, and lists them.
 //
-// (The first fix round of that review copied the second segment into "zz
-// other". Under the decision above that folder is kept from the listing
-// after Open, so a segment copied into it merges at the refresh that finds
-// its time changed; the copy now goes into a planted folder past the
-// budget, so that the case of a segment new in such a folder stays, and the
-// expectations about "zz other" are the decision's.)
+// (Before the owner's decision on Q29, the session kept "zz other" from the
+// listing after Open, and the folder of the second segment's row once it
+// merged, whatever the budget, as the main Claude session had decided on
+// finding far-unlistable-folder-hides-seen-rows of the second fix round of
+// that review; the counts here are the decision's.)
 //
 // Rules: F-017, F-019.
-// Break it by: keep the time of every shard folder the store gives; or put
-// past the budget of folders a folder in which a seen row records a name
-// ("zz other" is then not kept).
+// Break it by: keep the time of every shard folder the store gives.
 func TestShardFoldersBounded(t *testing.T) {
 	lv := newListingVault(t, "shard folders")
 	o, clock := testOptions(t, "shard folders")
@@ -1449,7 +1467,7 @@ func TestShardFoldersBounded(t *testing.T) {
 	clock.Advance(time.Minute)
 	mustRefresh(t, v)
 	calls := s.Calls()[before:]
-	wantLog := append(append([]string{realShard}, names(0, kept)...), other)
+	wantLog := append([]string{realShard}, names(0, kept)...)
 	if got := shardsListed(calls, store.KindSegment); !slices.Equal(got, wantLog) {
 		t.Errorf("a refresh before the full listing listed %q of log/, want %q: the folders kept whose time changed", got, wantLog)
 	}
@@ -1459,7 +1477,7 @@ func TestShardFoldersBounded(t *testing.T) {
 	if shows(3) {
 		t.Error("a segment new in a folder past the budget merged before the full listing")
 	}
-	check("after a refresh", append(names(0, kept), other), 14)
+	check("after a refresh", names(0, kept), 15)
 
 	before = len(s.Calls())
 	clock.Set(fakeEpoch.Add(o.Limits.FullListing))
@@ -1472,7 +1490,7 @@ func TestShardFoldersBounded(t *testing.T) {
 	if !shows(3) {
 		t.Error("the full listing did not merge the segment new in a folder past the budget")
 	}
-	check("after the full listing", append(names(0, kept), other), 14)
+	check("after the full listing", names(0, kept), 15)
 
 	for i := range kept {
 		if err := os.Remove(filepath.Join(root, "log", name(i))); err != nil {
@@ -1482,84 +1500,11 @@ func TestShardFoldersBounded(t *testing.T) {
 	before = len(s.Calls())
 	clock.Advance(time.Minute)
 	mustRefresh(t, v)
-	wantLog = append(names(kept, 2*kept), lastPlanted)
+	wantLog = names(kept, 2*kept)
 	if got := shardsListed(s.Calls()[before:], store.KindSegment); !slices.Equal(got, wantLog) {
-		t.Errorf("once the folders kept have gone, the refresh listed %q of log/, want the next ones in name order and the folder of the second segment's row %q", got, wantLog)
+		t.Errorf("once the folders kept have gone, the refresh listed %q of log/, want the next ones in name order %q", got, wantLog)
 	}
-	check("once the folders kept have gone", append(append(names(kept, 2*kept), lastPlanted), other), 10)
-}
-
-// TestFoldersOfSeenRowsKept checks the main Claude session's decision on
-// finding far-unlistable-folder-hides-seen-rows of the second fix round of
-// the review of slice 4's part B1, which the owner will confirm: a shard
-// folder of log/ in which a row of the seen set records a name is kept
-// whatever the budget of folders, and once no row records a name in it, it
-// takes its place within that budget as any folder kept before does, so
-// that what the session keeps stays bounded [judgement: the decision keeps
-// such folders by the seen set's bound, which this keeps]. The budget,
-// lowered through Options, holds one folder whose name is not a shard name
-// (F-013, F-014), and three segments of the vault are planted in three such
-// folders, under names that do not fit (F-019).
-//   - Open, which lists every folder, merges them, each row recording the
-//     name it read; from the next listing on, the session keeps the times
-//     of the three folders, and Status counts none past the budget.
-//   - Once each segment's correctly named file is delivered too, its row
-//     takes that name (F-021), and from the next listing on the three
-//     folders take their places within the budget: the first in name order
-//     keeps its place, and the two others are past it, counted.
-//
-// Rules: F-017, F-019.
-// Break it by: in folderListing.settle, keep every folder kept before
-// whatever the budget (the second part fails); or put past the budget of
-// folders a folder in which a seen row records a name (the first part
-// fails).
-func TestFoldersOfSeenRowsKept(t *testing.T) {
-	lv := newListingVault(t, "folders of seen rows")
-	o, clock := testOptions(t, "folders of seen rows")
-	folders := []string{"a (1)", "b (1)", "c (1)"}
-	o.caps = &tableCaps{keyRows: 4096, segBytes: 2 << 20, folderBytes: folderCost(folders[0])}
-	f := newVaultFolder(t)
-	root := f.Root()
-	putKeyFile(t, f, 0, lv.kf0)
-	var segs [][]byte
-	for i, folder := range folders {
-		b := lv.tv.segment(lv.k1, byte(i+1))
-		plantFile(t, root, "log/"+folder+"/"+wire.ObjectIDOf(b).String()+".ccj", b)
-		segs = append(segs, b)
-	}
-	v := mustOpen(t, f, lv.u, o)
-	defer v.Close()
-	for i := range segs {
-		if _, ok := v.Snapshot().Node(format.NodeID{byte(i + 1), 1}); !ok {
-			t.Fatalf("Open does not show the folder of segment %d", i+1)
-		}
-	}
-	check := func(when string, kept []string, past int) {
-		t.Helper()
-		if _, others := keptFolders(v, store.KindSegment); !slices.Equal(others, kept) {
-			t.Errorf("%s, the session keeps the times of the other folders %q of log/, want %q", when, others, kept)
-		}
-		if n := v.Status().Overflow.ShardFolders; n != past {
-			t.Errorf("%s, Status.Overflow counts %d shard folders, want %d", when, n, past)
-		}
-	}
-	clock.Advance(time.Minute)
-	mustRefresh(t, v)
-	check("while the rows record names in the three folders", folders, 0)
-
-	for _, b := range segs {
-		plantFile(t, root, "log/"+segName(b), b)
-	}
-	clock.Advance(time.Minute)
-	mustRefresh(t, v)
-	for _, b := range segs {
-		if e, ok := recordedEntry(t, o.StateRoot, lv.tv.ID, wire.ObjectIDOf(b)); !ok || e.Name != "log/"+segName(b) {
-			t.Fatalf("once the correctly named file is delivered, the row records %q (%v), want %q", e.Name, ok, "log/"+segName(b))
-		}
-	}
-	clock.Advance(time.Minute)
-	mustRefresh(t, v)
-	check("once no row records a name in the three folders", folders[:1], 2)
+	check("once the folders kept have gone", names(kept, 2*kept), 12)
 }
 
 // TestFolderTimesHeldWithinBudget checks that a listing never holds every
@@ -1571,19 +1516,20 @@ func TestFoldersOfSeenRowsKept(t *testing.T) {
 // map of them all, held by the listing while it ran. With 20,000 empty
 // folders planted in each of log/ and packs/, whose names are no shard
 // folder's name (F-013, F-014), and the default budget of folders, Open and
-// two refreshes each hold at most the times of the folders the budget keeps,
-// one more that its choice weighs, the shard folders of correct names
-// present and the folders in which a row of the seen set records a name,
-// counted through a test hook (Options.countFolders) for each kind: the
-// store hands each folder's time over one at a time
+// three refreshes each hold at most the times of the folders the budget
+// keeps, one more that its choice weighs, and the shard folders of correct
+// names present, counted through a test hook (Options.countFolders) for each
+// kind: the store hands each folder's time over one at a time
 // (store.ShardTimer.ShardTimesEach), and the listing keeps of the others a
 // count, which Status gives (Status.Overflow.ShardFolders), and a
 // fingerprint, the same while they stay the same and another once one of
 // their times changes. They are still listed at full listings: a segment
 // planted in the last of them in name order merges at Open, and since its
-// row records its name there, the next listings keep that folder whatever
-// the budget (finding far-unlistable-folder-hides-seen-rows of the second
-// fix round of that review).
+// row records its correct name, no listing keeps that folder past the
+// budget, the view keeping the segment (the slice 4 plan's question Q29,
+// (b), as the owner decided on 2026-12-13, in place of the main Claude
+// session's decision on finding far-unlistable-folder-hides-seen-rows of the
+// second fix round of that review, which kept it).
 //
 // Rules: F-017.
 // Break it by: in folderListing.note, keep the time of every folder that
@@ -1616,38 +1562,36 @@ func TestFolderTimesHeldWithinBudget(t *testing.T) {
 	}
 	clock.Advance(time.Minute)
 	mustRefresh(t, v)
-	if _, others := keptFolders(v, store.KindSegment); !slices.Contains(others, name(planted-1)) {
-		t.Errorf("after the refresh, the session does not keep the time of %q, in which a seen row records a name", name(planted-1))
+	if _, others := keptFolders(v, store.KindSegment); slices.Contains(others, name(planted-1)) {
+		t.Errorf("after the refresh, the session keeps the time of %q, past the budget of folders, in which a seen segment's file lies", name(planted-1))
 	}
 	clock.Advance(time.Minute)
 	mustRefresh(t, v)
 	setModTime(t, root, "packs/"+name(planted/2), fakeEpoch.Add(time.Hour))
 	clock.Advance(time.Minute)
 	mustRefresh(t, v)
+	if _, ok := v.Snapshot().Node(format.NodeID{2, 1}); !ok {
+		t.Error("after three refreshes, the view does not show the folder of the segment in the last planted folder")
+	}
 
 	keep := defaultTableCaps().folderBytes / folderCost(name(0))
 	for _, c := range []struct {
 		kind store.Kind
-		// shards counts the shard folders of correct names present, and
-		// recorded the folders in which a seen row records a name, once
-		// Open's row records it.
-		shards, recorded int
-	}{{store.KindSegment, 1, 1}, {store.KindPack, 0, 0}} {
+		// shards counts the shard folders of correct names present.
+		shards int
+	}{{store.KindSegment, 1}, {store.KindPack, 0}} {
 		got := counts[c.kind]
 		if len(got) != 4 {
 			t.Fatalf("the listings of %v/ gave %d counts, want 4, Open's and three refreshes'", c.kind, len(got))
 		}
 		for i, when := range []string{"Open", "the first refresh", "the second refresh", "the third refresh"} {
-			n, recorded := got[i], c.recorded
-			if i == 0 {
-				recorded = 0
-			}
+			n := got[i]
 			t.Logf("%s, %v/: held at most %d folder times at once; kept %d folders, %d past the budget", when, c.kind, n.peak, n.kept, n.far)
-			if limit := keep + 1 + c.shards + recorded; n.peak > limit {
-				t.Errorf("%s held at most %d times of the folders of %v/ at once, want at most %d: the %d the budget keeps, one it weighs, %d of correct names and %d in which seen rows record names", when, n.peak, c.kind, limit, keep, c.shards, recorded)
+			if limit := keep + 1 + c.shards; n.peak > limit {
+				t.Errorf("%s held at most %d times of the folders of %v/ at once, want at most %d: the %d the budget keeps, one it weighs and %d of correct names", when, n.peak, c.kind, limit, keep, c.shards)
 			}
-			if n.kept != keep+c.shards+recorded || n.far != planted-keep-recorded {
-				t.Errorf("%s kept %d folders of %v/ and counted %d past the budget, want %d and %d", when, n.kept, c.kind, n.far, keep+c.shards+recorded, planted-keep-recorded)
+			if n.kept != keep+c.shards || n.far != planted-keep {
+				t.Errorf("%s kept %d folders of %v/ and counted %d past the budget, want %d and %d", when, n.kept, c.kind, n.far, keep+c.shards, planted-keep)
 			}
 		}
 		if got[1].print != got[2].print {
@@ -1657,7 +1601,7 @@ func TestFolderTimesHeldWithinBudget(t *testing.T) {
 			t.Errorf("the fingerprint of the folders of %v/ past the budget changed: %v, once the time of one in packs/ changed; want changed only for packs/", c.kind, changed)
 		}
 	}
-	if got, want := v.Status().Overflow.ShardFolders, 2*(planted-keep)-1; got != want {
+	if got, want := v.Status().Overflow.ShardFolders, 2*(planted-keep); got != want {
 		t.Errorf("Status.Overflow counts %d shard folders, want %d", got, want)
 	}
 }
@@ -2475,4 +2419,283 @@ func (k keyedState) unchanged(tb testing.TB, now keyedState) {
 	if !reflect.DeepEqual(now.status, k.status) {
 		tb.Errorf("the Unlock cut short changed Status from %+v to %+v", k.status, now.status)
 	}
+}
+
+// TestPastBudgetFilesWaitForFullListing checks S4-11's rule as written (the
+// slice 4 plan's 5.7 and R8), as the owner decided on the plan's question
+// Q28 on 2026-12-13, its option (b), for the shard folders of log/: a file
+// of log/ past the budget of S4-11 is read again only at each full listing
+// and when the keys held change, not whenever a new file lands in its shard
+// folder, and a new file there that no row keeps, a real segment included,
+// waits for the next full listing, since the session keeps nothing of the
+// files past the budget one by one to tell it from them (finding
+// pastcap-reread-when-new-file-arrives-residual of the third fix round of
+// the review of slice 4's part B1). With the budget lowered through
+// Options to room for one row by name, the shard folder ab of log/ holds ten
+// segments under a key K2 that the device does not hold, waiting for their
+// key (F-023), under names that do not fit (F-019), as a writer with no key
+// can plant, beside a segment of the vault at its correct name (F-014):
+// Open reads each once, keeps the identification of one planted file,
+// counts nine past the budget, and merges the segment. Then, before each of
+// five refreshes within the first full listing's 10 minutes, a segment of
+// the vault lands in ab at its correct name, which changes the folder's
+// time, so each refresh lists ab: no refresh reads a planted file again,
+// nor a new segment, none of which merges, and Status still counts nine;
+// but the merged segment's own file, whose time changed before the first of
+// them, is read by that refresh, once, and its row records its new time,
+// since it is the row's file whatever its size and time. The next full
+// listing reads each planted file past the budget once and each new
+// segment once, merges all five, and reads the merged segment's file no
+// more.
+//
+// Rules: F-019, F-017, F-014, F-023.
+// Break it by: in folderListing.stick, return nil, so that each listing of
+// a shard folder reads its files that no row keeps; or, in lister.handle,
+// leave a seen row's file at its correct name unread with the others while
+// stick is set (the merged segment's new time is then not recorded).
+func TestPastBudgetFilesWaitForFullListing(t *testing.T) {
+	lv := newListingVault(t, "past budget wait")
+	tv, k1 := lv.tv, lv.k1
+	o, clock := testOptions(t, "past budget wait")
+	o.caps = &tableCaps{keyRows: 4096, segBytes: nameRowCost("log/ab/planted 00.ccj"), folderBytes: 128 << 10}
+	f := newVaultFolder(t)
+	putKeyFile(t, f, 0, lv.kf0)
+	root := f.Root()
+	k2 := tv.newKey(0)
+	var planted []string
+	for i := range 10 {
+		b := tv.segmentOf(k2, byte(40+i), 1, [32]byte{}, folderPut(byte(40+i), 1, 1))
+		name := fmt.Sprintf("ab/planted %02d.ccj", i)
+		plantFile(t, root, "log/"+name, b)
+		planted = append(planted, name)
+	}
+	// The merged segment and the new ones, each drawn until its object id
+	// falls in ab.
+	var arrivals [][]byte
+	for tag := byte(1); len(arrivals) < 6; tag++ {
+		for n := 0; ; n++ {
+			if n > 1<<14 {
+				t.Fatal("no segment of the test vault falls in the shard folder ab")
+			}
+			if b := tv.segmentOf(k1, tag, 1, [32]byte{}, folderPut(tag, 1, 1)); wire.ObjectIDOf(b).Shard() == "ab" {
+				arrivals = append(arrivals, b)
+				break
+			}
+		}
+	}
+	merged := arrivals[5]
+	arrivals = arrivals[:5]
+	plantFile(t, root, "log/"+segName(merged), merged)
+	s := newRecordingFolder(f)
+	v := mustOpen(t, s, lv.u, o)
+	defer v.Close()
+	if _, ok := v.Snapshot().Node(format.NodeID{6, 1}); !ok {
+		t.Fatal("Open did not merge the segment at its correct name in ab")
+	}
+	if n := v.Status().Overflow.Segments; n != 9 {
+		t.Fatalf("after Open, Status.Overflow counts %d segments, want 9 of the 10 planted past the budget", n)
+	}
+	reads := func(names []string) int {
+		n := 0
+		for _, r := range readsOf(s.Calls(), store.KindSegment, names) {
+			n += r
+		}
+		return n
+	}
+	var landed []string
+	shown := func() int {
+		n := 0
+		for i := range landed {
+			if _, ok := v.Snapshot().Node(format.NodeID{byte(1 + i), 1}); ok {
+				n++
+			}
+		}
+		return n
+	}
+	base := reads(planted)
+	mergedReads := gets(s.Calls(), store.KindSegment, segName(merged))
+	setModTime(t, root, "log/"+segName(merged), fakeEpoch.Add(time.Hour))
+	for i, b := range arrivals {
+		plantFile(t, root, "log/"+segName(b), b)
+		landed = append(landed, segName(b))
+		setModTime(t, root, "log/ab", fakeEpoch.Add(time.Duration(2*(i+1))*time.Second))
+		clock.Advance(time.Minute)
+		mustRefresh(t, v)
+		if n := reads(planted) - base; n != 0 {
+			t.Errorf("refresh %d, before the full listing: the planted files past the budget were read %d times again, want 0 (S4-11)", i+1, n)
+		}
+		if n := reads(landed); n != 0 || shown() != 0 {
+			t.Errorf("refresh %d, before the full listing: the new segments were read %d times and %d of them merged, want none: a new file in a shard folder that holds files past the budget waits for the next full listing", i+1, n, shown())
+		}
+		if n := v.Status().Overflow.Segments; n != 9 {
+			t.Errorf("refresh %d: Status.Overflow counts %d segments, want 9, as the last full listing counted them", i+1, n)
+		}
+		if n := gets(s.Calls(), store.KindSegment, segName(merged)) - mergedReads; n != 1 {
+			t.Errorf("after refresh %d, the merged segment's file, whose time changed before the first refresh, was read %d times, want 1", i+1, n)
+		}
+	}
+	id := wire.ObjectIDOf(merged)
+	if e, ok := recordedEntry(t, o.StateRoot, lv.tv.ID, id); !ok || e.ModTime != modTimeOf(t, root, "log/"+segName(merged)) {
+		t.Errorf("seen/xx records the merged segment's time %d (%v), want its file's new time %d", e.ModTime, ok, modTimeOf(t, root, "log/"+segName(merged)))
+	}
+	clock.Set(fakeEpoch.Add(o.Limits.FullListing))
+	mustRefresh(t, v)
+	if n := reads(planted) - base; n != 9 {
+		t.Errorf("the full listing read the planted files %d times again, want 9: each past the budget once", n)
+	}
+	if n := reads(landed); n != len(landed) || shown() != len(landed) {
+		t.Errorf("the full listing read the new segments %d times and merged %d of them, want %d and %d", n, shown(), len(landed), len(landed))
+	}
+	if n := gets(s.Calls(), store.KindSegment, segName(merged)) - mergedReads; n != 1 {
+		t.Errorf("the full listing read the merged segment's file again: %d reads since Open, want 1", n)
+	}
+}
+
+// TestSeenRowFileWhileFolderWaits checks how a listing between full listings
+// handles the file at a seen row's correct name in a shard folder whose last
+// listing counted files past the budget of S4-11, and whose other files that
+// no row keeps it therefore leaves unread (S4-11's rule as written, the
+// owner's decision of 2026-12-13 on the slice 4 plan's question Q28, (b);
+// TestPastBudgetFilesWaitForFullListing): such a file is handled only when
+// its size or time differs from what its row records, and it is then counted
+// as the last listing counted it, not once more (the main Claude session's
+// decision on finding seen-row-exception-recounts-and-rereads of the
+// adversarial check of the design of that decision). The budget, lowered
+// through Options, holds one row by name.
+//   - In the shard folder ab, three segments under a key K2 that the device
+//     does not hold lie under names that do not fit them (F-019, F-023),
+//     beside a merged segment M at its correct name: Open keeps one planted
+//     file's identification, counts two past the budget, and merges M. A
+//     writer with no key then puts a file past the segment cap at M's
+//     correct name, and changes ab's time before each of five refreshes
+//     within the first full listing's 10 minutes: no refresh reads that
+//     file, which is listed at a size past the cap (F-007, F-117), and
+//     Status counts two after each, as the last full listing did; the full
+//     listing then counts three, that file among them, and the view shows
+//     M's folder throughout.
+//   - A segment under K2, merged in a session that held K2, waits for its
+//     key in the next session, opened with K1's password (F-023), and the
+//     budget is taken by planted files in the folder "!a", listed first, so
+//     Open counts the segment's file past the budget with two planted files.
+//     Its shard folder's time then changes before each of five refreshes
+//     within the first full listing's 10 minutes: none reads the segment,
+//     whose file is as its row records it, and Status counts three after
+//     each.
+//
+// Rules: F-019, F-023, F-007, F-117.
+// Break it by: let the file at a seen row's correct name through, while a
+// listing leaves the files that no row keeps in its folder unread, whatever
+// its size and time, and count it past the budget again when it overflows
+// (lister.handle, lister.overflow).
+func TestSeenRowFileWhileFolderWaits(t *testing.T) {
+	lv := newListingVault(t, "seen row file waits")
+
+	t.Run("a file past the cap at a merged row's correct name", func(t *testing.T) {
+		tv, k1 := lv.tv, lv.k1
+		o, clock := testOptions(t, "seen row file past cap")
+		o.caps = &tableCaps{keyRows: 4096, segBytes: nameRowCost("log/ab/planted 00.ccj"), folderBytes: 128 << 10}
+		f := newVaultFolder(t)
+		putKeyFile(t, f, 0, lv.kf0)
+		root := f.Root()
+		k2 := tv.newKey(0)
+		for i := range 3 {
+			b := tv.segmentOf(k2, byte(40+i), 1, [32]byte{}, folderPut(byte(40+i), 1, 1))
+			plantFile(t, root, fmt.Sprintf("log/ab/planted %02d.ccj", i), b)
+		}
+		var m []byte
+		for n := 0; m == nil; n++ {
+			if n > 1<<14 {
+				t.Fatal("no segment of the test vault falls in the shard folder ab")
+			}
+			if b := tv.segmentOf(k1, 6, 1, [32]byte{}, folderPut(6, 1, 1)); wire.ObjectIDOf(b).Shard() == "ab" {
+				m = b
+			}
+		}
+		plantFile(t, root, "log/"+segName(m), m)
+		s := newRecordingFolder(f)
+		v := mustOpen(t, s, lv.u, o)
+		defer v.Close()
+		if _, ok := v.Snapshot().Node(format.NodeID{6, 1}); !ok {
+			t.Fatal("Open did not merge M")
+		}
+		if n := v.Status().Overflow.Segments; n != 2 {
+			t.Fatalf("after Open, Status.Overflow counts %d segments, want 2 of the 3 planted past the budget", n)
+		}
+		plantFile(t, root, "log/"+segName(m), bytes.Repeat([]byte{0xAB}, format.SegmentMaxSize+100))
+		before := gets(s.Calls(), store.KindSegment, segName(m))
+		for i := range 5 {
+			setModTime(t, root, "log/ab", fakeEpoch.Add(time.Duration(2*(i+1))*time.Second))
+			clock.Advance(time.Minute)
+			mustRefresh(t, v)
+			if n := v.Status().Overflow.Segments; n != 2 {
+				t.Errorf("refresh %d, before the full listing: Status.Overflow counts %d segments, want 2, as the last full listing counted them", i+1, n)
+			}
+			if _, ok := v.Snapshot().Node(format.NodeID{6, 1}); !ok {
+				t.Errorf("refresh %d: the view lacks M's folder", i+1)
+			}
+		}
+		if n := gets(s.Calls(), store.KindSegment, segName(m)) - before; n != 0 {
+			t.Errorf("the refreshes read the file past the segment cap at M's correct name %d times, want 0 (F-007)", n)
+		}
+		clock.Set(fakeEpoch.Add(o.Limits.FullListing))
+		mustRefresh(t, v)
+		if n := v.Status().Overflow.Segments; n != 3 {
+			t.Errorf("after the full listing, Status.Overflow counts %d segments, want 3: the 2 planted and the file at M's correct name", n)
+		}
+		if _, ok := v.Snapshot().Node(format.NodeID{6, 1}); !ok {
+			t.Error("after the full listing, the view lacks M's folder")
+		}
+	})
+
+	t.Run("a seen segment waiting for its key", func(t *testing.T) {
+		tv := lv.tv
+		k2, k3 := tv.newKey(0), tv.newKey(0)
+		const p2 = "the second password"
+		o, clock := testOptions(t, "seen row file key waiting")
+		o.caps = &tableCaps{keyRows: 4096, segBytes: nameRowCost("log/!a/planted 00.ccj"), folderBytes: 128 << 10}
+		f := newVaultFolder(t)
+		root := f.Root()
+		putKeyFile(t, f, 0, lv.kf0)
+		for i := range 3 {
+			planted := tv.segmentOf(k3, byte(40+i), 1, [32]byte{}, folderPut(byte(40+i), 1, 1))
+			plantFile(t, root, fmt.Sprintf("log/!a/planted %02d.ccj", i), planted)
+		}
+		s := newRecordingFolder(f)
+		v := mustOpen(t, s, lv.u, o)
+		putKeyFile(t, f, 1, tv.keyFile(k2, 1, p2))
+		b := tv.segmentOf(k2, 7, 1, [32]byte{}, folderPut(7, 1, 1))
+		plantFile(t, root, "log/"+segName(b), b)
+		if err := v.Unlock(t.Context(), Unlocker{Password: []byte(p2), VaultID: tv.ID}); err != nil {
+			t.Fatalf("Unlock with K2's password: %v", err)
+		}
+		clock.Advance(time.Minute)
+		mustRefresh(t, v)
+		if _, ok := v.Snapshot().Node(format.NodeID{7, 1}); !ok {
+			t.Fatal("the segment under K2 did not merge after Unlock with K2's password")
+		}
+		v.Close()
+
+		v = mustOpen(t, s, lv.u, o)
+		defer v.Close()
+		if r := v.seen.row(wire.ObjectIDOf(b)); r == nil || r.flags&rowUnmerged == 0 {
+			t.Fatal("the session that does not hold K2's key holds the records of the segment under K2")
+		}
+		if n := v.Status().Overflow.Segments; n != 3 {
+			t.Fatalf("after the second Open, Status.Overflow counts %d segments, want 3: 2 planted and the segment waiting for K2", n)
+		}
+		shard := wire.ObjectIDOf(b).Shard()
+		open := clock.Now()
+		before := gets(s.Calls(), store.KindSegment, segName(b))
+		for i := range 5 {
+			setModTime(t, root, "log/"+shard, fakeEpoch.Add(time.Duration(10+2*i)*time.Second))
+			clock.Set(open.Add(time.Duration(i+1) * time.Minute))
+			mustRefresh(t, v)
+			if n := v.Status().Overflow.Segments; n != 3 {
+				t.Errorf("refresh %d, before the full listing: Status.Overflow counts %d segments, want 3, as the last full listing counted them", i+1, n)
+			}
+		}
+		if n := gets(s.Calls(), store.KindSegment, segName(b)) - before; n != 0 {
+			t.Errorf("with the keys held unchanged, five refreshes read the segment waiting for K2 %d times, want 0 (LR-10)", n)
+		}
+	})
 }

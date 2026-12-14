@@ -11,18 +11,22 @@ package engine
 // from the fix round of the review of slice 4's part B1: a merged segment
 // whose file a sync client renames, a seen segment whose records the tree
 // does not hold, and what the seen set's index costs; and from its second
-// fix round: which files are a row's copies, what a listing holds of them,
-// a row's correctly named file, and the check of a recorded name's bytes.
+// fix round: which files are a row's copies, a row's correctly named file,
+// and the check of a recorded name's bytes; and from the owner's decision of
+// 2026-12-13 on the slice 4 plan's question Q29, that a row records its
+// segment's correct name and no other.
 
 import (
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -85,24 +89,23 @@ func modTimeOf(tb testing.TB, root, rel string) int64 {
 //   - the same while the device is off;
 //   - a conflict copy of the file arrives during a session, which its
 //     listing identifies (timers.Misnamed), and the correctly named file
-//     then leaves while the device is off, so the next Open's rebuild cannot
-//     read the segment by the name its row records, and its listing, which
-//     the copy's identification would otherwise spare, reads the copy and
-//     merges it;
+//     then leaves while the device is off;
 //   - each shard folder of log/ holding three segments renamed, during a
 //     session, to "<xx> (1)", which F-017 still makes a shard folder, so
 //     every file in it is misnamed (F-014's shard folder) and read by
 //     content.
 //
-// Once a listing finds a delivered copy while no file is listed at the
-// name a row records, the row records the copy's name, size and time, in
-// its seen/xx file too, so the Opens after it rebuild the tree from the
-// copy and never read the old name: in a session, the refresh that lists
-// the rename records it, and after a rename while the device was off, the
-// next Open does. And a merged segment's file read again under its own name
-// at a new modification time, its bytes unchanged, gives its row that time
-// in seen/xx too, so the next Open reads it once, to rebuild the tree, and
-// its listing does not read it again (design 5.4's change signal).
+// A row records its segment's correct name and no other, in its seen/xx file
+// too, whatever name its file has (the slice 4 plan's question Q29, (b), as
+// the owner decided on 2026-12-13): so each Open's rebuild tries the correct
+// name once and finds no file there, and its listing, which is full, reads
+// the renamed file once and merges it, the view of each Open being whole;
+// and a full listing within a session reads neither, the renamed file's
+// identification being kept (timers.Misnamed). And a merged segment's file
+// read again under its own name at a new modification time, its bytes
+// unchanged, gives its row that time in seen/xx too, so the next Open reads
+// it once, to rebuild the tree, and its listing does not read it again
+// (design 5.4's change signal).
 //
 // Findings renamed-seen-segment-dropped-after-restart (fitness) and
 // renamed-merged-segment-never-merged-after-restart (adversarial) of the
@@ -110,39 +113,35 @@ func modTimeOf(tb testing.TB, root, rel string) int64 {
 // half on a seen row's new size or time.
 //
 // A further case, from finding renamed-rows-past-budget-reread-and-overflow
-// (fitness, MAJOR) of the second fix round of that review: eight merged
-// segments, each in a shard folder of its own, whose folders are renamed
-// during a session, with the budget of S4-11 lowered to room for two rows
-// by name, fewer than the rows that take the renamed files' names. A file
-// at the name a merged row records, at the size and time it records, is the
-// row's file whatever room that budget has (the seen set's index of names,
-// seenSet.byName; the main Claude session's decision, which the owner will
-// confirm): after the refresh that lists the rename, and at each of two
-// restarts and the two full listings after each, Status.Overflow.Segments
-// is 0, each Open reads each renamed file once, to rebuild the tree, and
-// each full listing reads none. So for a device that then joins the folder
-// as renamed with the same budget, whose rows are first read under those
-// names: its Open reads each file once and counts none past the budget, and
-// its full listing reads none.
+// (fitness, MAJOR) of the second fix round of that review, as the owner's
+// decision on question Q29 changes it: eight merged segments, each in a
+// shard folder of its own, whose folders are renamed during a session, with
+// the budget of S4-11 lowered to room for two rows by name. The renamed
+// files are misnamed files like any other: the budget keeps the
+// identifications of two and counts six past it (Status.Overflow.Segments)
+// from the refresh that lists the rename on, each Open reads each renamed
+// file once, in its listing, after its rebuild tried each correct name once,
+// and each full listing reads the six past the budget again (S4-11); a
+// device that then joins the folder as renamed, with the same budget, reads
+// each renamed file once at its Open, counts six past the budget, and reads
+// those six again at its full listing.
 //
 // Rules: F-019, F-021, F-017.
 // Break it by: count a file whose object id is a row of the seen set as
-// settled whether or not the row's records are in the tree; or, for the
-// case past the budget of S4-11, look a misnamed file up only in that
-// budget, not among the names the seen set's rows record (lister.rowFile).
+// settled whether or not the row's records are in the tree (lister.settled).
 func TestRenamedSeenSegmentStaysMerged(t *testing.T) {
 	lv := newListingVault(t, "renamed seen")
 
 	// restarts opens the folder of s twice with o, as this device after two
-	// restarts. Each Open shows the folders of nodes, and its tree listing
-	// is a fresh device's; from the restart numbered from on, no Open reads
-	// a name of gone, which no row records any more; then a full listing
-	// still shows them.
-	restarts := func(t *testing.T, s *recordingFolder, o Options, clock *fakeClock, nodes []format.NodeID, gone []string, from int) {
+	// restarts. Each Open shows the folders of nodes, its tree listing is a
+	// fresh device's, its rebuild tries each name of correct once, which no
+	// file holds, and its listing reads each name of renamed once; then a
+	// full listing still shows them, reading neither.
+	restarts := func(t *testing.T, s *recordingFolder, o Options, clock *fakeClock, nodes []format.NodeID, correct, renamed []string) {
 		t.Helper()
 		for i := 1; i <= 2; i++ {
 			when := fmt.Sprintf("restart %d", i)
-			before := readsOf(s.Calls(), store.KindSegment, gone)
+			beforeCorrect, beforeRenamed := readsOf(s.Calls(), store.KindSegment, correct), readsOf(s.Calls(), store.KindSegment, renamed)
 			v := mustOpen(t, s, lv.u, o)
 			for _, n := range nodes {
 				if _, ok := v.Snapshot().Node(n); !ok {
@@ -155,13 +154,17 @@ func TestRenamedSeenSegmentStaysMerged(t *testing.T) {
 				t.Errorf("%s: the view's tree listing is\n%s\nwant a fresh device's\n%s", when, got, want)
 			}
 			fresh.Close()
-			if i >= from {
-				for j, n := range readsOf(s.Calls(), store.KindSegment, gone) {
-					if n != before[j] {
-						t.Errorf("%s: Open read log/%s %d times, a name gone that the row should no longer record", when, gone[j], n-before[j])
-					}
+			for j, n := range readsOf(s.Calls(), store.KindSegment, correct) {
+				if n-beforeCorrect[j] != 1 {
+					t.Errorf("%s: Open read log/%s %d times, want 1: its rebuild's try of the correct name the row records", when, correct[j], n-beforeCorrect[j])
 				}
 			}
+			for j, n := range readsOf(s.Calls(), store.KindSegment, renamed) {
+				if n-beforeRenamed[j] != 1 {
+					t.Errorf("%s: Open read log/%s %d times, want 1: its listing's read, which merges it", when, renamed[j], n-beforeRenamed[j])
+				}
+			}
+			beforeCorrect, beforeRenamed = readsOf(s.Calls(), store.KindSegment, correct), readsOf(s.Calls(), store.KindSegment, renamed)
 			clock.Advance(o.Limits.FullListing + time.Minute)
 			mustRefresh(t, v)
 			for _, n := range nodes {
@@ -169,16 +172,19 @@ func TestRenamedSeenSegmentStaysMerged(t *testing.T) {
 					t.Errorf("%s, after a full listing: the view does not show the folder %x", when, n)
 				}
 			}
+			if got := readsOf(s.Calls(), store.KindSegment, slices.Concat(correct, renamed)); !slices.Equal(got, slices.Concat(beforeCorrect, beforeRenamed)) {
+				t.Errorf("%s, the full listing read files again: %v, then %v", when, slices.Concat(beforeCorrect, beforeRenamed), got)
+			}
 			v.Close()
 		}
 	}
-	// wantRecorded fails t unless the seen/xx entry of b records the name
-	// rel, relative to the vault folder, with b's size and rel's time.
-	wantRecorded := func(t *testing.T, when string, o Options, root string, b []byte, rel string) {
+	// wantRecorded fails t unless the seen/xx entry of b records b's
+	// correct name and size.
+	wantRecorded := func(t *testing.T, when string, o Options, b []byte) {
 		t.Helper()
-		e, ok := recordedEntry(t, o.StateRoot, lv.tv.ID, wire.ObjectIDOf(b))
-		if mt := modTimeOf(t, root, rel); !ok || e.Name != rel || e.Size != uint64(len(b)) || e.ModTime != mt {
-			t.Errorf("%s: seen/xx records the segment under %q, %d bytes, time %d (%v); want %q, %d bytes, time %d", when, e.Name, e.Size, e.ModTime, ok, rel, len(b), mt)
+		id := wire.ObjectIDOf(b)
+		if e, ok := recordedEntry(t, o.StateRoot, lv.tv.ID, id); !ok || e.Name != format.SegmentPath(id) || e.Size != uint64(len(b)) {
+			t.Errorf("%s: seen/xx records the segment under %q, %d bytes (%v); want its correct name %q, %d bytes", when, e.Name, e.Size, ok, format.SegmentPath(id), len(b))
 		}
 	}
 	// session returns a session of a new vault folder holding K1's key file
@@ -209,9 +215,9 @@ func TestRenamedSeenSegmentStaysMerged(t *testing.T) {
 		if _, ok := v.Snapshot().Node(format.NodeID{7, 1}); !ok {
 			t.Error("after the rename, the session's view does not show the segment's folder")
 		}
-		wantRecorded(t, "after the refresh that lists the rename", o, root, b, "log/"+conflictCopyName(b))
+		wantRecorded(t, "after the refresh that lists the rename", o, b)
 		v.Close()
-		restarts(t, s, o, clock, []format.NodeID{{7, 1}}, []string{segName(b)}, 1)
+		restarts(t, s, o, clock, []format.NodeID{{7, 1}}, []string{segName(b)}, []string{conflictCopyName(b)})
 	})
 
 	t.Run("renamed while the device is off", func(t *testing.T) {
@@ -219,8 +225,8 @@ func TestRenamedSeenSegmentStaysMerged(t *testing.T) {
 		v.Close()
 		root := s.folder.Root()
 		renameFile(t, root, "log/"+segName(b), "log/"+conflictCopyName(b))
-		restarts(t, s, o, clock, []format.NodeID{{8, 1}}, []string{segName(b)}, 2)
-		wantRecorded(t, "after the restarts", o, root, b, "log/"+conflictCopyName(b))
+		restarts(t, s, o, clock, []format.NodeID{{8, 1}}, []string{segName(b)}, []string{conflictCopyName(b)})
+		wantRecorded(t, "after the restarts", o, b)
 	})
 
 	t.Run("a copy stays when the file leaves", func(t *testing.T) {
@@ -233,13 +239,13 @@ func TestRenamedSeenSegmentStaysMerged(t *testing.T) {
 		if _, ok := misnamedIn(loadTimers(t, o.StateRoot, lv.tv.ID), "log/"+conflictCopyName(b)); !ok {
 			t.Fatal("the session's listing did not identify the conflict copy (timers.Misnamed)")
 		}
-		wantRecorded(t, "while both files are there", o, root, b, "log/"+segName(b))
+		wantRecorded(t, "while both files are there", o, b)
 		v.Close()
 		if err := os.Remove(filepath.Join(root, "log", filepath.FromSlash(segName(b)))); err != nil {
 			t.Fatal(err)
 		}
-		restarts(t, s, o, clock, []format.NodeID{{9, 1}}, []string{segName(b)}, 2)
-		wantRecorded(t, "after the restarts", o, root, b, "log/"+conflictCopyName(b))
+		restarts(t, s, o, clock, []format.NodeID{{9, 1}}, []string{segName(b)}, []string{conflictCopyName(b)})
+		wantRecorded(t, "after the restarts", o, b)
 	})
 
 	t.Run("shard folders renamed", func(t *testing.T) {
@@ -249,7 +255,7 @@ func TestRenamedSeenSegmentStaysMerged(t *testing.T) {
 		putKeyFile(t, f, 0, lv.kf0)
 		var segs [][]byte
 		var nodes []format.NodeID
-		var names []string
+		var names, renamed []string
 		shards := map[string]bool{}
 		for i := range 3 {
 			tag := byte(30 + i)
@@ -258,7 +264,9 @@ func TestRenamedSeenSegmentStaysMerged(t *testing.T) {
 			segs = append(segs, b)
 			nodes = append(nodes, format.NodeID{tag, 1})
 			names = append(names, segName(b))
-			shards[wire.ObjectIDOf(b).Shard()] = true
+			sh := wire.ObjectIDOf(b).Shard()
+			renamed = append(renamed, sh+" (1)/"+strings.TrimPrefix(segName(b), sh+"/"))
+			shards[sh] = true
 		}
 		s := newRecordingFolder(f)
 		v := mustOpen(t, s, lv.u, o)
@@ -271,17 +279,17 @@ func TestRenamedSeenSegmentStaysMerged(t *testing.T) {
 			if _, ok := v.Snapshot().Node(nodes[i]); !ok {
 				t.Errorf("after the shard folders were renamed, the session's view does not show the folder %x", nodes[i])
 			}
-			sh := wire.ObjectIDOf(b).Shard()
-			wantRecorded(t, "after the refresh that lists the renamed shard folders", o, root, b, "log/"+sh+" (1)/"+strings.TrimPrefix(segName(b), sh+"/"))
+			wantRecorded(t, "after the refresh that lists the renamed shard folders", o, b)
 		}
 		v.Close()
-		restarts(t, s, o, clock, nodes, names, 1)
+		restarts(t, s, o, clock, nodes, names, renamed)
 	})
 
-	// renamed-rows-past-budget-reread-and-overflow: renamed rows past the
-	// budget of S4-11 are neither read again nor counted past it.
+	// renamed-rows-past-budget-reread-and-overflow, as the owner's decision
+	// on question Q29 changes it: the renamed files are misnamed files like
+	// any other, within the budget of S4-11 or past it.
 	t.Run("shard folders renamed, past the budget of S4-11", func(t *testing.T) {
-		const n = 8
+		const n, past = 8, 6
 		o, clock := testOptions(t, "renamed past budget")
 		o.caps = &tableCaps{keyRows: 4096, segBytes: 2 * nameRowCost("log/ab (1)/"+strings.Repeat("0", 32)+".ccj"), folderBytes: 128 << 10}
 		f := newVaultFolder(t)
@@ -289,7 +297,7 @@ func TestRenamedSeenSegmentStaysMerged(t *testing.T) {
 		putKeyFile(t, f, 0, lv.kf0)
 		var segs [][]byte
 		var nodes []format.NodeID
-		var renamed []string
+		var correct, renamed []string
 		shards := map[string]bool{}
 		for len(segs) < n {
 			tag := byte(40 + len(segs))
@@ -302,6 +310,7 @@ func TestRenamedSeenSegmentStaysMerged(t *testing.T) {
 			plantFile(t, root, "log/"+segName(b), b)
 			segs = append(segs, b)
 			nodes = append(nodes, format.NodeID{tag, 1})
+			correct = append(correct, segName(b))
 			renamed = append(renamed, sh+" (1)/"+strings.TrimPrefix(segName(b), sh+"/"))
 		}
 		s := newRecordingFolder(f)
@@ -310,7 +319,7 @@ func TestRenamedSeenSegmentStaysMerged(t *testing.T) {
 			renameFile(t, root, "log/"+sh, "log/"+sh+" (1)")
 		}
 		// check fails t unless the view of w shows every segment's folder
-		// and Status counts no segment past the budget of S4-11.
+		// and Status counts the six renamed files past the budget of S4-11.
 		check := func(when string, w *Vault) {
 			t.Helper()
 			for _, node := range nodes {
@@ -318,13 +327,13 @@ func TestRenamedSeenSegmentStaysMerged(t *testing.T) {
 					t.Errorf("%s, the view does not show the folder %x", when, node)
 				}
 			}
-			if got := w.Status().Overflow.Segments; got != 0 {
-				t.Errorf("%s, Status.Overflow counts %d segments, want 0: the renamed files are the rows' own", when, got)
+			if got := w.Status().Overflow.Segments; got != past {
+				t.Errorf("%s, Status.Overflow counts %d segments, want %d: the renamed files past the budget", when, got, past)
 			}
 		}
-		reads := func() int {
+		reads := func(names []string) int {
 			sum := 0
-			for _, r := range readsOf(s.Calls(), store.KindSegment, renamed) {
+			for _, r := range readsOf(s.Calls(), store.KindSegment, names) {
 				sum += r
 			}
 			return sum
@@ -332,23 +341,26 @@ func TestRenamedSeenSegmentStaysMerged(t *testing.T) {
 		clock.Advance(time.Minute)
 		mustRefresh(t, v)
 		check("after the refresh that lists the renamed shard folders", v)
-		for i, b := range segs {
-			wantRecorded(t, "after the refresh that lists the renamed shard folders", o, root, b, "log/"+renamed[i])
+		for _, b := range segs {
+			wantRecorded(t, "after the refresh that lists the renamed shard folders", o, b)
 		}
 		v.Close()
 		for i := 1; i <= 2; i++ {
-			before := reads()
+			beforeRenamed, beforeCorrect := reads(renamed), reads(correct)
 			v = mustOpen(t, s, lv.u, o)
-			if got := reads() - before; got != n {
-				t.Errorf("restart %d: Open read the %d renamed files %d times, want %d: once each, to rebuild the tree", i, n, got, n)
+			if got := reads(renamed) - beforeRenamed; got != n {
+				t.Errorf("restart %d: Open read the %d renamed files %d times, want %d: once each, by its listing", i, n, got, n)
+			}
+			if got := reads(correct) - beforeCorrect; got != n {
+				t.Errorf("restart %d: Open tried the %d correct names %d times, want %d: once each, by its rebuild", i, n, got, n)
 			}
 			check(fmt.Sprintf("restart %d", i), v)
 			for k := 1; k <= 2; k++ {
-				before = reads()
+				before := reads(renamed)
 				clock.Advance(o.Limits.FullListing + time.Minute)
 				mustRefresh(t, v)
-				if got := reads() - before; got != 0 {
-					t.Errorf("restart %d, full listing %d: the renamed files were read %d times, want 0", i, k, got)
+				if got := reads(renamed) - before; got != past {
+					t.Errorf("restart %d, full listing %d: the renamed files were read %d times, want %d: those past the budget", i, k, got, past)
 				}
 				check(fmt.Sprintf("restart %d, full listing %d", i, k), v)
 			}
@@ -358,18 +370,18 @@ func TestRenamedSeenSegmentStaysMerged(t *testing.T) {
 		// A device that joins the folder as renamed, with the same budget.
 		jo, jclock := testOptions(t, "renamed past budget joining")
 		jo.caps = o.caps
-		before := reads()
+		before := reads(renamed)
 		j := mustOpen(t, s, lv.u, jo)
 		defer j.Close()
-		if got := reads() - before; got != n {
+		if got := reads(renamed) - before; got != n {
 			t.Errorf("a joining device's Open read the %d renamed files %d times, want %d: once each", n, got, n)
 		}
 		check("a joining device's Open", j)
-		before = reads()
+		before = reads(renamed)
 		jclock.Advance(jo.Limits.FullListing + time.Minute)
 		mustRefresh(t, j)
-		if got := reads() - before; got != 0 {
-			t.Errorf("a joining device's full listing read the renamed files %d times, want 0", got)
+		if got := reads(renamed) - before; got != past {
+			t.Errorf("a joining device's full listing read the renamed files %d times, want %d", got, past)
 		}
 		check("a joining device's full listing", j)
 	})
@@ -386,7 +398,10 @@ func TestRenamedSeenSegmentStaysMerged(t *testing.T) {
 		if n := gets(s.Calls(), store.KindSegment, segName(b)) - before; n != 1 {
 			t.Errorf("the refresh after the file's time changed read it %d times, want 1", n)
 		}
-		wantRecorded(t, "after the refresh that read it again", o, root, b, rel)
+		e, ok := recordedEntry(t, o.StateRoot, lv.tv.ID, wire.ObjectIDOf(b))
+		if mt := modTimeOf(t, root, rel); !ok || e.Name != rel || e.Size != uint64(len(b)) || e.ModTime != mt {
+			t.Errorf("after the refresh that read it again: seen/xx records the segment under %q, %d bytes, time %d (%v); want %q, %d bytes, time %d", e.Name, e.Size, e.ModTime, ok, rel, len(b), mt)
+		}
 		v.Close()
 		before = gets(s.Calls(), store.KindSegment, segName(b))
 		v = mustOpen(t, s, lv.u, o)
@@ -785,28 +800,32 @@ func TestSeenSetIndexBytes(t *testing.T) {
 	found("after Open", ss.seen, counts)
 }
 
-// TestRefusedFileIsNoCopy checks that a file is taken for a seen row's
-// segment under another name only when a listing identified its bytes as
-// the row's object, their hash being the row's object id (F-019, F-021), as
-// the main Claude session decided on finding
-// junk-at-correct-name-taken-as-copy (adversarial, MAJOR) of the second fix
-// round of the review of slice 4's part B1, which the owner will confirm. A
-// segment arrives under a conflict-copy name only, so its row records that
-// name; a writer of the folder with no key then puts, at the segment's
-// correct name, a file past the segment cap (F-117), which is refused
-// before its bytes are hashed (F-161 step 1), and a second, real conflict
-// copy; then the file the row records leaves. The row then records the real
-// copy, its name, size and time, not the refused file, though F-021's order
-// puts a correctly named file first; the view shows the segment's folder;
-// and the refused file is never read, by a listing in the session or by the
-// Opens of two restarts after it, since a listing refuses a file listed at
-// a size past the cap before reading it (F-007) and no row records it for a
-// rebuild to read.
+// TestRefusedFileIsNoCopy checks that a file past the segment cap at a seen
+// segment's correct name, which a listing refuses before its bytes are
+// hashed (F-161 step 1), keeps neither the segment's view nor a listing
+// busy (finding junk-at-correct-name-taken-as-copy of the second fix round
+// of the review of slice 4's part B1). A segment arrives under a
+// conflict-copy name only; its row records its correct name (the slice 4
+// plan's question Q29, (b), as the owner decided on 2026-12-13). A writer
+// of the folder with no key then puts, at that correct name, a file past
+// the segment cap (F-117), and a second, real conflict copy; then the first
+// copy leaves. The view still shows the segment's folder, in the session
+// and at the Opens of two restarts after it, whose listings merge it from
+// the second copy; the row keeps its correct name and the segment's size;
+// and no listing reads the refused file, since a listing refuses a file
+// listed at a size past the cap before reading it (F-007), while each Open's
+// rebuild, which reads the row's correct name, opens it once and takes at
+// most the segment's length, which the row records, and one byte, where
+// the segment cap and one byte, 16,777,259 bytes, were taken before (the
+// main Claude session's decision on finding rebuild-reads-junk-at-row-name
+// of the third fix round of that review, built with the owner's decision
+// on Q29, which met its condition, that a row's size is the length of its
+// segment's bytes).
 //
-// Rules: F-019, F-021, F-007, F-117.
-// Break it by: note a refused file at a seen row's correct name as a copy
-// of the row (lister.handle), or read a file of log/ listed at a size past
-// the segment cap.
+// Rules: F-019, F-021, F-007, F-117, F-012.
+// Break it by: read a file of log/ listed at a size past the segment cap
+// (the check of it.Size in lister.read); or read a seen row's file at a
+// rebuild up to the segment cap, not its recorded length (loadSegment).
 func TestRefusedFileIsNoCopy(t *testing.T) {
 	lv := newListingVault(t, "refused no copy")
 	o, clock := testOptions(t, "refused no copy")
@@ -819,13 +838,13 @@ func TestRefusedFileIsNoCopy(t *testing.T) {
 	first := "log/" + conflictCopyName(b)
 	second := "log/" + strings.TrimSuffix(segName(b), ".ccj") + " (2).ccj"
 	plantFile(t, root, first, b)
-	s := newRecordingFolder(f)
+	s := newCountingFolder(f)
 	v := mustOpen(t, s, lv.u, o)
 	if _, ok := v.Snapshot().Node(format.NodeID{7, 1}); !ok {
 		t.Fatal("Open did not merge the segment under its conflict-copy name")
 	}
-	if e, ok := recordedEntry(t, o.StateRoot, lv.tv.ID, id); !ok || e.Name != first {
-		t.Fatalf("seen/xx records the segment under %q (%v), want %q", e.Name, ok, first)
+	if e, ok := recordedEntry(t, o.StateRoot, lv.tv.ID, id); !ok || e.Name != format.SegmentPath(id) {
+		t.Fatalf("seen/xx records the segment under %q (%v), want its correct name %q", e.Name, ok, format.SegmentPath(id))
 	}
 
 	plantFile(t, root, "log/"+segName(b), bytes.Repeat([]byte{0xAB}, format.SegmentMaxSize+100))
@@ -840,207 +859,107 @@ func TestRefusedFileIsNoCopy(t *testing.T) {
 	clock.Advance(time.Minute)
 	mustRefresh(t, v)
 	// shown fails t unless the view of w shows the segment's folder and its
-	// row records the real copy.
+	// row records its correct name and the segment's size.
 	shown := func(when string, w *Vault) {
 		t.Helper()
 		if _, ok := w.Snapshot().Node(format.NodeID{7, 1}); !ok {
 			t.Errorf("%s, the view does not show the segment's folder", when)
 		}
-		e, ok := recordedEntry(t, o.StateRoot, lv.tv.ID, id)
-		if mt := modTimeOf(t, root, second); !ok || e.Name != second || e.Size != uint64(len(b)) || e.ModTime != mt {
-			t.Errorf("%s, seen/xx records the segment under %q, %d bytes, time %d (%v); want the delivered copy %q, %d bytes, time %d: the refused file at the correct name is no copy (F-021)",
-				when, e.Name, e.Size, e.ModTime, ok, second, len(b), mt)
+		if e, ok := recordedEntry(t, o.StateRoot, lv.tv.ID, id); !ok || e.Name != format.SegmentPath(id) || e.Size != uint64(len(b)) {
+			t.Errorf("%s, seen/xx records the segment under %q, %d bytes (%v); want its correct name %q, %d bytes: the refused file there gives the row nothing",
+				when, e.Name, e.Size, ok, format.SegmentPath(id), len(b))
 		}
 	}
-	shown("once the recorded file left", v)
+	shown("once the first copy left", v)
+	if n := gets(s.Calls(), store.KindSegment, segName(b)); n != 0 {
+		t.Errorf("in the session, the file past the segment cap at the correct name was read %d times, want 0: a listing refuses it by its listed size (F-007)", n)
+	}
 	v.Close()
 	for i := 1; i <= 2; i++ {
+		before, took := gets(s.Calls(), store.KindSegment, segName(b)), s.taken(segName(b))
 		w := mustOpen(t, s, lv.u, o)
 		shown(fmt.Sprintf("restart %d", i), w)
+		if n := gets(s.Calls(), store.KindSegment, segName(b)) - before; n != 1 {
+			t.Errorf("restart %d: the Open read the file past the segment cap at the correct name %d times, want 1: its rebuild's read of the row's name, and no read by its listing (F-007)", i, n)
+		}
+		n := s.taken(segName(b)) - took
+		t.Logf("restart %d: the Open took %d bytes of the file past the segment cap at the correct name; the segment is %d bytes", i, n, len(b))
+		if n > int64(len(b))+1 {
+			t.Errorf("restart %d: the Open took %d bytes of the file past the segment cap at the correct name, want at most %d: the segment's length, which its row records, and one byte (loadSegment)", i, n, len(b)+1)
+		}
 		w.Close()
 	}
-	if n := gets(s.Calls(), store.KindSegment, segName(b)); n != 0 {
-		t.Errorf("the file past the segment cap at the correct name was read %d times, want 0: a listing refuses it by its listed size (F-007), and no row records it", n)
+}
+
+// countingFolder is a recordingFolder that also counts the bytes that
+// readers take, through Get, from each file of log/, by its name relative
+// to log/.
+type countingFolder struct {
+	*recordingFolder
+	mu  sync.Mutex
+	got map[string]int64
+}
+
+func newCountingFolder(f *store.Folder) *countingFolder {
+	return &countingFolder{recordingFolder: newRecordingFolder(f), got: map[string]int64{}}
+}
+
+func (c *countingFolder) Get(ctx context.Context, kind store.Kind, name string) (io.ReadCloser, error) {
+	rc, err := c.recordingFolder.Get(ctx, kind, name)
+	if err != nil || kind != store.KindSegment {
+		return rc, err
 	}
+	return &takenReader{ReadCloser: rc, took: func(n int) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.got[name] += int64(n)
+	}}, nil
 }
 
-// TestCopiesTableBounded checks what a listing holds of the copies it finds
-// of the seen set's segments under other names, for the rows whose
-// recorded files it does not find (lister.copies), as the main Claude
-// session decided on finding listing-copies-table-outside-budget
-// (adversarial, MINOR) of the second fix round of the review of slice 4's
-// part B1, which the owner will confirm, with the table's budget lowered to
-// room for 3 entries (Options.copyBytes) and counted through
-// Options.countCopies:
-//   - a copy of each of 24 merged segments in the shard folder 00 of log/,
-//     which a listing lists before the folders of the segments' own files
-//     (F-017, F-019): the next full listing holds at most 3 entries at once,
-//     none as it ends, since an entry goes once the listing finds its row's
-//     file, and every row keeps its correct name, the view showing every
-//     segment, with no row counted in Status.Overflow.Copies;
-//   - eight merged segments, each in a shard folder of its own, whose
-//     folders are renamed, so no row's recorded file is listed (F-017): each
-//     full listing holds at most 3 entries, and gives 3 rows their copies'
-//     names, the others keeping theirs, counted in Status.Overflow.Copies,
-//     5, then 2, then 0 after the third, while the view shows every
-//     segment; a restart then reads each renamed file once, to rebuild the
-//     tree, and no old name.
-//
-// Rules: F-019, F-021, F-017.
-// Break it by: keep a copy in the table of copies whatever its budget
-// (lister.noteCopy), or leave a row's entry there once the listing finds
-// the row's recorded file (lister.markFound).
-func TestCopiesTableBounded(t *testing.T) {
-	lv := newListingVault(t, "copies bounded")
-	// room is the budget of 3 entries of names of copies of len bytes.
-	room := func(len int) int { return 3 * copyCost(strings.Repeat("x", len)) }
-
-	t.Run("copies listed before the rows' files", func(t *testing.T) {
-		o, clock := testOptions(t, "copies before files")
-		var counts []copyCounts
-		o.countCopies = func(c copyCounts) { counts = append(counts, c) }
-		f := newVaultFolder(t)
-		root := f.Root()
-		putKeyFile(t, f, 0, lv.kf0)
-		var segs [][]byte
-		var tags []byte
-		for tag := byte(1); len(segs) < 24; tag++ {
-			b := lv.tv.segmentOf(lv.k1, tag, 1, [32]byte{}, folderPut(tag, 1, 1))
-			if wire.ObjectIDOf(b).Shard() == "00" {
-				continue
-			}
-			plantFile(t, root, "log/"+segName(b), b)
-			segs = append(segs, b)
-			tags = append(tags, tag)
-		}
-		name := func(b []byte) string { return "log/00/" + wire.ObjectIDOf(b).String() + " (1).ccj" }
-		o.copyBytes = room(len(name(segs[0])))
-		v := mustOpen(t, newRecordingFolder(f), lv.u, o)
-		defer v.Close()
-		for _, b := range segs {
-			plantFile(t, root, name(b), b)
-		}
-		counts = nil
-		clock.Advance(o.Limits.FullListing + time.Minute)
-		mustRefresh(t, v)
-		if len(counts) != 1 {
-			t.Fatalf("the refresh gave %d counts of its table of copies, want 1", len(counts))
-		}
-		if c := counts[0]; c.peak != 3 || c.peakBytes > o.copyBytes || c.left != 0 || c.over != 0 {
-			t.Errorf("the full listing held at most %d copies, %d bytes, and %d as it ended, with %d rows left out; want 3, the table full, within %d bytes, none left and none out: a copy of a row whose file the listing finds is held no longer",
-				c.peak, c.peakBytes, c.left, c.over, o.copyBytes)
-		}
-		for i, b := range segs {
-			if e, ok := recordedEntry(t, o.StateRoot, lv.tv.ID, wire.ObjectIDOf(b)); !ok || e.Name != format.SegmentPath(wire.ObjectIDOf(b)) {
-				t.Errorf("seen/xx records a segment whose file is listed under %q (%v), want its correct name", e.Name, ok)
-			}
-			if _, ok := v.Snapshot().Node(format.NodeID{tags[i], 1}); !ok {
-				t.Errorf("the view does not show the folder of segment %d", tags[i])
-			}
-		}
-		if got := v.Status().Overflow.Copies; got != 0 {
-			t.Errorf("Status.Overflow counts %d rows whose copies were left out, want 0", got)
-		}
-	})
-
-	t.Run("shard folders renamed", func(t *testing.T) {
-		const n = 8
-		o, clock := testOptions(t, "copies renamed")
-		var counts []copyCounts
-		o.countCopies = func(c copyCounts) { counts = append(counts, c) }
-		f := newVaultFolder(t)
-		root := f.Root()
-		putKeyFile(t, f, 0, lv.kf0)
-		var segs [][]byte
-		var olds, renamed []string
-		shards := map[string]bool{}
-		for len(segs) < n {
-			tag := byte(60 + len(segs))
-			b := lv.tv.segmentOf(lv.k1, tag, 1, [32]byte{}, folderPut(tag, 1, 1))
-			sh := wire.ObjectIDOf(b).Shard()
-			if shards[sh] {
-				continue
-			}
-			shards[sh] = true
-			plantFile(t, root, "log/"+segName(b), b)
-			segs = append(segs, b)
-			olds = append(olds, segName(b))
-			renamed = append(renamed, sh+" (1)/"+strings.TrimPrefix(segName(b), sh+"/"))
-		}
-		o.copyBytes = room(len("log/" + renamed[0]))
-		s := newRecordingFolder(f)
-		v := mustOpen(t, s, lv.u, o)
-		for sh := range shards {
-			renameFile(t, root, "log/"+sh, "log/"+sh+" (1)")
-		}
-		// moved returns how many rows record their renamed file's name.
-		moved := func() int {
-			m := 0
-			for i, b := range segs {
-				if e, ok := recordedEntry(t, o.StateRoot, lv.tv.ID, wire.ObjectIDOf(b)); ok && e.Name == "log/"+renamed[i] {
-					m++
-				}
-			}
-			return m
-		}
-		for k, want := range []struct{ peak, moved, over int }{{3, 3, 5}, {3, 6, 2}, {2, 8, 0}} {
-			counts = nil
-			clock.Advance(o.Limits.FullListing + time.Minute)
-			mustRefresh(t, v)
-			if len(counts) != 1 || counts[0].peak != want.peak || counts[0].peakBytes > o.copyBytes {
-				t.Errorf("full listing %d: the table of copies held %+v; want one listing, %d entries at most, within %d bytes", k+1, counts, want.peak, o.copyBytes)
-			}
-			if got := moved(); got != want.moved {
-				t.Errorf("full listing %d: %d rows record their copies' names, want %d", k+1, got, want.moved)
-			}
-			if got := v.Status().Overflow.Copies; got != want.over {
-				t.Errorf("full listing %d: Status.Overflow counts %d rows whose copies were left out, want %d", k+1, got, want.over)
-			}
-			for i := range segs {
-				if _, ok := v.Snapshot().Node(format.NodeID{byte(60 + i), 1}); !ok {
-					t.Errorf("full listing %d: the view does not show the folder of segment %d", k+1, i)
-				}
-			}
-		}
-		v.Close()
-		before, beforeOld := readsOf(s.Calls(), store.KindSegment, renamed), readsOf(s.Calls(), store.KindSegment, olds)
-		v = mustOpen(t, s, lv.u, o)
-		defer v.Close()
-		for i, r := range readsOf(s.Calls(), store.KindSegment, renamed) {
-			if r-before[i] != 1 {
-				t.Errorf("the restart's Open read log/%s %d times, want 1, to rebuild the tree", renamed[i], r-before[i])
-			}
-		}
-		if got := readsOf(s.Calls(), store.KindSegment, olds); !slices.Equal(got, beforeOld) {
-			t.Errorf("the restart's Open read the old names %v times more, want none", got)
-		}
-	})
+// taken returns how many bytes readers took from the file name of log/ so
+// far.
+func (c *countingFolder) taken(name string) int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.got[name]
 }
 
-// TestRowTakesCorrectName checks that a row of the seen set that records a
-// name other than its segment's correct one takes the correctly named file
-// once a listing finds that file delivered, its bytes hashing to the row's
-// object id, whatever other copy is listed (F-021's order: "the file named
-// as its content says"), as the main Claude session decided on finding
-// joining-device-records-copy-names (adversarial, NOTE) of the second fix
-// round of the review of slice 4's part B1, which the owner will confirm:
+// takenReader gives took the number of bytes each of its reads returns.
+type takenReader struct {
+	io.ReadCloser
+	took func(int)
+}
+
+func (r *takenReader) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	r.took(n)
+	return n, err
+}
+
+// TestRowTakesCorrectName checks that a row of the seen set records its
+// segment's correct name (F-014), whatever name a listing read the segment
+// under, and the size and time of the correctly named file once a listing
+// reads it delivered, its bytes hashing to the row's object id (F-021's
+// order: "the file named as its content says"), as the owner decided on the
+// slice 4 plan's question Q29 on 2026-12-13, its option (b):
 //   - a device joins a vault folder in which a conflict copy lies beside
 //     each of 24 segments' files: after its Open, which reads each file
-//     once, no row records a copy's name, and a full listing reads none of
-//     the 48 files again;
+//     once, every row records its correct name, and a full listing reads
+//     none of the 48 files again, the row of a segment that the Open read
+//     from its copy first having taken the correctly named file's size and
+//     time in the same batch (lister.correctPending);
 //   - a segment arrives under a conflict-copy name only, so its row records
-//     that name, and then its correctly named file arrives too while the
-//     copy stays: the refresh that lists it reads it once and the row
-//     records its name, size and time, in its seen/xx file too; the next
-//     full listing reads the copy once, as no row keeps it any longer, the
-//     one read this adds, and the full listing after it reads neither; a
-//     restart's Open reads the correctly named file once, to rebuild the
-//     tree, and the copy not at all.
+//     its correct name, where no file is yet, and then its correctly named
+//     file arrives too while the copy stays: the refresh that lists it reads
+//     it once and the row records its size and time, in its seen/xx file
+//     too; the copy, identified since the Open (timers.Misnamed), is read by
+//     neither of the next two full listings; a restart's Open reads the
+//     correctly named file once, to rebuild the tree, and the copy not at
+//     all.
 //
-// Rules: F-021, F-019.
-// Break it by: give a seen row its segment's correctly named file only once
-// no file is listed at the name it records, as for any copy
-// (lister.foundCopy and lister.classify).
+// Rules: F-021, F-019, F-014.
+// Break it by: record in a seen row the name of the file a listing read its
+// segment from (seenEntryOf), as before the owner's decision.
 func TestRowTakesCorrectName(t *testing.T) {
 	lv := newListingVault(t, "correct name")
 
@@ -1066,7 +985,7 @@ func TestRowTakesCorrectName(t *testing.T) {
 		}
 		for _, e := range readState(t, o.StateRoot, lv.tv.ID).seen {
 			if id := wire.ObjectID(e.ObjectID()); e.Name != format.SegmentPath(id) {
-				t.Errorf("after the joining device's Open, seen/xx records the segment %v under %q, while its correctly named file is delivered", id, e.Name)
+				t.Errorf("after the joining device's Open, seen/xx records the segment %v under %q, want its correct name", id, e.Name)
 			}
 		}
 		for tag := byte(1); tag <= 24; tag++ {
@@ -1092,8 +1011,8 @@ func TestRowTakesCorrectName(t *testing.T) {
 		plantFile(t, root, "log/"+conflictCopyName(b), b)
 		s := newRecordingFolder(f)
 		v := mustOpen(t, s, lv.u, o)
-		if e, ok := recordedEntry(t, o.StateRoot, lv.tv.ID, wire.ObjectIDOf(b)); !ok || e.Name != "log/"+conflictCopyName(b) {
-			t.Fatalf("seen/xx records the segment under %q (%v), want its conflict-copy name", e.Name, ok)
+		if e, ok := recordedEntry(t, o.StateRoot, lv.tv.ID, wire.ObjectIDOf(b)); !ok || e.Name != "log/"+segName(b) {
+			t.Fatalf("seen/xx records the segment under %q (%v), want its correct name, where no file is yet", e.Name, ok)
 		}
 		correct, copied := func() int { return gets(s.Calls(), store.KindSegment, segName(b)) }, func() int { return gets(s.Calls(), store.KindSegment, conflictCopyName(b)) }
 		// step refreshes at after and checks how many times it read each
@@ -1114,7 +1033,7 @@ func TestRowTakesCorrectName(t *testing.T) {
 		if mt := modTimeOf(t, root, "log/"+segName(b)); !ok || e.Name != "log/"+segName(b) || e.Size != uint64(len(b)) || e.ModTime != mt {
 			t.Errorf("once the correctly named file arrived, seen/xx records the segment under %q, %d bytes, time %d (%v); want its correct name, %d bytes, time %d", e.Name, e.Size, e.ModTime, ok, len(b), mt)
 		}
-		step("at the next full listing", o.Limits.FullListing, 0, 1)
+		step("at the next full listing", o.Limits.FullListing, 0, 0)
 		step("at the full listing after it", o.Limits.FullListing, 0, 0)
 		if _, ok := v.Snapshot().Node(format.NodeID{9, 1}); !ok {
 			t.Error("the view does not show the segment's folder")
@@ -1133,18 +1052,19 @@ func TestRowTakesCorrectName(t *testing.T) {
 // segment at the name its row records only when the bytes there have the
 // row's object id (F-012), as finding
 // loadsegment-id-check-untested-now-reachable (fitness, MINOR) of the
-// second fix round of the review of slice 4's part B1 asked: since the
-// first fix round, a row can record a sync client's conflict-copy name, at
-// which a writer of the folder can later put another segment of the same
-// key. Two segments X and Y merge; X's file is renamed to a conflict-copy
-// name, which a full listing gives X's row; while the device is off, Y's
-// bytes are written at that name and X's file is back at its correct name.
-// The reopen's rebuild does not take Y's bytes for X, so X stays out of the
-// tree until the listing finds its file delivered, at its correct name,
-// and merges it (layout LR-10; F-019, F-021): the view after the reopen and
-// after a full listing shows the folders of both.
+// second fix round of the review of slice 4's part B1 asked. A row records
+// its segment's correct name (the slice 4 plan's question Q29, (b), as the
+// owner decided on 2026-12-13), at which a writer of the folder can put
+// another segment of the same key. Two segments X and Y merge at their
+// correct names; while the device is off, Y's bytes are written at X's
+// correct name and X's bytes under a conflict-copy name. The reopen's
+// rebuild does not take Y's bytes for X, so X stays out of the tree until
+// the listing finds its file delivered, under the copy's name, and merges
+// it (layout LR-10; F-019, F-021), the file at X's correct name being not
+// delivered (F-018): the view after the reopen and after a full listing
+// shows the folders of both.
 //
-// Rules: F-012, F-019, F-021.
+// Rules: F-012, F-019, F-021, F-018.
 // Break it by: in loadSegment, drop the check of the object id.
 func TestRecordedNameHoldsOtherBytes(t *testing.T) {
 	lv := newListingVault(t, "recorded name other bytes")
@@ -1157,17 +1077,14 @@ func TestRecordedNameHoldsOtherBytes(t *testing.T) {
 	plantFile(t, root, "log/"+segName(x), x)
 	plantFile(t, root, "log/"+segName(y), y)
 	v := mustOpen(t, f, lv.u, o)
-	renameFile(t, root, "log/"+segName(x), "log/"+conflictCopyName(x))
-	clock.Advance(o.Limits.FullListing)
-	mustRefresh(t, v)
 	v.Close()
-	if e, ok := recordedEntry(t, o.StateRoot, lv.tv.ID, wire.ObjectIDOf(x)); !ok || e.Name != "log/"+conflictCopyName(x) {
-		t.Fatalf("the row of X records %q (%v), want the copy's name", e.Name, ok)
+	if e, ok := recordedEntry(t, o.StateRoot, lv.tv.ID, wire.ObjectIDOf(x)); !ok || e.Name != "log/"+segName(x) {
+		t.Fatalf("the row of X records %q (%v), want its correct name", e.Name, ok)
 	}
-	if err := os.WriteFile(filepath.Join(root, "log", filepath.FromSlash(conflictCopyName(x))), y, 0o644); err != nil {
+	plantFile(t, root, "log/"+conflictCopyName(x), x)
+	if err := os.WriteFile(filepath.Join(root, "log", filepath.FromSlash(segName(x))), y, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	plantFile(t, root, "log/"+segName(x), x)
 	v = mustOpen(t, f, lv.u, o)
 	defer v.Close()
 	for _, tag := range []byte{7, 8} {
@@ -1181,5 +1098,239 @@ func TestRecordedNameHoldsOtherBytes(t *testing.T) {
 		if _, ok := v.Snapshot().Node(format.NodeID{tag, 1}); !ok {
 			t.Errorf("after a full listing, the view lacks the folder of segment %d", tag)
 		}
+	}
+}
+
+// TestSeenRowsKeepNoOtherNames checks the owner's decision of 2026-12-13 on
+// the slice 4 plan's question Q29, its option (b): a row of the seen set
+// records its segment's correct name (F-014) and no other, whatever name a
+// listing found its file under, and the session keeps no folder for the
+// rows, so a writer of the folder with no key who moves merged segments'
+// files under names of its choosing, in folders of its own, adds nothing to
+// what the session holds of the rows (finding
+// seen-row-folders-cost-beyond-names of the third fix round of the review
+// of slice 4's part B1); each Open reads such a file again, by content, to
+// merge it (F-019, F-021). With the budget of folders lowered through
+// Options to one folder whose name is not a shard name:
+//   - a segment that arrives only under a conflict-copy name merges, and its
+//     row records its correct name, where no file is;
+//   - six merged segments' files are moved during a session, each into a
+//     folder of its own whose name of 200 bytes is no shard folder's name
+//     (F-017): from the refresh that lists them on, every row records its
+//     correct name, and the next refresh keeps the time of one of those
+//     folders, within the budget, and counts five past it
+//     (Status.Overflow.ShardFolders);
+//   - at each of two restarts, the Open's rebuild tries each moved segment's
+//     correct name once and finds no file there, and its listing, which is
+//     full, reads each moved file once and merges it, so the view shows every
+//     segment and its tree listing is a fresh device's; a full listing after
+//     it reads none of them, their identifications being kept
+//     (timers.Misnamed).
+//
+// Rules: F-014, F-019, F-021, F-017.
+// Break it by: record in a seen row the name of the file a listing read its
+// segment from (seenEntryOf), as before the owner's decision.
+func TestSeenRowsKeepNoOtherNames(t *testing.T) {
+	lv := newListingVault(t, "no other names")
+	o, clock := testOptions(t, "no other names")
+	folder := func(i int) string { return fmt.Sprintf("%02d ", i) + strings.Repeat("m", 197) }
+	o.caps = &tableCaps{keyRows: 4096, segBytes: 2 << 20, folderBytes: folderCost(folder(0))}
+	f := newVaultFolder(t)
+	root := f.Root()
+	putKeyFile(t, f, 0, lv.kf0)
+	var segs [][]byte
+	var nodes []format.NodeID
+	var correct, moved []string
+	for i := range 6 {
+		tag := byte(1 + i)
+		b := lv.tv.segmentOf(lv.k1, tag, 1, [32]byte{}, folderPut(tag, 1, 1))
+		plantFile(t, root, "log/"+segName(b), b)
+		segs = append(segs, b)
+		nodes = append(nodes, format.NodeID{tag, 1})
+		correct = append(correct, segName(b))
+		moved = append(moved, folder(i)+"/"+wire.ObjectIDOf(b).String()+".ccj")
+	}
+	only := lv.tv.segmentOf(lv.k1, 20, 1, [32]byte{}, folderPut(20, 1, 1))
+	plantFile(t, root, "log/"+conflictCopyName(only), only)
+	nodes = append(nodes, format.NodeID{20, 1})
+	s := newRecordingFolder(f)
+	v := mustOpen(t, s, lv.u, o)
+	// names fails t unless every row records its segment's correct name.
+	names := func(when string) {
+		t.Helper()
+		for _, b := range append(slices.Clone(segs), only) {
+			id := wire.ObjectIDOf(b)
+			if e, ok := recordedEntry(t, o.StateRoot, lv.tv.ID, id); !ok || e.Name != format.SegmentPath(id) {
+				t.Errorf("%s, seen/xx records the segment under %q (%v), want its correct name %q", when, e.Name, ok, format.SegmentPath(id))
+			}
+		}
+	}
+	shows := func(when string, w *Vault) {
+		t.Helper()
+		for _, n := range nodes {
+			if _, ok := w.Snapshot().Node(n); !ok {
+				t.Errorf("%s, the view does not show the folder %x", when, n)
+			}
+		}
+	}
+	shows("after Open", v)
+	names("after Open")
+
+	for i := range segs {
+		plantFolder(t, root, "log/"+folder(i))
+		renameFile(t, root, "log/"+correct[i], "log/"+moved[i])
+	}
+	clock.Advance(o.Limits.FullListing + time.Minute)
+	mustRefresh(t, v)
+	shows("after the refresh that lists the moved files", v)
+	names("after the refresh that lists the moved files")
+	clock.Advance(time.Minute)
+	mustRefresh(t, v)
+	if _, others := keptFolders(v, store.KindSegment); len(others) != 1 {
+		t.Errorf("the session keeps the times of %d folders of log/ whose names are no shard names, want 1, within the budget: none is kept for the seen set's rows", len(others))
+	}
+	if n := v.Status().Overflow.ShardFolders; n != len(segs)-1 {
+		t.Errorf("Status.Overflow counts %d shard folders, want %d past the budget of folders", n, len(segs)-1)
+	}
+	v.Close()
+
+	all := slices.Concat(correct, moved)
+	for i := 1; i <= 2; i++ {
+		when := fmt.Sprintf("restart %d", i)
+		before := readsOf(s.Calls(), store.KindSegment, all)
+		w := mustOpen(t, s, lv.u, o)
+		for j, n := range readsOf(s.Calls(), store.KindSegment, all) {
+			if n-before[j] != 1 {
+				t.Errorf("%s: Open read log/%s %d times, want 1: its rebuild's try of each correct name, its listing's read of each moved file", when, all[j], n-before[j])
+			}
+		}
+		shows(when, w)
+		fo, _ := testOptions(t, "no other names fresh")
+		fresh := mustOpen(t, s.folder, lv.u, fo)
+		if got, want := listing(t, w), listing(t, fresh); got != want {
+			t.Errorf("%s: the view's tree listing is\n%s\nwant a fresh device's\n%s", when, got, want)
+		}
+		fresh.Close()
+		before = readsOf(s.Calls(), store.KindSegment, all)
+		clock.Advance(o.Limits.FullListing + time.Minute)
+		mustRefresh(t, w)
+		if got := readsOf(s.Calls(), store.KindSegment, all); !slices.Equal(got, before) {
+			t.Errorf("%s, the full listing read files again: %v, then %v", when, before, got)
+		}
+		shows(when+", after a full listing", w)
+		w.Close()
+	}
+	names("after the restarts")
+}
+
+// TestStoppedMergeOfCopiesAtNextRefresh checks that the segments a refresh
+// admitted from files under other names, and whose merge it stopped before
+// their step, are merged by the next refresh, as the slice 4 plan's 3.3 has
+// it for every row a refresh stopped (Vault.stopped), now that their rows
+// record their correct names, where no file is (F-014; the owner's decision
+// of 2026-12-13 on the plan's question Q29, (b)): until then the session
+// keeps, for each such row, the name the stopped merge read it from, which
+// no row records (the main Claude session's decision on finding
+// stopped-merge-copy-waits-full-listing of the adversarial check of the
+// design of that decision). Three segments of ten records each arrive only
+// as conflict copies in the folder log/zz/, whose name is no shard name
+// (F-017), so one batch of the listing holds them: the refresh whose context
+// ends at its first published step merges one of them, one step, and seen/xx
+// records each segment's correct name. The next refresh, ten seconds later,
+// before the next full listing and with nothing changed in the folder,
+// shows all three, having read each of the two not merged once more under
+// its copy's name (F-019, F-021) and tried no correct name; the refresh
+// after it reads none of the six names.
+//
+// Rules: F-019, F-021, F-014.
+// Break it by: merge a row that a refresh stopped from its correct name,
+// not from the name the stopped merge read it from (refreshFolder, which
+// reads Vault.stopped).
+func TestStoppedMergeOfCopiesAtNextRefresh(t *testing.T) {
+	lv := newListingVault(t, "stopped copies")
+	o, clock := testOptions(t, "stopped copies")
+	var stop context.CancelFunc
+	o.published = func(*Snapshot) {
+		if stop != nil {
+			stop()
+			stop = nil
+		}
+	}
+	f := newVaultFolder(t)
+	putKeyFile(t, f, 0, lv.kf0)
+	s := newRecordingFolder(f)
+	v := mustOpen(t, s, lv.u, o)
+	defer v.Close()
+	var segs [][]byte
+	var tags []byte
+	var copies, correct []string
+	for i := range 3 {
+		tag := byte(20 + i)
+		var recs []format.Record
+		for j := range 10 {
+			recs = append(recs, folderPut(tag, byte(j+1), 1))
+		}
+		b := lv.tv.segmentOf(lv.k1, tag, 1, [32]byte{}, recs...)
+		name := "zz/" + wire.ObjectIDOf(b).String() + " (1).ccj"
+		plantFile(t, f.Root(), "log/"+name, b)
+		segs = append(segs, b)
+		copies = append(copies, name)
+		correct = append(correct, segName(b))
+		tags = append(tags, tag)
+	}
+	shown := func() int {
+		n := 0
+		for _, tag := range tags {
+			if _, ok := v.Snapshot().Node(format.NodeID{tag, 1}); ok {
+				n++
+			}
+		}
+		return n
+	}
+	// readsSince returns how many times the store's calls read the files of
+	// names since before, readsOf's counts.
+	readsSince := func(names []string, before []int) int {
+		n := 0
+		for i, r := range readsOf(s.Calls(), store.KindSegment, names) {
+			n += r - before[i]
+		}
+		return n
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	stop = cancel
+	clock.Advance(time.Minute)
+	if _, err := v.Refresh(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("the refresh whose context ends at its first published step gives %v, want context.Canceled", err)
+	}
+	if n := shown(); n != 1 {
+		t.Fatalf("the stopped refresh merged %d of the 3 segments, want 1: one step", n)
+	}
+	for _, b := range segs {
+		id := wire.ObjectIDOf(b)
+		if e, ok := recordedEntry(t, o.StateRoot, lv.tv.ID, id); !ok || e.Name != format.SegmentPath(id) {
+			t.Errorf("after the stopped refresh, seen/xx records the segment under %q (%v), want its correct name %q", e.Name, ok, format.SegmentPath(id))
+		}
+	}
+
+	beforeCopies, beforeCorrect := readsOf(s.Calls(), store.KindSegment, copies), readsOf(s.Calls(), store.KindSegment, correct)
+	clock.Advance(10 * time.Second)
+	mustRefresh(t, v)
+	if n := shown(); n != 3 {
+		t.Errorf("the refresh after the stopped one shows %d of the 3 segments, want 3 (the plan's 3.3)", n)
+	}
+	if n := readsSince(copies, beforeCopies); n != 2 {
+		t.Errorf("the refresh after the stopped one read the copies %d times, want 2: the two not merged, once each, where the stopped merge found them", n)
+	}
+	if n := readsSince(correct, beforeCorrect); n != 0 {
+		t.Errorf("the refresh after the stopped one tried the segments' correct names %d times, want 0: no file is there", n)
+	}
+	all := slices.Concat(copies, correct)
+	before := readsOf(s.Calls(), store.KindSegment, all)
+	clock.Advance(10 * time.Second)
+	mustRefresh(t, v)
+	if n := readsSince(all, before); n != 0 {
+		t.Errorf("the refresh after that read the six names %d times, want 0", n)
 	}
 }
