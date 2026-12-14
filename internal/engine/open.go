@@ -1203,13 +1203,16 @@ func openState(o *Options, vault [16]byte) (*sessionState, error) {
 	return ss, nil
 }
 
-// fitTimers returns t with each kind that slice 4 does not fill within its
-// S4-10 share (timerShares.fit), counting what it dropped (timersCut), and
-// reports whether it dropped any.
+// fitTimers returns t with each kind that slice 4 does not fill, and
+// timers.Withheld, within its S4-10 share (timerShares.fit), counting what
+// it dropped (timersCut), and reports whether it dropped any. It counts no
+// tag of timers.Withheld that it drops: withholding, which fills that kind
+// (lister.withhold), finds such a tag again while it stays withheld and
+// counts it past the share itself, so that Status counts it once.
 func (ss *sessionState) fitTimers(t *state.Timers, sh timerShares) (*state.Timers, bool) {
-	t, n := sh.fit(t)
-	ss.timersCut.Add(int64(n))
-	return t, n > 0
+	out, n := sh.fit(t)
+	ss.timersCut.Add(int64(n - (len(t.Withheld) - len(out.Withheld))))
+	return out, n > 0
 }
 
 // note notes that the load of the state file name gave err: a file of a

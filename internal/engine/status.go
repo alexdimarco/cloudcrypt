@@ -152,7 +152,9 @@ type WaitingFacts struct {
 	// plan's S4-2).
 	RetiredKey WaitCount
 	// Withheld: tags whose highest sequence number that merged segments'
-	// seen lists name no delivered segment reaches (F-233). Warn-only.
+	// seen lists name no delivered segment reaches (F-233), merged, held
+	// for a newer format (F-036) or under a retired key (S4-2). Warn-only:
+	// it never makes a view report-only (lister.withhold).
 	Withheld WaitCount
 	// DataMissing: packs and segments that kept heads name and that are
 	// missing or short (5.7).
@@ -186,12 +188,15 @@ type OverflowFacts struct {
 	// packs/ whose names are not shard names that cannot be listed, past the
 	// share of the slice 4 plan's 5.7, each until a listing or a key-file
 	// pass finds room for it (a file of log/ is also counted in Segments,
-	// since it keeps no row, and is read again at full listings); and the
-	// entries of the other kinds of timers that this session dropped past
-	// their shares, the newest first. A protected clock, the first-seen
-	// time of a key file at a recorded key file's name or of a shard folder
-	// of a shard name, and a seen segment's first-missing time, is never
-	// counted here.
+	// since it keeps no row, and is read again at full listings); the tags
+	// that withholding found withheld past the share of their kind, as its
+	// last check found them (lister.withhold); and the entries of the other
+	// kinds of timers that this session dropped past their shares, the
+	// newest first, but for a tag of timers.Withheld, which withholding
+	// counts once it finds the tag withheld again (fitTimers), so that no
+	// tag is counted twice. A protected clock, the first-seen time of a key
+	// file at a recorded key file's name or of a shard folder of a shard
+	// name, and a seen segment's first-missing time, is never counted here.
 	Timers int
 	// KeyFiles counts the files of keys/ past the cap of the key-file
 	// pass's table, read again at each full listing (S4-11); between full
@@ -323,6 +328,9 @@ func (v *Vault) Status() Status {
 		st.Overflow.Timers += lf.overTimers
 	}
 	st.Waiting.NotDelivered = waitCount(notDelivered, v.o.Clock.Now(), v.o.Limits.Grace)
+	if lf != nil {
+		st.Waiting.Withheld = waitCount(lf.withheld, v.o.Clock.Now(), v.o.Limits.Grace)
+	}
 	if sf := v.sfacts.Load(); sf != nil {
 		st.ReportOnly.Segments, st.ReportOnly.More = slices.Clone(sf.segs), sf.more
 	}

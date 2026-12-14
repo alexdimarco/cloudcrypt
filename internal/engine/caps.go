@@ -143,6 +143,36 @@ const namedRowCost = 128
 
 func nameRowCost(rel string) int { return 320 + len(rel) + len(rel)/8 }
 
+// chainCost is what a row of a file of log/ that keeps a segment's chain
+// fields (segChain), held for a newer format or under a retired key,
+// counts toward tableCaps.segBytes besides namedRowCost or nameRowCost:
+// the chain fields' own allocation, which the rows of no other class make,
+// the rows' own sizes staying in their allocation classes [measured once,
+// darwin/arm64, Go 1.26.0, the live heap after two collections, in a
+// scratch test not kept, in sub-step 8's part 6: 62.9 bytes more a row by
+// object id, 111.3 against 174.2 with them, within namedRowCost and
+// chainCost, 192; and 64.0 more a row by name, with names of 60, 300 and
+// 515 bytes, in one shard folder or each in its own].
+const chainCost = 64
+
+// namedCost returns what the row n of a file of log/ kept by object id
+// counts toward tableCaps.segBytes.
+func namedCost(n *namedFile) int {
+	if n.chain != nil {
+		return namedRowCost + chainCost
+	}
+	return namedRowCost
+}
+
+// misnamedCost returns what the identification m of the misnamed file rel
+// counts toward tableCaps.segBytes.
+func misnamedCost(rel string, m *misnamedFile) int {
+	if m.chain != nil {
+		return nameRowCost(rel) + chainCost
+	}
+	return nameRowCost(rel)
+}
+
 // recordedKeys is what a reading of keys/ needs of this device's anchors:
 // the SHA-256 of each key file it records, and the fileGen it records for
 // each object id.
@@ -511,50 +541,67 @@ func (ls *listSession) noteRow(shard string, d int) {
 }
 
 // putNamed sets the row of the file of log/ read under the name of id, and
-// reports false, setting nothing, when a new row would pass the budget.
+// reports false when the row would pass the budget: a new row then sets
+// nothing, and one in the place of a row that counts less, as a row that now
+// keeps a segment's chain fields, drops the row it would replace, so the
+// file is past the budget as a new one would be (namedCost).
 func (ls *listSession) putNamed(id wire.ObjectID, n *namedFile) bool {
-	if ls.namedOf(id) == nil {
-		if ls.bytes+namedRowCost > ls.capBytes {
-			return false
-		}
-		ls.bytes += namedRowCost
+	old := ls.namedOf(id)
+	cost := namedCost(n)
+	if old != nil {
+		cost -= namedCost(old)
+	}
+	if cost > 0 && ls.bytes+cost > ls.capBytes {
+		ls.dropNamed(id)
+		return false
+	}
+	if old == nil {
 		ls.noteRow(shardNames[id[0]], 1)
 	}
+	ls.bytes += cost
 	ls.setNamed(id, n)
 	return true
 }
 
 // dropNamed drops the row of the file of log/ read under the name of id.
 func (ls *listSession) dropNamed(id wire.ObjectID) {
-	if _, ok := ls.named[id[0]][id]; ok {
+	if n, ok := ls.named[id[0]][id]; ok {
 		delete(ls.named[id[0]], id)
-		ls.bytes -= namedRowCost
+		ls.bytes -= namedCost(n)
 		ls.noteRow(shardNames[id[0]], -1)
 	}
 }
 
 // putMisnamed sets the identification of the misnamed file rel, and reports
-// false, setting nothing, when a new row would pass the budget or rel is too
-// long a name for timers, which keeps the identifications (state.MaxName;
-// finding long-misnamed-path-over-state-name-cap of the review of slice 4's
-// part B1).
+// false when the row would pass the budget, or rel is too long a name for
+// timers, which keeps the identifications (state.MaxName; finding
+// long-misnamed-path-over-state-name-cap of the review of slice 4's part
+// B1): a new row then sets nothing, and one in the place of a row that
+// counts less, as one that now keeps a segment's chain fields, drops the
+// row it would replace (misnamedCost).
 func (ls *listSession) putMisnamed(rel string, m *misnamedFile) bool {
-	if ls.misnamed[rel] == nil {
-		if len(rel) > state.MaxName || ls.bytes+nameRowCost(rel) > ls.capBytes {
-			return false
-		}
-		ls.bytes += nameRowCost(rel)
+	old := ls.misnamed[rel]
+	cost := misnamedCost(rel, m)
+	if old != nil {
+		cost -= misnamedCost(rel, old)
+	}
+	if old == nil && len(rel) > state.MaxName || cost > 0 && ls.bytes+cost > ls.capBytes {
+		ls.dropMisnamed(rel)
+		return false
+	}
+	if old == nil {
 		ls.noteRow(shardOf(rel), 1)
 	}
+	ls.bytes += cost
 	ls.misnamed[rel] = m
 	return true
 }
 
 // dropMisnamed drops the identification of the misnamed file rel.
 func (ls *listSession) dropMisnamed(rel string) {
-	if ls.misnamed[rel] != nil {
+	if m := ls.misnamed[rel]; m != nil {
 		delete(ls.misnamed, rel)
-		ls.bytes -= nameRowCost(rel)
+		ls.bytes -= misnamedCost(rel, m)
 		ls.noteRow(shardOf(rel), -1)
 	}
 }

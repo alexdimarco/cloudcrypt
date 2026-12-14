@@ -107,10 +107,16 @@ func wantTimersShare(t *testing.T, x *sentFix, when string, count, over, keys, l
 //     a minute before (F-223's 24-hour rule, design 7.1);
 //   - the share's bytes: with the share lowered to two entries' worth of
 //     bytes, two of three junk files of log/ keep a time;
-//   - the other kinds, which slice 4 does not fill, with their shares
-//     lowered to 2: a timers file holding three entries of each, as an
-//     earlier build could leave, keeps at the next Open the two oldest of
-//     each, and Status counts the six dropped.
+//   - the other kinds, with their shares lowered to 2: a timers file
+//     holding three entries of each, as an earlier build could leave, keeps
+//     at the next Open the two oldest of each, and Status counts the six
+//     dropped, one of each kind. Withholding judges Withheld at Open
+//     (F-233), so its entries are three tags that a merged segment's seen
+//     list names withheld, as an earlier build would have found them, not
+//     junk, which withholding rightly drops (the main Claude session's
+//     decision E1 of 2026-12-14): withholding keeps the two oldest, Status
+//     counting them withheld, and finds the third again past the share,
+//     which Status counts once.
 //
 // F-222 and F-223, whose report-only and older vault the test checks, stay
 // in ci/rules-later.txt until slice 5, so it cites F-188, whose first-seen
@@ -128,7 +134,9 @@ func wantTimersShare(t *testing.T, x *sentFix, when string, count, over, keys, l
 // counts 6 not delivered and none past the share, and the bytes case 3 and
 // none); or bound the share by its entries alone, not their bytes (the
 // bytes case keeps three); or drop no entry of the other kinds (the other
-// kinds' case keeps three of each).
+// kinds' case keeps three of each); or count a withheld tag that the share
+// dropped at Open both as dropped and as found past the share (the other
+// kinds' case counts 7).
 func TestTimersKeepSentinelClocks(t *testing.T) {
 	t.Run("the share of unknown names, a cut-short segment, a removal and a recorded key file", func(t *testing.T) {
 		x := newSentFix(t, "timers share", func(o *Options, _ string) {
@@ -219,6 +227,14 @@ func TestTimersKeepSentinelClocks(t *testing.T) {
 				sh.waitingForKey, sh.dataMissing, sh.withheld, sh.orphanRoots, sh.waitingRuns, sh.unreadable = 2, 2, 2, 2, 2, 2
 			})
 		})
+		// Withholding judges Withheld at each listing of log/, Open's
+		// included (F-233; sub-step 8's part 6), so each entry of it is a
+		// tag withholding keeps: a merged segment's seen list names it at a
+		// sequence number no delivered segment reaches (F-108). That
+		// segment, of a tag of its own, merges at the Open below.
+		withheld := []format.SeenEntry{{Tag: [16]byte{0xf1}, Seq: 5}, {Tag: [16]byte{0xf2}, Seq: 5}, {Tag: [16]byte{0xf3}, Seq: 5}}
+		seg := segmentSeen(x.lv.tv, x.lv.k1, 0xf0, 1, [32]byte{}, withheld, folderPut(0xf0, 1, 1))
+		plantFile(t, x.root, "log/"+segName(seg), seg)
 		x.v.Close()
 		d, err := state.Open(x.o.StateRoot, x.lv.tv.ID)
 		if err != nil {
@@ -235,7 +251,7 @@ func TestTimersKeepSentinelClocks(t *testing.T) {
 			id := junkID(fmt.Sprint("other kinds ", i))
 			tm.WaitingForKey = append(tm.WaitingForKey, state.WaitingSegment{ObjectID: id, FirstSeen: at})
 			tm.DataMissing = append(tm.DataMissing, state.MissingObject{ObjectID: id, FirstSeen: at})
-			tm.Withheld = append(tm.Withheld, state.WithheldTag{Tag: id, FirstSeen: at})
+			tm.Withheld = append(tm.Withheld, state.WithheldTag{Tag: withheld[i].Tag, Seq: withheld[i].Seq, FirstSeen: at})
 			tm.OrphanRoots = append(tm.OrphanRoots, state.OrphanRoot{Node: id, FirstSeen: at})
 			tm.WaitingRuns = append(tm.WaitingRuns, state.WaitingRun{Tag: id, FirstSeen: at})
 			tm.UnreadableKeyFiles = append(tm.UnreadableKeyFiles, state.UnreadableKeyFile{ObjectID: id, FirstSeen: at})
@@ -244,7 +260,10 @@ func TestTimersKeepSentinelClocks(t *testing.T) {
 			t.Fatal(err)
 		}
 		d.Close()
-		x.clock.Advance(time.Minute)
+		// Withholding sets a first-seen time ahead of the clock to now, as
+		// after the clock went back (design 6.4), so the clock is put past
+		// the planted times.
+		x.clock.Set(fakeEpoch.Add(4 * time.Hour))
 		x.v = mustOpen(t, x.wrap(), x.lv.u, x.o)
 		tm = loadTimers(t, x.o.StateRoot, x.lv.tv.ID)
 		oldest := []time.Time{fakeEpoch.Add(2 * time.Hour), fakeEpoch.Add(time.Hour)}
@@ -259,6 +278,7 @@ func TestTimersKeepSentinelClocks(t *testing.T) {
 			{"WaitingRuns", firsts(tm.WaitingRuns, func(x state.WaitingRun) int64 { return x.FirstSeen })},
 			{"UnreadableKeyFiles", firsts(tm.UnreadableKeyFiles, func(x state.UnreadableKeyFile) int64 { return x.FirstSeen })},
 		} {
+			t.Logf("after Open, timers keeps %d entries of %s, first seen %v", len(kind.times), kind.name, kind.times)
 			ok := len(kind.times) == len(oldest)
 			for i := 0; ok && i < len(oldest); i++ {
 				ok = kind.times[i] == oldest[i].UnixNano()
@@ -267,8 +287,15 @@ func TestTimersKeepSentinelClocks(t *testing.T) {
 				t.Errorf("after Open, timers keeps %d entries of %s, first seen %v; want the two oldest, %v", len(kind.times), kind.name, kind.times, oldest)
 			}
 		}
-		if n := x.v.Status().Overflow.Timers; n != 6 {
+		st := x.v.Status()
+		t.Logf("Status counts %d past the shares and %d tags withheld", st.Overflow.Timers, st.Waiting.Withheld.Count)
+		if n := st.Overflow.Timers; n != 6 {
 			t.Errorf("Status counts %d past the shares; want 6, one of each kind", n)
+		}
+		// The entries of Withheld were judged at Open, not merely kept as
+		// loaded: withholding holds the two oldest tags withheld.
+		if n := st.Waiting.Withheld.Count; n != 2 {
+			t.Errorf("Status counts %d tags withheld; want 2, the two whose times timers keeps", n)
 		}
 	})
 }

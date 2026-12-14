@@ -83,7 +83,9 @@ func (c segClass) refusal() bool {
 // steps 2 and 3): no key held for the id gives segNoKey, and no key that
 // authenticates it gives segNotAuthentic. A key that authenticates it
 // decides: a body refused past its seal is segRefused (F-116), one holding
-// an unknown must-understand item is segHeld (F-036), and one that opens is
+// an unknown must-understand item is segHeld (F-036), returned with what
+// format gives of it, its header and body fields with no record, whose
+// chain fields the listing keeps (segChain), and one that opens is
 // returned with segAdmitted, which here says only that it opened: whether
 // it is admitted or waits under a retired key is the caller's to decide
 // (design 5.5 steps 4 and 5). The ring's candidate keys are tried as its
@@ -109,7 +111,7 @@ func openSegment(ring *keyRing, keyID [16]byte, b []byte) (*format.Segment, segC
 		case err != nil:
 			return nil, segRefused
 		case held:
-			return nil, segHeld
+			return seg, segHeld
 		}
 		return seg, segAdmitted
 	}

@@ -234,6 +234,14 @@ type listSession struct {
 	// past the share keeps its entry in unlisted, for its tries and for the
 	// sentinel, with no first-seen time (firstSeen 0).
 	use shareUse
+	// withheld holds, by device tag, each tag withholding found withheld
+	// (lister.withhold; F-233), what timers.Withheld keeps across restarts,
+	// within S4-10's share of that kind; withheldOver counts the tags the
+	// last check found withheld past the share, which keep no time. listsDirty
+	// is set once withheld changed since timers took it (Vault.saveTimers).
+	withheld     map[[16]byte]*withheldTag
+	withheldOver int
+	listsDirty   bool
 }
 
 // namedFile is a file of log/ read under its own name that is not in the
@@ -241,13 +249,40 @@ type listSession struct {
 // merged and opens under no key held (segSeenWaiting): its class
 // (design 5.5), the key id that class rests on, and the keys epoch it was
 // classified at (listSession.keys), since a class that rests on the keys
-// held is read again once they change (segClass.keyBound).
+// held is read again once they change (segClass.keyBound); and, for a
+// segment held for a newer format (F-036) or under a retired key (S4-2),
+// its chain fields (segChain).
 type namedFile struct {
 	sig   fileSig
 	class segClass
 	key   [16]byte
 	keys  uint64
 	epoch uint64
+	chain *segChain
+}
+
+// segChain is what a row of the listing keeps of a delivered segment held
+// for a newer format (F-036) or waiting under a retired key (S4-2), beside
+// its key id, which the row's key is: its chain fields, the device tag,
+// sequence number and previous-segment hash of its authenticated body,
+// which withholding reads (F-233; lister.withhold) and slice 6's walks will
+// (the slice 4 plan's 2.3 and 4.9; the note of 2026-12-12 beside its
+// sub-step 8). A row that keeps them counts chainCost more toward S4-11's
+// budget (caps.go). Rows of no other class keep any: a segment waiting for
+// its key keeps its body sealed, one refused or not authentic gives no
+// field to trust, and one merged is the seen set's.
+type segChain struct {
+	tag  [16]byte
+	seq  uint64
+	prev [32]byte
+}
+
+// chainOf returns the chain fields of the opened segment seg, nil for nil.
+func chainOf(seg *format.Segment) *segChain {
+	if seg == nil {
+		return nil
+	}
+	return &segChain{tag: seg.DeviceTag, seq: seg.Seq, prev: seg.Prev}
 }
 
 // arrival is a file of log/ not delivered or not ready, or a shard folder
@@ -268,8 +303,9 @@ type arrival struct {
 // misnamedFile is the identification of a misnamed file of log/: its size
 // and time as listed when it was read, its object id, and, once this
 // session classified it, its class, the key id that rests on and the keys
-// epoch it was classified at; an identification timers gave back after a
-// restart has no class yet (segUnclassified).
+// epoch it was classified at, with the chain fields of a segment held for a
+// newer format or under a retired key (segChain); an identification timers
+// gave back after a restart has no class yet (segUnclassified).
 type misnamedFile struct {
 	sig   fileSig
 	id    wire.ObjectID
@@ -277,6 +313,7 @@ type misnamedFile struct {
 	key   [16]byte
 	keys  uint64
 	epoch uint64
+	chain *segChain
 }
 
 // misRefusal is a misnamed file of log/ refused since the last full
@@ -333,6 +370,13 @@ func newListSession(t *state.Timers, capBytes int, sh timerShares, keyUse shareU
 		recheck:    map[string]bool{},
 		unlisted:   map[string]*arrival{},
 		farFailed:  map[string]bool{},
+		withheld:   map[[16]byte]*withheldTag{},
+	}
+	// The tags found withheld keep their first-seen times across a restart,
+	// as timers loaded them within S4-10's share of their kind
+	// (sessionState.fitTimers).
+	for _, w := range t.Withheld {
+		ls.withheld[w.Tag] = &withheldTag{seq: w.Seq, first: w.FirstSeen}
 	}
 	for _, m := range t.Misnamed {
 		if strings.HasPrefix(m.Name, "log/") {
@@ -426,9 +470,13 @@ type listFacts struct {
 	overSegments, overFolders int
 	// overTimers counts the files of log/ that S4-10's share of unknown
 	// names passed over, as the last listing of each shard folder counted
-	// them, and the shard folders of log/ and packs/ that cannot be listed
-	// and keep no first-seen time past it (Status.Overflow.Timers).
+	// them, the shard folders of log/ and packs/ that cannot be listed and
+	// keep no first-seen time past it, and the tags found withheld past
+	// S4-10's share of their kind (Status.Overflow.Timers).
 	overTimers int
+	// withheld holds the first-seen times of the tags withholding found
+	// withheld (F-233; Status.Waiting.Withheld).
+	withheld []time.Time
 }
 
 // listFolder lists log/ and packs/ and identifies the files of log/ that
@@ -517,6 +565,7 @@ func (v *Vault) listFolder(ctx context.Context, now time.Time, atOpen bool, asid
 				l.endCopies()
 			}
 			l.judge()
+			l.withhold()
 		}
 	}
 	if full {
@@ -550,6 +599,7 @@ func (v *Vault) saveTimers() error {
 		v.ss.timersCutUnsaved = false
 	}
 	v.ss.timers = t
+	v.list.listsDirty = false
 	return v.sent.save(v.ss.dir, v.seen)
 }
 
@@ -687,8 +737,9 @@ func (ls *listSession) dueShards(now time.Time) map[string]bool {
 // [judgement: timers.NotDelivered names files, and F-188's clock is the
 // same for a folder]; and the identification of each misnamed file of log/;
 // each in name order after the entries of other folders, which are kept as
-// t holds them. It returns t itself, and false, when the entries of log/
-// and packs/ are those t holds.
+// t holds them; and, once they changed (listsDirty), the tags withholding
+// found withheld, in byte order of tag. It returns t itself, and false,
+// when the entries of log/ and packs/, and those lists, are those t holds.
 func (ls *listSession) timers(t *state.Timers) (*state.Timers, bool) {
 	inLog := func(name string) bool { return strings.HasPrefix(name, "log/") }
 	listed := func(name string) bool { return inLog(name) || strings.HasPrefix(name, "packs/") }
@@ -710,13 +761,20 @@ func (ls *listSession) timers(t *state.Timers) (*state.Timers, bool) {
 		m := ls.misnamed[rel]
 		mis = append(mis, state.MisnamedFile{Name: rel, Size: uint64(m.sig.size), ModTime: m.sig.mtime, ObjectID: m.id})
 	}
-	if slices.Equal(nd, slices.DeleteFunc(slices.Clone(t.NotDelivered), func(f state.NotDeliveredFile) bool { return !listed(f.Name) })) &&
+	if !ls.listsDirty && slices.Equal(nd, slices.DeleteFunc(slices.Clone(t.NotDelivered), func(f state.NotDeliveredFile) bool { return !listed(f.Name) })) &&
 		slices.Equal(mis, slices.DeleteFunc(slices.Clone(t.Misnamed), func(m state.MisnamedFile) bool { return !inLog(m.Name) })) {
 		return t, false
 	}
 	out := *t
 	out.NotDelivered = append(slices.DeleteFunc(slices.Clone(t.NotDelivered), func(f state.NotDeliveredFile) bool { return listed(f.Name) }), nd...)
 	out.Misnamed = append(slices.DeleteFunc(slices.Clone(t.Misnamed), func(m state.MisnamedFile) bool { return inLog(m.Name) }), mis...)
+	if ls.listsDirty {
+		out.Withheld = make([]state.WithheldTag, 0, len(ls.withheld))
+		for _, tag := range slices.SortedFunc(maps.Keys(ls.withheld), func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) }) {
+			w := ls.withheld[tag]
+			out.Withheld = append(out.Withheld, state.WithheldTag{Tag: tag, Seq: w.seq, FirstSeen: w.first})
+		}
+	}
 	return &out, true
 }
 
@@ -770,7 +828,10 @@ func (ls *listSession) facts(current map[[16]byte]bool) *listFacts {
 	f.overSegments += ls.overFar.files
 	f.newerFiles += ls.overFar.newer
 	f.held += ls.overFar.held
-	f.overTimers += ls.overFar.timers
+	f.overTimers += ls.overFar.timers + ls.withheldOver
+	for _, w := range ls.withheld {
+		f.withheld = append(f.withheld, time.Unix(0, w.first))
+	}
 	for _, n := range ls.farFolders {
 		f.overFolders += n
 	}
@@ -2038,7 +2099,7 @@ func (l *lister) read(it store.Item, rel string, sig fileSig, claimed wire.Objec
 		return nil
 	}
 	l.ls.dropArriving(rel)
-	c, key, err := l.classify(id, rel, sig, b)
+	c, key, chain, err := l.classify(id, rel, sig, b)
 	if err != nil {
 		return err
 	}
@@ -2049,7 +2110,7 @@ func (l *lister) read(it store.Item, rel string, sig fileSig, claimed wire.Objec
 	cur := l.ls.epoch
 	if !fits {
 		l.ls.dropMisRefused(rel)
-		if l.ls.putMisnamed(rel, &misnamedFile{sig: sig, id: id, class: c, key: key, keys: l.ls.keys, epoch: cur}) {
+		if l.ls.putMisnamed(rel, &misnamedFile{sig: sig, id: id, class: c, key: key, keys: l.ls.keys, epoch: cur, chain: chain}) {
 			l.addCopy(rel, id)
 			return nil
 		}
@@ -2082,7 +2143,7 @@ func (l *lister) read(it store.Item, rel string, sig fileSig, claimed wire.Objec
 	switch {
 	case r != nil && c != segSeenWaiting, c == segAdmitted:
 		l.ls.dropNamed(id)
-	case !l.ls.putNamed(id, &namedFile{sig: sig, class: c, key: key, keys: l.ls.keys, epoch: cur}):
+	case !l.ls.putNamed(id, &namedFile{sig: sig, class: c, key: key, keys: l.ls.keys, epoch: cur, chain: chain}):
 		l.overflow(c, key)
 	}
 	return nil
@@ -2128,15 +2189,17 @@ func (l *lister) read(it store.Item, rel string, sig fileSig, claimed wire.Objec
 //     puts keys/ before any segment), the segment being read again at the
 //     first listing after the layout is put right, which is full.
 //
-// A failed write of a facts file is its only error.
-func (l *lister) classify(id wire.ObjectID, rel string, sig fileSig, b []byte) (segClass, [16]byte, error) {
+// With a class that rests on a segment held for a newer format or under a
+// retired key, it returns that segment's chain fields (segChain), and nil
+// with any other. A failed write of a facts file is its only error.
+func (l *lister) classify(id wire.ObjectID, rel string, sig fileSig, b []byte) (segClass, [16]byte, *segChain, error) {
 	if r := l.set.row(id); r != nil {
 		key := l.set.keyID(r)
 		if r.unmerged() && l.pending[id] == nil {
 			if h, _, err := format.ParseSegment(b); err == nil && h.KeyID == key {
 				seg, c := openSegment(l.ring, key, b)
 				if c != segAdmitted {
-					return segSeenWaiting, key, nil
+					return segSeenWaiting, key, nil, nil
 				}
 				p := &pendingSeg{id: id, rel: rel, key: key, size: uint32(len(b))}
 				l.held += pendingCost(rel)
@@ -2144,41 +2207,43 @@ func (l *lister) classify(id wire.ObjectID, rel string, sig fileSig, b []byte) (
 				l.pending[id] = p
 			}
 		}
-		return segMerged, key, nil
+		return segMerged, key, nil, nil
 	}
 	if p := l.pending[id]; p != nil {
 		if p.fresh && p.rel != rel && rel == format.SegmentPath(id) {
 			l.correctPending(p, rel, sig, len(b))
 		}
-		return segAdmitted, p.key, nil
+		return segAdmitted, p.key, nil, nil
 	}
 	if n := l.ls.namedOf(id); n != nil && n.class != segRefused && n.class != segAdmitted && n.class != segMerged && !(n.class.keyBound() && n.keys != l.ls.keys) {
-		return n.class, n.key, nil
+		return n.class, n.key, n.chain, nil
 	}
 	if r := l.ls.refused[id]; r != nil && !(r.class.keyBound() && r.keys != l.ls.keys) {
-		return r.class, [16]byte{}, nil
+		return r.class, [16]byte{}, nil, nil
 	}
 	h, _, err := format.ParseSegment(b)
 	if err != nil {
-		return headerClass(err), [16]byte{}, nil
+		return headerClass(err), [16]byte{}, nil, nil
 	}
 	seg, c := openSegment(l.ring, h.KeyID, b)
 	switch {
+	case c == segHeld:
+		return c, h.KeyID, chainOf(seg), nil
 	case c != segAdmitted:
-		return c, h.KeyID, nil
+		return c, h.KeyID, nil, nil
 	case !l.current[h.KeyID]:
-		return segRetired, h.KeyID, nil
+		return segRetired, h.KeyID, chainOf(seg), nil
 	case l.ss.durableBad, l.keysAside:
-		return segAdmitted, h.KeyID, nil
+		return segAdmitted, h.KeyID, nil, nil
 	}
 	if err := l.ss.saveFacts(id, factsOf(seg)); err != nil {
-		return 0, h.KeyID, err
+		return 0, h.KeyID, nil, err
 	}
 	p := &pendingSeg{id: id, rel: rel, key: h.KeyID, fresh: true, size: uint32(len(b)), entry: seenEntryOf(b, id, seg, sig.mtime)}
 	l.held += pendingCost(rel) + foldTagCost*l.tags.add(id, &p.entry, seg.Seen)
 	l.keep(p, seg, len(b))
 	l.pending[id] = p
-	return segAdmitted, h.KeyID, nil
+	return segAdmitted, h.KeyID, nil, nil
 }
 
 // correctPending gives p, a segment admitted in this batch from a file

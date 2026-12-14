@@ -842,3 +842,91 @@ func (f *tagFold) apply(t *state.SeenTags, budget int) (*state.SeenTags, int) {
 	}
 	return &state.SeenTags{Tags: out}, n - keep
 }
+
+// withheldTag is what the session keeps of a device tag withholding found
+// withheld (F-233): the highest sequence number that merged segments' seen
+// lists name, which no delivered segment of the tag reaches, and when this
+// device first found the tag withheld, in nanoseconds since the Unix epoch
+// (timers.Withheld).
+type withheldTag struct {
+	seq   uint64
+	first int64
+}
+
+// withhold is withholding (F-233; design 5.6; the slice 4 plan's 3.2 step
+// 8, built in its sub-step 8), once a listing of log/ ends: a tag of
+// seen/tags whose highest sequence number that merged segments' seen lists
+// name (HighestNamed) no delivered segment of the tag reaches is withheld.
+// Delivered here is merged (HighestSeq), held for a newer format (F-036) or
+// waiting under a retired key (S4-2), as the chain fields that the
+// listing's rows keep of those give their tags and sequence numbers
+// (segChain); a segment waiting for its key keeps its tag sealed, so it
+// cannot count, nor can any other segment of log/ the device cannot read
+// [the plan's judgement]; one past the budget of S4-11 keeps no row, and so
+// counts for no tag, its tag being warned withheld meanwhile [judgement:
+// warn-only]. The seen lists of segments that are not merged never count
+// (F-185), a held segment's included, whose use is slice 6's (F-234). The
+// refused and hold-held cases of F-233 are slice 6's (M2R-45).
+//
+// A tag withheld keeps the time this device first found it so, within
+// S4-10's share of the kind (timerShares.withheld), while it stays
+// withheld, whatever higher sequence number the seen lists name meanwhile,
+// across restarts (timers.Withheld); one past the share keeps no time and is
+// counted in Status.Overflow.Timers. A tag no longer withheld, or no longer
+// in seen/tags, whose budget dropped it (the plan's 5.7), loses its time.
+// Status counts the tags withheld and reports them after Limits.Grace
+// (Status.Waiting.Withheld). It never makes a view report-only: this device
+// never saw those segments (design 6.6, C7; M2-D33).
+func (l *lister) withhold() {
+	ls := l.ls
+	reach := map[[16]byte]uint64{}
+	note := func(c *segChain) {
+		if c != nil && c.seq > reach[c.tag] {
+			reach[c.tag] = c.seq
+		}
+	}
+	for b := range ls.named {
+		for _, n := range ls.named[b] {
+			note(n.chain)
+		}
+	}
+	for _, m := range ls.misnamed {
+		note(m.chain)
+	}
+	now := max(l.now.UnixNano(), 1)
+	withheld := map[[16]byte]uint64{}
+	if t := l.ss.seenTags; t != nil {
+		for _, e := range t.Tags {
+			if e.HighestNamed > e.HighestSeq && reach[e.Tag] < e.HighestNamed {
+				withheld[e.Tag] = e.HighestNamed
+			}
+		}
+	}
+	for tag, w := range ls.withheld {
+		named, ok := withheld[tag]
+		switch {
+		case !ok:
+			delete(ls.withheld, tag)
+		case w.seq != named || w.first > now:
+			// A time ahead of now, after the clock went back, is set to now
+			// (design 6.4).
+			w.seq, w.first = named, min(w.first, now)
+		default:
+			continue
+		}
+		ls.listsDirty = true
+	}
+	share := l.v.o.timerShares().withheld
+	ls.withheldOver = 0
+	for _, tag := range slices.SortedFunc(maps.Keys(withheld), func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) }) {
+		if ls.withheld[tag] != nil {
+			continue
+		}
+		if len(ls.withheld) >= share {
+			ls.withheldOver++
+			continue
+		}
+		ls.withheld[tag] = &withheldTag{seq: withheld[tag], first: now}
+		ls.listsDirty = true
+	}
+}

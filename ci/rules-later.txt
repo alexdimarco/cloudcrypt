@@ -49,7 +49,7 @@ F-229 M2 No write against a stale view is the engine's commit path, M2's slice 5
 F-230 M2 A new version ending its base's whole group is the engine's commit path, M2's slice 5 (TestCommitNamesWholeGroup, TestCommitDiscardsAllIsDelete).
 F-231 M2 The batching floor is the engine's commit path, M2's slice 5 (TestCommitFloor).
 F-232 M2 One commit is one segment, and a batch too large is refused before anything is written: the engine's commit path, M2's slice 5 (TestBatchTooLargeWritesNothing, TestSplitBatchKeepsUnits).
-F-233 M2 Withholding, warn-only, is the engine's reading, M2's slice 4 (TestWithholdingWarnOnly).
+F-233 M2 Withholding, warn-only, is built in M2's slice 4, whose TestWithholdingWarnOnly cites F-108 and F-036; the line stays until slice 6, which builds its hold and refused clauses (the slice 4 plan's decision Q6; M2R-15).
 F-234 M2 Using a newer-format segment's body fields for the filter needs format.OpenSegmentChain (slice 1) and the acceptance filter, M2's slice 6, whose tests bring the test.
 F-235 M2 A segment the filter refused still supplying inline chunks is the engine's read path with the acceptance filter, M2's slice 6.
 
