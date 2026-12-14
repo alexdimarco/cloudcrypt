@@ -150,8 +150,9 @@ func wantTimersShare(t *testing.T, x *sentFix, when string, count, over, keys, l
 // at once, and the recorded key file's name keeps no time); or count a file
 // passed over as a place that could hold any seen segment (the removal is
 // not report-only at once); or give every unknown name a time (the junk
-// counts 6 not delivered and none past the share, and the bytes case 3 and
-// none); or bound the share by its entries alone, not their bytes (the
+// counts 6 not delivered and none past the share, the bytes case 3 and
+// none, and the shard folders' and wrong-password cases find no share
+// full); or bound the share by its entries alone, not their bytes (the
 // bytes case keeps three); or drop no entry of the other kinds (the other
 // kinds' case keeps three of each); or count a withheld tag or a missing
 // pack that the share dropped at Open both as dropped and as found past

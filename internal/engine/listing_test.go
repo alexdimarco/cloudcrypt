@@ -1498,7 +1498,7 @@ func unlistableFolderNewFile(t *testing.T, lv *listingVault) {
 		t.Errorf("timers gives log/%s, which this device never saw before, the first-seen time %v (%v), want the one of the listing that first listed it, %v, not the folder's: F-188 counts from when the device first saw the file", late, got, ok, listed)
 	}
 	if got, ok := firstSeenOf(tm, "log/"+waiting); !ok || !got.Equal(listed) {
-		t.Errorf("timers gives log/%s, the copy of a segment under a key this device does not hold, the first-seen time %v (%v), want the one of the listing that first found it not ready, %v: the folder's time stands only for the files of seen segments", waiting, got, ok, listed)
+		t.Errorf("timers gives log/%s, the copy of a segment under a key this device does not hold, the first-seen time %v (%v), want the one of the listing that first found it not ready, %v: each file keeps its own first-seen time", waiting, got, ok, listed)
 	}
 	wantWait(t, "once the folder can be listed and three of its files cannot be read", v.Status().Waiting.NotDelivered, 3, 0, listed)
 	clock.Set(listed.Add(o.Limits.Grace - time.Minute))

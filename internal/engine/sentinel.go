@@ -47,8 +47,8 @@ import (
 //     ready); a file of log/ under another name, not ready, whose file name
 //     begins with its object id in lower-case hexadecimal, as every sync
 //     client's conflict or rename name keeps it; a sync client's placeholder
-//     whose file name wraps its file name, as iCloud's "<name>.icloud" stub
-//     does, whatever the placeholder reads as (placeholderOf); a shard folder
+//     whose file name wraps its file name, visible, as "<name>.icloud",
+//     whatever the placeholder reads as (placeholderOf); a shard folder
 //     of log/ that cannot be listed now (not ready, or past the budget of
 //     folders and failed at the last full listing) whose name begins with its
 //     shard name, as a sync client's "<xx> (1)" does; a copy the session
@@ -60,8 +60,9 @@ import (
 // The name hints only grant the wait, and fail closed: a copy renamed to a
 // name without its object id, a file moved into another shard's folder, a
 // placeholder past the budget of S4-11, and a placeholder whose name begins
-// with ".", which no listing gives the engine (F-017), count as missing
-// (the dated notes beside F-222 and beside the plan's sub-step 8).
+// with ".", which no listing gives the engine (F-017), iCloud's own stub
+// among them, count as missing (the dated notes beside F-222 and beside the
+// plan's sub-step 8; the main Claude session's decision E2 of 2026-12-14).
 //
 // While a listing goes, each shard folder of log/ that it lists whole, or
 // finds gone, is folded (lister.foldShard): a row of it that the same rule
@@ -775,12 +776,13 @@ func idPrefix(rel string) (wire.ObjectID, bool) {
 // placeholderOf returns the object id of the segment whose file name
 // "<32 lower-case hexadecimal characters>.ccj" the file name of rel, a name
 // of log/ relative to the vault folder, wraps as a sync client's placeholder
-// that renames the file: iCloud's stub "<name>.icloud", with or without the
-// "." that hides it (docs/sync-root-markers.md, iCloud Drive on macOS: "a
-// hidden stub whose name ends in .icloud" [recall, as that file marks it];
-// the main Claude session's decision D1). A listing never gives the engine a
-// name that begins with "." (F-016, F-017; store.Store.List), so only the
-// other form reaches it.
+// that renames the file, "<name>.icloud", with or without a leading "."
+// (the main Claude session's decision D1). iCloud's own stub is the hidden
+// form (docs/sync-root-markers.md, iCloud Drive on macOS: "a hidden stub
+// whose name ends in .icloud" [recall, as that file marks it]), and a
+// listing never gives the engine a name that begins with "." (F-016, F-017;
+// store.Store.List), so only the visible form, which is not known to be
+// iCloud's, reaches it: a residual (decision E2 of 2026-12-14).
 func placeholderOf(rel string) (wire.ObjectID, bool) {
 	base := rel[strings.LastIndexByte(rel, '/')+1:]
 	inner, ok := strings.CutSuffix(strings.TrimPrefix(base, "."), ".icloud")

@@ -1259,8 +1259,9 @@ func (ss *sessionState) reportOnly() bool { return len(ss.damaged) > 0 || len(ss
 // own/chain with the own shard of its latest line, refused, timers and
 // accepted, and the sentinel/xx file of each shard of the seen set that has
 // rows (the first-missing times of sub-step 8's sentinel), a rebuildable
-// file that loads as empty but for one of a newer schema, as timers does. A file of a newer schema, or a durable one damaged in both
-// copies, is noted, and Open goes on read-only and report-only (design 6.1,
+// file that loads as empty but for one of a newer schema, as timers does.
+// A file of a newer schema, or a durable one damaged in both copies, is
+// noted, and Open goes on read-only and report-only (design 6.1,
 // M2R-25, S4-7); any other error, such as a copy that cannot be read now,
 // stops Open (design 6.3). Own, refused and accepted are loaded so that a
 // damaged one stops the vault now; the parts of the session that use them
