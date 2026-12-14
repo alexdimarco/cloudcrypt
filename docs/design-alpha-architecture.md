@@ -732,6 +732,8 @@ Effort scale (my judgement): S under a week, M one to three weeks, L three to si
 
 *(Note beside the original, 2026-12-09, by the main Claude session: M2 design decision M2-D41, with delta check condition M2R-44, noted after the slice 1 review (finding notes/general-note-overclaims, in the last pass over M2's decisions). Of the scenarios in M2's row of the table above, SC-01, SC-15, SC-17, SC-27 and SC-28 end M2 partial, since their mirror halves are M3's, and so does SC-44, since its segment budget needs the quiet window that M3's planner adds (M2 design 11.2, 9.3).)*
 
+*(Note beside the original, 2026-12-14, by the main Claude session: M7's row. On 2026-12-14 the owner chose option (b) of question Q32 of M2's slice 4 plan (`docs/plan-m2-slice4.md`, section 8.1): a device follows a key replacement only when the person types on that device a credential of the new key. The owner then held it until M7 ("hold b and continue"), since no build before M7 writes a key replacement. So M7's design takes (b) up, with the design round and checks of 2026-12-14 kept outside the repository. Their root finding is that a device which knows only older keys cannot tell the owner's replacement from one made by a holder of an older key, and no rule local to one device closed every order of arrival in those rounds [the main Claude session's records]; M7's own adversarial pass (key handling) decides it.)*
+
 ### M1 in detail (so its own design can start)
 
 *(Restated in revision 5, 2026-11-14, by the main Claude session, at the owner's request, for this repository: items 1, 2, 4, 8 and 11 and the exit changed, and the rest stands. The earlier text is kept in the private original.)*
