@@ -303,8 +303,8 @@ type Vault struct {
 	blind bool
 	// sent is the sentinel of the seen set (sentinel.go), read and changed
 	// only under the gate, and sfacts what its last verdict gives Status,
-	// replaced whole once state holds the first-missing times it rests on
-	// (saveListing).
+	// replaced whole as each verdict is shown, once the view is published
+	// with it (showVerdict).
 	sent   *sentinel
 	sfacts atomic.Pointer[sentFacts]
 	// otherVault is the other-vault fact of the last key-file pass whose

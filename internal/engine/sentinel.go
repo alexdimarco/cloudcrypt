@@ -236,9 +236,9 @@ func (s *sentinel) clear(b byte, i int) {
 
 // save writes the sentinel/xx file of each shard whose times changed, but
 // one of a newer schema (design 6.1), as timers is saved: with each batch of
-// a listing and once it ends (Vault.saveTimers). A failed save stops the
-// refresh before it publishes a view that rests on it (design 6.3), and the
-// shard is saved at the next save.
+// a listing and once it ends (Vault.saveTimers), and as the verdict is
+// judged, before packs/ is listed (Vault.showVerdict). A failed save stops
+// the refresh (design 6.3), and the shard is saved at the next save.
 func (s *sentinel) save(d stateDir, set *seenSet) error {
 	for b := range s.dirty {
 		if !s.dirty[b] || s.newer[b] {
@@ -665,6 +665,32 @@ func (l *lister) judge() {
 	}
 	s.more = total - len(h)
 	s.reportOnly, s.provisional = total > 0, false
+}
+
+// showVerdict makes the sentinel's verdict, judged once a listing of log/
+// ends (judge), the session's at once, before packs/ is listed (the plan's
+// 3.2 step 3): the sentinel/xx files whose first-missing times changed are
+// saved (sentinel.save; timers waits for the listing's end, its save being
+// the costly one), the view is published again when its report-only
+// changed, but at Open, which publishes once at its end, and Status takes
+// the verdict. So a refresh that fails after it, as when packs/ cannot be
+// listed, has kept the times and shows the verdict, and the next key-file
+// pass publishes no verdict that Status does not give (findings
+// verdict-unsaved-when-refresh-fails-after-judge and
+// packs-failure-hides-verdict of the reviews of the plan's sub-step 8,
+// parts 1 to 4). A failed save is returned once the view and Status show
+// the verdict, and its shards are saved at the next save [judgement: a
+// view turned report-only acts on nothing, and one turned back rests on
+// the listing that found the segments, not on state]. It reports whether
+// it published a view.
+func (v *Vault) showVerdict(atOpen bool) (published bool, err error) {
+	err = v.sent.save(v.ss.dir, v.seen)
+	if s := v.snap.Load(); !atOpen && s != nil && s.reportOnly != v.viewReportOnly() {
+		v.publishView(s.Snapshot)
+		published = true
+	}
+	v.sfacts.Store(&sentFacts{segs: v.sent.segs, more: v.sent.more})
+	return published, err
 }
 
 // sentFacts is what the sentinel's last verdict gives Status: the oldest

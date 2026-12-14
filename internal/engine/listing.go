@@ -527,10 +527,11 @@ type listFacts struct {
 // full listing, the plan's 3.2 step 0 says].
 //
 // Once log/ is listed, before packs/ is, the sentinel judges the seen set
-// (lister.judge; the plan's 3.2 step 3, built in its sub-step 8): each
-// shard folder of a seen row having been folded as its listing ended whole,
-// or as the listing began when it was gone (foldShard), a row found missing
-// as the listing went made the views it published after it report-only.
+// (lister.judge; the plan's 3.2 step 3, built in its sub-step 8), and its
+// verdict is saved and shown at once (Vault.showVerdict): each shard folder
+// of a seen row having been folded as its listing ended whole, or as the
+// listing began when it was gone (foldShard), a row found missing as the
+// listing went made the views it published after it report-only.
 //
 // Each delivered file of log/ it reads is classified (classify; design 5.5;
 // the plan's 3.2 step 4). The segments admitted under a current key, each
@@ -576,13 +577,20 @@ func (v *Vault) listFolder(ctx context.Context, now time.Time, atOpen bool, asid
 		}
 		if kind == store.KindSegment {
 			// The sentinel's verdict, once log/ is listed (the plan's 3.2
-			// step 3), before packs/ is: a refresh whose listing of packs/
-			// fails still judges the seen set.
+			// step 3), before packs/ is, saved and shown at once
+			// (showVerdict): a refresh whose listing of packs/ fails still
+			// judges the seen set, keeps the first-missing times and shows
+			// the verdict.
 			if full {
 				l.endCopies()
 			}
 			l.judge()
 			l.withhold()
+			shown, err := l.v.showVerdict(l.atOpen)
+			l.published = l.published || shown
+			if err != nil {
+				return l.published, err
+			}
 		}
 	}
 	if full {

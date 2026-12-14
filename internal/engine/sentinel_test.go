@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -94,29 +95,35 @@ func wantReportOnly(t *testing.T, v *Vault, when string, want bool, n int) {
 	}
 }
 
+// errPacksOut is the error the sentinel's fixture gives while packs/ itself
+// cannot be listed (sentFix.packsOut).
+var errPacksOut = errors.New("engine test: packs/ cannot be listed now")
+
 // sentFix is a vault folder whose three segments, of one shard, merged from
 // their shard folder, each at its correct name, as a sync client's folder
 // holds them, and a session of it, with a store whose calls the test fails:
 // Get of the files marked offline, the listing of the shard folders marked
 // closed, or, for a folder marked partial, a listing that hands one file
-// over and fails.
+// over and fails; and the shard times of packs/ while packsOut is set, so
+// that a refresh fails once log/ is listed.
 type sentFix struct {
-	t       *testing.T
-	lv      *listingVault
-	o       Options
-	clock   *fakeClock
-	root    string
-	s       *recordingFolder
-	segs    [][]byte
-	ids     []wire.ObjectID
-	tags    []byte
-	shard   string
-	v       *Vault
-	mu      sync.Mutex
-	offline map[string]bool // file names relative to log/
-	closed  map[string]bool // shard folders of log/
-	partial map[string]bool // shard folders whose ListEach hands one file over and fails
-	n       int
+	t        *testing.T
+	lv       *listingVault
+	o        Options
+	clock    *fakeClock
+	root     string
+	s        *recordingFolder
+	segs     [][]byte
+	ids      []wire.ObjectID
+	tags     []byte
+	shard    string
+	v        *Vault
+	mu       sync.Mutex
+	offline  map[string]bool // file names relative to log/
+	closed   map[string]bool // shard folders of log/
+	partial  map[string]bool // shard folders whose ListEach hands one file over and fails
+	packsOut bool
+	n        int
 }
 
 // newSentFix returns the fixture, its session opened; edit, when set, is
@@ -154,6 +161,9 @@ func newSentFix(t *testing.T, name string, edit func(*Options, string)) *sentFix
 	x.s.failCalls(func(c storeCall) error {
 		x.mu.Lock()
 		defer x.mu.Unlock()
+		if c.Kind == store.KindPack && c.Method == "ShardTimes" && x.packsOut {
+			return errPacksOut
+		}
 		if c.Kind != store.KindSegment {
 			return nil
 		}
@@ -243,6 +253,23 @@ func (x *sentFix) bumpFolder(folder string) {
 func (x *sentFix) offlineIn(folder string, on bool) {
 	for _, id := range x.ids {
 		x.set(x.offline, folder+"/"+id.String()+".ccj", on)
+	}
+}
+
+// packsDown makes packs/ itself unlistable, or listable again.
+func (x *sentFix) packsDown(on bool) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.packsOut = on
+}
+
+// failingRefresh refreshes once the clock is at t0 and d, and fails t
+// unless the refresh gives want.
+func (x *sentFix) failingRefresh(t0 time.Time, d time.Duration, want error) {
+	x.t.Helper()
+	x.clock.Set(t0.Add(d))
+	if _, err := x.v.Refresh(x.t.Context()); !errors.Is(err, want) {
+		x.t.Fatalf("%v after t0, the refresh gives %v, want %v", d, err, want)
 	}
 }
 
@@ -431,7 +458,14 @@ func sentinelIDs(n int) []wire.ObjectID {
 //   - a segment admitted from its shard folder's listing that handed its
 //     file over and then failed, its file then removed, is report-only at
 //     once when the folder is next listed whole: what a listing that failed
-//     part way found counts for no later listing.
+//     part way found counts for no later listing;
+//   - a refresh that fails once the verdict is judged, packs/ being
+//     unlistable or the save of a sentinel/xx file failing, shows the
+//     verdict in its view and in Status at once, not one refresh late, and
+//     state keeps the row's first-missing time, at once or once saves work
+//     again (findings verdict-unsaved-when-refresh-fails-after-judge and
+//     packs-failure-hides-verdict of the reviews of the sub-step's parts 1
+//     to 4).
 //
 // The rules it cites frame the cases above without being them: F-222, the
 // sentinel's own rule, stays in ci/rules-later.txt until slice 5 shows that
@@ -458,7 +492,10 @@ func sentinelIDs(n int) []wire.ObjectID {
 // rule's cases fail); or give a row admitted from a copy rowCopy whatever
 // became of the copy's identification (the admission case fails); or keep
 // what a listing that failed part way found at a row's correct name for the
-// next listing (the partial-listing case fails).
+// next listing (the partial-listing case fails); or show the verdict, and
+// save its first-missing times, only once the refresh has listed packs/
+// and saved timers (the cases of a refresh that fails once the verdict is
+// judged fail).
 func TestSentinelMissingSeenSegment(t *testing.T) {
 	t.Run("removal, copies, return and an arrival", missingRemovalCopiesArrival)
 	for _, past := range []bool{false, true} {
@@ -485,6 +522,8 @@ func TestSentinelMissingSeenSegment(t *testing.T) {
 	t.Run("a file in another shard's folder, that folder renamed (a cost)", missingMisplacedInRenamedFolder)
 	t.Run("a segment admitted from a copy, the copy removed", missingAdmittedFromCopy)
 	t.Run("a segment admitted from a listing that failed part way, its file removed", missingAdmittedInPartialListing)
+	t.Run("a refresh whose listing of packs fails once the verdict is judged", func(t *testing.T) { missingVerdictBeforeFailure(t, false) })
+	t.Run("a refresh whose save of the sentinel file fails", func(t *testing.T) { missingVerdictBeforeFailure(t, true) })
 }
 
 // missingRemovalCopiesArrival is 6.6's row of TestSentinelMissingSeenSegment.
@@ -1009,6 +1048,54 @@ func missingAdmittedInPartialListing(t *testing.T) {
 	x.report("its folder listed whole, Y's file gone", true, 1)
 }
 
+// missingVerdictBeforeFailure is the case of TestSentinelMissingSeenSegment
+// of a refresh that fails once the sentinel judged: packs/ cannot be listed
+// (save false), or the save of the sentinel/xx file fails (save true). The
+// refresh that finds a seen segment's file removed gives its error, and its
+// view and Status show the verdict at once, not one refresh late; with
+// packs/ unlistable, state keeps the row's first-missing time, and with the
+// save failing, Status gives the failure and state keeps the time once
+// saves work again (findings verdict-unsaved-when-refresh-fails-after-judge
+// and packs-failure-hides-verdict of the reviews of the sub-step's parts 1
+// to 4).
+func missingVerdictBeforeFailure(t *testing.T, save bool) {
+	var last func() *faultDir
+	x := newSentFix(t, "verdict before a failure", func(o *Options, _ string) {
+		if save {
+			*o, last = withFaultDir(*o)
+		}
+	})
+	want := error(errPacksOut)
+	if save {
+		want = errInjected
+		last().failCalls(func(call string) error {
+			if call == "SaveSentinelShard" {
+				return errInjected
+			}
+			return nil
+		})
+	} else {
+		x.packsDown(true)
+	}
+	removeFile(t, x.root, "log/"+x.file(0))
+	x.bumpFolder(x.shard)
+	t0 := x.clock.Now().Add(time.Minute)
+	x.failingRefresh(t0, 0, want)
+	x.report("the refresh that failed once the verdict was judged", true, 1)
+	if !save {
+		x.rowTime(0, t0)
+		return
+	}
+	if f := x.v.Status().LastStateWriteFailure; f == nil || !f.Time.Equal(t0) || f.Class != StateWriteFailed {
+		t.Errorf("Status gives the last failure %+v, want a write that failed at %v", f, t0)
+	}
+	last().failCalls(nil)
+	x.clock.Advance(time.Minute)
+	mustRefresh(t, x.v)
+	x.report("once saves work again", true, 1)
+	x.rowTime(0, t0)
+}
+
 // TestSentinelGraceForUndeliveredSeenSegment checks the sentinel's "present
 // but not delivered" (F-222, the grace the owner accepted on 2026-12-09;
 // design 5.6; F-018, F-188): a merged segment cut short at its name is not
@@ -1059,7 +1146,13 @@ func missingAdmittedInPartialListing(t *testing.T) {
 //   - with 200,000 rows waiting, a save after one row's time changed writes
 //     one shard's sentinel/xx file and allocates under 1 MiB, and a save
 //     with no change writes none (the note of 2026-12-14 beside the plan's
-//     question Q31).
+//     question Q31);
+//   - packs/ unlistable at every refresh, each failing once the verdict is
+//     judged: the row's first-missing time is kept from the first, the
+//     refresh at 24 hours shows report-only in its view and in Status, and
+//     a restart once packs/ is listable keeps the time (findings
+//     verdict-unsaved-when-refresh-fails-after-judge and
+//     packs-failure-hides-verdict).
 //
 // Scenario: SC-17 (partial).
 // Rules: F-018, F-188.
@@ -1075,7 +1168,8 @@ func missingAdmittedInPartialListing(t *testing.T) {
 // row's shard name, as a place that could hold the row (the renamed-folder
 // cases fail at once); or count no file under another name, not ready,
 // whose name begins with a row's object id (the renamed-file cases fail at
-// once).
+// once); or show the verdict, and save its first-missing times, only once
+// the refresh has listed packs/ and saved timers (the packs case fails).
 func TestSentinelGraceForUndeliveredSeenSegment(t *testing.T) {
 	t.Run("cut short at its name, then whole again", graceCutShort)
 	for _, c := range []struct {
@@ -1104,6 +1198,7 @@ func TestSentinelGraceForUndeliveredSeenSegment(t *testing.T) {
 		{"a placeholder in place of its file", gracePlaceholder},
 		{"the first-missing times of a shard at their cap", graceRowsCapped},
 		{"a save after one row's time changed, 200,000 rows waiting", graceSaveCost},
+		{"packs unlistable at every refresh", gracePacksUnlistable},
 	} {
 		t.Run(c.name, c.run)
 	}
@@ -1130,6 +1225,36 @@ func graceCutShort(t *testing.T) {
 	if _, ok := sentinelTimeOf(t, x.o.StateRoot, x.lv.tv.ID, x.ids[0]); ok {
 		t.Error("state still holds a first-missing time once the segment is whole")
 	}
+}
+
+// gracePacksUnlistable is the case of
+// TestSentinelGraceForUndeliveredSeenSegment of refreshes that fail once
+// the sentinel judged: a seen segment cut short at its name while packs/
+// cannot be listed, every refresh then failing. State keeps the row's
+// first-missing time from the first of them, the refresh at 24 hours shows
+// report-only in its view and in Status, not one refresh late, and once
+// packs/ can be listed a restart keeps the time (findings
+// verdict-unsaved-when-refresh-fails-after-judge and
+// packs-failure-hides-verdict of the reviews of the sub-step's parts 1 to
+// 4).
+func gracePacksUnlistable(t *testing.T) {
+	x := newSentFix(t, "packs unlistable", nil)
+	plantFile(t, x.root, "log/"+x.file(0), x.segs[0][:len(x.segs[0])/2])
+	x.touch(x.shard)
+	x.packsDown(true)
+	t0 := x.clock.Now().Add(time.Minute)
+	x.failingRefresh(t0, 0, errPacksOut)
+	x.report("cut short at its name, packs/ unlistable", false, 0)
+	x.rowTime(0, t0)
+	x.failingRefresh(t0, x.o.Limits.Grace-time.Minute, errPacksOut)
+	x.report("a minute before 24 hours, packs/ unlistable", false, 0)
+	x.failingRefresh(t0, x.o.Limits.Grace, errPacksOut)
+	x.report("at 24 hours, packs/ unlistable", true, 1)
+	x.packsDown(false)
+	x.clock.Set(t0.Add(x.o.Limits.Grace + time.Hour))
+	x.restart()
+	x.report("packs/ listable again, after a restart", true, 1)
+	x.rowTime(0, t0)
 }
 
 func graceRenamedAt20h(t *testing.T) {
