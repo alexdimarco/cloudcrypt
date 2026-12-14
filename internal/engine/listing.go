@@ -2011,7 +2011,7 @@ func (l *lister) keep(p *pendingSeg, seg *format.Segment, size int) {
 // review of the build of question Q31). The folder's time goes to the file
 // of any row the seen set holds when the folder is listed, one merged after
 // the folder could no longer be listed included, as from a copy in another
-// folder, for which the folder's time did not stand, so that file, which
+// folder, for which the folder's time did not stand, so its file, even one
 // this device never saw, can be counted past F-188's 24 hours at once
 // (finding seen-row-newer-than-folder-spell-takes-folder-time of that
 // review). It goes to a seen segment whose file is at its correct name,

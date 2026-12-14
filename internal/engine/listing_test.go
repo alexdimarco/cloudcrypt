@@ -959,6 +959,14 @@ var errUnlistable = errors.New("engine test: the shard folder cannot be listed n
 //     first-seen time of its own, and keeps it, not the folder's earlier one,
 //     once the folder is listed whole, so Status counts it past the grace
 //     only 24 hours after it was first seen.
+//   - The gone-row case (unlistableFolderGoneRow; finding
+//     prototype-wording-and-gone-rows of the same check): the files of a
+//     segment that accepting the folder dropped, whose row is kept gone
+//     (M2R-8) and never counts for the sentinel, at its correct name and a
+//     conflict copy that this device identified, are found not ready once
+//     their shard folder can be listed again after 30 hours; each takes a
+//     first-seen time of its own, not the folder's, the folder's time
+//     standing only for the files of seen segments that count.
 //   - The partial-listing-at-Open case (unlistableFolderPartialAtOpen;
 //     finding partial-listing-at-open-keeps-open-time-for-seen-file of the
 //     review of the build of the owner's decision on question Q31): a seen
@@ -972,14 +980,6 @@ var errUnlistable = errors.New("engine test: the shard folder cannot be listed n
 //     of its own and its folder's, so Status counts it past the grace 24
 //     hours after the folder's first-seen time; once it can be read, its
 //     segment merges and the count goes.
-//   - The gone-row case (unlistableFolderGoneRow; finding
-//     prototype-wording-and-gone-rows of the same check): the files of a
-//     segment that accepting the folder dropped, whose row is kept gone
-//     (M2R-8) and never counts for the sentinel, at its correct name and a
-//     conflict copy that this device identified, are found not ready once
-//     their shard folder can be listed again after 30 hours; each takes a
-//     first-seen time of its own, not the folder's, the folder's time
-//     standing only for the files of seen segments that count.
 //
 // Rules: F-188, F-023, F-017, F-014.
 // Break it by: stop the listing with the store's error when a shard folder
@@ -1173,13 +1173,13 @@ func TestUnlistableShardFolderNotReady(t *testing.T) {
 	t.Run("a listing of a folder that was not ready failing part way", func(t *testing.T) {
 		unlistableFolderPartial(t, lv)
 	})
-	// The partial-listing-at-Open case, from the review of the build of that
-	// decision.
-	t.Run("a seen segment's file handed over by an Open whose listing fails part way", func(t *testing.T) {
-		unlistableFolderPartialAtOpen(t, lv)
-	})
 	t.Run("a gone row's files in a folder listed again", func(t *testing.T) {
 		unlistableFolderGoneRow(t, lv)
+	})
+	// The partial-listing-at-Open case, from the review of the build of the
+	// owner's decision on question Q31.
+	t.Run("a seen segment's file handed over by an Open whose listing fails part way", func(t *testing.T) {
+		unlistableFolderPartialAtOpen(t, lv)
 	})
 }
 
