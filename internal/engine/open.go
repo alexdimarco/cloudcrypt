@@ -299,7 +299,17 @@ func (op *opener) hasVaultFile(vault [16]byte) bool {
 // joining (a nil a), has no mark, and compares with the newest delivered key
 // file of the vault, or of any vault for the zero id: a residual, since that
 // file may be junk or of a superseded key. The first-seen time is the one
-// timers holds, or now, as for a device joining, which keeps none.
+// timers holds, which Open and Unlock bring up to the reading of keys/
+// before they ask (sessionState.noteKeyFiles), or now for a device joining,
+// which keeps none. When timers is given, a key file it holds no time for,
+// one past S4-10's share of unknown names (keyFileTimers; timers.go),
+// counts as past Limits.Grace, so a wrong password gets format's one
+// refusal, not a wait, whatever junk sits past the share (finding
+// wrong-password-waits-while-share-full of the review of the slice 4
+// plan's sub-step 8, parts 3 and 4) [judgement: fail closed; while junk
+// fills the share, the right new password whose key file is still arriving
+// past it is called wrong until that file is delivered, against M2R-21, a
+// residual].
 //
 // Two residuals stay, each recorded in the plan. A device joining without
 // the vault id opens no state before a file opens, so it keeps no timers,
@@ -342,7 +352,10 @@ func (op *opener) arriving(rows []keyRow, vault [16]byte, timers *state.Timers, 
 			continue
 		}
 		seen, ok := first["keys/"+r.name]
-		if !ok || seen > now {
+		switch {
+		case !ok && timers != nil:
+			continue
+		case !ok || seen > now:
 			seen = now
 		}
 		if op.now.Sub(time.Unix(0, seen)) < op.o.Limits.Grace {

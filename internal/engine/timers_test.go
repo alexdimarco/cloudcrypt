@@ -9,6 +9,7 @@ package engine
 import (
 	"bytes"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -120,15 +121,29 @@ func wantTimersShare(t *testing.T, x *sentFix, when string, count, over, keys, l
 //     junk, which those checks rightly drop (the main Claude session's
 //     decision E1 of 2026-12-14): each check keeps the two oldest, Status
 //     counting them withheld or missing, and finds the third again past
-//     the share, which Status counts once.
+//     the share, which Status counts once;
+//   - shard folders that cannot be listed while the share, lowered to 2,
+//     is full: the fixture's shard folder keeps its first-seen time, a
+//     protected clock, which F-188's count in Status reads, past the grace
+//     24 hours after it, while the sentinel turns the view report-only 24
+//     hours after the rows' first-missing time; and a shard folder renamed
+//     "<xx> (1)", a name of another kind, keeps no time, is counted past
+//     the share, and keeps its entry, so its rows wait their 24 hours
+//     (finding shard-folder-clock-untested of the review of the plan's
+//     sub-step 8, parts 3 and 4);
+//   - a wrong password while a junk key file above the mark is past the
+//     share, lowered to 1: the file keeps no first-seen time, and the
+//     password gets format.ErrUnlock at Unlock and at Open, at once and 25
+//     hours on, never a wait; the right password then opens (finding
+//     wrong-password-waits-while-share-full, the same review).
 //
 // F-222 and F-223, whose report-only and older vault the test checks, stay
 // in ci/rules-later.txt until slice 5, so it cites F-188, whose first-seen
 // times the share keeps or drops, and F-018, the files not delivered at
 // well-formed names that fill it, the closest rules it checks in full
-// (decision Q7).
+// (decision Q7), and F-078, the one refusal of a wrong password.
 //
-// Rules: F-188, F-018.
+// Rules: F-188, F-018, F-078.
 // Break it by: keep the oldest not-delivered times within the share
 // whatever they are for, the recorded key file's competing with junk and a
 // file passed over marking no row (the cut-short segment turns report-only
@@ -140,7 +155,13 @@ func wantTimersShare(t *testing.T, x *sentFix, when string, count, over, keys, l
 // bytes case keeps three); or drop no entry of the other kinds (the other
 // kinds' case keeps three of each); or count a withheld tag or a missing
 // pack that the share dropped at Open both as dropped and as found past
-// the share (the other kinds' case counts 8).
+// the share (the other kinds' case counts 8); or give a shard folder of a
+// shard name a first-seen time only within the share (the shard folders'
+// case: the fixture's folder keeps no time); or drop the entry of a shard
+// folder that cannot be listed when its time does not fit the share (the
+// shard folders' case: the renamed folder's rows are report-only at once);
+// or give a key file that keeps no first-seen time the time now when a
+// password opens nothing (the wrong-password case waits).
 func TestTimersKeepSentinelClocks(t *testing.T) {
 	t.Run("the share of unknown names, a cut-short segment, a removal and a recorded key file", func(t *testing.T) {
 		x := newSentFix(t, "timers share", func(o *Options, _ string) {
@@ -315,6 +336,107 @@ func TestTimersKeepSentinelClocks(t *testing.T) {
 		if n := st.Waiting.DataMissing.Count; n != 2 {
 			t.Errorf("Status counts %d packs missing; want 2, the two whose times timers keeps", n)
 		}
+	})
+
+	t.Run("shard folders that cannot be listed while the share is full", func(t *testing.T) {
+		// A shard folder of a shard name keeps its first-seen time though
+		// the share is full, a protected clock, which F-188's count in
+		// Status reads; the sentinel reads the folder's entry, not its time.
+		x := newSentFix(t, "timers shard folder", func(o *Options, _ string) {
+			o.shares = lowShares(o, func(sh *timerShares) { sh.names = 2 })
+		})
+		plantJunk(t, x.root, x.shard, "junk of log/", false, 3)
+		x.clock.Advance(x.o.Limits.FullListing)
+		mustRefresh(t, x.v)
+		wantTimersShare(t, x, "junk", 2, 1, 0, 2)
+		x.set(x.closed, x.shard, true)
+		x.bumpFolder(x.shard)
+		x.clock.Advance(time.Minute)
+		closed := x.clock.Now()
+		mustRefresh(t, x.v)
+		folder := "log/" + x.shard + "/"
+		if got, ok := firstSeenOf(loadTimers(t, x.o.StateRoot, x.lv.tv.ID), folder); !ok || !got.Equal(closed) {
+			t.Errorf("timers gives %s, a shard folder of a shard name that cannot be listed, the first-seen time %v (%v) while the share is full; want %v, a protected clock", folder, got, ok, closed)
+		}
+		wantTimersShare(t, x, "its shard folder unlistable", 3, 1, 0, 3)
+		x.rowTimes(closed)
+		for _, step := range []struct {
+			d    time.Duration
+			past int
+			ro   bool
+			n    int
+		}{{x.o.Limits.Grace - time.Minute, 2, false, 0}, {x.o.Limits.Grace, 3, true, 3}} {
+			x.at(closed, step.d)
+			if w := x.v.Status().Waiting.NotDelivered; w.Count != 3 || w.PastGrace != step.past {
+				t.Errorf("%v after the folder could not be listed: Status counts %d not delivered, %d past the grace; want 3 and %d, the folder among them at 24 hours", step.d, w.Count, w.PastGrace, step.past)
+			}
+			x.report(fmt.Sprintf("%v after the folder could not be listed", step.d), step.ro, step.n)
+		}
+
+		// A shard folder of another name past the share keeps no time and is
+		// counted past it, and its entry stays, so the rows that its name
+		// could hold wait their 24 hours (foldersOut).
+		y := newSentFix(t, "timers renamed folder", func(o *Options, _ string) {
+			o.shares = lowShares(o, func(sh *timerShares) { sh.names = 2 })
+		})
+		plantJunk(t, y.root, y.shard, "junk of log/", false, 2)
+		y.clock.Advance(y.o.Limits.FullListing)
+		mustRefresh(t, y.v)
+		renamed := y.shard + " (1)"
+		renameFile(t, y.root, "log/"+y.shard, "log/"+renamed)
+		y.set(y.closed, renamed, true)
+		y.clock.Advance(time.Minute)
+		moved := y.clock.Now()
+		mustRefresh(t, y.v)
+		if got, ok := firstSeenOf(loadTimers(t, y.o.StateRoot, y.lv.tv.ID), "log/"+renamed+"/"); ok {
+			t.Errorf("timers gives log/%s/, a shard folder of another name past the share, the first-seen time %v; want none", renamed, got)
+		}
+		y.rowTimes(moved)
+		y.report("its shard folder renamed and unlistable, past the share", false, 0)
+		wantTimersShare(t, y, "its shard folder renamed and unlistable", 2, 1, 0, 2)
+		y.at(moved, y.o.Limits.Grace-time.Minute)
+		y.report("a minute before 24 hours", false, 0)
+		y.at(moved, y.o.Limits.Grace)
+		y.report("24 hours after", true, 3)
+	})
+
+	t.Run("a wrong password while a junk key file is past the share", func(t *testing.T) {
+		// Junk past the share keeps no first-seen time; a key file above the
+		// mark that keeps none counts as past the grace, so a wrong password
+		// gets format's one refusal at Open and at Unlock, not a wait (F-078;
+		// finding wrong-password-waits-while-share-full).
+		x := newSentFix(t, "timers wrong password", func(o *Options, _ string) {
+			o.shares = lowShares(o, func(sh *timerShares) { sh.names = 1 })
+		})
+		plantJunk(t, x.root, x.shard, "junk of log/", false, 1)
+		x.clock.Advance(x.o.Limits.FullListing)
+		mustRefresh(t, x.v)
+		key := plantJunk(t, x.root, x.shard, "junk of keys/ above the mark", true, 1)[0]
+		x.clock.Advance(time.Minute)
+		mustRefresh(t, x.v)
+		planted := x.clock.Now()
+		if got, ok := firstSeenOf(loadTimers(t, x.o.StateRoot, x.lv.tv.ID), key); ok {
+			t.Fatalf("timers gives %s, junk past the share, the first-seen time %v; want none", key, got)
+		}
+		wrong := Unlocker{Password: []byte("not a password of this vault"), VaultID: x.lv.tv.ID}
+		refused := func(how string, err error) {
+			t.Helper()
+			t.Logf("%s: %v", how, err)
+			if wire.ClassOf(err) == wire.Waiting || !errors.Is(err, format.ErrUnlock) {
+				t.Errorf("%s gives %v; want format.ErrUnlock, not an error of class Waiting", how, err)
+			}
+		}
+		for _, d := range []time.Duration{0, x.o.Limits.Grace + time.Hour} {
+			x.clock.Set(planted.Add(d))
+			refused(fmt.Sprintf("Unlock with a wrong password %v after the junk key file", d), x.v.Unlock(t.Context(), wrong))
+		}
+		x.v.Close()
+		for _, d := range []time.Duration{0, x.o.Limits.Grace + time.Hour} {
+			x.clock.Set(planted.Add(d))
+			_, err := Open(t.Context(), x.wrap(), wrong, x.o)
+			refused(fmt.Sprintf("Open with a wrong password %v after the junk key file", d), err)
+		}
+		x.v = mustOpen(t, x.wrap(), x.lv.u, x.o)
 	})
 }
 

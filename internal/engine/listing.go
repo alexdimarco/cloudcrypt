@@ -1868,9 +1868,11 @@ func (l *lister) listShard(kind store.Kind, shard string, far bool, stick *shard
 // its time changed or new, and twice the last one after a try at the same
 // time, up to Limits.FullListing (listNow), as a file not delivered is
 // (arrive). A folder of a shard name always keeps its time, a protected
-// clock of S4-10 (timers.go); one of another name, an unknown name, takes a
-// time only while it fits the share, and keeps its entry without one
-// otherwise, Status counting it in Overflow.Timers, until a try finds room.
+// clock of S4-10 (timers.go), for F-188's count; one of another name, an
+// unknown name, takes a time only while it fits the share, and keeps its
+// entry without one otherwise, Status counting it in Overflow.Timers, until
+// a try finds room. The sentinel reads the entry, with a time or without
+// (foldersOut), never the time.
 func (l *lister) notReady(kind store.Kind, shard string, t time.Time) {
 	name := folderName(kind, shard)
 	a := l.ls.unlisted[name]

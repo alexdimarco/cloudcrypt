@@ -26,9 +26,14 @@ import (
 //     at the name of a key file this device records, which decides an older
 //     vault (F-223; keyKeeper.exempt keeps its row whatever S4-11's cap), the
 //     not-ready time of a shard folder of log/ or packs/ of a shard name, at
-//     most 256 of each, which the sentinel's rule reads, and the first-missing
-//     time of each seen row, kept in sentinel/xx up to state's cap
-//     (sentinel.go);
+//     most 256 of each, which F-188's count in Status reads
+//     (Status.Waiting.NotDelivered), and the first-missing time of each seen
+//     row, kept in sentinel/xx up to state's cap (sentinel.go). The sentinel
+//     reads no folder's time: it reads the folder's entry among the session's
+//     unlisted folders, which a shard folder of any name that cannot be
+//     listed keeps with a time or without one (lister.notReady,
+//     lister.foldersOut; finding shard-folder-clock-untested of the review of
+//     the plan's sub-step 8, parts 3 and 4);
 //   - every other name of timers.NotDelivered, a file of keys/ or log/ or a
 //     shard folder of another name, is an unknown name, and they share one
 //     budget, timerShares.names entries and timerShares.nameBytes bytes, each
