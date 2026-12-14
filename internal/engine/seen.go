@@ -361,9 +361,11 @@ type pendingSeg struct {
 // rows their updates. A shard whose load gives
 // state.ErrDamaged or state.ErrNewer starts S4-7: no more is saved, and
 // stopped reports it, so that nothing new is merged; the shards saved
-// before it hold rows the tree does not, which the next Open's rebuild
-// merges, and the updates go to the rows in memory only, as while S4-7
-// holds (saveFresh). A failed load or save stops the refresh before it
+// before it hold rows the tree does not, which the next Open merges, by its
+// rebuild, which reads a row's segment at its correct name only, or, for a
+// segment whose file sits only under another name, by its listing, which is
+// full (the slice 4 plan's question Q29, (b)), and the updates go to the
+// rows in memory only, as while S4-7 holds (saveFresh). A failed load or save stops the refresh before it
 // publishes a view that shows what it saves, the views of a listing's
 // earlier batches staying published (design 6.3; Refresh), and the rows in
 // memory keep what they recorded, so a later listing finds the update

@@ -337,9 +337,12 @@ const stepRecords = 16
 //     spilled tree is published too (layout 2.2, LR-4).
 //  3. Between steps, the merge stops once the refresh's context or the
 //     session has ended (Close): the segments of the batch not merged stay
-//     in the seen set, marked stopped, and the next refresh, or the next
-//     Open's rebuild, merges them (LR-2); the listing, which checks the
-//     same between two files, stops too.
+//     in the seen set, marked stopped, and the next refresh merges them, or
+//     the next Open, by its rebuild, which reads a row's segment at its
+//     correct name only, or, for a segment whose file sits only under
+//     another name, by its listing, which is full (LR-2; the slice 4 plan's
+//     question Q29, (b)); the listing, which checks the same between two
+//     files, stops too.
 //
 // An error of the tree (tree.ErrStore, or tree.ErrEntry, which a decoded
 // record cannot give) stops the merge; what it published stays published,

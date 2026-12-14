@@ -959,6 +959,19 @@ var errUnlistable = errors.New("engine test: the shard folder cannot be listed n
 //     first-seen time of its own, and keeps it, not the folder's earlier one,
 //     once the folder is listed whole, so Status counts it past the grace
 //     only 24 hours after it was first seen.
+//   - The partial-listing-at-Open case (unlistableFolderPartialAtOpen;
+//     finding partial-listing-at-open-keeps-open-time-for-seen-file of the
+//     review of the build of the owner's decision on question Q31): a seen
+//     segment's file at its correct name cannot be read nor its shard folder
+//     listed, and the device restarts 20 hours on; the Open's listing of the
+//     folder hands the file over and then fails. A new session holds no
+//     unlisted folders until a listing fails to list one, so the file takes
+//     the Open's time, and the folder its first-seen time from timers only
+//     once that listing failed. Once the folder is listed whole, the file
+//     takes the folder's time, since a seen segment's file takes the earlier
+//     of its own and its folder's, so Status counts it past the grace 24
+//     hours after the folder's first-seen time; once it can be read, its
+//     segment merges and the count goes.
 //   - The gone-row case (unlistableFolderGoneRow; finding
 //     prototype-wording-and-gone-rows of the same check): the files of a
 //     segment that accepting the folder dropped, whose row is kept gone
@@ -973,20 +986,25 @@ var errUnlistable = errors.New("engine test: the shard folder cannot be listed n
 // cannot be listed; or list a shard folder past the budget of folders at no
 // listing (the far case fails); or give a file of a shard folder that was
 // not ready a first-seen time of its own when a listing first lists the
-// folder, not the folder's (lister.arrive; the hand-off and new-file cases
-// fail); or give every file of such a folder the folder's first-seen time,
-// one this device never saw included (lister.ofSeenSegment; the hand-off,
-// new-file, partial-listing and gone-row cases fail); or give it to no file
-// at a seen segment's correct name (lister.ofSeenSegment; the new-file case
-// fails), to none at a name where the session identified a seen segment
-// (the hand-off case fails), or to a file of any segment the session
-// identified (the new-file and gone-row cases fail); or count a row that
-// accepting the folder dropped as a seen segment (lister.ofSeenSegment; the
-// gone-row case fails); or keep in a new session only the first-seen times
-// of the files its listings reach (newListSession; the restart case fails);
-// or give a file that has a first-seen time the folder's in its place
-// (lister.arrive; the restart and partial-listing cases fail), or only when
-// the folder's is earlier (the partial-listing case fails).
+// folder, not the folder's (lister.arrive; the hand-off, new-file and
+// partial-listing-at-Open cases fail); or give every file of such a folder
+// the folder's first-seen time, one this device never saw included
+// (lister.ofSeenSegment; the hand-off, new-file, partial-listing and
+// gone-row cases fail); or give it to no file at a seen segment's correct
+// name (lister.ofSeenSegment; the new-file and partial-listing-at-Open
+// cases fail), to none at a name where the session identified a seen
+// segment (the hand-off case fails), or to a file of any segment the
+// session identified (the new-file and gone-row cases fail); or count a row
+// that accepting the folder dropped as a seen segment
+// (lister.ofSeenSegment; the gone-row case fails); or keep in a new session
+// only the first-seen times of the files its listings reach
+// (newListSession; the restart case fails); or give a file that has a
+// first-seen time the folder's in its place (lister.arrive; the restart and
+// partial-listing cases fail), or give one that is no seen segment's file
+// the folder's when that is earlier (the partial-listing case fails); or
+// give the folder's time only to a file found for the first time, not to a
+// seen segment's file that has a later first-seen time (lister.arrive; the
+// partial-listing-at-Open case fails).
 func TestUnlistableShardFolderNotReady(t *testing.T) {
 	lv := newListingVault(t, "unlistable shard")
 	o, clock := testOptions(t, "unlistable shard")
@@ -1154,6 +1172,11 @@ func TestUnlistableShardFolderNotReady(t *testing.T) {
 	})
 	t.Run("a listing of a folder that was not ready failing part way", func(t *testing.T) {
 		unlistableFolderPartial(t, lv)
+	})
+	// The partial-listing-at-Open case, from the review of the build of that
+	// decision.
+	t.Run("a seen segment's file handed over by an Open whose listing fails part way", func(t *testing.T) {
+		unlistableFolderPartialAtOpen(t, lv)
 	})
 	t.Run("a gone row's files in a folder listed again", func(t *testing.T) {
 		unlistableFolderGoneRow(t, lv)
@@ -1590,6 +1613,80 @@ func unlistableFolderPartial(t *testing.T, lv *listingVault) {
 		t.Errorf("once log/%s can be read, the view lacks its folder", late)
 	}
 	wantWait(t, "once the new file can be read", v.Status().Waiting.NotDelivered, 0, 0, time.Time{})
+}
+
+// unlistableFolderPartialAtOpen is the partial-listing-at-Open case of
+// TestUnlistableShardFolderNotReady (finding
+// partial-listing-at-open-keeps-open-time-for-seen-file of the review of
+// the build of the owner's decision on question Q31): a segment of the
+// vault merges from its shard folder, its file at its correct name; then the
+// folder cannot be listed nor the file read, and the device restarts 20
+// hours on, the folder's first-seen time kept in timers. The Open's listing
+// of the folder hands the seen segment's file over, not ready, and then
+// fails; an hour later the folder is listed whole, the file still not
+// ready, and later it can be read.
+func unlistableFolderPartialAtOpen(t *testing.T, lv *listingVault) {
+	o, clock := testOptions(t, "unlistable shard partial at open")
+	f := newVaultFolder(t)
+	putKeyFile(t, f, 0, lv.kf0)
+	b := lv.tv.segmentOf(lv.k1, 1, 1, [32]byte{}, folderPut(1, 1, 1))
+	shard := wire.ObjectIDOf(b).Shard()
+	own := segName(b)
+	plantFile(t, f.Root(), "log/"+own, b)
+	s := &partialFolder{recordingFolder: newRecordingFolder(f), shard: shard, only: own}
+	v := mustOpen(t, s, lv.u, o)
+	v.Close()
+
+	var unlistable, unreadable atomic.Bool
+	unlistable.Store(true)
+	unreadable.Store(true)
+	s.failCalls(func(c storeCall) error {
+		switch {
+		case c.Kind != store.KindSegment:
+		case unlistable.Load() && (c.Method == "List" || c.Method == "ListEach") && c.Name == shard,
+			unreadable.Load() && c.Method == "Get" && strings.HasPrefix(c.Name, shard+"/"):
+			return errUnlistable
+		}
+		return nil
+	})
+	clock.Advance(time.Minute)
+	first := clock.Now()
+	v = mustOpen(t, s, lv.u, o)
+	defer func() { v.Close() }()
+	wantWait(t, "once the folder cannot be listed", v.Status().Waiting.NotDelivered, 1, 0, first)
+	if err := v.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// A restart 20 hours on, whose listing of the folder hands the seen
+	// segment's file over, not ready, and then fails.
+	unlistable.Store(false)
+	s.partial.Store(true)
+	clock.Set(first.Add(20 * time.Hour))
+	v = mustOpen(t, s, lv.u, o)
+	wantWait(t, "after a restart whose listing of the folder failed part way", v.Status().Waiting.NotDelivered, 2, 0, first)
+
+	// The folder is listed whole: the seen segment's file takes the folder's
+	// first-seen time, the earlier of the two.
+	s.partial.Store(false)
+	clock.Set(first.Add(21 * time.Hour))
+	mustRefresh(t, v)
+	if got, ok := firstSeenOf(loadTimers(t, o.StateRoot, lv.tv.ID), "log/"+own); !ok || !got.Equal(first) {
+		t.Errorf("once the folder was listed whole, timers gives log/%s, a seen segment's file that the Open's failed listing handed over, the first-seen time %v (%v), want the folder's, %v, the earlier: the folder's time stood for it", own, got, ok, first)
+	}
+	wantWait(t, "once the folder is listed whole and the seen segment's file cannot be read", v.Status().Waiting.NotDelivered, 1, 0, first)
+	clock.Set(first.Add(o.Limits.Grace))
+	mustRefresh(t, v)
+	wantWait(t, "24 hours after the folder's first-seen time", v.Status().Waiting.NotDelivered, 1, 1, first)
+
+	// Once it can be read, its segment merges and the count goes.
+	unreadable.Store(false)
+	clock.Set(first.Add(o.Limits.Grace + o.Limits.FullListing + time.Minute))
+	mustRefresh(t, v)
+	if _, ok := v.Snapshot().Node(format.NodeID{1, 1}); !ok {
+		t.Errorf("once log/%s can be read, the view lacks its folder", own)
+	}
+	wantWait(t, "once the file can be read", v.Status().Waiting.NotDelivered, 0, 0, time.Time{})
 }
 
 // markSeenGone marks the entry of the object id id in the seen/xx files of
