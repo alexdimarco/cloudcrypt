@@ -181,7 +181,17 @@ type SetAsideFact struct {
 // plan's 5.7, S4-10 and S4-11).
 type OverflowFacts struct {
 	// Timers counts first-seen clocks of unknown names kept without a time,
-	// past their share of timers (S4-10).
+	// past their share of timers (S4-10): the files of keys/ and log/ listed
+	// but not delivered or not ready, and the shard folders of log/ and
+	// packs/ whose names are not shard names that cannot be listed, past the
+	// share of the slice 4 plan's 5.7, each until a listing or a key-file
+	// pass finds room for it (a file of log/ is also counted in Segments,
+	// since it keeps no row, and is read again at full listings); and the
+	// entries of the other kinds of timers that this session dropped past
+	// their shares, the newest first. A protected clock, the first-seen
+	// time of a key file at a recorded key file's name or of a shard folder
+	// of a shard name, and a seen segment's first-missing time, is never
+	// counted here.
 	Timers int
 	// KeyFiles counts the files of keys/ past the cap of the key-file
 	// pass's table, read again at each full listing (S4-11); between full
@@ -296,6 +306,7 @@ func (v *Vault) Status() Status {
 	st.KeyFileCopiesMissing = f.copiesMissing
 	st.SupersededKeyFiles, st.KeyFilesOverBudget = f.supersededFiles, f.overBudget
 	st.Overflow.KeyFiles = f.overKeyFiles
+	st.Overflow.Timers = f.overTimers + int(v.ss.timersCut.Load())
 	st.Overflow.SeenTags = int(v.tagsDropped.Load())
 	st.StaleStoreFiles = v.staleLogs
 	if fail := v.failure.Load(); fail != nil {
@@ -308,6 +319,7 @@ func (v *Vault) Status() Status {
 		notDelivered = slices.Concat(notDelivered, lf.notDelivered)
 		st.NewerFiles, st.NeedsNewer.NewerFormat = lf.newerFiles, lf.held
 		st.Overflow.Segments, st.Overflow.ShardFolders = lf.overSegments, lf.overFolders
+		st.Overflow.Timers += lf.overTimers
 	}
 	st.Waiting.NotDelivered = waitCount(notDelivered, v.o.Clock.Now(), v.o.Limits.Grace)
 	if sf := v.sfacts.Load(); sf != nil {
@@ -350,8 +362,10 @@ type keyFacts struct {
 	// slice 4 plan's Rules A and C).
 	supersededFiles, overBudget int
 	// overKeyFiles counts the files of keys/ past the cap of the plan's
-	// S4-11, which keep no row (caps.go).
-	overKeyFiles int
+	// S4-11, which keep no row (caps.go), and overTimers the key files
+	// listed but not delivered or not ready that keep no first-seen time,
+	// past S4-10's share of unknown names (keyFileTimers).
+	overKeyFiles, overTimers int
 }
 
 // minWriterAbove reports whether the key-file half of the effective

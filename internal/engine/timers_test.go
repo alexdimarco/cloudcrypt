@@ -1,0 +1,283 @@
+// Copyright 2026 DiMarco Technology Solutions Inc
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+package engine
+
+import (
+	"crypto/sha256"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/alexdimarco/cloudcrypt/internal/format"
+	"github.com/alexdimarco/cloudcrypt/internal/state"
+	"github.com/alexdimarco/cloudcrypt/internal/wire"
+)
+
+// junkID returns the object id of the junk file named what.
+func junkID(what string) wire.ObjectID {
+	sum := sha256.Sum256([]byte(what))
+	return wire.ObjectID(sum[:wire.ObjectIDSize])
+}
+
+// plantJunk plants n files of junk at well-formed names of log/, in shard
+// folders other than skip's, or of keys/ when keys is set (F-013 to F-015),
+// none of whose bytes hash to its name, so each is not delivered (F-018);
+// it returns their names relative to the vault folder.
+func plantJunk(t *testing.T, root, skip, tag string, keys bool, n int) []string {
+	t.Helper()
+	var names []string
+	for i := 0; len(names) < n; i++ {
+		id := junkID(fmt.Sprintf("%s %d", tag, i))
+		name := format.SegmentPath(id)
+		if keys {
+			name = format.KeyFilePath(uint64(7+i), id)
+		} else if id.Shard() == skip {
+			continue
+		}
+		plantFile(t, root, name, []byte("junk at a well-formed name: "+name))
+		names = append(names, name)
+	}
+	return names
+}
+
+// notDeliveredIn returns the entries of t's files not delivered whose names
+// begin with prefix.
+func notDeliveredIn(t *state.Timers, prefix string) []state.NotDeliveredFile {
+	var out []state.NotDeliveredFile
+	for _, nd := range t.NotDelivered {
+		if strings.HasPrefix(nd.Name, prefix) {
+			out = append(out, nd)
+		}
+	}
+	return out
+}
+
+// lowShares returns the default S4-10 shares of o with those edit sets.
+func lowShares(o *Options, edit func(*timerShares)) *timerShares {
+	sh := defaultTimerShares(o.tableCaps())
+	edit(&sh)
+	return &sh
+}
+
+// wantTimersShare fails t unless Status counts count files not delivered
+// and over past S4-10's share, and timers keeps keys entries of keys/ and
+// logs of log/.
+func wantTimersShare(t *testing.T, x *sentFix, when string, count, over, keys, logs int) {
+	t.Helper()
+	st := x.v.Status()
+	tm := loadTimers(t, x.o.StateRoot, x.lv.tv.ID)
+	k, l := len(notDeliveredIn(tm, "keys/")), len(notDeliveredIn(tm, "log/"))
+	t.Logf("%s: Status counts %d not delivered and %d past the share; timers keeps %d of keys/ and %d of log/", when, st.Waiting.NotDelivered.Count, st.Overflow.Timers, k, l)
+	if st.Waiting.NotDelivered.Count != count || st.Overflow.Timers != over || k != keys || l != logs {
+		t.Fatalf("%s: Status counts %d not delivered and %d past the share, timers keeps %d of keys/ and %d of log/; want %d, %d, %d and %d",
+			when, st.Waiting.NotDelivered.Count, st.Overflow.Timers, k, l, count, over, keys, logs)
+	}
+}
+
+// TestTimersKeepSentinelClocks checks S4-10, the budget of timers (the
+// slice 4 plan's 5.7 and its 6.6; the shape of the revised design of the
+// plan's sub-step 8, which the main Claude session's decision D7 of
+// 2026-12-14 takes), with the share of unknown names of
+// timers.NotDelivered lowered to 4 entries:
+//   - junk at well-formed names, three files of log/ and three of keys/,
+//     fills the share: the three key files, read first (F-212), and one
+//     file of log/ keep first-seen times, and Status counts the other two
+//     past the share (Overflow.Timers), with no time; two more junk key
+//     files, after a restart, keep none either, and Open succeeds, where an
+//     unbounded list past state's cap of 2^20 entries stopped every Open
+//     (state.ErrOverCap; the note of 2026-12-12 beside the plan's sub-step
+//     8);
+//   - a seen segment then cut short at its name (F-018), which the full
+//     share passes over, keeps no F-188 entry and is counted past the
+//     share, and still turns the view report-only 24 hours after its row's
+//     first-missing time and not a minute before (F-222's grace): the file
+//     passed over marks the one row it could hold;
+//   - another seen segment's file removed while the share is full turns the
+//     view report-only at once: the junk past the share holds no deletion
+//     back (finding timers-overflow-global-unknown-place of the check of the
+//     design of sub-step 8); report-only ends once it is back;
+//   - junk put at the name of the key file this device records, the newest
+//     of the current key, keeps a first-seen time though the share is full,
+//     a protected clock, so the older vault shows 24 hours after it and not
+//     a minute before (F-223's 24-hour rule, design 7.1);
+//   - the share's bytes: with the share lowered to two entries' worth of
+//     bytes, two of three junk files of log/ keep a time;
+//   - the other kinds, which slice 4 does not fill, with their shares
+//     lowered to 2: a timers file holding three entries of each, as an
+//     earlier build could leave, keeps at the next Open the two oldest of
+//     each, and Status counts the six dropped.
+//
+// F-222 and F-223, whose report-only and older vault the test checks, stay
+// in ci/rules-later.txt until slice 5, so it cites F-188, whose first-seen
+// times the share keeps or drops, and F-018, the files not delivered at
+// well-formed names that fill it, the closest rules it checks in full
+// (decision Q7).
+//
+// Rules: F-188, F-018.
+// Break it by: keep the oldest not-delivered times within the share
+// whatever they are for, the recorded key file's competing with junk and a
+// file passed over marking no row (the cut-short segment turns report-only
+// at once, and the recorded key file's name keeps no time); or count a file
+// passed over as a place that could hold any seen segment (the removal is
+// not report-only at once); or give every unknown name a time (the junk
+// counts 6 not delivered and none past the share, and the bytes case 3 and
+// none); or bound the share by its entries alone, not their bytes (the
+// bytes case keeps three); or drop no entry of the other kinds (the other
+// kinds' case keeps three of each).
+func TestTimersKeepSentinelClocks(t *testing.T) {
+	t.Run("the share of unknown names, a cut-short segment, a removal and a recorded key file", func(t *testing.T) {
+		x := newSentFix(t, "timers share", func(o *Options, _ string) {
+			o.shares = lowShares(o, func(sh *timerShares) { sh.names = 4 })
+		})
+		plantJunk(t, x.root, x.shard, "junk of log/", false, 3)
+		plantJunk(t, x.root, x.shard, "junk of keys/", true, 3)
+		x.clock.Advance(x.o.Limits.FullListing)
+		mustRefresh(t, x.v)
+		wantTimersShare(t, x, "junk", 4, 2, 3, 1)
+
+		// Two more junk key files, past the share, and a restart.
+		plantJunk(t, x.root, x.shard, "more junk of keys/", true, 2)
+		x.clock.Advance(time.Minute)
+		x.restart()
+		wantTimersShare(t, x, "more junk key files, after a restart", 4, 4, 3, 1)
+
+		// A seen segment cut short at its name while the share is full.
+		plantFile(t, x.root, "log/"+x.file(0), x.segs[0][:len(x.segs[0])/2])
+		x.bumpFolder(x.shard)
+		x.clock.Advance(time.Minute)
+		cut := x.clock.Now()
+		mustRefresh(t, x.v)
+		if _, ok := firstSeenOf(loadTimers(t, x.o.StateRoot, x.lv.tv.ID), "log/"+x.file(0)); ok {
+			t.Error("the seen segment's file cut short past the share has an F-188 entry; want none")
+		}
+		wantTimersShare(t, x, "a seen segment cut short", 4, 5, 3, 1)
+		x.rowTime(0, cut)
+		x.report("a seen segment cut short past the share", false, 0)
+
+		// Another seen segment's file removed while the share is full.
+		removeFile(t, x.root, "log/"+x.file(1))
+		x.bumpFolder(x.shard)
+		x.clock.Advance(time.Minute)
+		mustRefresh(t, x.v)
+		x.report("another seen segment's file removed while the share is full", true, 1)
+		plantFile(t, x.root, "log/"+x.file(1), x.segs[1])
+		x.bumpFolder(x.shard)
+		x.clock.Advance(time.Minute)
+		mustRefresh(t, x.v)
+		x.report("the removed file back", false, 0)
+
+		// Junk at the name of the key file this device records.
+		kf := format.KeyFilePath(0, wire.ObjectIDOf(x.lv.kf0))
+		plantFile(t, x.root, kf, []byte("junk at the recorded key file's name"))
+		x.clock.Advance(time.Minute)
+		recorded := x.clock.Now()
+		mustRefresh(t, x.v)
+		if got, ok := firstSeenOf(loadTimers(t, x.o.StateRoot, x.lv.tv.ID), kf); !ok || !got.Equal(recorded) {
+			t.Errorf("timers gives %s, the recorded key file's name, the first-seen time %v (%v) while the share is full; want %v, a protected clock", kf, got, ok, recorded)
+		}
+		wantTimersShare(t, x, "junk at the recorded key file's name", 5, 5, 4, 1)
+		if st := x.v.Status(); st.OlderVault != nil {
+			t.Errorf("at once, Status shows an older vault %+v; want none for 24 hours", *st.OlderVault)
+		}
+
+		// The cut-short segment's 24 hours, then the key file's.
+		x.at(cut, x.o.Limits.Grace-time.Minute)
+		x.report("a minute before 24 hours after the cut", false, 0)
+		x.at(cut, x.o.Limits.Grace)
+		x.report("24 hours after the cut", true, 1)
+		for _, step := range []struct {
+			d     time.Duration
+			older bool
+		}{{x.o.Limits.Grace - time.Minute, false}, {x.o.Limits.Grace, true}} {
+			x.at(recorded, step.d)
+			st := x.v.Status()
+			t.Logf("%v after junk at the recorded key file's name: older vault %v", step.d, st.OlderVault != nil)
+			if got := st.OlderVault != nil; got != step.older || hasStop(st, StopOlderVault) != step.older {
+				t.Errorf("%v after junk at the recorded key file's name: Status shows an older vault: %v (%+v); want %v", step.d, got, st.OlderVault, step.older)
+			}
+		}
+	})
+
+	t.Run("the share's bytes", func(t *testing.T) {
+		x := newSentFix(t, "timers share bytes", func(o *Options, _ string) {
+			o.shares = lowShares(o, func(sh *timerShares) { sh.nameBytes = 2 * nameCost(format.SegmentPath(wire.ObjectID{})) })
+		})
+		plantJunk(t, x.root, x.shard, "junk of log/", false, 3)
+		x.clock.Advance(x.o.Limits.FullListing)
+		mustRefresh(t, x.v)
+		wantTimersShare(t, x, "three junk files, two entries' worth of bytes", 2, 1, 0, 2)
+	})
+
+	t.Run("the other kinds", func(t *testing.T) {
+		x := newSentFix(t, "timers other kinds", func(o *Options, _ string) {
+			o.shares = lowShares(o, func(sh *timerShares) {
+				sh.waitingForKey, sh.dataMissing, sh.withheld, sh.orphanRoots, sh.waitingRuns, sh.unreadable = 2, 2, 2, 2, 2, 2
+			})
+		})
+		x.v.Close()
+		d, err := state.Open(x.o.StateRoot, x.lv.tv.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tm, err := d.LoadTimers()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Three of each kind, the newest first, so the two oldest are the
+		// last two.
+		for i := range 3 {
+			at := fakeEpoch.Add(time.Duration(3-i) * time.Hour).UnixNano()
+			id := junkID(fmt.Sprint("other kinds ", i))
+			tm.WaitingForKey = append(tm.WaitingForKey, state.WaitingSegment{ObjectID: id, FirstSeen: at})
+			tm.DataMissing = append(tm.DataMissing, state.MissingObject{ObjectID: id, FirstSeen: at})
+			tm.Withheld = append(tm.Withheld, state.WithheldTag{Tag: id, FirstSeen: at})
+			tm.OrphanRoots = append(tm.OrphanRoots, state.OrphanRoot{Node: id, FirstSeen: at})
+			tm.WaitingRuns = append(tm.WaitingRuns, state.WaitingRun{Tag: id, FirstSeen: at})
+			tm.UnreadableKeyFiles = append(tm.UnreadableKeyFiles, state.UnreadableKeyFile{ObjectID: id, FirstSeen: at})
+		}
+		if err := d.SaveTimers(tm); err != nil {
+			t.Fatal(err)
+		}
+		d.Close()
+		x.clock.Advance(time.Minute)
+		x.v = mustOpen(t, x.wrap(), x.lv.u, x.o)
+		tm = loadTimers(t, x.o.StateRoot, x.lv.tv.ID)
+		oldest := []time.Time{fakeEpoch.Add(2 * time.Hour), fakeEpoch.Add(time.Hour)}
+		for _, kind := range []struct {
+			name  string
+			times []int64
+		}{
+			{"WaitingForKey", firsts(tm.WaitingForKey, func(x state.WaitingSegment) int64 { return x.FirstSeen })},
+			{"DataMissing", firsts(tm.DataMissing, func(x state.MissingObject) int64 { return x.FirstSeen })},
+			{"Withheld", firsts(tm.Withheld, func(x state.WithheldTag) int64 { return x.FirstSeen })},
+			{"OrphanRoots", firsts(tm.OrphanRoots, func(x state.OrphanRoot) int64 { return x.FirstSeen })},
+			{"WaitingRuns", firsts(tm.WaitingRuns, func(x state.WaitingRun) int64 { return x.FirstSeen })},
+			{"UnreadableKeyFiles", firsts(tm.UnreadableKeyFiles, func(x state.UnreadableKeyFile) int64 { return x.FirstSeen })},
+		} {
+			ok := len(kind.times) == len(oldest)
+			for i := 0; ok && i < len(oldest); i++ {
+				ok = kind.times[i] == oldest[i].UnixNano()
+			}
+			if !ok {
+				t.Errorf("after Open, timers keeps %d entries of %s, first seen %v; want the two oldest, %v", len(kind.times), kind.name, kind.times, oldest)
+			}
+		}
+		if n := x.v.Status().Overflow.Timers; n != 6 {
+			t.Errorf("Status counts %d past the shares; want 6, one of each kind", n)
+		}
+	})
+}
+
+// firsts returns the first-seen times of list, in its order.
+func firsts[T any](list []T, first func(T) int64) []int64 {
+	var out []int64
+	for _, x := range list {
+		out = append(out, first(x))
+	}
+	return out
+}

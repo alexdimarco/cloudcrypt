@@ -235,7 +235,7 @@ func (v *Vault) Unlock(ctx context.Context, u Unlocker) (err error) {
 		return lerr
 	}
 	commit()
-	if nerr := v.ss.noteKeyFiles(rows, now); nerr != nil {
+	if nerr := v.noteKeyFiles(rows, now); nerr != nil {
 		if opened != nil {
 			opened.Wipe()
 		}

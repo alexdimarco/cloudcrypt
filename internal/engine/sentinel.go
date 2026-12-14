@@ -51,8 +51,10 @@ import (
 //     does, whatever the placeholder reads as (placeholderOf); a shard folder
 //     of log/ that cannot be listed now (not ready, or past the budget of
 //     folders and failed at the last full listing) whose name begins with its
-//     shard name, as a sync client's "<xx> (1)" does; or a copy the session
-//     identified in a folder that cannot be listed now;
+//     shard name, as a sync client's "<xx> (1)" does; a copy the session
+//     identified in a folder that cannot be listed now; or one of those
+//     files that a listing passed over, past S4-10's share of unknown names,
+//     since the last full listing (rowOver; lister.passOver);
 //   - missing otherwise: report-only at once.
 //
 // The name hints only grant the wait, and fail closed: a copy renamed to a
@@ -92,6 +94,13 @@ const (
 	// listing starts with none.
 	rowCopy
 	rowCopyNow
+	// rowOver: a listing passed over, past S4-10's share of unknown names, a
+	// file not delivered or not ready that could hold the row, which it
+	// keeps no entry of (lister.passOver), since the last full listing;
+	// rowOverNow: this full listing did. The row then waits its 24 hours, as
+	// for such a file the listing keeps. Folded as rowCopy is.
+	rowOver
+	rowOverNow
 )
 
 // here marks that this listing found the row's file at its correct name,
@@ -477,7 +486,7 @@ func (l *lister) verdict(r *seenRow, b byte, own bool) rowVerdict {
 	switch {
 	case present:
 		return rowPresent
-	case own, out, l.ownArriving(r.id), l.namedOut(p, r.id), l.foldersOut(p, b):
+	case own, out, r.flags&rowOver != 0, l.ownArriving(r.id), l.namedOut(p, r.id), l.foldersOut(p, b):
 		return rowWaiting
 	}
 	return rowMissing
@@ -543,12 +552,16 @@ func (l *lister) admitted(p *pendingSeg) uint16 {
 
 // endCopies makes, at the end of a full listing of log/, the copies past the
 // budget of S4-11 that it identified (rowCopyNow) the ones that count until
-// the next (rowCopy).
+// the next (rowCopy), and so the files past S4-10's share of unknown names
+// that it passed over (rowOverNow, rowOver).
 func (l *lister) endCopies() {
 	l.set.each(func(r *seenRow) {
-		f := r.flags &^ (rowCopy | rowCopyNow)
+		f := r.flags &^ (rowCopy | rowCopyNow | rowOver | rowOverNow)
 		if r.flags&rowCopyNow != 0 {
 			f |= rowCopy
+		}
+		if r.flags&rowOverNow != 0 {
+			f |= rowOver
 		}
 		r.flags = f
 	})

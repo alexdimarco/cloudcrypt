@@ -1276,8 +1276,17 @@ func (p *keyPass) run() (res *passResult, err error) {
 	p.olderVault(res)
 	p.locked(res)
 	for i := range p.ks.rows {
-		if r := &p.ks.rows[i]; r.arriving() {
-			res.facts.notDelivered = append(res.facts.notDelivered, time.Unix(0, p.firstSeen["keys/"+r.name]))
+		r := &p.ks.rows[i]
+		if !r.arriving() {
+			continue
+		}
+		// A key file past S4-10's share of unknown names has no first-seen
+		// time (keyFileTimers), and is counted past it, not as one first
+		// seen in 1970.
+		if first, ok := p.firstSeen["keys/"+r.name]; ok {
+			res.facts.notDelivered = append(res.facts.notDelivered, time.Unix(0, first))
+		} else {
+			res.facts.overTimers++
 		}
 	}
 	res.facts.overKeyFiles = p.ks.over.files
@@ -2232,8 +2241,19 @@ func (p *keyPass) decide(res *passResult) {
 // timers, "key files included"): the time t holds, or now for a file first
 // seen now or whose time is in the future after the clock went back (design
 // 6.4). Key files no longer listed so lose theirs, and the times of other
-// files are kept. It reports whether the key files' times changed.
-func keyFileTimers(rows []keyRow, t *state.Timers, now time.Time) (*state.Timers, bool) {
+// files are kept. A key file at the name of a key file that rec records,
+// its fileGen and object id, always has a time, one of S4-10's protected
+// clocks, since it decides an older vault (F-223; the slice 4 plan's 5.7),
+// and keyKeeper.exempt keeps its row whatever S4-11's cap. Any other is an
+// unknown name, which has a time only within S4-10's share sh of unknown
+// names beside used, what the files and folders of log/ and packs/ take of
+// it (timers.go): those t holds first, the oldest first, then those first
+// seen now, in the order of rows, each while it fits, so the newest are
+// dropped first; one past the share keeps none, and the key-file pass
+// counts it in Status.Overflow.Timers (keyPass.run), until a later pass
+// finds room. It returns what the unknown names given a time take of the
+// share, and reports whether the key files' times changed.
+func keyFileTimers(rows []keyRow, t *state.Timers, now time.Time, rec *recordedKeys, sh timerShares, used shareUse) (*state.Timers, shareUse, bool) {
 	loaded := map[string]int64{}
 	out := *t
 	out.NotDelivered = nil
@@ -2244,8 +2264,13 @@ func keyFileTimers(rows []keyRow, t *state.Timers, now time.Time) (*state.Timers
 			out.NotDelivered = append(out.NotDelivered, nd)
 		}
 	}
-	changed := false
 	at := now.UnixNano()
+	type candidate struct {
+		name  string
+		first int64
+	}
+	kept := map[string]int64{}
+	var unknown []candidate
 	for i := range rows {
 		r := &rows[i]
 		if !r.arriving() {
@@ -2254,12 +2279,37 @@ func keyFileTimers(rows []keyRow, t *state.Timers, now time.Time) (*state.Timers
 		name := "keys/" + r.name
 		first, ok := loaded[name]
 		if !ok || first > at {
-			first, changed = at, true
+			first = at
+		}
+		if g, ok := rec.genOf(r.nameID); r.fits && ok && g == r.nameGen {
+			kept[name] = first
+			continue
+		}
+		unknown = append(unknown, candidate{name, first})
+	}
+	slices.SortStableFunc(unknown, func(a, b candidate) int { return cmp.Compare(a.first, b.first) })
+	var use shareUse
+	for _, c := range unknown {
+		if sh.fits(c.name, used, use) {
+			use.add(c.name)
+			kept[c.name] = c.first
+		}
+	}
+	changed := false
+	for i := range rows {
+		r := &rows[i]
+		name := "keys/" + r.name
+		first, ok := kept[name]
+		if !r.arriving() || !ok {
+			continue
+		}
+		if old, had := loaded[name]; !had || old != first {
+			changed = true
 		}
 		delete(loaded, name)
 		out.NotDelivered = append(out.NotDelivered, state.NotDeliveredFile{Name: name, FirstSeen: first})
 	}
-	return &out, changed || len(loaded) > 0
+	return &out, use, changed || len(loaded) > 0
 }
 
 // olderVault decides whether an older vault is being served (F-223; design

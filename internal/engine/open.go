@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io/fs"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
@@ -616,7 +617,7 @@ func (op *opener) open() (*Vault, error) {
 			ss.close()
 			return nil, err
 		}
-		if err := ss.noteKeyFiles(op.rows, op.now); err != nil {
+		if err := ss.noteKeyFiles(op.rows, op.now, recordedOf(ss.anchors), op.o.timerShares(), listedUse(ss.timers)); err != nil {
 			ss.close()
 			return nil, err
 		}
@@ -647,7 +648,7 @@ func (op *opener) open() (*Vault, error) {
 			ss.close()
 			return nil, err
 		}
-		if err := ss.noteKeyFiles(op.rows, op.now); err != nil {
+		if err := ss.noteKeyFiles(op.rows, op.now, recordedOf(ss.anchors), op.o.timerShares(), listedUse(ss.timers)); err != nil {
 			opened.Wipe()
 			ss.close()
 			return nil, err
@@ -1080,7 +1081,7 @@ func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha
 	v.stopped = map[wire.ObjectID]string{}
 	v.hist = &sessionStore{dir: ss.dir, src: op.o.Source}
 	v.life, v.end = context.WithCancel(context.Background())
-	v.list = newListSession(ss.timers, op.o.tableCaps().segBytes)
+	v.list = newListSession(ss.timers, op.o.tableCaps().segBytes, op.o.timerShares(), ss.keyUse)
 	v.sent = newSentinel(op.o, ss)
 	if err := v.repairSeenTags(op.ctx); err != nil {
 		v.abandon()
@@ -1165,6 +1166,15 @@ type sessionState struct {
 	// of a newer schema, never written (design 6.1).
 	sentinel      [256][]state.MissingRow
 	sentinelNewer [256]bool
+	// keyUse is what the key files given a first-seen time take of S4-10's
+	// share of unknown names (keyFileTimers), as the last noteKeyFiles left
+	// it. timersCut counts the entries of the kinds of timers that slice 4
+	// does not fill that S4-10's shares dropped in this session
+	// (timerShares.fit), which Status reads, and timersCutUnsaved is set
+	// while such a cut is not saved yet.
+	keyUse           shareUse
+	timersCut        atomic.Int64
+	timersCutUnsaved bool
 }
 
 // openState opens this device's state of the vault vault under o.StateRoot,
@@ -1184,7 +1194,19 @@ func openState(o *Options, vault [16]byte) (*sessionState, error) {
 		d.Close()
 		return nil, err
 	}
+	// timers as loaded keeps to S4-10's shares from the first: what an
+	// earlier build saved past them goes now, and at the next save.
+	ss.timers, ss.timersCutUnsaved = ss.fitTimers(ss.timers, o.timerShares())
 	return ss, nil
+}
+
+// fitTimers returns t with each kind that slice 4 does not fill within its
+// S4-10 share (timerShares.fit), counting what it dropped (timersCut), and
+// reports whether it dropped any.
+func (ss *sessionState) fitTimers(t *state.Timers, sh timerShares) (*state.Timers, bool) {
+	t, n := sh.fit(t)
+	ss.timersCut.Add(int64(n))
+	return t, n > 0
 }
 
 // note notes that the load of the state file name gave err: a file of a
@@ -1394,16 +1416,22 @@ func (ss *sessionState) saveKeyFiles(ks *keySession, files [][]byte) error {
 // file counts as missing (F-223) and a password is no longer kept waiting
 // for it (3.1 step 5) run from the first time this device saw it, across
 // sessions. timers is rebuildable, so it is saved while S4-7 holds too, but
-// never when it is of a newer schema (design 6.1).
-func (ss *sessionState) noteKeyFiles(rows []keyRow, now time.Time) error {
-	t, changed := keyFileTimers(rows, ss.timers, now)
-	ss.timers = t
-	if !changed || ss.timersNewer {
+// never when it is of a newer schema (design 6.1). The key files' times keep
+// to S4-10's shares sh beside listed, what the files and folders of log/
+// and packs/ take of the share of unknown names (keyFileTimers; timers.go),
+// as does every other kind (fitTimers), so no save of timers passes
+// state's caps (state.ErrOverCap).
+func (ss *sessionState) noteKeyFiles(rows []keyRow, now time.Time, rec *recordedKeys, sh timerShares, listed shareUse) error {
+	t, use, changed := keyFileTimers(rows, ss.timers, now, rec, sh, listed)
+	t, cut := ss.fitTimers(t, sh)
+	ss.timers, ss.keyUse = t, use
+	if !changed && !cut && !ss.timersCutUnsaved || ss.timersNewer {
 		return nil
 	}
 	if err := ss.dir.SaveTimers(t); err != nil {
 		return failed(fmt.Errorf("engine: saving timers: %w", err), false)
 	}
+	ss.timersCutUnsaved = false
 	return nil
 }
 

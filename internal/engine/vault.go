@@ -47,7 +47,7 @@ type Options struct {
 	Limits Limits
 
 	// budget, openDir, countPass, published, caps, tagBudget, batchBytes,
-	// countBatch, countFolders, lateLiving and sentCaps are
+	// countBatch, countFolders, lateLiving, sentCaps and shares are
 	// seams for the engine's own tests, unexported so that no
 	// caller sets them (the slice 4 plan's 2.1 and 2.2). budget lowers the budgets of key files of
 	// the plan's section 5, so a test reaches them with a few files; nil gives
@@ -102,6 +102,10 @@ type Options struct {
 	// first-missing times kept for one shard of the seen set (sentinelCaps);
 	// nil gives the defaults.
 	sentCaps *sentinelCaps
+	// shares lowers S4-10's shares of timers (timerShares; the plan's 5.7),
+	// so a test reaches them with a few files; nil gives
+	// defaultTimerShares.
+	shares *timerShares
 }
 
 // seenTagsBudget returns the most tags seen/tags keeps in this session.

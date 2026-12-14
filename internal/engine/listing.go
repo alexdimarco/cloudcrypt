@@ -8,6 +8,7 @@ package engine
 
 import (
 	"bytes"
+	"cmp"
 	"container/heap"
 	"context"
 	"crypto/sha256"
@@ -225,6 +226,14 @@ type listSession struct {
 	// lister.foldersOut).
 	farFailed       map[string]bool
 	farFailedPrefix [256]bool
+	// use is what the entries of arriving, and of unlisted that have a
+	// first-seen time for a shard folder whose name is not a shard name,
+	// take of S4-10's share of unknown names (timers.go): every file of
+	// log/ not delivered or not ready is an unknown name, and a shard folder
+	// of a shard name is a protected clock. A shard folder of another name
+	// past the share keeps its entry in unlisted, for its tries and for the
+	// sentinel, with no first-seen time (firstSeen 0).
+	use shareUse
 }
 
 // namedFile is a file of log/ read under its own name that is not in the
@@ -306,8 +315,11 @@ type idRefusal struct {
 // on question Q31 of the slice 4 plan's section 8, its choice (a); finding
 // clock-restarts-at-restart-while-folder-unlisted). The first-seen times of
 // shard folders that cannot be listed stay in timers alone, which a listing
-// reads as it begins (lister.seen; notReady).
-func newListSession(t *state.Timers, capBytes int) *listSession {
+// reads as it begins (lister.seen; notReady). The files it keeps so are
+// kept within S4-10's share sh of unknown names beside keyUse, what the
+// key files take of it (timers.go), the oldest first: what a session saved
+// fits, unless the share is smaller now, when the newest go.
+func newListSession(t *state.Timers, capBytes int, sh timerShares, keyUse shareUse) *listSession {
 	ls := &listSession{
 		shardTimes: map[store.Kind]map[string]int64{},
 		farFolders: map[store.Kind]int{},
@@ -329,12 +341,47 @@ func newListSession(t *state.Timers, capBytes int) *listSession {
 	}
 	// A kept arrival has no change signal and no next try, so the first
 	// listing that lists its shard folder reads it (dueShards; handle).
+	var kept []state.NotDeliveredFile
 	for _, nd := range t.NotDelivered {
 		if strings.HasPrefix(nd.Name, "log/") && !strings.HasSuffix(nd.Name, "/") {
-			ls.arriving[nd.Name] = &arrival{firstSeen: nd.FirstSeen}
+			kept = append(kept, nd)
+		}
+	}
+	slices.SortStableFunc(kept, func(a, b state.NotDeliveredFile) int { return cmp.Compare(a.FirstSeen, b.FirstSeen) })
+	for _, nd := range kept {
+		if sh.fits(nd.Name, ls.use, keyUse) {
+			ls.putArriving(nd.Name, &arrival{firstSeen: nd.FirstSeen})
 		}
 	}
 	return ls
+}
+
+// putArriving keeps a, a new arrival, for the file rel of log/, which takes
+// its room in S4-10's share (use).
+func (ls *listSession) putArriving(rel string, a *arrival) {
+	ls.arriving[rel] = a
+	ls.use.add(rel)
+}
+
+// dropArriving lets go of the arrival of the file rel of log/, if any, and
+// of its room in the share.
+func (ls *listSession) dropArriving(rel string) {
+	if _, ok := ls.arriving[rel]; ok {
+		delete(ls.arriving, rel)
+		ls.use.sub(rel)
+	}
+}
+
+// dropUnlisted lets go of the entry of the shard folder name, relative to
+// the vault folder with a final "/", that could not be listed, and of its
+// room in the share when it had a first-seen time of an unknown name.
+func (ls *listSession) dropUnlisted(name string) {
+	if a := ls.unlisted[name]; a != nil {
+		delete(ls.unlisted, name)
+		if a.firstSeen != 0 && !shardFolderEntry(name) {
+			ls.use.sub(name)
+		}
+	}
 }
 
 // namedOf returns the entry of the file of log/ read under the name of the
@@ -377,6 +424,11 @@ type listFacts struct {
 	// overFolders counts the shard folders of log/ and packs/ past the
 	// budget of folders (Status.Overflow.ShardFolders).
 	overSegments, overFolders int
+	// overTimers counts the files of log/ that S4-10's share of unknown
+	// names passed over, as the last listing of each shard folder counted
+	// them, and the shard folders of log/ and packs/ that cannot be listed
+	// and keep no first-seen time past it (Status.Overflow.Timers).
+	overTimers int
 }
 
 // listFolder lists log/ and packs/ and identifies the files of log/ that
@@ -443,10 +495,11 @@ func (v *Vault) listFolder(ctx context.Context, now time.Time, atOpen bool, asid
 	l.due = ls.dueShards(now)
 	// What a listing that stopped or failed part way marked found counts no
 	// more: rowHere is folded only at the end of a folder listed whole, and
-	// rowCopyNow only at the end of a full listing (foldShard, endCopies).
+	// rowCopyNow and rowOverNow only at the end of a full listing
+	// (foldShard, endCopies).
 	marks := rowHere
 	if full {
-		marks |= rowCopyNow
+		marks |= rowCopyNow | rowOverNow
 	}
 	v.seen.each(func(r *seenRow) { r.flags &^= marks })
 	for _, kind := range listedKinds {
@@ -482,16 +535,30 @@ func (v *Vault) listFolder(ctx context.Context, now time.Time, atOpen bool, asid
 // with each batch, before the batch's first published step (design 5.3
 // step 9), so a failed save stops the refresh before it publishes a view
 // showing the batch; and once it ends (saveListing), after the sentinel's
-// verdict. The next listing saves what a failed save left.
+// verdict. The next listing saves what a failed save left. Each kind of
+// timers keeps to S4-10's shares (timers.go): the files and folders of log/
+// and packs/ as the listing takes them, the key files as noteKeyFiles does,
+// and every other kind as fitTimers cuts it, so no save passes state's caps
+// (state.ErrOverCap).
 func (v *Vault) saveTimers() error {
 	t, changed := v.list.timers(v.ss.timers)
-	if changed && !v.ss.timersNewer {
+	t, cut := v.ss.fitTimers(t, v.o.timerShares())
+	if (changed || cut || v.ss.timersCutUnsaved) && !v.ss.timersNewer {
 		if err := v.ss.dir.SaveTimers(t); err != nil {
 			return failed(fmt.Errorf("engine: saving timers: %w", err), false)
 		}
+		v.ss.timersCutUnsaved = false
 	}
 	v.ss.timers = t
 	return v.sent.save(v.ss.dir, v.seen)
+}
+
+// noteKeyFiles gives the key files of rows listed but not delivered, or
+// not ready, their first-seen times in a session (sessionState.noteKeyFiles),
+// with the key files the session's anchors records and what the listing
+// session's files and folders take of S4-10's share of unknown names.
+func (v *Vault) noteKeyFiles(rows []keyRow, now time.Time) error {
+	return v.ss.noteKeyFiles(rows, now, recordedOf(v.anchors), v.o.timerShares(), v.list.use)
 }
 
 // saveListing saves timers once a listing ends (saveTimers), and then
@@ -630,7 +697,9 @@ func (ls *listSession) timers(t *state.Timers) (*state.Timers, bool) {
 		firsts[rel] = a.firstSeen
 	}
 	for rel, a := range ls.unlisted {
-		firsts[rel] = a.firstSeen
+		if a.firstSeen != 0 {
+			firsts[rel] = a.firstSeen
+		}
 	}
 	var nd []state.NotDeliveredFile
 	for _, rel := range slices.Sorted(maps.Keys(firsts)) {
@@ -655,14 +724,19 @@ func (ls *listSession) timers(t *state.Timers) (*state.Timers, bool) {
 // current now: the files refused by F-028 or F-030, one count per file, and
 // the segments held under F-036 under a current key, one count per object
 // id however many copies hold it (F-021), but past the budget of S4-11,
-// where each file counts, its object id being kept nowhere [judgement]; and
-// the files counted past that budget.
+// where each file counts, its object id being kept nowhere [judgement]; the
+// files counted past that budget; and what is past S4-10's share of unknown
+// names, which keeps no first-seen time (timers.go).
 func (ls *listSession) facts(current map[[16]byte]bool) *listFacts {
 	f := &listFacts{}
 	for _, a := range ls.arriving {
 		f.notDelivered = append(f.notDelivered, time.Unix(0, a.firstSeen))
 	}
 	for _, a := range ls.unlisted {
+		if a.firstSeen == 0 {
+			f.overTimers++
+			continue
+		}
 		f.notDelivered = append(f.notDelivered, time.Unix(0, a.firstSeen))
 	}
 	held := map[wire.ObjectID]bool{}
@@ -691,10 +765,12 @@ func (ls *listSession) facts(current map[[16]byte]bool) *listFacts {
 		f.overSegments += o.files
 		f.newerFiles += o.newer
 		f.held += o.held
+		f.overTimers += o.timers
 	}
 	f.overSegments += ls.overFar.files
 	f.newerFiles += ls.overFar.newer
 	f.held += ls.overFar.held
+	f.overTimers += ls.overFar.timers
 	for _, n := range ls.farFolders {
 		f.overFolders += n
 	}
@@ -921,9 +997,11 @@ func (l *lister) list(kind store.Kind) error {
 	// What the session kept of the shard folders that have gone, as while
 	// the device was off, goes.
 	maps.DeleteFunc(last, func(shard string, _ int64) bool { return !fl.there(shard) })
-	maps.DeleteFunc(ls.unlisted, func(name string, _ *arrival) bool {
-		return strings.HasPrefix(name, kindFolder(kind)) && !fl.there(shardOf(name))
-	})
+	for name := range ls.unlisted {
+		if strings.HasPrefix(name, kindFolder(kind)) && !fl.there(shardOf(name)) {
+			ls.dropUnlisted(name)
+		}
+	}
 	if kind == store.KindSegment {
 		maps.DeleteFunc(ls.over, func(shard string, _ *shardOver) bool { return !fl.there(shard) })
 		maps.DeleteFunc(ls.recheck, func(shard string, _ bool) bool { return !fl.there(shard) })
@@ -1066,7 +1144,7 @@ func (l *lister) listOne(fl *folderListing, shard string, far bool) error {
 			// its time is kept; the files in it that the listing found not
 			// delivered or not ready each keep a first-seen time of their
 			// own (arrive).
-			delete(l.ls.unlisted, folderName(fl.kind, shard))
+			l.ls.dropUnlisted(folderName(fl.kind, shard))
 			fl.listed[shard] = true
 		}
 		if fl.kind == store.KindSegment {
@@ -1301,7 +1379,7 @@ func (fl *folderListing) settle() {
 		t := fl.times[shard]
 		delete(fl.times, shard)
 		delete(fl.last, shard)
-		delete(fl.l.ls.unlisted, folderName(fl.kind, shard))
+		fl.l.ls.dropUnlisted(folderName(fl.kind, shard))
 		if fl.kind == store.KindSegment {
 			delete(fl.l.ls.over, shard)
 		}
@@ -1659,17 +1737,29 @@ func (l *lister) listShard(kind store.Kind, shard string, far bool, stick *shard
 // changes, or else after its wait, which is 1 minute after a try that found
 // its time changed or new, and twice the last one after a try at the same
 // time, up to Limits.FullListing (listNow), as a file not delivered is
-// (arrive).
+// (arrive). A folder of a shard name always keeps its time, a protected
+// clock of S4-10 (timers.go); one of another name, an unknown name, takes a
+// time only while it fits the share, and keeps its entry without one
+// otherwise, Status counting it in Overflow.Timers, until a try finds room.
 func (l *lister) notReady(kind store.Kind, shard string, t time.Time) {
 	name := folderName(kind, shard)
 	a := l.ls.unlisted[name]
 	if a == nil {
-		first := l.now.UnixNano()
-		if seen, ok := l.seen[name]; ok && seen <= first {
-			first = seen
-		}
-		a = &arrival{firstSeen: first}
+		a = &arrival{}
 		l.ls.unlisted[name] = a
+	}
+	if a.firstSeen == 0 {
+		protected := isShardName(shard)
+		if protected || l.v.o.timerShares().fits(name, l.ls.use, l.ss.keyUse) {
+			first := l.now.UnixNano()
+			if seen, ok := l.seen[name]; ok && seen <= first {
+				first = seen
+			}
+			a.firstSeen = max(first, 1)
+			if !protected {
+				l.ls.use.add(name)
+			}
+		}
 	}
 	l.backOff(a, fileSig{mtime: t.UnixNano()})
 	l.addFolder(name)
@@ -1947,7 +2037,7 @@ func (l *lister) read(it store.Item, rel string, sig fileSig, claimed wire.Objec
 		l.refuse(rel, sig, claimed, fits, nil, segRefused)
 		return nil
 	}
-	delete(l.ls.arriving, rel)
+	l.ls.dropArriving(rel)
 	c, key, err := l.classify(id, rel, sig, b)
 	if err != nil {
 		return err
@@ -2138,7 +2228,9 @@ func (l *lister) keep(p *pendingSeg, seg *format.Segment, size int) {
 // verdict can start at different times: the sentinel's 24 hours run from
 // the first-missing time it keeps for the segment's row (sentinel.go; the
 // plan's sub-step 8), which no rename, shard folder that cannot be listed,
-// or restart starts again. A misnamed file whose name is too long for
+// or restart starts again. A file new to the listing takes an entry only
+// while it fits S4-10's share of unknown names (timers.go), and is passed
+// over otherwise (passOver). A misnamed file whose name is too long for
 // timers (state.MaxName), which only a misnamed file's can be, is kept
 // nowhere and counted past the budget of S4-11 (overflow), as a file that
 // no row can keep is (finding long-misnamed-path-over-state-name-cap of the
@@ -2151,12 +2243,16 @@ func (l *lister) arrive(rel string, sig fileSig, claimed wire.ObjectID, fits boo
 	}
 	a := l.ls.arriving[rel]
 	if a == nil {
+		if !l.v.o.timerShares().fits(rel, l.ls.use, l.ss.keyUse) {
+			l.passOver(rel, claimed, fits)
+			return
+		}
 		first := l.now.UnixNano()
 		if t, ok := l.seen[rel]; ok && t <= first {
 			first = t
 		}
 		a = &arrival{firstSeen: first}
-		l.ls.arriving[rel] = a
+		l.ls.putArriving(rel, a)
 	}
 	l.backOff(a, sig)
 	l.ls.dropMisnamed(rel)
@@ -2165,6 +2261,46 @@ func (l *lister) arrive(rel string, sig fileSig, claimed wire.ObjectID, fits boo
 		l.ls.dropNamed(claimed)
 	}
 	l.addArriving(rel)
+}
+
+// passOver handles the file rel of log/, not delivered or not ready and new
+// to the listing, once S4-10's share of unknown names is full (timers.go;
+// the slice 4 plan's 5.7): it keeps no entry and no first-seen time, and it
+// is counted past the share (Status.Overflow.Timers) and past the budget of
+// S4-11 (overflow, which Status.Overflow.Segments counts too), so its shard
+// folder leaves its files that no row keeps unread between full listings,
+// which read it again (S4-11's rule as written). For the sentinel it marks
+// the one seen row it could hold, by the narrow rule (the main Claude
+// session's decision D1): the row of the object id its name claims when
+// the name fits F-014, a correctly named file being no other segment's
+// (F-018); otherwise the row whose object id its file name begins with, or
+// whose file name its own wraps as a sync client's placeholder
+// (placeholderOf). That row waits its 24 hours rather than counting missing
+// (rowOver) until the next full listing, which marks it again if it passes
+// the file over again, so a file passed over that then goes is reported
+// missing up to Limits.FullListing late, as a copy past S4-11's budget is
+// (rowCopy); no other row is held back by it, so junk elsewhere never
+// delays a deletion's report (finding timers-overflow-global-unknown-place
+// of the check of the design of the plan's sub-step 8).
+func (l *lister) passOver(rel string, claimed wire.ObjectID, fits bool) {
+	l.ls.forget(rel, claimed, fits)
+	l.overflowTimers()
+	id, ok := claimed, fits
+	if !ok {
+		id, ok = idPrefix(rel)
+	}
+	if !ok {
+		id, ok = placeholderOf(rel)
+	}
+	if !ok {
+		return
+	}
+	if r := l.set.row(id); r != nil && r.flags&rowGone == 0 {
+		r.flags |= rowOver
+		if l.full {
+			r.flags |= rowOverNow
+		}
+	}
 }
 
 // refuse records that the file rel is refused, of class c: under its own
@@ -2176,7 +2312,7 @@ func (l *lister) arrive(rel string, sig fileSig, claimed wire.ObjectID, fits boo
 // budget of S4-11 it is kept nowhere, and counted (overflow).
 func (l *lister) refuse(rel string, sig fileSig, claimed wire.ObjectID, fits bool, id *wire.ObjectID, c segClass) {
 	cur, keys := l.ls.epoch, l.ls.keys
-	delete(l.ls.arriving, rel)
+	l.ls.dropArriving(rel)
 	if fits {
 		if !l.ls.putNamed(claimed, &namedFile{sig: sig, class: c, keys: keys, epoch: cur}) {
 			l.overflow(c, [16]byte{})
@@ -2197,7 +2333,7 @@ func (l *lister) refuse(rel string, sig fileSig, claimed wire.ObjectID, fits boo
 
 // forget drops what the listing keeps of the file rel, gone from log/.
 func (ls *listSession) forget(rel string, claimed wire.ObjectID, fits bool) {
-	delete(ls.arriving, rel)
+	ls.dropArriving(rel)
 	ls.dropMisnamed(rel)
 	ls.dropMisRefused(rel)
 	if fits {
@@ -2216,7 +2352,11 @@ func (l *lister) sweep(kind store.Kind, swept func(shard string) bool) {
 	gone := func(rel string, epoch uint64) bool {
 		return epoch != cur && swept(shardOf(rel))
 	}
-	maps.DeleteFunc(l.ls.arriving, func(rel string, a *arrival) bool { return gone(rel, a.epoch) })
+	for rel, a := range l.ls.arriving {
+		if gone(rel, a.epoch) {
+			l.ls.dropArriving(rel)
+		}
+	}
 	for rel, m := range l.ls.misnamed {
 		if gone(rel, m.epoch) {
 			l.ls.dropMisnamed(rel)

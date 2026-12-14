@@ -164,6 +164,16 @@ func recordedOf(a *state.Anchors) *recordedKeys {
 	return rk
 }
 
+// genOf returns the fileGen rk records for the key file of the object id
+// id, and whether it records one; a nil rk records none.
+func (rk *recordedKeys) genOf(id wire.ObjectID) (uint64, bool) {
+	if rk == nil {
+		return 0, false
+	}
+	g, ok := rk.gen[id]
+	return g, ok
+}
+
 // setAsideOf returns the SHA-256 of each key file anchors a sets aside
 // (F-225).
 func setAsideOf(a *state.Anchors) map[[sha256.Size]byte]bool {
@@ -447,13 +457,15 @@ func boolIndex(b bool) int {
 // count toward Status as a row's do, but by file, not by object id; and
 // whether any rests on the keys held (segClass.keyBound), with the keys
 // epoch they were classed at, so the shard is listed again, and those files
-// read, once those change. Between full listings, a listing of the folder
+// read, once those change; and timers, those of the files that S4-10's
+// share of unknown names passed over (lister.passOver), which Status counts
+// in Overflow.Timers too. Between full listings, a listing of the folder
 // otherwise leaves them unread and counts them as p did
 // (folderListing.stick).
 type shardOver struct {
-	files, newer, held int
-	keyBound           bool
-	keys               uint64
+	files, newer, held, timers int
+	keyBound                   bool
+	keys                       uint64
 }
 
 // add counts in o what p counted too: the files past the budget that a
@@ -462,6 +474,7 @@ func (o *shardOver) add(p *shardOver) {
 	o.files += p.files
 	o.newer += p.newer
 	o.held += p.held
+	o.timers += p.timers
 	if p.keyBound {
 		o.keyBound, o.keys = true, p.keys
 	}
@@ -620,4 +633,17 @@ func (l *lister) overflow(c segClass, key [16]byte) {
 	if c.keyBound() {
 		o.keyBound, o.keys = true, l.ls.keys
 	}
+}
+
+// overflowTimers counts a file of log/ not delivered or not ready that
+// S4-10's share of unknown names passed over (lister.passOver): past the
+// budget of S4-11, as overflow counts a file no row keeps, and past the
+// share, but not when the listing reads it under stick (exempt), the
+// folder's record carrying what its last listing counted.
+func (l *lister) overflowTimers() {
+	if l.exempt {
+		return
+	}
+	l.overflow(segUnclassified, [16]byte{})
+	l.over.timers++
 }

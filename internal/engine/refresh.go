@@ -216,7 +216,7 @@ func (v *Vault) refreshKeys(ctx context.Context, now time.Time) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("engine: reading keys/: %w", err)
 	}
-	if err := v.ss.noteKeyFiles(rows, now); err != nil {
+	if err := v.noteKeyFiles(rows, now); err != nil {
 		return false, err
 	}
 	if err := v.ended(ctx); err != nil {
