@@ -277,13 +277,19 @@ func (k *keyKeeper) keep(r keyRow) {
 
 // fold counts r past the cap, with its name, size and time in the
 // fingerprint of the files the reading keeps no row of (sigPrint), and keeps
-// of it what a decision reads (keyOverflow), unless it is set aside (F-225)
-// or the session authenticated it.
+// of it what a decision reads (keyOverflow): which vault id its unverified
+// header carries, the reading's or another, for the other-vault fact
+// (keyPass.otherVault), whatever else it is; and the rest unless it is set
+// aside (F-225) or the session authenticated it.
 func (k *keyKeeper) fold(r *keyRow) {
 	o := &k.over
 	o.files++
 	o.print ^= sigPrint(r.name, r.size, r.modTime.UnixNano())
 	o.notOther = o.notOther || r.class != keyOtherBuild
+	if r.class == keyParsed && k.vault != [16]byte{} {
+		o.ours = o.ours || r.hdr.VaultID == k.vault
+		o.foreign = o.foreign || r.hdr.VaultID != k.vault
+	}
 	if k.setAside[r.sha] || (k.authed != nil && k.authed(r.sha)) {
 		return
 	}
@@ -320,14 +326,17 @@ func (k *keyKeeper) done() ([]keyRow, keyOverflow) {
 // password slot F-076 refused apart (F-191), the one of the highest fileGen
 // and the one of the highest key generation, which Lock the vault when the
 // first is above the recorded mark or the second above the current key
-// generation (F-082, F-224 without the hold); and, for Open, whether any is
-// not of another build (F-164). A file set aside, or one the session
-// authenticated, Locks nothing and is not kept so.
+// generation (F-082, F-224 without the hold); for Open, whether any is not
+// of another build (F-164); and whether a key file that parses carries the
+// reading's vault id (ours) or another (foreign), by its unverified header,
+// for the other-vault fact (M2R-26; keyPass.otherVault). A file set aside,
+// or one the session authenticated, Locks nothing and is not kept so.
 type keyOverflow struct {
-	files    int
-	notOther bool
-	other    *foldedKey
-	newKey   [2]struct{ byFileGen, byKeyGen *foldedKey }
+	files         int
+	notOther      bool
+	ours, foreign bool
+	other         *foldedKey
+	newKey        [2]struct{ byFileGen, byKeyGen *foldedKey }
 	// print is the fingerprint of the files counted (sigPrint), which the
 	// next reading compares with the files it finds no row of.
 	print uint64
@@ -350,6 +359,7 @@ func (f *foldedKey) id() wire.ObjectID { return wire.ObjectID(f.sha[:wire.Object
 func (o *keyOverflow) stick(prev keyOverflow) {
 	o.files += prev.files
 	o.print ^= prev.print
+	o.ours, o.foreign = o.ours || prev.ours, o.foreign || prev.foreign
 	if prev.other != nil && (o.other == nil || lessSHA(prev.other.sha, o.other.sha)) {
 		o.other = prev.other
 	}

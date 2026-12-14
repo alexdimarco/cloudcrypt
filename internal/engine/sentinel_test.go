@@ -1652,3 +1652,112 @@ func graceSaveCost(t *testing.T) {
 		t.Errorf("state gives the changed row %v (%v), want the new time", got, ok)
 	}
 }
+
+// TestSentinelOtherVault checks the other-vault fact (M2R-26; design 5.6's
+// note beside "The vault id"; the slice 4 plan's 3.2 step 8, built in its
+// sub-step 8): while no key file of keys/ carries the vault id this device
+// records, by its unverified header, and at least one carries another,
+// Status says so (Status.ReportOnly.OtherVault) and every view is
+// report-only; both end once a key file of the vault is back. Its cases:
+//   - another vault's key file beside the vault's gives neither, and does not
+//     Lock the vault though its unverified fileGen, 9, is above the recorded
+//     mark (F-171: such a file is ignored for F-082);
+//   - keys/ holding only another vault's key file gives both, in a refresh
+//     and at the Open after a restart, which opens from this device's stored
+//     copy of the vault's key file (the plan's 3.1 step 5);
+//   - the vault's key file cut short at its name, not delivered, beside
+//     another vault's gives both: only a header that was read counts, so a
+//     file whose header cannot be read carries no vault id [judgement: fail
+//     closed];
+//   - another vault's key file past the cap of S4-11 on the rows of keys/,
+//     here lowered to 1, whose row a junk file takes, refused (F-161) at the
+//     well-formed name of its own bytes with a higher fileGen, still counts:
+//     the reading keeps, of the files past its cap, whether one carries
+//     another vault id (keyOverflow).
+//
+// That PlanAcceptFolder then refuses with ErrOtherVault is
+// TestAcceptNeedsFreshUnlock's, in the plan's sub-step 11 (its 6.6 row).
+// The rule it cites frames the fact without being all of it: F-222, whose
+// clause the fact is, stays in ci/rules-later.txt until slice 5 shows that
+// Commit writes nothing while report-only (M2R-15), so by decision Q7 the
+// test cites F-171, the vault id this device records and its ignoring of
+// key files of any other vault, which it checks for F-082, the closest it
+// can.
+//
+// Rules: F-171.
+// Break it by: judge another vault only from authenticated key files (every
+// case that wants the fact fails); or leave the fact out of the views'
+// report-only (every case that wants the fact fails on the view); or count
+// a key file whose header was not read as one of the vault (the cut-short
+// case fails); or keep no vault id of the key files past the cap of S4-11
+// (the cap case fails).
+func TestSentinelOtherVault(t *testing.T) {
+	lv := newListingVault(t, "other vault")
+	nb := newTestVault(t, "other vault, a neighbour")
+	if nb.ID == lv.tv.ID {
+		t.Fatal("the two vaults have the same vault id")
+	}
+	kn := nb.newKey(0)
+	kfN := nb.keyFile(kn, 9, "the neighbour's password")
+	o, clock := testOptions(t, "other vault")
+	f := newVaultFolder(t)
+	root := f.Root()
+	own := putKeyFile(t, f, 0, lv.kf0)
+	v := mustOpen(t, f, lv.u, o)
+	t.Cleanup(func() { v.Close() })
+	check := func(when string, want bool) {
+		t.Helper()
+		got, view := v.Status().ReportOnly.OtherVault, v.Snapshot().ReportOnly()
+		t.Logf("%s: Status.ReportOnly.OtherVault %v, the view report-only %v", when, got, view)
+		if got != want || view != want {
+			t.Errorf("%s: Status.ReportOnly.OtherVault %v, the view report-only %v; want %v and %v", when, got, view, want, want)
+		}
+	}
+	refresh := func() {
+		t.Helper()
+		clock.Advance(time.Minute)
+		mustRefresh(t, v)
+	}
+	reopen := func(o Options) {
+		t.Helper()
+		v.Close()
+		v = mustOpen(t, f, lv.u, o)
+	}
+	check("at Open, keys/ holding the vault's key file alone", false)
+
+	putKeyFile(t, f, 9, kfN)
+	refresh()
+	check("another vault's key file beside the vault's", false)
+	if l := v.Status().Locked; len(l) != 0 {
+		t.Errorf("another vault's key file of fileGen 9 Locks the vault: %+v; want no Locked fact (F-171)", l)
+	}
+
+	removeFile(t, root, "keys/"+own)
+	refresh()
+	check("keys/ holding only another vault's key file", true)
+	reopen(o)
+	check("at the Open after a restart, keys/ holding only another vault's key file", true)
+
+	plantFile(t, root, "keys/"+own, lv.kf0[:len(lv.kf0)/2])
+	refresh()
+	check("the vault's key file cut short at its name, beside another vault's", true)
+	plantFile(t, root, "keys/"+own, lv.kf0)
+	refresh()
+	check("the vault's key file whole again", false)
+
+	removeFile(t, root, "keys/"+own)
+	junk := []byte("junk at the well-formed name of fileGen 20 of its own bytes")
+	plantFile(t, root, format.KeyFilePath(20, wire.ObjectIDOf(junk)), junk)
+	capped := o
+	capped.caps = &tableCaps{keyRows: 1, segBytes: 2 << 20, folderBytes: 128 << 10}
+	reopen(capped)
+	if n := v.Status().Overflow.KeyFiles; n != 1 {
+		t.Fatalf("with room for one row of keys/, %d files of keys/ are past the cap, want 1, the neighbour's", n)
+	}
+	check("at an Open with another vault's key file past the cap of S4-11", true)
+	refresh()
+	check("a refresh with another vault's key file past the cap of S4-11", true)
+	plantFile(t, root, "keys/"+own, lv.kf0)
+	refresh()
+	check("the vault's key file back, the cap lowered", false)
+}

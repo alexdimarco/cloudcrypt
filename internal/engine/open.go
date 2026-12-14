@@ -1068,6 +1068,9 @@ func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha
 		ring.wipe()
 		return nil, err
 	}
+	// The pass's other-vault fact makes the one view Open publishes
+	// report-only (M2R-26), as publishKeys does for a refresh or an Unlock.
+	v.otherVault = res.facts.otherVault
 	// keyfiles is held only while it is used (the slice 4 plan's 2.5).
 	ss.keyFiles = nil
 	// The repair of seen/tags of the plan's 3.5 (its 3.1 step 6; the repair

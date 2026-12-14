@@ -1275,6 +1275,7 @@ func (p *keyPass) run() (res *passResult, err error) {
 	p.decide(res)
 	p.olderVault(res)
 	p.locked(res)
+	p.otherVault(res)
 	for i := range p.ks.rows {
 		r := &p.ks.rows[i]
 		if !r.arriving() {
@@ -2391,6 +2392,31 @@ func (p *keyPass) olderVault(res *passResult) {
 		}
 	}
 	res.facts.older = older
+}
+
+// otherVault sets the other-vault fact (M2R-26; F-222; design 5.6's note
+// beside "The vault id"; the slice 4 plan's 3.2 step 8): no key file of
+// keys/ carries the vault id this device records (F-171), by its unverified
+// header, and at least one carries another. The device ignores key files of
+// another vault id for unlocking and for F-081, F-082, F-085 and F-189
+// (F-171), so it never authenticates them, and the fact is judged from the
+// headers of the files of the last reading of keys/ that parse (keyParsed),
+// its rows and those past the cap of S4-11 (keyOverflow): a file not
+// delivered, not ready, of another build or refused carries no vault id
+// that was read, so it counts for neither side [judgement: fail closed, as
+// keys/ holding another vault's key file beside only such files of the
+// vault is no state an honest sync leaves]. The view is report-only while
+// the fact holds (Vault.viewReportOnly); PlanAcceptFolder refuses such a
+// folder (ErrOtherVault; the plan's sub-step 11).
+func (p *keyPass) otherVault(res *passResult) {
+	ours, foreign := p.ks.over.ours, p.ks.over.foreign
+	for i := range p.ks.rows {
+		if r := &p.ks.rows[i]; r.class == keyParsed {
+			ours = ours || r.hdr.VaultID == p.ks.vaultID
+			foreign = foreign || r.hdr.VaultID != p.ks.vaultID
+		}
+	}
+	res.facts.otherVault = foreign && !ours
 }
 
 // locked lists what Locks the vault (design 7.1), each object once (F-021)

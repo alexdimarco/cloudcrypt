@@ -304,6 +304,7 @@ func (v *Vault) Status() Status {
 		st.NeedsNewer.MinWriter = f.minWriter
 	}
 	st.KeyFileCopiesMissing = f.copiesMissing
+	st.ReportOnly.OtherVault = f.otherVault
 	st.SupersededKeyFiles, st.KeyFilesOverBudget = f.supersededFiles, f.overBudget
 	st.Overflow.KeyFiles = f.overKeyFiles
 	st.Overflow.Timers = f.overTimers + int(v.ss.timersCut.Load())
@@ -366,6 +367,11 @@ type keyFacts struct {
 	// listed but not delivered or not ready that keep no first-seen time,
 	// past S4-10's share of unknown names (keyFileTimers).
 	overKeyFiles, overTimers int
+	// otherVault: no key file of keys/ carries the vault id this device
+	// records, by its unverified header, and at least one carries another
+	// (keyPass.otherVault; M2R-26), so every view is report-only
+	// (Vault.viewReportOnly).
+	otherVault bool
 }
 
 // minWriterAbove reports whether the key-file half of the effective

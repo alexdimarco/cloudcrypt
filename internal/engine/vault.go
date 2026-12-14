@@ -307,6 +307,11 @@ type Vault struct {
 	// (saveListing).
 	sent   *sentinel
 	sfacts atomic.Pointer[sentFacts]
+	// otherVault is the other-vault fact of the last key-file pass whose
+	// results the session took (keyPass.otherVault; M2R-26), read and
+	// changed only under the gate, so that a view is report-only before
+	// Status says why (publishKeys).
+	otherVault bool
 }
 
 // KeychainItem is the key M4 stores in the keychain after an unlock
@@ -424,8 +429,11 @@ func (v *Vault) runKeys(ctx context.Context, now time.Time, copies [][]byte, pin
 // keyfiles and found it damaged or newer (S4-7): the view is then
 // published again, report-only, before Status lists the stop, as at Open
 // (design 6.1, "Versions"; finding fit/in-session-damage-not-report-only of
-// the review of slice 4's part A). It reports whether it published a view.
+// the review of slice 4's part A). So is a view whose report-only the
+// pass's other-vault fact changes (M2R-26), before Status lists the fact.
+// It reports whether it published a view.
 func (v *Vault) publishKeys(res *passResult) (published bool) {
+	v.otherVault = res.facts.otherVault
 	if s := v.snap.Load(); s != nil && s.reportOnly != v.viewReportOnly() {
 		v.publishView(s.Snapshot)
 		published = true
@@ -475,13 +483,14 @@ func (v *Vault) boundKeyOf(res *passResult) *ringKey {
 // report-only (design 5.6): while a state file of this device loaded
 // damaged in both copies, or of a newer schema, at Open or during the
 // session (design 6.1, "Versions"; S4-7), which only accepting the folder
-// or a newer build ends; and while the sentinel's last verdict says so, a
-// seen segment missing or not delivered for Limits.Grace (F-222), or the
+// or a newer build ends; while the sentinel's last verdict says so, a seen
+// segment missing or not delivered for Limits.Grace (F-222), or the
 // listing under way found one missing (sentinel.provisional; the slice 4
-// plan's 3.2 step 3). Every view takes its report-only from here when it is
-// published.
+// plan's 3.2 step 3); and while keys/ holds another vault's key files and
+// none of this vault's (otherVault; M2R-26). Every view takes its
+// report-only from here when it is published.
 func (v *Vault) viewReportOnly() bool {
-	return v.ss.reportOnly() || v.sent != nil && (v.sent.reportOnly || v.sent.provisional)
+	return v.ss.reportOnly() || v.otherVault || v.sent != nil && (v.sent.reportOnly || v.sent.provisional)
 }
 
 // publishView publishes the view of the tree t, report-only as
