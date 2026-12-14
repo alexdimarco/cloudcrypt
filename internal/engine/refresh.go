@@ -73,16 +73,20 @@ import (
 // close-waits-for-listing of the review of slice 4's part B1 and
 // close-waits-for-keys-step of its second fix round); until that context
 // ends, Close also waits while the store's own listings read the entries
-// they do not hand over, as that of keys/ (listKeys), and for the key-file
-// pass, which stop through that context alone (refreshKeys; finding
+// they do not hand over, as that of keys/ (listKeys), which stop through
+// that context alone (refreshKeys; finding
 // direct-check-sees-only-files-handed-over of the review of its fourth fix
 // round); the store's listing of a shard folder of packs/ also stops
 // through that context alone, since the listing of packs/ reads no file and
 // checks the session only between two shard folders (lister.pack). A store
 // whose calls go on whatever their context, which store.Store allows, lets
-// such a listing of packs/ go on to the end of its folder, and the key-file
-// pass to its end (finding narrowing-left-in-living-and-segment-docs of the
-// review of its fifth fix round). The sentinel and the presence
+// such a listing of packs/ go on to the end of its folder (finding
+// narrowing-left-in-living-and-segment-docs of the review of its fifth fix
+// round). The key-file pass checks the session directly before each read of
+// a key file (keyPass.stop), so Close waits for one such read, also with
+// such a store (the third choice beside the plan's 4.7, the owner's
+// decision of 2026-12-13, whose check stops a refresh's pass as an
+// Unlock's). The sentinel and the presence
 // check of the plan's step 8 come with sub-step 8. changed says whether the
 // view changed, also when a later step then gives an error.
 //
@@ -192,13 +196,16 @@ func standIns(ctx context.Context, s store.Store) (aside map[store.Kind]bool, la
 // between two files (finding keys-reading-sees-close-late of the third fix
 // round of the review of slice 4's part B1), and the pass does not start
 // then. The store's own listing of keys/, through the entries it does not
-// hand over (listKeys), and the key-file pass, which checks ctx only after
-// a load fails (keyPass.tryFile, tryRecovery and gatherCopies), stop through
-// ctx alone, that moment after Close begins, and a store whose reads go on
-// whatever their context, which store.Store allows, lets the pass go on to
-// its end (finding direct-check-sees-only-files-handed-over of the review
+// hand over (listKeys), stops through ctx alone, that moment after Close
+// begins (finding direct-check-sees-only-files-handed-over of the review
 // of the fourth fix round, and the main Claude session's decision to narrow
 // this claim rather than close that window, which the owner will confirm).
+// The key-file pass stops before each read of a key file once ctx or the
+// session has ended, the session read directly (keyPass.stop, Vault.ended),
+// so Close waits for one read, also with a store whose reads go on whatever
+// their context, which store.Store allows (the third choice beside the
+// plan's 4.7, the owner's decision of 2026-12-13); before, it checked ctx
+// only after a load failed, and such a store let it go on to its end.
 // It reports whether it published a view (publishKeys).
 func (v *Vault) refreshKeys(ctx context.Context, now time.Time) (bool, error) {
 	stop := func() error { return v.ended(ctx) }
@@ -212,7 +219,7 @@ func (v *Vault) refreshKeys(ctx context.Context, now time.Time) (bool, error) {
 	if err := v.ended(ctx); err != nil {
 		return false, err
 	}
-	res, err := v.runKeys(ctx, now, nil, nil)
+	res, err := v.runKeys(ctx, now, nil, nil, nil)
 	if err != nil {
 		return false, err
 	}
@@ -463,22 +470,24 @@ func (v *Vault) ended(ctx context.Context) error {
 // close-waits-for-keys-step of its second fix round). Until it ends, Close
 // also waits while the store's own listings read the entries they do not
 // hand over, and while the store lists a shard folder of packs/, where the
-// listing reads no file and makes no check between files (lister.pack), and
-// for a refresh's key-file pass, which checks it only after a load fails;
+// listing reads no file and makes no check between files (lister.pack);
 // a store whose calls go on whatever their context, which store.Store
-// allows, lets such a listing of packs/ go on to the end of its folder, and
-// the pass to its end (finding narrowing-left-in-living-and-segment-docs of
-// the review of the fifth fix round of the review of slice 4's part B1). An
-// Unlock runs its layout check, its reading of keys/ and its tries on it,
-// not its key-file pass, which runs on its caller's context alone (finding
+// allows, lets such a listing of packs/ go on to the end of its folder
+// (finding narrowing-left-in-living-and-segment-docs of the review of the
+// fifth fix round of the review of slice 4's part B1). A refresh's
+// key-file pass, and an Unlock's, which runs on its caller's context,
+// check the session directly before each read of a key file (keyPass.stop),
+// so Close waits for one such read (the third choice beside the plan's
+// 4.7, the owner's decision of 2026-12-13). An Unlock runs its layout
+// check, its reading of keys/ and its tries on it (finding
 // close-waits-for-unlock of the third fix round). It ends with the session
 // only once context.AfterFunc has run cancel, a moment after Close begins,
 // so a check that must see the session's end at once reads life too
-// (Vault.ended, opener.stopped, and the reading of keys/ through
-// keySession.read's stop; finding keys-reading-sees-close-late of the third
-// fix round). Under the test seam Options.lateLiving it does not end with
-// the session at all, only with ctx or once released, so that a test sees
-// those checks alone stop a call.
+// (Vault.ended, opener.stopped, the reading of keys/ through
+// keySession.read's stop, and the key-file pass's stop; finding
+// keys-reading-sees-close-late of the third fix round). Under the test seam
+// Options.lateLiving it does not end with the session at all, only with ctx
+// or once released, so that a test sees those checks alone stop a call.
 func (v *Vault) living(ctx context.Context) (context.Context, context.CancelFunc) {
 	c, cancel := context.WithCancel(ctx)
 	if v.o.lateLiving {

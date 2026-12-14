@@ -8,11 +8,14 @@ package engine
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"slices"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
+	"github.com/alexdimarco/cloudcrypt/internal/seal"
+	"github.com/alexdimarco/cloudcrypt/internal/state"
 	"github.com/alexdimarco/cloudcrypt/internal/store"
 )
 
@@ -71,6 +74,20 @@ var errUnlockOtherVault = errors.New("engine: the unlocker expects another vault
 // session has authenticated, which it never tries otherwise, so an old
 // password is told it is old there too.
 //
+// The binding of a key id to its key (the owner's decision on question Q24
+// of the plan, with the changes its checks found) applies as at Open: a key
+// file of a key this device records as current counts as opened only under
+// a key that opens a key file of that key it records, the session's key for
+// one decided first, then its stored copy, loaded only when a recorded key
+// file of a current key is neither in keys/ nor authenticated in the
+// session (unlockCopies), then its file in keys/ (keyBinding); and a key the
+// device records nothing of, while
+// it records a current key, becomes current only through a key replacement
+// the pass verifies, an unlocker that gives only such keys getting
+// ErrStaleKey, as an old password does. So a branch of a key fork that
+// arrives once the other branch has superseded the old key gets ErrStaleKey
+// on this device, the cost the owner accepted, until M7's fork handling.
+//
 // When no file opens, a password or a recovery key gives an error of class
 // wire.Waiting while a file is listed at its correct name but not
 // delivered, or not ready, with a name's fileGen above the fileGen mark this
@@ -113,10 +130,26 @@ var errUnlockOtherVault = errors.New("engine: the unlocker expects another vault
 // timers, saved before what the tries found is acted on. So an Unlock that
 // Close or ctx cuts short before then gives the context's error and changes
 // nothing: neither those rows nor timers, nor the key ring, the key for the
-// keychain or Status. Once the tries are over, it runs to its end on ctx
-// alone, as before, and Close waits for it: the key-file pass of an
-// unlocker that opened a file reads those rows and times, already the
-// session's, so a pass cut short then would leave them changed [judgement].
+// keychain or Status. Once the tries are over, its key-file pass runs on
+// ctx, and stops before its next read of a key file once ctx or the session
+// has ended (keyPass.stop, Vault.ended): Close stops it there, with nothing
+// to undo (the third choice beside the plan's 4.7, the owner's decision of
+// 2026-12-13), and Unlock gives context.Canceled. On disk an Unlock cut in
+// its pass leaves only the rows' first-seen times in timers, true values,
+// and nothing else: the pass saves nothing before it has ended. In memory,
+// a pass that ends before it decided whether it refuses the unlocker gives
+// back the root and the marks of each key of the unlocker that is stale,
+// superseded or retired alone, as a refusal would, and Unlock its own key's
+// when it is among them (keyPass.giveBack, change 2 of the notes beside the
+// plan's question Q24, per key), so that a later refresh of the session
+// cannot record, under such a root, what a full run would refuse; it keeps
+// the root of any other key, so a retry of the owner's own key replacement
+// goes on where the cut pass stopped. A key of the unlocker that this
+// device records nothing of keeps its root then, until Close: it becomes
+// current only through a verified key replacement, the binding wipes it
+// once its key id is bound, and its key files stop nothing (the residual of
+// the scope chosen). A pass cut once it decided keeps what it gave, its
+// files authenticated again by the next refresh.
 func (v *Vault) Unlock(ctx context.Context, u Unlocker) (err error) {
 	if err := u.check(); err != nil {
 		return err
@@ -156,7 +189,16 @@ func (v *Vault) Unlock(ctx context.Context, u Unlocker) (err error) {
 	}
 	stale := staleKeys(v.anchors)
 	budget := &tryBudget{}
-	op := &opener{ctx: live, life: v.life, s: v.s, u: &u, o: &v.o, now: now, rows: v.keys.untried(rows)}
+	// The binding of a key id to its key: a key file the unlocker opens of a
+	// current key counts only under a key that opens a key file of that key
+	// this device records, the session's key for one first, then its stored
+	// copy, then its file in keys/ (unlockCopies).
+	copies, spoiled, err := v.unlockCopies(rows)
+	if err != nil {
+		return err
+	}
+	bind := newKeyBinding(live, v.s, v.o.Floor, v.anchors, rows, copies, v.sessionKeyOf, v.ss.durableBad || spoiled != nil)
+	op := &opener{ctx: live, life: v.life, s: v.s, u: &u, o: &v.o, now: now, rows: v.keys.untried(rows), bind: bind}
 	opened, sum, err := op.unlockPresent(v.vaultID, budget, stale)
 	staleOpened := false
 	if err != nil && op.stopped() == nil {
@@ -185,6 +227,12 @@ func (v *Vault) Unlock(ctx context.Context, u Unlocker) (err error) {
 		}
 		return nerr
 	}
+	if spoiled != nil {
+		// keyfiles loaded damaged or newer: S4-7 holds from now on, as when
+		// saveKeys finds it so, and the view turns report-only at once.
+		v.ss.note("keyfiles", true, spoiled)
+		v.noteStateBad(false)
+	}
 	if err != nil {
 		if staleOpened {
 			return ErrStaleKey
@@ -207,11 +255,19 @@ func (v *Vault) Unlock(ctx context.Context, u Unlocker) (err error) {
 	_, unroot := v.ring.rootUndoable(keyID, &opened.VaultKey)
 	opened.Wipe()
 	unmark := v.keys.markOpened(sum, &u)
-	res, err := v.runKeys(ctx, now, nil, u.RecoveryKey, keyID)
+	res, err := v.runKeys(ctx, now, copies, map[[sha256.Size]byte][]byte{sum: op.opened}, u.RecoveryKey, keyID)
 	if errors.Is(err, ErrStaleKey) {
 		unmark()
 		unroot()
 		return ErrStaleKey
+	}
+	var pu passUndone
+	if errors.As(err, &pu) {
+		if pu.ids[keyID] {
+			unmark()
+			unroot()
+		}
+		return pu.error
 	}
 	if err != nil {
 		return err
@@ -221,5 +277,54 @@ func (v *Vault) Unlock(ctx context.Context, u Unlocker) (err error) {
 		return err
 	}
 	v.publishKeys(res)
+	return nil
+}
+
+// unlockCopies loads keyfiles for an Unlock when the binding of a key id to
+// its key may need a stored copy: a recorded key file of a current key that
+// is neither among rows, the reading of keys/, nor authenticated in the
+// session, as the key file of a fork's other branch, whose key the session
+// does not hold, once it has left keys/. Otherwise, and while S4-7 holds,
+// it loads nothing, as saveKeys does, so whether an Unlock's binding and
+// key-file pass see the copies depends on this device's state alone, not on
+// which key file the unlocker opens (finding
+// unlock-pass-copies-depend-on-binding of the forgery check of the design of
+// the plan's question Q24). A keyfiles that loads damaged or of a newer
+// schema gives no copies, and its error as spoiled, which the binding takes
+// as S4-7 and Unlock notes once its tries are over; any other error of the
+// load is a failed access to this device's state, which stops the Unlock
+// before it acts (design 6.3).
+func (v *Vault) unlockCopies(rows []keyRow) (copies [][]byte, spoiled, err error) {
+	if v.ss.durableBad {
+		return nil, nil, nil
+	}
+	have := rowsBySHA(rows)
+	need := false
+	for _, sums := range currentRecorded(v.anchors) {
+		for _, sum := range sums {
+			need = need || (have[sum] == nil && !v.keys.authenticated(sum))
+		}
+	}
+	if !need {
+		return nil, nil, nil
+	}
+	k, lerr := v.ss.dir.LoadKeyFiles()
+	switch {
+	case errors.Is(lerr, state.ErrDamaged), errors.Is(lerr, state.ErrNewer):
+		return nil, lerr, nil
+	case lerr != nil:
+		return nil, nil, failed(fmt.Errorf("engine: loading keyfiles of this device's state: %w", lerr), true)
+	case k == nil:
+		return nil, nil, nil
+	}
+	return k.Files, nil, nil
+}
+
+// sessionKeyOf returns the key under which the session authenticated the
+// key file of SHA-256 sum, or nil (keyBinding.known).
+func (v *Vault) sessionKeyOf(sum [sha256.Size]byte) *seal.Key {
+	if st := v.keys.files[sum]; st != nil && st.auth != nil && st.auth.via != nil && !st.auth.via.dropped {
+		return &st.auth.via.key
+	}
 	return nil
 }

@@ -89,7 +89,11 @@ func (c segClass) refusal() bool {
 // (design 5.5 steps 4 and 5). The ring's candidate keys are tried as its
 // proven ones are, since a key that authenticates a segment's sealed body is
 // that key (F-048) [judgement]; whether such a candidate becomes proven (the
-// plan's 4.2) is left to the key-file pass.
+// plan's 4.2) is left to the key-file pass. For a key id whose recorded key
+// files, or those a pass records, authenticated in the session, the ring
+// holds only the keys they authenticated under (keyPass.trim, B3 of the
+// binding of a key id to its key, the owner's decision on question Q24 of
+// the plan), so a segment of that id opens only under its bound key.
 func openSegment(ring *keyRing, keyID [16]byte, b []byte) (*format.Segment, segClass) {
 	proven, cands := ring.held(keyID)
 	keys := append(proven, cands...)

@@ -442,13 +442,18 @@ func TestRenamedSeenSegmentStaysMerged(t *testing.T) {
 //     errors"); the refresh within their first minute reads neither; once
 //     they can be read, the refresh at their first minute reads and merges
 //     both, and the refresh after it reads none;
-//   - a segment merged under a second key K2 after Unlock with K2's
-//     password, in a session of its own: the next session, opened with
-//     K1's password, does not hold K2's key, so its Open reads the segment
-//     twice and cannot open it, its refreshes, a full listing among them,
-//     do not read it, and once Unlock gives K2's key the next refresh reads
-//     it once and merges it (F-023: a key id not held means "not here
-//     yet").
+//   - a segment merged under a second key K2 in a session of its own, a
+//     first Open with the recovery key that met K1's and K2's key files in
+//     one pass, F-076 refusing the password slot of K1's (F-083): the next
+//     session, opened with K1's keychain key, does not hold K2's key, so its
+//     Open reads the segment twice and cannot open it, its refreshes, a full
+//     listing among them, do not read it, and once Unlock gives K2's key the
+//     next refresh reads it once and merges it (F-023: a key id not held
+//     means "not here yet"). Before the binding of a key id to its key (the
+//     owner's decision on question Q24 of the slice 4 plan), the first
+//     session was opened with K1's password and made K2, which listed no
+//     key, current through Unlock with K2's password, which the binding
+//     refuses, and the next session was opened with K1's password.
 //
 // Finding unmerged-seen-rows-reread-every-refresh (both lenses) of the
 // review of slice 4's part B1.
@@ -658,28 +663,24 @@ func TestUnmergedSeenRowWaitsForItsFile(t *testing.T) {
 		const p2 = "the second password"
 		o, clock := testOptions(t, "unmerged key not held")
 		f := newVaultFolder(t)
-		putKeyFile(t, f, 0, lv.kf0)
-		s := newRecordingFolder(f)
-		v := mustOpen(t, s, lv.u, o)
+		below := func(s *format.KeyFileSpec) { s.Argon = belowFloor }
+		putKeyFile(t, f, 0, lv.tv.keyFileAt(lowFloor, 1, lv.k1, 0, "a weak password", below))
 		putKeyFile(t, f, 1, lv.tv.keyFile(k2, 1, p2))
 		b := lv.tv.segmentOf(k2, 7, 1, [32]byte{}, folderPut(7, 1, 1))
 		plantFile(t, f.Root(), "log/"+segName(b), b)
-		if err := v.Unlock(t.Context(), Unlocker{Password: []byte(p2), VaultID: lv.tv.ID}); err != nil {
-			t.Fatalf("Unlock with K2's password: %v", err)
-		}
-		clock.Advance(time.Minute)
-		mustRefresh(t, v)
+		s := newRecordingFolder(f)
+		v := mustOpen(t, s, Unlocker{RecoveryKey: lv.tv.recoveryKey(), VaultID: lv.tv.ID}, o)
 		if _, ok := v.Snapshot().Node(format.NodeID{7, 1}); !ok {
-			t.Fatal("the segment under K2 did not merge after Unlock with K2's password")
+			t.Fatal("the segment under K2 did not merge in the session that holds K2's key")
 		}
 		v.Close()
 
 		reads := func() int { return gets(s.Calls(), store.KindSegment, segName(b)) }
 		before := reads()
-		v = mustOpen(t, s, lv.u, o)
+		v = mustOpen(t, s, Unlocker{VaultKey: &lv.k1.Key, KeyID: lv.k1.ID, VaultID: lv.tv.ID}, o)
 		defer v.Close()
 		if n := reads() - before; n != 2 {
-			t.Errorf("Open with K1's password read the seen segment under K2 %d times, want 2: once to rebuild the tree, once by its listing", n)
+			t.Errorf("Open with K1's keychain key read the seen segment under K2 %d times, want 2: once to rebuild the tree, once by its listing", n)
 		}
 		if r := v.seen.row(wire.ObjectIDOf(b)); r == nil || r.flags&rowUnmerged == 0 {
 			t.Fatal("the session that does not hold K2's key holds the records of a segment under K2")

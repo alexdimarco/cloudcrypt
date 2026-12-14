@@ -91,7 +91,16 @@ func (u *Unlocker) check() error {
 //     password, and the stored copies are tried too, until a file of a key
 //     that is not stale opens; only when none does is the stale key's file
 //     the one u opened (the main Claude session's decision on the first fix
-//     round's open item on the recovery key). When none opens, a saved key
+//     round's open item on the recovery key). A key file of a key this
+//     device records as current that u opens under another key than the one
+//     that opens a key file of that key this device records, its stored
+//     copy first, then its file in keys/, does not count as opened either:
+//     u is tried past it, and it gives format's one refusal (keyBinding; B1
+//     of the binding of a key id to its key, the owner's decision on
+//     question Q24 of the plan), so an old password that opens a key file
+//     planted under the current key's id opens nothing. While S4-7 holds and
+//     no recorded key file of any current key can be read, no key id is
+//     bound so, as at a first Open. When none opens, a saved key
 //     gives ErrStaleKey; a password or recovery key gives an error of class
 //     wire.Waiting while a key file that may be new is still arriving, and
 //     otherwise format.ErrUnlock (F-078), or format.ErrRecoveryKeyOtherVault
@@ -117,6 +126,24 @@ func (u *Unlocker) check() error {
 //     file of them that u opened is such a key replacement, Open gives
 //     ErrStaleKey and saves nothing (F-213, as draft 7 amends its last
 //     sentence; M2-D68; keyPass.refused).
+//     With the binding of a key id to its key (the owner's decision on
+//     question Q24 of the plan, with the changes its checks found): a key
+//     file of a current key that this device does not record authenticates
+//     only under the key that opens a key file of that key it records (B1);
+//     a key it records nothing of, while it records a current key, becomes
+//     current only through a key replacement verified as above, and an
+//     unlocker that gives only such keys is refused with ErrStaleKey too
+//     (B2); at a first Open a key file of the key u opened counts only under
+//     the key u gave (first); a listing of a key u gave counts only with the
+//     key u gave; and the key KeyForKeychain gives is the one that opened
+//     the winner's recorded key file (B3). While S4-7 holds and no recorded
+//     key file of any current key can be read, the pass runs as at a first
+//     Open, with neither B1 nor B2, saves nothing, merges no new segment,
+//     and KeyForKeychain gives no key for the rest of the session
+//     (keyPass.blind). The pass authenticates the file u opened from the
+//     bytes the try read, and a recorded key file whose copy keyfiles holds
+//     from that copy, so a store error at a second read cannot refuse a
+//     correct new key (keyPass.pinned, keyPass.gather).
 //     The pass also repairs what a crash between a keyfiles copy and its
 //     anchors entry leaves (the plan's 3.5): a recorded key file present
 //     whose copy is missing is copied again, and a copy of no entry dropped;
@@ -373,6 +400,173 @@ type opener struct {
 	over keyOverflow
 	// recorded caches records.
 	recorded *bool
+	// bind, when set, is the binding of a key id to its key on this device
+	// (keyBinding): a key file the unlocker opens under another key than
+	// the one that opens a key file of its key id that this device records
+	// does not count as opened (unlockPresent).
+	bind *keyBinding
+	// opened holds the bytes of the key file the attempt returned, as it
+	// read them, which the key-file pass takes rather than read that file
+	// again (keyPass.pinned).
+	opened []byte
+}
+
+// keyBinding answers, at the unlocker's tries, whether a key under which
+// the unlocker opened a key file is the key this device binds to that key
+// id (B1 of the binding of a key id to its key, the owner's decision on
+// question Q24 of the slice 4 plan): for a key current in this device's
+// anchors, a key that opens one of its recorded key files, among those the
+// session authenticated (known), the stored copies and the files of keys/;
+// for any other key id, any key, the key-file pass deciding (keyPass.plan,
+// B2). While S4-7 holds and no recorded key file of any current key can be
+// read, it binds no key id, as at a first Open (blind; the main Claude
+// session's decision (3) of 2026-12-14), as the key-file pass then runs.
+type keyBinding struct {
+	ctx   context.Context
+	s     store.Store
+	floor seal.Floor
+	// recorded holds, by current key, the SHA-256 of each of its recorded
+	// key files; rows the parsed rows of keys/ by SHA-256.
+	recorded map[[16]byte][][sha256.Size]byte
+	rows     map[[sha256.Size]byte]*keyRow
+	// known, when set, gives the key under which the session authenticated
+	// the recorded key file of SHA-256 sum, or nil (Unlock).
+	known func(sum [sha256.Size]byte) *seal.Key
+	// copies gives the stored copies by SHA-256, made once when first asked.
+	copies func() map[[sha256.Size]byte][]byte
+	// unreadable: S4-7 holds, or for a device joining, keyfiles loaded
+	// damaged or newer.
+	unreadable bool
+	// load, when set, fills the binding's fields from this device's state
+	// once it is first asked (storedBinding).
+	load func(b *keyBinding)
+	// blindOnce and isBlind cache blind's answer.
+	blindOnce bool
+	isBlind   bool
+}
+
+// newKeyBinding returns the binding of anchors a, with rows the rows of
+// keys/, copies the keyfiles copies the caller holds, known as for
+// keyBinding.known, and unreadable as S4-7 says.
+func newKeyBinding(ctx context.Context, s store.Store, floor seal.Floor, a *state.Anchors, rows []keyRow, copies [][]byte, known func([sha256.Size]byte) *seal.Key, unreadable bool) *keyBinding {
+	return &keyBinding{
+		ctx: ctx, s: s, floor: floor, recorded: currentRecorded(a), rows: rowsBySHA(rows),
+		known: known, copies: copiesBySHA(copies), unreadable: unreadable,
+	}
+}
+
+// currentRecorded returns, for each key that a records as current, the
+// SHA-256 of each of its recorded key files.
+func currentRecorded(a *state.Anchors) map[[16]byte][][sha256.Size]byte {
+	sup := setOf(a.Superseded)
+	m := map[[16]byte][][sha256.Size]byte{}
+	for _, e := range a.Entries {
+		if !sup[e.KeyID] {
+			m[e.KeyID] = append(m[e.KeyID], e.SHA256)
+		}
+	}
+	return m
+}
+
+// rowsBySHA returns the parsed rows of rows by SHA-256.
+func rowsBySHA(rows []keyRow) map[[sha256.Size]byte]*keyRow {
+	m := map[[sha256.Size]byte]*keyRow{}
+	for i := range rows {
+		if rows[i].class == keyParsed {
+			m[rows[i].sha] = &rows[i]
+		}
+	}
+	return m
+}
+
+// copiesBySHA returns a function that gives copies by SHA-256, hashed once,
+// when first called.
+func copiesBySHA(copies [][]byte) func() map[[sha256.Size]byte][]byte {
+	var m map[[sha256.Size]byte][]byte
+	return func() map[[sha256.Size]byte][]byte {
+		if m == nil {
+			m = make(map[[sha256.Size]byte][]byte, len(copies))
+			for _, c := range copies {
+				m[sha256.Sum256(c)] = c
+			}
+		}
+		return m
+	}
+}
+
+// blind reports whether S4-7 holds while no recorded key file of any
+// current key can be read: none is among the rows of keys/, the stored
+// copies or the files the session authenticated, as the key-file pass
+// finds (keyPass.blind).
+func (b *keyBinding) blind() bool {
+	if !b.unreadable {
+		return false
+	}
+	if !b.blindOnce {
+		b.blindOnce, b.isBlind = true, true
+		for _, sums := range b.recorded {
+			for _, sum := range sums {
+				if b.rows[sum] != nil || b.copies()[sum] != nil || (b.known != nil && b.known(sum) != nil) {
+					b.isBlind = false
+				}
+			}
+		}
+	}
+	return b.isBlind
+}
+
+// opens reports whether key, under which the unlocker opened a key file of
+// id, may stand for id on this device: when id is a current key of this
+// device's anchors, only a key that opens a recorded key file of id, the
+// session's key for one decided first, then its stored copy, then its file
+// in keys/, read again; otherwise any key.
+func (b *keyBinding) opens(id [16]byte, key *seal.Key) bool {
+	if b.load != nil {
+		b.load(b)
+		b.load = nil
+	}
+	sums, ok := b.recorded[id]
+	if !ok || b.blind() {
+		return true
+	}
+	try := func(kf *format.KeyFile) bool {
+		o, err := kf.UnlockWithVaultKey(key)
+		if err != nil {
+			return false
+		}
+		o.Wipe()
+		return true
+	}
+	for _, sum := range sums {
+		if b.known != nil {
+			if k := b.known(sum); k != nil {
+				if seal.Equal(k[:], key[:]) {
+					return true
+				}
+				continue
+			}
+		}
+		if c := b.copies()[sum]; c != nil {
+			if kf, err := format.ParseKeyFile(c, b.floor); err == nil && try(kf) {
+				return true
+			}
+			continue
+		}
+		if r := b.rows[sum]; r != nil {
+			if kf, _, err := loadKeyFile(b.ctx, b.s, r, b.floor); err == nil && try(kf) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// unboundRefusal is the refusal a key file gives that the unlocker opened
+// under another key than the one this device binds to its key id
+// (keyBinding): format's one refusal (F-078), as for a wrong password.
+func unboundRefusal() error {
+	_, err := format.UnlockWithPassword(nil, nil)
+	return err
 }
 
 // reread reads keys/ again once this device's state of the vault is open,
@@ -424,6 +618,7 @@ func (op *opener) open() (*Vault, error) {
 			ss.close()
 			return nil, err
 		}
+		op.bind = newKeyBinding(op.ctx, op.s, op.o.Floor, ss.anchors, op.rows, ss.keyFiles.Files, nil, ss.durableBad)
 		if opened, sum, err = op.unlockOwn(ss, vault); err != nil {
 			if op.u.VaultKey == nil && op.arriving(op.rows, vault, ss.timers, ss.anchors) {
 				err = waiting(errKeyFileArriving)
@@ -473,7 +668,9 @@ func (op *opener) open() (*Vault, error) {
 // in which a file opens chooses the vault (F-171), and of that group the
 // file unlockPresent gives, which tries past key files of keys that this
 // device's state of that vault, if it has one, records as stale
-// (storedStale); its SHA-256 comes with it. When none opens, it returns the
+// (storedStale), and key files of a key it records as current that u
+// opened under another key than that key's bound key (storedBinding); its
+// SHA-256 comes with it. When none opens, it returns the
 // last refusal, format's one refusal for a password or recovery key that was
 // tried (F-078), or the refusal of a recovery key that belongs to none of
 // the vaults.
@@ -511,7 +708,9 @@ func (op *opener) chooseVault() (*format.OpenedKeyFile, [sha256.Size]byte, error
 		if op.u.RecoveryKey != nil && !op.u.RecoveryKey.BelongsTo(g.id) {
 			continue
 		}
+		op.bind = op.storedBinding(g.id)
 		o, sum, gerr := op.unlockPresent(g.id, budget, op.storedStale(g.id))
+		op.bind = nil
 		if gerr == nil {
 			return o, sum, nil
 		}
@@ -543,6 +742,39 @@ func (op *opener) storedStale(vault [16]byte) func(id [16]byte) bool {
 		}
 		return stale(id)
 	}
+}
+
+// storedBinding returns, for a device joining, the binding of a key id to
+// its key of this device's state of the vault vault (keyBinding), read
+// without writing, and only once a file opens, as storedStale reads it: a
+// vault whose state this device does not hold, or whose anchors it cannot
+// read now, binds no key id, Open then opening that state properly and its
+// key-file pass binding as at any Open; keyfiles damaged or of a newer
+// schema make the binding blind when no recorded key file of a current key
+// is in keys/, as the pass then runs (the lockout check of the design of the
+// plan's question Q24, finding joining-path-skips-n1).
+func (op *opener) storedBinding(vault [16]byte) *keyBinding {
+	b := &keyBinding{ctx: op.ctx, s: op.s, floor: op.o.Floor, rows: rowsBySHA(op.rows), copies: copiesBySHA(nil)}
+	b.load = func(b *keyBinding) {
+		d, err := state.OpenReadOnly(op.o.StateRoot, vault)
+		if err != nil {
+			return
+		}
+		defer d.Close()
+		a, err := d.LoadAnchors()
+		if err != nil || a == nil {
+			return
+		}
+		b.recorded = currentRecorded(a)
+		k, err := d.LoadKeyFiles()
+		switch {
+		case errors.Is(err, state.ErrDamaged), errors.Is(err, state.ErrNewer):
+			b.unreadable = true
+		case err == nil && k != nil:
+			b.copies = copiesBySHA(k.Files)
+		}
+	}
+	return b
 }
 
 // unlockOwn tries u on the key files of the vault vault, whose state this
@@ -598,9 +830,12 @@ func (op *opener) unlockOwn(ss *sessionState, vault [16]byte) (*format.OpenedKey
 // Claude session's decision on the first fix round's open item on the
 // recovery key). It returns the first file that opens of a key stale does
 // not report, or, when none does, the first that opened [judgement: the
-// key-file pass then refuses it unless it is a key replacement]. A nil
-// stale reports no key, and a saved key needs none: every file it opens is
-// of its own key.
+// key-file pass then refuses it unless it is a key replacement], and keeps
+// the bytes it read of that file (opened). A nil stale reports no key, and
+// a saved key needs none: every file it opens is of its own key. With a
+// binding (bind), a file that opens under another key than its key id's
+// bound key does not count as opened: u is tried past it, and it gives
+// format's one refusal (keyBinding.opens).
 //
 // Before each try it checks that the attempt has not ended (stopped): once
 // ctx has ended, or for an Unlock the session, which Close ends before it
@@ -627,9 +862,11 @@ func (op *opener) unlockPresent(vault [16]byte, budget *tryBudget, stale func(id
 	if op.u.Password != nil {
 		_, err = format.UnlockWithPassword(nil, op.u.Password)
 	}
-	// held is the first file that opened of a key stale reports.
+	// held is the first file that opened of a key stale reports, with its
+	// SHA-256 and bytes.
 	var held *format.OpenedKeyFile
 	var heldSum [sha256.Size]byte
+	var heldBytes []byte
 	for _, i := range try {
 		r := &op.rows[i]
 		switch {
@@ -643,7 +880,7 @@ func (op *opener) unlockPresent(vault [16]byte, budget *tryBudget, stale func(id
 			}
 			return nil, none, serr
 		}
-		kf, _, lerr := loadKeyFile(op.ctx, op.s, r, op.o.Floor)
+		kf, kb, lerr := loadKeyFile(op.ctx, op.s, r, op.o.Floor)
 		if lerr != nil {
 			if serr := op.stopped(); serr != nil {
 				if held != nil {
@@ -654,14 +891,19 @@ func (op *opener) unlockPresent(vault [16]byte, budget *tryBudget, stale func(id
 			continue
 		}
 		o, uerr := op.unlockOne(kf)
+		if uerr == nil && op.bind != nil && !op.bind.opens(o.Header.KeyID, &o.VaultKey) {
+			o.Wipe()
+			o, uerr = nil, unboundRefusal()
+		}
 		switch {
 		case uerr == nil && (stale == nil || !stale(o.Header.KeyID)):
 			if held != nil {
 				held.Wipe()
 			}
+			op.opened = kb
 			return o, r.sha, nil
 		case uerr == nil && held == nil:
-			held, heldSum = o, r.sha
+			held, heldSum, heldBytes = o, r.sha, kb
 		case uerr == nil:
 			o.Wipe()
 		case op.u.RecoveryKey != nil:
@@ -669,6 +911,7 @@ func (op *opener) unlockPresent(vault [16]byte, budget *tryBudget, stale func(id
 		}
 	}
 	if held != nil {
+		op.opened = heldBytes
 		return held, heldSum, nil
 	}
 	if op.u.VaultKey != nil {
@@ -745,6 +988,7 @@ func (op *opener) unlockStored(ss *sessionState, presentErr error) (*format.Open
 	// to them as to keys/.
 	var rows []keyRow
 	var files []*format.KeyFile
+	var copies [][]byte
 	for _, c := range ss.keyFiles.Files {
 		sum := sha256.Sum256(c)
 		if !current[sum] || readable[sum] {
@@ -756,6 +1000,7 @@ func (op *opener) unlockStored(ss *sessionState, presentErr error) (*format.Open
 		}
 		rows = append(rows, keyRow{class: keyParsed, sha: sum, hdr: headOf(&kf.Unverified), pwRefused: kf.PasswordRefused() != nil})
 		files = append(files, kf)
+		copies = append(copies, c)
 	}
 	idx := make([]int, len(rows))
 	for i := range idx {
@@ -772,6 +1017,7 @@ func (op *opener) unlockStored(ss *sessionState, presentErr error) (*format.Open
 		}
 		o, uerr := op.unlockOne(files[i])
 		if uerr == nil {
+			op.opened = copies[i]
 			return o, rows[i].sha, nil
 		}
 		if op.u.RecoveryKey != nil && !errors.Is(uerr, format.ErrRecoveryKeyOtherVault) {
@@ -787,9 +1033,12 @@ func (op *opener) unlockStored(ss *sessionState, presentErr error) (*format.Open
 // ranks its history keys first (the plan's 4.2), and a recovery key that
 // opened it lets the device record it even when F-076 refused its password
 // slot (F-083); a recovery key is also tried on the other such files. The
-// pass refuses an unlocker whose keys are each stale, unless a key file of
-// one of them that it opened is a key replacement (keyPass.refused): Open
-// then gives ErrStaleKey and saves nothing.
+// pass refuses an unlocker whose keys are each stale, or recorded nothing
+// of, unless a key file of one of them that it opened is a key replacement
+// it verified (keyPass.refused): Open then gives ErrStaleKey and saves
+// nothing. The pass takes the bytes of the opened file from the try
+// (opener.opened). Open gives the error of a pass that ends early as it is,
+// taking it out of passUndone: its session is dropped whole.
 func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha256.Size]byte) (*Vault, error) {
 	vault, keyID := opened.Header.VaultID, opened.Header.KeyID
 	ring := newKeyRing()
@@ -803,9 +1052,13 @@ func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha
 		ks.recOpened[sum] = true
 	}
 	v := &Vault{o: *op.o, s: op.s, ss: ss, vaultID: vault, ring: ring, keys: ks, anchors: ss.anchors}
-	res, err := v.runKeys(op.ctx, op.now, ss.keyFiles.Files, op.u.RecoveryKey, keyID)
+	res, err := v.runKeys(op.ctx, op.now, ss.keyFiles.Files, map[[sha256.Size]byte][]byte{sum: op.opened}, op.u.RecoveryKey, keyID)
 	if err != nil {
 		ring.wipe()
+		var pu passUndone
+		if errors.As(err, &pu) {
+			err = pu.error
+		}
 		return nil, err
 	}
 	if err := ss.saveKeys(ks, res); err != nil {

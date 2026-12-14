@@ -11,6 +11,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -248,20 +249,31 @@ func TestForeignVaultKeyFilesIgnored(t *testing.T) {
 // neither supersedes the other and both are current keys (F-213). The key
 // M4 stores in the keychain is that of F-085's winner among the current
 // keys' key files this device recorded: the file of the highest fileGen,
-// ties broken by the larger SHA-256 of its bytes. A session holds the key
-// its unlocker opened; this device recorded K2a's key file in an earlier
-// session, then opens with K2b's password:
+// ties broken by the larger SHA-256 of its bytes. Under the binding of a key
+// id to its key (the owner's decision on question Q24 of the slice 4 plan),
+// a device records a fork only when one call meets both branches: here a
+// first Open with the recovery key, which both branches' key files wrap
+// while F-076 refuses their password slots (F-083) [judgement: a test
+// arrangement; F-070 has each replacement draw a recovery key of its own].
+// Holding both keys:
 //   - K2b's key file has the higher fileGen, whether K2b's key id is the
 //     smaller or the larger: KeyForKeychain gives K2b's key;
+//   - K2a's has the higher fileGen: KeyForKeychain gives K2a's key;
 //   - the two files have one fileGen: KeyForKeychain gives the key of the
-//     file with the larger SHA-256, whose password this session used;
-//   - K2a's key file has the higher fileGen, so the winner's key is one this
-//     session does not hold: KeyForKeychain gives no key rather than K2b's
-//     [judgement], and K2a's key file, recorded and present, still counts
-//     as present, so no older vault shows.
+//     file with the larger SHA-256;
 //
-// Before the fork, with K2a's key file alone, KeyForKeychain gives K2a's
-// key.
+// and no older vault shows. A session opened with the losing key's keychain
+// key holds no key of the winner: KeyForKeychain gives no key rather than
+// the loser's [judgement], and the winner's key file, recorded and present,
+// still counts as present, so no older vault shows. A session opened with
+// the winner's keychain key gives the winner's key. Before the fork, with
+// K2a's key file alone, KeyForKeychain gives K2a's key, on another device's
+// state.
+//
+// Before the binding, this device recorded K2a's key file in an earlier
+// session, then opened with K2b's password; Open with a fork branch's
+// password after the other branch was recorded is now refused
+// (TestKeyForkLateBranchRefused).
 //
 // The engine finds F-085's winner itself, in keyPass.decide, from the
 // entries it recorded, and never calls format.KeyForkWinner, which compares
@@ -280,60 +292,78 @@ func TestKeyForkCurrentKey(t *testing.T) {
 		low, high = high, low
 	}
 	const p1 = "the first password"
-	// fork is one case: K2a's key file fa, which its password pa opens, and
-	// K2b's fb, which pb opens.
+	below := func(s *format.KeyFileSpec) { s.Argon = belowFloor }
+	// fork is one case: the key files of K2a and K2b, whose password slots
+	// F-076 refuses, each listing K1, and the winner of F-085.
 	type fork struct {
 		name       string
 		k2a, k2b   testKey
 		genA, genB uint64
 		fa, fb     []byte
-		pa, pb     string
-		// wantB: KeyForKeychain gives K2b's key; else none.
-		wantB bool
+		winner     testKey
 	}
-	newFork := func(name string, k2a, k2b testKey, genA, genB uint64, wantB bool) fork {
-		const pa, pb = "device A's password", "device B's password"
-		return fork{name, k2a, k2b, genA, genB, tv.keyFile(k2a, genA, pa, withHistory(k1)), tv.keyFile(k2b, genB, pb, withHistory(k1)), pa, pb, wantB}
+	newFork := func(name string, k2a, k2b testKey, genA, genB uint64, winner testKey) fork {
+		return fork{name, k2a, k2b, genA, genB,
+			tv.keyFileAt(lowFloor, 1, k2a, genA, "device A's password", below, withHistory(k1)),
+			tv.keyFileAt(lowFloor, 1, k2b, genB, "device B's password", below, withHistory(k1)), winner}
 	}
 	cases := []fork{
-		newFork("K2b newer, with the smaller key id", high, low, 1, 2, true),
-		newFork("K2b newer, with the larger key id", low, high, 1, 2, true),
-		newFork("K2a newer, its key not held", low, high, 2, 1, false),
+		newFork("K2b newer, with the smaller key id", high, low, 1, 2, low),
+		newFork("K2b newer, with the larger key id", low, high, 1, 2, high),
+		newFork("K2a newer", low, high, 2, 1, low),
 	}
-	// For a tie of fileGens, K2b is the key whose file has the larger
-	// SHA-256.
-	tie := newFork("one fileGen, the larger SHA-256", low, high, 1, 1, true)
+	// For a tie of fileGens, the winner is the key whose file has the
+	// larger SHA-256.
+	tie := newFork("one fileGen, the larger SHA-256", low, high, 1, 1, high)
 	if a, b := sha256.Sum256(tie.fa), sha256.Sum256(tie.fb); bytes.Compare(a[:], b[:]) > 0 {
-		tie.k2a, tie.k2b, tie.fa, tie.fb, tie.pa, tie.pb = tie.k2b, tie.k2a, tie.fb, tie.fa, tie.pb, tie.pa
+		tie.winner = low
 	}
 	cases = append(cases, tie)
+	rk := Unlocker{RecoveryKey: tv.recoveryKey(), VaultID: tv.ID}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			o, _ := testOptions(t, "key fork "+c.name)
 			f := newVaultFolder(t)
 			putKeyFile(t, f, 0, tv.keyFile(k1, 0, p1))
 			putKeyFile(t, f, c.genA, c.fa)
-			v, _ := openStatus(t, f, Unlocker{Password: []byte(c.pa), VaultID: tv.ID}, o)
+			before, _ := testOptions(t, "key fork before "+c.name)
+			v, _ := openStatus(t, f, rk, before)
 			if item := v.KeyForKeychain(); item.KeyID != c.k2a.ID || item.Key != c.k2a.Key || item.VaultID != tv.ID {
 				t.Errorf("before the fork, KeyForKeychain gives key %x; want K2a's, %x", item.KeyID, c.k2a.ID)
 			}
 			v.Close()
 			putKeyFile(t, f, c.genB, c.fb)
-			v, st := openStatus(t, f, Unlocker{Password: []byte(c.pb), VaultID: tv.ID}, o)
+			v, st := openStatus(t, f, rk, o)
 			a := loadAnchors(t, o.StateRoot, tv.ID)
-			if slices.Contains(a.Superseded, c.k2a.ID) || slices.Contains(a.Superseded, c.k2b.ID) || !slices.Contains(a.Superseded, k1.ID) {
-				t.Fatalf("anchors records %x as superseded; want K1 alone, so the fork is unresolved", a.Superseded)
+			if !recordsKey(a, c.k2a) || !recordsKey(a, c.k2b) || !sameIDs(a.Superseded, [][16]byte{k1.ID}) {
+				t.Fatalf("anchors records K2a's key file: %v, K2b's: %v, and %x as superseded; want both, and K1 alone, so the fork is unresolved",
+					recordsKey(a, c.k2a), recordsKey(a, c.k2b), a.Superseded)
 			}
-			want := KeychainItem{}
-			if c.wantB {
-				want = KeychainItem{VaultID: tv.ID, KeyID: c.k2b.ID, Key: c.k2b.Key}
-			}
+			want := KeychainItem{VaultID: tv.ID, KeyID: c.winner.ID, Key: c.winner.Key}
 			if item := v.KeyForKeychain(); item != want {
-				t.Errorf("KeyForKeychain gives key %x; want %x", item.KeyID, want.KeyID)
+				t.Errorf("holding both keys, KeyForKeychain gives key %x; want the winner's, %x", item.KeyID, want.KeyID)
 			}
 			if st.OlderVault != nil {
 				t.Errorf("Status shows an older vault (%+v); both forks' key files are present", st.OlderVault)
 			}
+			v.Close()
+			loser := c.k2a
+			if c.winner == c.k2a {
+				loser = c.k2b
+			}
+			v, st = openStatus(t, f, Unlocker{VaultKey: &loser.Key, KeyID: loser.ID, VaultID: tv.ID}, o)
+			if item := v.KeyForKeychain(); item != (KeychainItem{}) {
+				t.Errorf("with the losing key's keychain key alone, KeyForKeychain gives key %x; want none", item.KeyID)
+			}
+			if st.OlderVault != nil {
+				t.Errorf("with the losing key alone, Status shows an older vault (%+v); the winner's key file, recorded and present, counts", st.OlderVault)
+			}
+			v.Close()
+			v, _ = openStatus(t, f, Unlocker{VaultKey: &c.winner.Key, KeyID: c.winner.ID, VaultID: tv.ID}, o)
+			if item := v.KeyForKeychain(); item != want {
+				t.Errorf("with the winner's keychain key, KeyForKeychain gives key %x; want the winner's", item.KeyID)
+			}
+			v.Close()
 		})
 	}
 }
@@ -637,8 +667,14 @@ func sameIDs(got, want [][16]byte) bool {
 // supersedes (finding
 // slim-superseded-files-change-s48-reach of the second fix round of the
 // review of slice 4's part A). During a key fork, this device records K and
-// Y as current keys, then a K key file that lists Y and a Y key file that
-// lists K, which cannot supersede each other (S4-8). The owner's
+// Y as current keys, met in one pass, as the binding of a key id to its key
+// (the owner's decision on question Q24 of the slice 4 plan) has a device
+// record a fork: a first Open with the recovery key, which both their first
+// key files wrap while F-076 refuses their password slots (F-083), where
+// before the binding the session opened with K's password and Unlock with
+// Y's made Y a second current key; then it records a K key file that lists
+// Y and a Y key file that lists K, which cannot supersede each other
+// (S4-8). The owner's
 // replacement T, whose key file lists K, supersedes K, and T and Y stay
 // current, while the session still holds K's recorded key file whole, its
 // listing of Y included. Then a Y key file that lists T with T's key
@@ -654,15 +690,13 @@ func TestSupersessionReachSkipsSupersededKeys(t *testing.T) {
 	tv := newTestVault(t, "supersession reach")
 	k, y, tk := tv.newKey(0), tv.newKey(0), tv.newKey(1)
 	const pk, py, pt = "K's password", "Y's password", "T's password"
+	below := func(s *format.KeyFileSpec) { s.Argon = belowFloor }
 	o, _ := testOptions(t, "supersession reach")
 	f := newVaultFolder(t)
-	putKeyFile(t, f, 0, tv.keyFile(k, 0, pk))
-	putKeyFile(t, f, 1, tv.keyFile(y, 1, py))
-	v := mustOpen(t, f, Unlocker{Password: []byte(pk), VaultID: tv.ID}, o)
+	putKeyFile(t, f, 0, tv.keyFileAt(lowFloor, 1, k, 0, pk, below))
+	putKeyFile(t, f, 1, tv.keyFileAt(lowFloor, 1, y, 1, py, below))
+	v := mustOpen(t, f, Unlocker{RecoveryKey: tv.recoveryKey(), VaultID: tv.ID}, o)
 	defer v.Close()
-	if err := v.Unlock(t.Context(), Unlocker{Password: []byte(py), VaultID: tv.ID}); err != nil {
-		t.Fatalf("Unlock with Y's password: %v", err)
-	}
 	putKeyFile(t, f, 2, tv.keyFile(k, 2, pk, withHistory(y)))
 	putKeyFile(t, f, 3, tv.keyFile(y, 3, py, withHistory(k)))
 	mustRefresh(t, v)
@@ -1136,19 +1170,28 @@ func TestOlderVaultUndeliveredKeyFile(t *testing.T) {
 //     marks stay K2's, no older vault shows, and Status counts the one copy
 //     missing;
 //   - a K2 key file that lists K1 with a wrong key supersedes nothing: K1
-//     stays a current key beside K2;
+//     stays the current key, and K2, a key this device records nothing of
+//     that only such a file names, gets no key replacement from it, so
+//     Unlock with K2's password gives ErrStaleKey and records nothing of K2
+//     (the binding of a key id to its key, the owner's decision on question
+//     Q24 of the slice 4 plan), and K2's key file, which the device cannot
+//     read, alone Locks the vault, with no older vault shown. Before the
+//     binding, Open with K2's password made K2 a current key beside K1, with
+//     nothing Locked and no older vault;
 //   - one that lists K1 with a key equal to the key the device holds for K1
 //     from a K1 key file it authenticated itself supersedes K1, though no K1
-//     key file is in keys/ any more. K1's key is one the session holds once
-//     an Unlock with K1's keychain key (design 7.7, "Unlock") opened K1's
-//     key file, which the wrong key did not.
+//     key file is in keys/ any more, and Unlock with K2's password then makes
+//     K2 current. K1's key is one the session holds since its Open with K1's
+//     password opened K1's key file, which the wrong key did not (before the
+//     binding, since an Unlock with K1's keychain key, design 7.7,
+//     "Unlock").
 //
 // The first case isolates the recorded supersession, and the third proves
-// K1's key through Unlock rather than through the session's key ring
-// (finding fit/supersession-permanent-not-isolated of the review of slice
-// 4's part A): with the replacement's copy, or a K2 key file listing K1,
-// left to the pass, a pass that ignored the recorded supersession found K1
-// superseded again from K1's stored copies.
+// K1's key through the session's own unlock of K1's key file rather than
+// through a history key (finding fit/supersession-permanent-not-isolated of
+// the review of slice 4's part A): with the replacement's copy, or a K2 key
+// file listing K1, left to the pass, a pass that ignored the recorded
+// supersession found K1 superseded again from K1's stored copies.
 //
 // Rules: F-213, F-167.
 // Break it by: start the pass from no recorded supersession (an empty p.sup0
@@ -1200,25 +1243,30 @@ func TestSupersessionIsPermanent(t *testing.T) {
 		o, _ := testOptions(t, "supersession permanent wrong key")
 		f := newVaultFolder(t)
 		n1 := putKeyFile(t, f, 0, tv.keyFile(k1, 0, p1))
-		mustOpen(t, f, Unlocker{Password: []byte(p1), VaultID: tv.ID}, o).Close()
+		v := mustOpen(t, f, Unlocker{Password: []byte(p1), VaultID: tv.ID}, o)
+		defer v.Close()
 		wrong := testKey{ID: k1.ID, Gen: k1.Gen, Key: tv.newKey(0).Key}
-		putKeyFile(t, f, 1, tv.keyFile(k2, 1, p2, withHistory(wrong)))
-		v, st := openStatus(t, f, Unlocker{Password: []byte(p2), VaultID: tv.ID}, o)
-		if a := loadAnchors(t, o.StateRoot, tv.ID); len(a.Superseded) != 0 {
-			t.Errorf("after a K2 key file listing K1 with a wrong key, anchors records %x as superseded; want none", a.Superseded)
+		fw := tv.keyFile(k2, 1, p2, withHistory(wrong))
+		putKeyFile(t, f, 1, fw)
+		mustRefresh(t, v)
+		if err := v.Unlock(t.Context(), Unlocker{Password: []byte(p2), VaultID: tv.ID}); !errors.Is(err, ErrStaleKey) {
+			t.Errorf("Unlock with K2's password, whose key file lists K1 with a wrong key, gives %v; want ErrStaleKey", err)
 		}
-		if len(st.Locked) != 0 || st.OlderVault != nil {
-			t.Errorf("Status shows Locked %+v and an older vault %+v; want neither", st.Locked, st.OlderVault)
+		if a := loadAnchors(t, o.StateRoot, tv.ID); len(a.Superseded) != 0 || recordsKey(a, k2) {
+			t.Errorf("after a K2 key file listing K1 with a wrong key, anchors records %x as superseded and K2's key file: %v; want neither", a.Superseded, recordsKey(a, k2))
+		}
+		if st := v.Status(); !lockedOnly(st, StopLockedNewKey, wire.ObjectIDOf(fw)) || st.OlderVault != nil {
+			t.Errorf("Status shows Locked %+v and an older vault %+v; want K2's key file alone Locking the vault, and no older vault", st.Locked, st.OlderVault)
 		}
 
-		if err := v.Unlock(t.Context(), Unlocker{VaultKey: &k1.Key, KeyID: k1.ID, VaultID: tv.ID}); err != nil {
-			t.Fatalf("Unlock with K1's keychain key: %v", err)
-		}
 		if err := os.Remove(filepath.Join(f.Root(), "keys", n1)); err != nil {
 			t.Fatal(err)
 		}
 		putKeyFile(t, f, 2, tv.keyFile(k2, 2, p2, withHistory(k1)))
 		mustRefresh(t, v)
+		if err := v.Unlock(t.Context(), Unlocker{Password: []byte(p2), VaultID: tv.ID}); err != nil {
+			t.Fatalf("Unlock with K2's password, whose newer key file lists K1 with the key held for it: %v", err)
+		}
 		if a := loadAnchors(t, o.StateRoot, tv.ID); !sameIDs(a.Superseded, [][16]byte{k1.ID}) {
 			t.Errorf("after a K2 key file listing K1 with the key held for it, anchors records %x as superseded; want K1", a.Superseded)
 		}

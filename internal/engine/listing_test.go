@@ -3054,10 +3054,16 @@ func TestPastBudgetFilesWaitForFullListing(t *testing.T) {
 //     Status counts two after each, as the last full listing did; the full
 //     listing then counts three, that file among them, and the view shows
 //     M's folder throughout.
-//   - A segment under K2, merged in a session that held K2, waits for its
-//     key in the next session, opened with K1's password (F-023), and the
-//     budget is taken by planted files in the folder "!a", listed first, so
-//     Open counts the segment's file past the budget with two planted files.
+//   - A segment under K2, merged in a session that held K2, a first Open
+//     with the recovery key that met K1's and K2's key files in one pass,
+//     F-076 refusing the password slot of K2's (F-083), waits for its key in
+//     the next session, opened with K1's password (F-023). (Before the
+//     binding of a key id to its key, the owner's decision on question Q24
+//     of the slice 4 plan, the first session was opened with K1's password
+//     and made K2, which listed no key, current through Unlock with K2's
+//     password, which the binding refuses.) The budget is taken by planted
+//     files in the folder "!a", listed first, so Open counts the segment's
+//     file past the budget with two planted files.
 //     Its shard folder's time then changes before each of five refreshes
 //     within the first full listing's 10 minutes: none reads the segment,
 //     whose file is as its row records it, and Status counts three after
@@ -3136,23 +3142,24 @@ func TestSeenRowFileWhileFolderWaits(t *testing.T) {
 		o.caps = &tableCaps{keyRows: 4096, segBytes: nameRowCost("log/!a/planted 00.ccj"), folderBytes: 128 << 10}
 		f := newVaultFolder(t)
 		root := f.Root()
-		putKeyFile(t, f, 0, lv.kf0)
+		// K1's key file, opened by K1's password as lv.kf0 is, at a fileGen
+		// above K2's, so the recovery key opens it first and the pass then
+		// opens K2's, whose password slot F-076 refuses.
+		putKeyFile(t, f, 2, tv.keyFile(lv.k1, 2, "a password"))
+		below := func(s *format.KeyFileSpec) { s.Argon = belowFloor }
+		putKeyFile(t, f, 1, tv.keyFileAt(lowFloor, 1, k2, 1, p2, below))
 		for i := range 3 {
 			planted := tv.segmentOf(k3, byte(40+i), 1, [32]byte{}, folderPut(byte(40+i), 1, 1))
 			plantFile(t, root, fmt.Sprintf("log/!a/planted %02d.ccj", i), planted)
 		}
 		s := newRecordingFolder(f)
-		v := mustOpen(t, s, lv.u, o)
-		putKeyFile(t, f, 1, tv.keyFile(k2, 1, p2))
+		v := mustOpen(t, s, Unlocker{RecoveryKey: tv.recoveryKey(), VaultID: tv.ID}, o)
 		b := tv.segmentOf(k2, 7, 1, [32]byte{}, folderPut(7, 1, 1))
 		plantFile(t, root, "log/"+segName(b), b)
-		if err := v.Unlock(t.Context(), Unlocker{Password: []byte(p2), VaultID: tv.ID}); err != nil {
-			t.Fatalf("Unlock with K2's password: %v", err)
-		}
 		clock.Advance(time.Minute)
 		mustRefresh(t, v)
 		if _, ok := v.Snapshot().Node(format.NodeID{7, 1}); !ok {
-			t.Fatal("the segment under K2 did not merge after Unlock with K2's password")
+			t.Fatal("the segment under K2 did not merge in the session that holds K2's key")
 		}
 		v.Close()
 

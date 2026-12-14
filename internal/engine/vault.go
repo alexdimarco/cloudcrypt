@@ -8,6 +8,7 @@ package engine
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -182,8 +183,12 @@ type Clock interface {
 var (
 	// ErrStaleKey: the unlocker opens only key files of keys this device
 	// records as superseded, or as retired with no key file of the key
-	// recorded, and none of them is a key replacement, or a saved key opens
-	// none (5.2 step 4, F-213, M2-D68).
+	// recorded, or records nothing of while it records a current key, and
+	// none of them is a key replacement it verified, or a saved key opens
+	// none (5.2 step 4, F-213, M2-D68; the binding of a key id to its key,
+	// the owner's decision on question Q24 of the slice 4 plan). A branch of
+	// a key fork that arrives once the other branch has superseded the old
+	// key is such a key on this device, until M7's fork handling.
 	ErrStaleKey = errors.New("engine: this saved key or old password does not open the vault's current key; unlock with the newest password")
 	// ErrNotEmpty: Create found a file in keys/ that a reader would
 	// consider (F-084).
@@ -283,6 +288,10 @@ type Vault struct {
 	// failure is the session's last failed access to its state that
 	// stopped a refresh or an unlock (Status.LastStateWriteFailure, M2R-55).
 	failure atomic.Pointer[StateWriteFailure]
+	// blind: a key-file pass of this session ran blind (keyPass.blind), so
+	// KeyForKeychain gives no key for the rest of the session. It is read
+	// and changed only under the gate.
+	blind bool
 }
 
 // KeychainItem is the key M4 stores in the keychain after an unlock
@@ -297,18 +306,28 @@ type KeychainItem struct {
 // the key of F-085's winner among the current keys' key files this device
 // recorded, the file of the highest fileGen, ties broken by the larger
 // SHA-256 of its bytes, so the key to seal with is the same on every device
-// that holds both files. The item is zero when the session does not hold
-// the winner's key, as when the fork's other key was recorded in an earlier
-// session and this one was opened with the losing key's password
-// [judgement], and after Close. It is zero too while this device's anchors
-// must be rebuilt, both its copies damaged or both missing while the
-// manifest names it (S4-7; M2R-25): the device cannot then check a key
-// against the supersessions it recorded, so an old password or an old
-// keychain key opens the vault on the old key, and M4 stores no key until
-// accepting the folder rebuilds anchors (M2R-5; the main Claude session's
-// decision on finding damaged-anchors-old-key-keychain of the third fix
-// round of the review of slice 4's part A). It never takes the gate (design
-// 4.2).
+// that holds both files. The key is the one under which the winner's
+// recorded key file, or another recorded key file of the winner's key,
+// authenticated in this session, never another key the session may hold
+// for that key id (Vault.boundKeyOf; B3 of the binding of a key id to its
+// key, the owner's decision on question Q24 of the slice 4 plan). The item
+// is zero when the session does not hold the winner's key, as when the
+// fork's other key was recorded in an earlier session and this one was
+// opened with the losing key's password or keychain key [judgement], and
+// after Close.
+// It is zero too while this device's anchors must be rebuilt, both its
+// copies damaged or both missing while the manifest names it (S4-7;
+// M2R-25): the device cannot then check a key against the supersessions it
+// recorded, so an old password or an old keychain key opens the vault on
+// the old key, and M4 stores no key until accepting the folder rebuilds
+// anchors (M2R-5; the main Claude session's decision on finding
+// damaged-anchors-old-key-keychain of the third fix round of the review of
+// slice 4's part A). And it is zero for the rest of a session one of whose
+// key-file passes ran blind, S4-7 holding while it could read no recorded
+// key file of any current key, so that it could check no key against one
+// (keyPass.blind; the main Claude session's decision (3) of 2026-12-14):
+// such a session saves nothing and merges no new segment, and M4 stores no
+// key from it. It never takes the gate (design 4.2).
 func (v *Vault) KeyForKeychain() KeychainItem {
 	if it := v.keychain.Load(); it != nil {
 		return *it
@@ -323,8 +342,12 @@ func (v *Vault) Snapshot() *Snapshot { return v.snap.Load() }
 
 // Close ends the session: later calls of the methods that take the gate
 // return ErrClosed. It closes this device's state of the vault and wipes
-// the keys the session held (design 5.3, best effort). A second Close does
-// nothing.
+// the keys the session held (design 5.3, best effort). It ends the session
+// before it takes the gate, so a refresh or an Unlock that holds the gate
+// stops at its next check of the session, its key-file pass included,
+// before its next read of a key file (keyPass.stop; the third choice beside
+// the slice 4 plan's 4.7, the owner's decision of 2026-12-13), and Close
+// then waits for that one read. A second Close does nothing.
 func (v *Vault) Close() error {
 	if v.end != nil {
 		v.end()
@@ -351,26 +374,38 @@ func (v *Vault) Close() error {
 
 // runKeys runs a key-file pass over the rows of keys/ the session last read
 // (the slice 4 plan's 3.1 step 6 and 3.2 step 1): copies are the keyfiles
-// copies when the caller loaded them, at Open, rk the recovery key the
-// person typed for this call, if any (F-083), and given the ids of the keys
-// the person's unlocker gave in this call, at Open or Unlock. A pass given
-// such keys refuses the unlocker with ErrStaleKey when each is stale and no
-// key file of them is a key replacement it records, and takes back what it
-// proved, authenticated and gave the unlocker (keyPass.refused).
-func (v *Vault) runKeys(ctx context.Context, now time.Time, copies [][]byte, rk *format.RecoveryKey, given ...[16]byte) (*passResult, error) {
+// copies when the caller loaded them, at Open, pinned the bytes of the key
+// file the person's unlocker opened in this call, by SHA-256, which the
+// pass takes rather than read that file again (keyPass.pinned), rk the
+// recovery key the person typed for this call, if any (F-083), and given
+// the ids of the keys the person's unlocker gave in this call, at Open or
+// Unlock. A pass given such keys refuses the unlocker with ErrStaleKey when
+// each is stale, or one this device records nothing of, and no key file of
+// them is a key replacement it records, and takes back what it proved,
+// authenticated and gave the unlocker (keyPass.refused). Once the session
+// exists, at Unlock and at a refresh, the pass stops before each read of a
+// key file once ctx or the session has ended (Vault.ended), so that Close
+// waits for one read, not for the rest of the pass (the third choice beside
+// the plan's 4.7, the owner's decision of 2026-12-13); at Open there is no
+// session yet.
+func (v *Vault) runKeys(ctx context.Context, now time.Time, copies [][]byte, pinned map[[sha256.Size]byte][]byte, rk *format.RecoveryKey, given ...[16]byte) (*passResult, error) {
 	p := &keyPass{
 		ctx: ctx, s: v.s, floor: v.o.Floor, now: now, grace: v.o.Limits.Grace,
-		ks: v.keys, ring: v.ring, anchors: v.anchors, copies: copies,
+		ks: v.keys, ring: v.ring, anchors: v.anchors, copies: copies, pinned: pinned,
 		firstSeen: v.ss.firstSeen(), rk: rk, given: setOf(given), noCopies: v.ss.durableBad,
 		budget: v.o.keyBudget(), countPass: v.o.countPass,
+	}
+	if v.life != nil {
+		p.stop = func() error { return v.ended(ctx) }
 	}
 	return p.run()
 }
 
 // publishKeys makes what a saved key-file pass decided the session's: the
 // anchors it keeps, the facts Status reports, with the stops of local
-// state, and the key KeyForKeychain gives, none while anchors must be
-// rebuilt (sessionState.anchorsLost). The save may have loaded
+// state, and the key KeyForKeychain gives (boundKeyOf), none while anchors
+// must be rebuilt (sessionState.anchorsLost), and none for the rest of the
+// session once a pass ran blind (keyPass.blind). The save may have loaded
 // keyfiles and found it damaged or newer (S4-7): the view is then
 // published again, report-only, before Status lists the stop, as at Open
 // (design 6.1, "Versions"; finding fit/in-session-damage-not-report-only of
@@ -384,14 +419,41 @@ func (v *Vault) publishKeys(res *passResult) (published bool) {
 	f := res.facts
 	f.stateDamaged, f.stateNewer = len(v.ss.damaged) > 0, len(v.ss.newer) > 0
 	v.facts.Store(&f)
+	v.blind = v.blind || res.blind
 	var item *KeychainItem
-	if res.hasWinner && !v.ss.anchorsLost {
-		if k := v.ring.provenKey(res.winner); k != nil {
+	if res.hasWinner && !v.ss.anchorsLost && !v.blind {
+		if k := v.boundKeyOf(res); k != nil {
 			item = &KeychainItem{VaultID: v.vaultID, KeyID: res.winner, Key: k.key}
 		}
 	}
 	v.keychain.Store(item)
 	return published
+}
+
+// boundKeyOf returns the key under which the winner's recorded key file
+// authenticated in this session, or else another recorded key file of the
+// winner's key, or nil: the key this device binds to that key id (B3 of the
+// binding of a key id to its key, the owner's decision on question Q24 of
+// the slice 4 plan), never another key the ring may hold for it, such as a
+// root that an unlocker gave for a key file the binding refused.
+func (v *Vault) boundKeyOf(res *passResult) *ringKey {
+	via := func(sum [sha256.Size]byte) *ringKey {
+		if st := v.keys.files[sum]; st != nil && st.auth != nil && st.auth.via != nil && !st.auth.via.dropped {
+			return st.auth.via
+		}
+		return nil
+	}
+	if k := via(res.winnerSHA); k != nil {
+		return k
+	}
+	for _, e := range res.anchors.Entries {
+		if e.KeyID == res.winner {
+			if k := via(e.SHA256); k != nil {
+				return k
+			}
+		}
+	}
+	return nil
 }
 
 // viewReportOnly reports whether a view the session publishes now is

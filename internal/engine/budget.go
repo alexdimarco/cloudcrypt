@@ -69,10 +69,13 @@ type recordPlan struct {
 	// 4's part A).
 	refused map[*passFile]bool
 	// stale holds the key files of a key that anchors records as retired,
-	// with no key file of it recorded and no supersession, that are no key
-	// replacement while no replacement this pass records makes their key
-	// current, and those that supersede a key current before the pass but
-	// are not verified replacements (plan, step 2): recorded nowhere, they
+	// with no key file of it recorded and no supersession, or of a key it
+	// records nothing of while it records a current key (keyPass.unrecorded;
+	// B2 of the binding of a key id to its key, the owner's decision on
+	// question Q24 of the slice 4 plan), that are no key replacement while
+	// no replacement this pass records makes their key current, and those
+	// that supersede a key current before the pass but are not verified
+	// replacements (plan, step 2): recorded nowhere, they
 	// supersede, retire and prove nothing (F-213, as draft 7 amends its last
 	// sentence, with the main Claude session's decisions on findings
 	// retired-refusal-blocks-owner-replacement and
@@ -92,6 +95,16 @@ type recordPlan struct {
 	// key current before the pass with the key under which a key file of it
 	// that this device records authenticated (keyPass.refused).
 	replacedBy map[[16]byte]bool
+	// newBound holds, for each key this pass may record key files of for
+	// the first time, one recorded as retired alone or one recorded nothing
+	// of (keyPass.unrecorded), the ring's key under which the first key
+	// replacement of it that pl records authenticated: every other file of
+	// that key pl records is under that key (B1' of the binding of a key id
+	// to its key, the owner's decision on question Q24 of the slice 4 plan),
+	// and unbound holds those under another key, left stale and forgotten
+	// (keyPass.settle), so that the next pass judges them under B1.
+	newBound map[[16]byte]*ringKey
+	unbound  map[*passFile]bool
 	// edges holds, by file, the edges that counted in the rounds.
 	edges map[*passFile][]edge
 	// sup is the superseded keys once the files recorded nowhere, and the
@@ -132,7 +145,16 @@ type recordPlan struct {
 //     file under that key Locks the vault as one this device cannot read
 //     when it claims a newer fileGen or key generation (locked; finding
 //     stale-replacement-stops-writes-despite-comments of the fifth fix
-//     round).
+//     round). A replacement of a key this device records nothing of, while
+//     it records a current key, is recorded only when it is verified in the
+//     same way, and is left stale otherwise (B2 of the binding of a key id
+//     to its key, the owner's decision on question Q24 of the slice 4 plan,
+//     as the reviewer worded it: "checked against a recorded key file", the
+//     second change of the forgery check of its design). Every file this
+//     pass records of a key it records for the first time, retired alone or
+//     recorded nothing of, is under the key of its first replacement
+//     recorded (B1'); one under another key is left stale and forgotten
+//     (unbound), so the next pass judges it under B1.
 //  3. Then the supersessions of the files that no new entry records: those
 //     recorded before, then those of step 1, each in the order of
 //     recordOrder [judgement]. A file's supersessions are counted whole or
@@ -159,7 +181,14 @@ type recordPlan struct {
 //     new key's id, still becomes current through the owner's replacement,
 //     and a key file such a listing leaves unreadable, opened by a recovery
 //     key beside a current key's (F-083), does not make its key current, nor
-//     does a key file of it that step 2 leaves stale.
+//     does a key file of it that step 2 leaves stale. A key this device
+//     records nothing of, while it records a current key, becomes current
+//     only so too (B2): while no replacement of it is recorded in step 2,
+//     its other files are left stale, with no stop, so a key file that a
+//     writer of the folder made under a fresh key, which an old password or
+//     an old recovery key opens, makes nothing current; and its files
+//     recorded with its replacement are those under that replacement's key
+//     (B1').
 //  5. A file left unrecorded by the budget, a file left stale, and a file
 //     refused supersede nothing (the plan's 4.3, point 3): the superseded
 //     keys are those of the rounds' edges from the other files (cascade). A
@@ -262,16 +291,11 @@ func (p *keyPass) unvouched(pl *recordPlan) ([]*passFile, map[*ringKey]bool) {
 // choose is steps 1 to 5 of plan.
 func (p *keyPass) choose() *recordPlan {
 	sup1, counted := p.rounds(p.edges())
-	pl := &recordPlan{over: map[*passFile]bool{}, refused: map[*passFile]bool{}, stale: map[*passFile]bool{}, edges: map[*passFile][]edge{}}
+	pl := &recordPlan{over: map[*passFile]bool{}, refused: map[*passFile]bool{}, stale: map[*passFile]bool{}, edges: map[*passFile][]edge{}, unbound: map[*passFile]bool{}}
 	for _, e := range counted {
 		pl.edges[e.f] = append(pl.edges[e.f], e)
 	}
-	current0 := map[[16]byte]bool{}
-	for _, e := range p.anchors.Entries {
-		if !p.sup0[e.KeyID] {
-			current0[e.KeyID] = true
-		}
-	}
+	current0 := p.current0
 	var news, replacements, rest, before, ruleA []*passFile
 	for _, f := range p.files {
 		a := f.st.auth
@@ -334,13 +358,27 @@ func (p *keyPass) choose() *recordPlan {
 		p.counts.scans += len(history)
 		verified[f] = slices.ContainsFunc(history, func(h histRef) bool { return into[h.id] && opens[h.id][h.k] })
 	}
+	// fresh reports whether the pass may record key files of id for the
+	// first time: id is recorded as retired alone, or recorded nothing of
+	// (B1').
+	fresh := func(id [16]byte) bool { return p.retiredOnly[id] || p.unrecorded(id) }
+	// unboundTo reports whether f is a file of such a key under another key
+	// than the one its first replacement recorded authenticated under.
+	unboundTo := func(f *passFile) bool {
+		b := pl.newBound[f.keyID]
+		return fresh(f.keyID) && b != nil && b != f.st.auth.via
+	}
 	for assumed := sup1; ; {
-		pl.order, pl.replacedBy = nil, map[[16]byte]bool{}
+		pl.order, pl.replacedBy, pl.newBound = nil, map[[16]byte]bool{}, map[[16]byte]*ringKey{}
 		replaced := map[[16]byte]bool{}
 		t := p.newTally(assumed, pl.edges)
 		for _, f := range replacements {
-			if p.retiredOnly[f.keyID] && !verified[f] {
+			if pl.stale[f] || (fresh(f.keyID) && !verified[f]) {
 				pl.stale[f] = true
+				continue
+			}
+			if unboundTo(f) {
+				pl.stale[f], pl.unbound[f] = true, true
 				continue
 			}
 			if !pl.over[f] && t.fitsState(f) {
@@ -349,6 +387,9 @@ func (p *keyPass) choose() *recordPlan {
 				replaced[f.keyID] = true
 				if verified[f] {
 					pl.replacedBy[f.keyID] = true
+				}
+				if fresh(f.keyID) && pl.newBound[f.keyID] == nil {
+					pl.newBound[f.keyID] = f.st.auth.via
 				}
 			} else {
 				pl.over[f] = true
@@ -362,8 +403,12 @@ func (p *keyPass) choose() *recordPlan {
 			}
 		}
 		for _, f := range rest {
-			if pl.stale[f] || (p.retiredOnly[f.keyID] && !replaced[f.keyID]) {
+			if pl.stale[f] || (fresh(f.keyID) && !replaced[f.keyID]) {
 				pl.stale[f] = true
+				continue
+			}
+			if unboundTo(f) {
+				pl.stale[f], pl.unbound[f] = true, true
 				continue
 			}
 			if !pl.over[f] && t.fitsBudget(f) && t.fitsState(f) {
@@ -750,6 +795,15 @@ func (p *keyPass) trimSuperseded(a *state.Anchors, sup map[[16]byte]bool) bool {
 // [judgement: only a holder of that key can write both, and such a holder
 // can already stop writes through Rule C; reported to the main Claude
 // session as open].
+//
+// A file left stale as a file of a key this device records nothing of,
+// while it records a current key (B2 of the binding of a key id to its key,
+// the owner's decision on question Q24 of the slice 4 plan), is remembered
+// in the same way as leftUnbound, stopping nothing and counted in no fact,
+// and forgotten once its key is recorded, as current or as superseded, so
+// that the next pass judges it under B1; one left stale as a file of a key
+// this pass records for the first time under another key than its
+// replacement's (B1') is forgotten at once, for the same reason.
 func (p *keyPass) settle(res *passResult, pl *recordPlan) {
 	recorded := map[[sha256.Size]byte]bool{}
 	keyRecorded := map[[16]byte]bool{}
@@ -769,6 +823,12 @@ func (p *keyPass) settle(res *passResult, pl *recordPlan) {
 		}
 		left := leftOver
 		switch {
+		case pl.unbound[f]:
+			// A file of a key this pass records for the first time, under
+			// another key than its recorded replacement's (B1'): forgotten,
+			// so the next pass judges it under B1.
+			f.st.auth = nil
+			continue
 		case res.superseded[f.keyID]:
 			left = leftSuperseded
 			res.facts.supersededFiles++
@@ -776,6 +836,14 @@ func (p *keyPass) settle(res *passResult, pl *recordPlan) {
 			left = leftRetired
 		case a.left == leftRetired:
 			// Its key is current now: forgotten, and counted in no fact.
+			f.st.auth = nil
+			continue
+		case (pl.stale[f] || a.left == leftUnbound) && !keyRecorded[f.keyID]:
+			// Its key is still one this device records nothing of (B2).
+			left = leftUnbound
+		case a.left == leftUnbound:
+			// Its key is recorded now: forgotten, and counted in no fact, so
+			// the next pass judges it under B1.
 			f.st.auth = nil
 			continue
 		default:

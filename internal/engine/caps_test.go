@@ -67,8 +67,12 @@ func readsOf(calls []storeCall, kind store.Kind, names []string) []int {
 //     and no file a row keeps. K1's key file, recorded since Open, keeps its
 //     row besides the cap, so the full listing keeps the file of fileGen 13
 //     within it, and counts 4 files of keys/.
-//   - K2's key file arrives, so the files of keys/ that no row keeps are no
-//     longer those past the cap before, and Unlock with K2's password,
+//   - K2's key file, which replaces K1 (so that K2, which this device
+//     records nothing of, becomes current through a key replacement, the
+//     binding of a key id to its key, the owner's decision on question Q24
+//     of the slice 4 plan; before the binding it listed no key, and became a
+//     second current key), arrives, so the files of keys/ that no row keeps
+//     are no longer those past the cap before, and Unlock with K2's password,
 //     reading keys/ as a refresh does, reads each of them again; K2's key
 //     file, which parses, takes the place of the file of fileGen 13, and 5
 //     are counted. The keys held change, so the next refresh reads again the
@@ -239,7 +243,7 @@ func TestPlantedFilesBounded(t *testing.T) {
 	}
 	bounded("after the full listing", 4, 9)
 
-	putKeyFile(t, f, 1, tv.keyFile(k2, 1, p2))
+	putKeyFile(t, f, 1, tv.keyFile(k2, 1, p2, withHistory(k1)))
 	keyReads = readsOf(s.Calls(), store.KindKey, keyNames)
 	if err := v.Unlock(t.Context(), Unlocker{Password: []byte(p2), VaultID: tv.ID}); err != nil {
 		t.Fatalf("Unlock with K2's password: %v", err)
