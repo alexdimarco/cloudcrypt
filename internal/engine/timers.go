@@ -43,11 +43,13 @@ import (
 //     8 to 10 and slice 6 do), each keep the oldest first-seen times within a
 //     share of their own (timerShares.fit), so no save of timers passes
 //     state's caps whatever fills them, what goes being counted too;
-//   - timers.Withheld, which withholding fills (lister.withhold; the plan's
-//     sub-step 8, part 6), keeps to its share as withholding adds a tag, a
-//     tag past it keeping no time and counted; fit cuts it as timers loads
-//     too, the oldest kept, and a tag that cut drops is counted once
-//     withholding finds it withheld again, not as dropped (fitTimers).
+//   - timers.Withheld and DataMissing, which withholding and the presence
+//     of packs fill (lister.withhold, lister.checkPacks; the plan's sub-step
+//     8, parts 6 and 7), keep to their shares as those checks add a tag or
+//     a pack, one past the share keeping no time and counted; fit cuts them
+//     as timers loads too, the oldest kept, and a tag or pack that cut drops
+//     is counted once its check finds it withheld or missing again, not as
+//     dropped (fitTimers).
 
 // timerShares holds S4-10's shares of timers.
 type timerShares struct {
@@ -147,9 +149,9 @@ func listedUse(t *state.Timers) shareUse {
 }
 
 // fit returns t with each list of the kinds that slice 4 does not fill,
-// and of timers.Withheld, within its share, the oldest first-seen times
-// kept, in their order, and how many entries it dropped; t itself when
-// every list is within its share, which costs no allocation.
+// and of timers.Withheld and DataMissing, within its share, the oldest
+// first-seen times kept, in their order, and how many entries it dropped; t
+// itself when every list is within its share, which costs no allocation.
 func (sh timerShares) fit(t *state.Timers) (*state.Timers, int) {
 	if len(t.WaitingForKey) <= sh.waitingForKey && len(t.DataMissing) <= sh.dataMissing &&
 		len(t.Withheld) <= sh.withheld && len(t.OrphanRoots) <= sh.orphanRoots &&

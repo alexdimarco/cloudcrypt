@@ -1204,14 +1204,17 @@ func openState(o *Options, vault [16]byte) (*sessionState, error) {
 }
 
 // fitTimers returns t with each kind that slice 4 does not fill, and
-// timers.Withheld, within its S4-10 share (timerShares.fit), counting what
-// it dropped (timersCut), and reports whether it dropped any. It counts no
-// tag of timers.Withheld that it drops: withholding, which fills that kind
-// (lister.withhold), finds such a tag again while it stays withheld and
-// counts it past the share itself, so that Status counts it once.
+// timers.Withheld and DataMissing, within its S4-10 share (timerShares.fit),
+// counting what it dropped (timersCut), and reports whether it dropped any.
+// It counts no tag of timers.Withheld and no pack of DataMissing that it
+// drops: withholding and the presence of packs, which fill those kinds
+// (lister.withhold, lister.checkPacks), find such a tag or pack again while
+// it stays withheld or missing and count it past the share themselves, so
+// that Status counts it once.
 func (ss *sessionState) fitTimers(t *state.Timers, sh timerShares) (*state.Timers, bool) {
 	out, n := sh.fit(t)
-	ss.timersCut.Add(int64(n - (len(t.Withheld) - len(out.Withheld))))
+	judged := len(t.Withheld) - len(out.Withheld) + len(t.DataMissing) - len(out.DataMissing)
+	ss.timersCut.Add(int64(n - judged))
 	return out, n > 0
 }
 

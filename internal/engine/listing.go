@@ -111,7 +111,7 @@ import (
 // past it only at full listings; the store hands the folders' times over
 // one at a time, so a listing holds the times of the folders it keeps only
 // (list). packs/ is listed by name and size only (design 5.4.1), for the
-// presence check of the plan's 3.2 step 8, which comes with sub-step 8.
+// presence check of the plan's 3.2 step 8 (presence.go).
 
 // listedKinds are the kinds a listing walks, in its order.
 var listedKinds = [...]store.Kind{store.KindSegment, store.KindPack}
@@ -237,10 +237,18 @@ type listSession struct {
 	// withheld holds, by device tag, each tag withholding found withheld
 	// (lister.withhold; F-233), what timers.Withheld keeps across restarts,
 	// within S4-10's share of that kind; withheldOver counts the tags the
-	// last check found withheld past the share, which keep no time. listsDirty
-	// is set once withheld changed since timers took it (Vault.saveTimers).
+	// last check found withheld past the share, which keep no time. missing
+	// holds, by object id, the first-seen time of each pack that kept heads
+	// name found missing or short (lister.checkPacks; design 5.7), what
+	// timers.DataMissing keeps across restarts, within S4-10's share of that
+	// kind, and missingOver counts, by the first byte of their object ids,
+	// those the last check of their shard found so past the share, which keep
+	// no time. listsDirty is set once withheld or missing changed since
+	// timers took them (Vault.saveTimers).
 	withheld     map[[16]byte]*withheldTag
 	withheldOver int
+	missing      map[wire.ObjectID]int64
+	missingOver  [256]int
 	listsDirty   bool
 }
 
@@ -371,12 +379,16 @@ func newListSession(t *state.Timers, capBytes int, sh timerShares, keyUse shareU
 		unlisted:   map[string]*arrival{},
 		farFailed:  map[string]bool{},
 		withheld:   map[[16]byte]*withheldTag{},
+		missing:    map[wire.ObjectID]int64{},
 	}
-	// The tags found withheld keep their first-seen times across a restart,
-	// as timers loaded them within S4-10's share of their kind
-	// (sessionState.fitTimers).
+	// The tags found withheld, and the packs found missing or short, keep
+	// their first-seen times across a restart, as timers loaded them within
+	// S4-10's shares of their kinds (sessionState.fitTimers).
 	for _, w := range t.Withheld {
 		ls.withheld[w.Tag] = &withheldTag{seq: w.Seq, first: w.FirstSeen}
+	}
+	for _, m := range t.DataMissing {
+		ls.missing[m.ObjectID] = m.FirstSeen
 	}
 	for _, m := range t.Misnamed {
 		if strings.HasPrefix(m.Name, "log/") {
@@ -471,12 +483,17 @@ type listFacts struct {
 	// overTimers counts the files of log/ that S4-10's share of unknown
 	// names passed over, as the last listing of each shard folder counted
 	// them, the shard folders of log/ and packs/ that cannot be listed and
-	// keep no first-seen time past it, and the tags found withheld past
-	// S4-10's share of their kind (Status.Overflow.Timers).
+	// keep no first-seen time past it, and the tags found withheld and the
+	// packs found missing or short past S4-10's shares of their kinds
+	// (Status.Overflow.Timers).
 	overTimers int
 	// withheld holds the first-seen times of the tags withholding found
-	// withheld (F-233; Status.Waiting.Withheld).
-	withheld []time.Time
+	// withheld (F-233; Status.Waiting.Withheld), and dataMissing those of
+	// the packs found missing or short (design 5.7;
+	// Status.Waiting.DataMissing), with missingData, those of them missing or
+	// short for Limits.Grace that Status lists (Status.MissingData).
+	withheld, dataMissing []time.Time
+	missingData           []MissingDataFact
 }
 
 // listFolder lists log/ and packs/ and identifies the files of log/ that
@@ -612,13 +629,17 @@ func (v *Vault) noteKeyFiles(rows []keyRow, now time.Time) error {
 }
 
 // saveListing saves timers once a listing ends (saveTimers), and then
-// publishes what Status reports of the listing, so that the facts Status
-// reports change only once state holds what they rest on (design 6.3).
-func (v *Vault) saveListing() error {
+// publishes what Status reports of the listing, with the packs missing or
+// short for Limits.Grace at now, the listing's time (missingData), so that
+// the facts Status reports change only once state holds what they rest on
+// (design 6.3).
+func (v *Vault) saveListing(now time.Time) error {
 	if err := v.saveTimers(); err != nil {
 		return err
 	}
-	v.lfacts.Store(v.list.facts(v.currentKeys()))
+	f := v.list.facts(v.currentKeys())
+	f.missingData = v.missingData(now)
+	v.lfacts.Store(f)
 	return nil
 }
 
@@ -738,8 +759,9 @@ func (ls *listSession) dueShards(now time.Time) map[string]bool {
 // same for a folder]; and the identification of each misnamed file of log/;
 // each in name order after the entries of other folders, which are kept as
 // t holds them; and, once they changed (listsDirty), the tags withholding
-// found withheld, in byte order of tag. It returns t itself, and false,
-// when the entries of log/ and packs/, and those lists, are those t holds.
+// found withheld, in byte order of tag, and the packs found missing or
+// short, in byte order of object id. It returns t itself, and false, when
+// the entries of log/ and packs/, and those lists, are those t holds.
 func (ls *listSession) timers(t *state.Timers) (*state.Timers, bool) {
 	inLog := func(name string) bool { return strings.HasPrefix(name, "log/") }
 	listed := func(name string) bool { return inLog(name) || strings.HasPrefix(name, "packs/") }
@@ -774,6 +796,7 @@ func (ls *listSession) timers(t *state.Timers) (*state.Timers, bool) {
 			w := ls.withheld[tag]
 			out.Withheld = append(out.Withheld, state.WithheldTag{Tag: tag, Seq: w.seq, FirstSeen: w.first})
 		}
+		out.DataMissing = ls.missingTimers()
 	}
 	return &out, true
 }
@@ -831,6 +854,10 @@ func (ls *listSession) facts(current map[[16]byte]bool) *listFacts {
 	f.overTimers += ls.overFar.timers + ls.withheldOver
 	for _, w := range ls.withheld {
 		f.withheld = append(f.withheld, time.Unix(0, w.first))
+	}
+	f.dataMissing = ls.missingFirsts()
+	for _, n := range ls.missingOver {
+		f.overTimers += n
 	}
 	for _, n := range ls.farFolders {
 		f.overFolders += n
@@ -918,6 +945,9 @@ type lister struct {
 	allWhole bool
 	idx      *places
 	nameBuf  []byte
+	// needs is what the listing of packs/ checks of the packs kept heads
+	// name (packNeeds), taken once it is first needed.
+	needs *packNeeds
 }
 
 // folderCounts is what a listing of the shard folders of one kind held of
@@ -1056,8 +1086,18 @@ func (l *lister) list(kind store.Kind) error {
 	}
 	fl.settle()
 	// What the session kept of the shard folders that have gone, as while
-	// the device was off, goes.
-	maps.DeleteFunc(last, func(shard string, _ int64) bool { return !fl.there(shard) })
+	// the device was off, goes; the packs of those of packs/ are checked as
+	// missing (endPacks).
+	gone := map[string]bool{}
+	maps.DeleteFunc(last, func(shard string, _ int64) bool {
+		if fl.there(shard) {
+			return false
+		}
+		if kind == store.KindPack && isShardName(shard) {
+			gone[shard] = true
+		}
+		return true
+	})
 	for name := range ls.unlisted {
 		if strings.HasPrefix(name, kindFolder(kind)) && !fl.there(shardOf(name)) {
 			ls.dropUnlisted(name)
@@ -1156,6 +1196,9 @@ func (l *lister) list(kind store.Kind) error {
 			}
 		}
 	}
+	if kind == store.KindPack {
+		l.endPacks(fl.there, gone)
+	}
 	ls.farFolders[kind] = fl.far
 	if l.v.o.countFolders != nil {
 		l.v.o.countFolders(folderCounts{kind: kind, peak: fl.peak, kept: len(fl.times), far: fl.far, print: fl.farPrint})
@@ -1207,6 +1250,11 @@ func (l *lister) listOne(fl *folderListing, shard string, far bool) error {
 			// own (arrive).
 			l.ls.dropUnlisted(folderName(fl.kind, shard))
 			fl.listed[shard] = true
+		}
+		if fl.kind == store.KindPack && isShardName(shard) {
+			// The packs of the folder's shard are checked once it is listed,
+			// whole or not (presence.go).
+			l.checkPacks(shardByte(shard), failed == nil)
 		}
 		if fl.kind == store.KindSegment {
 			// The sentinel looks at the rows of the folder's shard once its
@@ -1262,6 +1310,13 @@ func (l *lister) listWhole(kind store.Kind) error {
 		}
 	}); err != nil {
 		return err
+	}
+	if kind == store.KindPack {
+		// Every shard folder of packs/ was listed whole at once.
+		for b := range 256 {
+			l.checkPacks(byte(b), true)
+		}
+		l.endPacks(func(string) bool { return true }, nil)
 	}
 	l.sweep(kind, func(string) bool { return true })
 	return nil
@@ -1902,12 +1957,6 @@ func (l *lister) mergeBatch() error {
 	l.published = l.published || published
 	return err
 }
-
-// pack handles a file of packs/ as a listing finds it. Packs are listed by
-// name and size only (design 5.4.1), for the presence check of the slice 4
-// plan's 3.2 step 8, which sub-step 8 adds here; until then a listing reads
-// nothing of them.
-func (l *lister) pack(store.Item) error { return nil }
 
 // segment handles a file of log/ as a listing finds it: one it read before
 // at the same size and time is not read again, but for a file not

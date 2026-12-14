@@ -89,9 +89,10 @@ import (
 // Unlock's). The sentinel of the seen set judges once log/ is listed,
 // before packs/ (listFolder; the plan's 3.2 step 3, built in its sub-step
 // 8), and the view is published again once timers and the sentinel/xx
-// files are saved, when its report-only changed; the presence check of the
-// plan's step 8 comes with a later part of sub-step 8. changed says whether
-// the view changed, also when a later step then gives an error.
+// files are saved, when its report-only changed; and the presence of the
+// packs that kept heads name is checked as each shard folder of packs/ is
+// listed (presence.go; the plan's 3.2 step 8). changed says whether the
+// view changed, also when a later step then gives an error.
 //
 // A failed access to this device's state stops the refresh before it
 // publishes anything that rests on it, and Status gives its time and class
@@ -254,7 +255,7 @@ func (v *Vault) refreshFolder(ctx context.Context, now time.Time, atOpen bool, a
 	if err != nil {
 		return published, err
 	}
-	if err := v.saveListing(); err != nil {
+	if err := v.saveListing(now); err != nil {
 		return published, err
 	}
 	// The sentinel's verdict, judged once log/ was listed (listFolder), is

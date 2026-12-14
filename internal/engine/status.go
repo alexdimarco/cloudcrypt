@@ -14,6 +14,7 @@ import (
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
 	"github.com/alexdimarco/cloudcrypt/internal/state"
+	"github.com/alexdimarco/cloudcrypt/internal/tree"
 	"github.com/alexdimarco/cloudcrypt/internal/wire"
 )
 
@@ -38,6 +39,14 @@ type Status struct {
 	Stops []WriteStop
 	// Waiting counts what the device waits for.
 	Waiting WaitingFacts
+	// MissingData lists the packs that kept heads name and that have been
+	// missing or short for Limits.Grace (5.7), each with the versions whose
+	// content it holds, so M3 can heal them from the mirror: at most 64, the
+	// oldest first-seen first, then by object id, as the last listing found
+	// them; Waiting.DataMissing counts them all [judgement: the bound keeps
+	// what each listing reads of the tree small; the main Claude session's
+	// decision E4 of 2026-12-14 confirms it].
+	MissingData []MissingDataFact
 	// SetAside lists the set-aside key files (7.7 step 3).
 	SetAside []SetAsideFact
 	// Conflicts counts the file nodes that have conflict heads.
@@ -157,8 +166,21 @@ type WaitingFacts struct {
 	// it never makes a view report-only (lister.withhold).
 	Withheld WaitCount
 	// DataMissing: packs and segments that kept heads name and that are
-	// missing or short (5.7).
+	// missing or short (5.7); in slice 4, packs, which the listing of
+	// packs/ checks by name and size (presence.go).
 	DataMissing WaitCount
+}
+
+// MissingDataFact is one pack that kept heads name and that has been
+// missing or short for Limits.Grace (design 5.7): its object id, when this
+// device first found it so, and the kept heads whose content it holds, by
+// node and version (tree.Snapshot.Using), at most 64, More counting the
+// rest [judgement; decision E4 confirms it].
+type MissingDataFact struct {
+	Object   wire.ObjectID
+	Since    time.Time
+	Versions []tree.VersionRef
+	More     int
 }
 
 // WaitCount is one kind of waiting (5.8): how many, the oldest first-seen
@@ -189,14 +211,16 @@ type OverflowFacts struct {
 	// share of the slice 4 plan's 5.7, each until a listing or a key-file
 	// pass finds room for it (a file of log/ is also counted in Segments,
 	// since it keeps no row, and is read again at full listings); the tags
-	// that withholding found withheld past the share of their kind, as its
-	// last check found them (lister.withhold); and the entries of the other
-	// kinds of timers that this session dropped past their shares, the
-	// newest first, but for a tag of timers.Withheld, which withholding
-	// counts once it finds the tag withheld again (fitTimers), so that no
-	// tag is counted twice. A protected clock, the first-seen time of a key
-	// file at a recorded key file's name or of a shard folder of a shard
-	// name, and a seen segment's first-missing time, is never counted here.
+	// that withholding found withheld, and the packs that the presence of
+	// packs found missing or short, past the shares of their kinds, as the
+	// last check of each found them (lister.withhold, lister.checkPacks);
+	// and the entries of the other kinds of timers that this session dropped
+	// past their shares, the newest first, but for a tag of timers.Withheld
+	// or a pack of DataMissing, which its check counts once it finds it
+	// withheld or missing again (fitTimers), so that none is counted twice.
+	// A protected clock, the first-seen time of a key file at a recorded key
+	// file's name or of a shard folder of a shard name, and a seen segment's
+	// first-missing time, is never counted here.
 	Timers int
 	// KeyFiles counts the files of keys/ past the cap of the key-file
 	// pass's table, read again at each full listing (S4-11); between full
@@ -330,6 +354,11 @@ func (v *Vault) Status() Status {
 	st.Waiting.NotDelivered = waitCount(notDelivered, v.o.Clock.Now(), v.o.Limits.Grace)
 	if lf != nil {
 		st.Waiting.Withheld = waitCount(lf.withheld, v.o.Clock.Now(), v.o.Limits.Grace)
+		st.Waiting.DataMissing = waitCount(lf.dataMissing, v.o.Clock.Now(), v.o.Limits.Grace)
+		for _, m := range lf.missingData {
+			m.Versions = slices.Clone(m.Versions)
+			st.MissingData = append(st.MissingData, m)
+		}
 	}
 	if sf := v.sfacts.Load(); sf != nil {
 		st.ReportOnly.Segments, st.ReportOnly.More = slices.Clone(sf.segs), sf.more
