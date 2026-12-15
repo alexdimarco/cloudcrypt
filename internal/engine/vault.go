@@ -330,11 +330,14 @@ type Vault struct {
 	// the vault folder (Vault.merge); around every save made during a
 	// session, each call that can change a file of the state folder
 	// (heldDir), the saves of a listing's batch, of timers with the
-	// sentinel's files, of the keys and of the seen reset of an acceptance
-	// each under one hold, and the cache's write with its flush of the
-	// history file; around the catch-up of the cache's tree at Open; around
-	// the merge and spill of the release state of the orphan clock once a
-	// listing ends (releaseRoots); and while it rebuilds, the reads of the
+	// sentinel's files and of the keys each under one hold, the cache's
+	// write with its flush of the history file under one, and each other
+	// save under a hold of its own, as each save of an acceptance's seen
+	// reset is (the main Claude session's decision J58 of 2026-12-15,
+	// finding seen-reset-one-hold-claim-false of the review of 12.3);
+	// around the catch-up of the cache's tree at Open; around the merge
+	// and spill of the release state of the orphan clock once a listing
+	// ends (releaseRoots); and while it rebuilds, the reads of the
 	// seen segments included, which the Builder's memory grows with, and
 	// while it settles the rebuilt tree: beside none of these may a derived
 	// set stand under decision Q3 (the main Claude session's decision J26

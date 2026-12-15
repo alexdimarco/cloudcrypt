@@ -31,15 +31,21 @@ import (
 // and the lock is never held while a caller runs. A query of a node whose
 // set a History of the same snapshot keeps reads that set, and History
 // iterations of one node in one snapshot share one. The lock is handed on
-// first come, first served, as Go's mutex hands it on once waiters queue,
-// so a query waits for one derivation or History batch for each query
-// queued before it, and for each of the engine's holds queued before it:
-// about 45 to 60 ms each on the plan's largest chain [recorded: the
-// layout's note of 2026-12-11 beside its section 4; the check of the
-// history-limit design of 2026-12-14 measured a query waiting behind 5
-// derivations]. A query asked through its Context form (VersionContext and
-// the others) waits at most until its context ends, and then gives the
-// context's error, and no answer (the main Claude session's decision H1 of
+// first come, first served, as a channel serves the goroutines waiting to
+// send on it [read: Go 1.26.0's runtime/chan.go, whose waiting senders
+// queue first in, first out, a receive from the full channel handing its
+// slot to the first], so a query waits for one derivation or History
+// batch for each query queued before it, each about 45 to 60 ms on the
+// plan's largest chain [recorded: the layout's note of 2026-12-11 beside
+// its section 4; the check of the history-limit design of 2026-12-14
+// measured a query waiting behind 5 derivations], and for each of the
+// engine's holds queued before it, each as long as the save, the merge
+// step or the whole rebuild it is held for, the rebuild's reads of the
+// seen segments included (the main Claude session's decision J58 of
+// 2026-12-15, finding hold-wait-figure-ambiguous of the review of 12.3). A
+// query asked through its Context form (VersionContext and the others)
+// waits at most until its context ends, and then gives the context's
+// error, and no answer (the main Claude session's decision H1 of
 // 2026-12-14); the other forms wait as long as it takes.
 //
 // History keeps its derived set between its batches, counted in the
@@ -235,7 +241,10 @@ func (b *DeriveBound) tryLock() bool {
 
 // unlock lets b's lock go, once the kept sets no iteration uses any more
 // are let go (sweep): an iteration that ended while the lock was held left
-// its set to the holder.
+// its set to the holder, or, ending after the holder's sweep here and
+// before the lock is let go, to the next one to take the lock (lock), the
+// set staying counted meanwhile (decision J58, finding end-sweep-window of
+// the review of 12.3).
 func (b *DeriveBound) unlock() {
 	if b != nil {
 		b.sweep()

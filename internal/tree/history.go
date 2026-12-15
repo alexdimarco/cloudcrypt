@@ -330,8 +330,13 @@ func (h *historyRun) leave(b *DeriveBound) {
 // bound (decision J26, finding hold-spans-folder-reads of the check of the
 // history-limit design): its batch leaves the bound's count, and its set,
 // unless another run shares it, is let go at once when the bound's lock is
-// free, and otherwise by the lock's holder, as it keeps the set or lets the
-// lock go (DeriveBound.keep and sweep), the set staying counted meanwhile.
+// free, and otherwise by a holder of the lock as it lets go of the sets no
+// iteration uses (DeriveBound.sweep): the one holding the lock, as it
+// keeps the set or lets the lock go, or, when the run ends after that
+// holder's last sweep and before it let the lock go, the next one to take
+// the lock, a query, a History's batch or the engine's Hold; the set stays
+// counted meanwhile (the main Claude session's decision J58 of 2026-12-15,
+// finding end-sweep-window of the review of 12.3).
 func (h *historyRun) end() {
 	b := h.s.bound
 	b.addBatch(-h.counted)
