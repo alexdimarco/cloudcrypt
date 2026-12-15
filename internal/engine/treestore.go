@@ -67,16 +67,17 @@ func (s *treeStore) Scan(fn func(r tree.Ref, block []byte) error) error {
 }
 
 // sessionStore is the tree.Store of a session's trees (the slice 4 plan's
-// 2.4): a treeStore over a new generation of the history file, which it
-// makes at the first Append, the generation drawn from Options.Source
-// (layout 2.1). Until then no block exists, so a read finds none and a scan
-// gives none, and a session that appends nothing, with no segment merged
-// and no spill, writes no history file at all [judgement: a vault whose
-// seen set is empty has no history to keep, and its Open then writes
-// nothing to this device's state, as the reading of S4-7 by
-// TestOpenKeepsDamagedAndNewerState asks]. Read and Scan are safe for
-// concurrent use with Append, which only the gate's holder calls: a Merge,
-// a Spill or a Builder.
+// 2.4): a treeStore over the generation of the history file that the cache
+// Open loaded names, cut back to the length it names (bind), or else over
+// a new generation, which it makes at the first Append, the generation
+// drawn from Options.Source (layout 2.1). Until then no block exists, so a
+// read finds none and a scan gives none, and a session that appends
+// nothing, with no segment merged and no spill, writes no history file at
+// all [judgement: a vault whose seen set is empty has no history to keep,
+// and its Open then writes nothing to this device's state, as the reading
+// of S4-7 by TestOpenKeepsDamagedAndNewerState asks]. Read and Scan are
+// safe for concurrent use with Append, which only the gate's holder calls:
+// a Merge, a Spill or a Builder.
 type sessionStore struct {
 	dir stateDir
 	src *seal.Source
@@ -118,8 +119,20 @@ func (s *sessionStore) Scan(fn func(r tree.Ref, block []byte) error) error {
 	return nil
 }
 
-// made reports the generation of the history file the store made, and
-// whether it made one.
+// bind makes the store read and append generation gen of the history file,
+// opened as log, which the cache Open loaded names (the plan's 2.4, "Late
+// binding"); a nil log, for a cache that names no history file, binds
+// nothing, and the store makes a new generation at its first append.
+func (s *sessionStore) bind(log *state.Log, gen [16]byte) {
+	if log == nil {
+		return
+	}
+	s.gen = gen
+	s.ts.Store(&treeStore{log: log})
+}
+
+// made reports the generation of the history file the store made or was
+// bound to, and whether it has one.
 func (s *sessionStore) made() ([16]byte, bool) { return s.gen, s.ts.Load() != nil }
 
 // sync flushes the history file to the disk, when the store has one, before

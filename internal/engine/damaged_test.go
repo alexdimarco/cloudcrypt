@@ -147,7 +147,13 @@ func factsName(b []byte) string {
 //     and gets no facts file, neither facts file is removed, and seen/tags,
 //     which A's seen list made hold 4 tags, is not saved within a budget of
 //     2 tags lowered through Options, as a repair would save one over the
-//     budget.
+//     budget. Open's tree is the cache that the session before wrote, which
+//     holds A, so A stays shown, though the seen set as loaded lacks its
+//     row (the plan's 2.5); with that cache refused, written under other
+//     Unicode tables (forceRebuild), Open rebuilds the tree from the seen
+//     set as loaded and A is not shown either (the main Claude session's
+//     decision C7 of 2026-12-14, the owner told: before the cache, every
+//     Open rebuilt and neither showed).
 //   - At Open, with a seen row of a segment B above seen/tags, as a crash
 //     between the seen shards and seen/tags leaves it (the plan's 3.5), and
 //     A's seen/xx file damaged: seen/tags is not repaired. This case alone
@@ -156,13 +162,11 @@ func factsName(b []byte) string {
 //     reads their segments; the case before, with no row above, needs it.
 //
 // What Open writes under S4-7 in this test, of the files S4-7 leaves
-// rebuildable (the plan's 2.5): neither timers nor tree.cache; and a new
-// generation of the history file whenever the seen set as loaded holds a
-// row, as at the reopen of the case during a session (A's row) and in the
-// case of B's row, since Open rebuilds the tree from it, while with no row,
-// in the case of A's damaged file, it writes none. No older generation was
-// there to remove, since no session before spilled or rebuilt from a row.
-// These files are not checked.
+// rebuildable (the plan's 2.5): no timers; tree.cache only at the Close of
+// a session whose Open rebuilt the tree, as the reopen with the cache
+// refused (LR-10); and a new generation of the history file when it
+// rebuilds the tree from a seen set as loaded that holds a row, while an
+// Open that takes the cache writes none. These files are not checked.
 //
 // F-108 is the closest rule: seen/tags keeps the highest sequence numbers
 // that the seen lists of merged segments name, which a save over damaged
@@ -328,12 +332,19 @@ func TestDamagedSeenStateKept(t *testing.T) {
 		o := fx.o
 		o.tagBudget = 2
 		v := mustOpen(t, fx.f, lv.u, o)
-		stopped(t, "the reopen", v)
-		if merged(v, 0x0D) || merged(v, 0x0A) {
-			t.Errorf("under S4-7, Open merged D: %v, and A, whose row the damaged file holds: %v; want neither", merged(v, 0x0D), merged(v, 0x0A))
+		stopped(t, "the reopen with the cache", v)
+		if merged(v, 0x0D) || !merged(v, 0x0A) {
+			t.Errorf("under S4-7, the Open with the cache merged D: %v, and shows A, whose row the damaged file holds: %v; want D not merged and A shown, the cache's tree holding it", merged(v, 0x0D), merged(v, 0x0A))
 		}
 		v.Close()
-		wantKept(t, "the reopen", before, protectedFiles(t, fx.o.StateRoot, tv.ID))
+		wantKept(t, "the reopen with the cache", before, protectedFiles(t, fx.o.StateRoot, tv.ID))
+		v = mustOpen(t, fx.f, lv.u, forceRebuild(o))
+		stopped(t, "the reopen with the cache refused", v)
+		if merged(v, 0x0D) || merged(v, 0x0A) {
+			t.Errorf("under S4-7, the Open with the cache refused merged D: %v, and A, whose row the damaged file holds: %v; want neither", merged(v, 0x0D), merged(v, 0x0A))
+		}
+		v.Close()
+		wantKept(t, "the reopen with the cache refused", before, protectedFiles(t, fx.o.StateRoot, tv.ID))
 	})
 
 	t.Run("at Open, a row above seen/tags", func(t *testing.T) {

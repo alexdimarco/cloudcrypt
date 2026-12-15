@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"slices"
 	"time"
 
@@ -29,6 +30,11 @@ import (
 // the tree, encoded with its key, which lists the segments it holds in
 // full and names the inputs it was merged under and the generation and
 // length of the history file its blocks are in.
+
+// cacheMax is the most of the cache that Open decodes: 256 MiB, against
+// about 64 to 69 MB at the year scale (the plan's 3.4, "At Open"; the
+// layout review's note on sizes) [judgement].
+const cacheMax = 256 << 20
 
 // cachePolicy is the write policy of the cache (layout L-11 and LR-10;
 // M2R-39; the plan's 3.4, "The write policy"): after a refresh, once
@@ -71,6 +77,12 @@ type cacheState struct {
 	// built, loaded or last written; any change of them forces the next
 	// write (LR-10).
 	keyed keyInputs
+	// only holds, while S4-7 holds, the segments that the loaded cache's
+	// key lists and the seen set as loaded lacks, their shard file damaged
+	// or newer, which the tree holds all the same (the plan's 2.5), so that
+	// every later key lists them; it is empty otherwise, and a rebuild
+	// empties it.
+	only []wire.ObjectID
 }
 
 // keyInputs are the inputs of the cache key whose change makes an Open
@@ -149,12 +161,19 @@ func hashRelease(rel map[tree.Root]bool) [32]byte {
 	return [32]byte(h.Sum(nil))
 }
 
+// inputsOf returns the inputs that the cache key k names.
+func inputsOf(k *tree.CacheKey) keyInputs {
+	return keyInputs{retirements: k.Retirements, countingRuns: k.CountingRuns, refused: k.Refused, profile: k.Profile, unicode: k.Unicode}
+}
+
 // heldSegments returns the segments the tree holds in full, in ascending
 // byte order, which the cache key lists (layout LR-2): the rows of the seen
-// set that are merged and not gone. A step of a merge ends at a segment
-// boundary and clears the rows of its segments only once the tree holds
-// them (Vault.merge), so the list never names a segment the tree holds in
-// part. It is built for each write, about 16 bytes a segment [arithmetic].
+// set that are merged and not gone, and, while S4-7 holds, the segments the
+// loaded cache held that the seen set as loaded lacks (cacheState.only). A
+// step of a merge ends at a segment boundary and clears the rows of its
+// segments only once the tree holds them (Vault.merge), so the list never
+// names a segment the tree holds in part. It is built for each write, about
+// 16 bytes a segment [arithmetic].
 func (v *Vault) heldSegments() []wire.ObjectID {
 	var ids []wire.ObjectID
 	v.seen.each(func(r *seenRow) {
@@ -162,6 +181,7 @@ func (v *Vault) heldSegments() []wire.ObjectID {
 			ids = append(ids, r.id)
 		}
 	})
+	ids = append(ids, v.cache.only...)
 	slices.SortFunc(ids, func(a, b wire.ObjectID) int { return bytes.Compare(a[:], b[:]) })
 	return ids
 }
@@ -254,36 +274,246 @@ func (v *Vault) writeCache(now time.Time) error {
 	return failed(err, false)
 }
 
-// rebuild builds the tree of the seen set's segments at Open (the slice 4
-// plan's 3.1 step 7 and 3.4, "Rebuild"; layout section 5 and L-9), as Open
-// does with no cache; loading the cache, and the cut of the history file
-// back to its length, come with sub-step 9 of the plan. A tree.Builder over
-// a new generation of the history file (sessionStore) is given the records
-// of every row of the seen set, each segment read again at its correct
-// name, which its row records (F-014; the slice 4 plan's question Q29,
-// (b)), at most its length, which the row records, and one byte
-// (loadSegment), and opened under its key, whatever that key is now (S4-2):
-// one that cannot be read or opened now, as a segment that left the folder
-// or whose file sits only under another name, is recorded as not merged,
-// stays out of the tree and is merged once it is delivered again (layout
-// LR-10): Open's listing, which follows and is full, reads its file under
-// any name it lists, a copy under another name included, merges it if it is
-// delivered, and otherwise gives it its first-seen time and back-off, so
-// Open reads such a segment at most twice at its correct name, here and in
-// the listing, and a copy of it under another name once, in the listing.
-// Rows that accepting the folder dropped (M2R-8) are not merged. Then
-// Finish derives every node once, with the
-// refused-version map, empty until slice 6, and the release set of the
+// loadCache takes the tree from the cache at Open (the plan's 3.1 step 7
+// and 3.4, "At Open"; layout section 7; the M2 design's 6.2), and reports
+// whether it did, with the cache key's Release, the SHA-256 of the release
+// set its tree holds: the cache decodes within cacheMax over the session's
+// history store, bound to no file yet, since tree.Decode reads no block
+// (the plan's 2.4, "Late binding"); its key's inputs are the session's
+// (inputs), the code version having been checked by Decode; every segment
+// its key lists is a row of the seen set that accepting the folder did not
+// drop (M2R-8; the revision of the plan's sub-steps 11 and 12); and the
+// generation of the history file it names opens, cut back to the length
+// it names (openHistory). The rows its key lists are then the rows the tree
+// holds, and the store reads and appends that generation. Any other outcome
+// means a rebuild (design 6.2), a cache file that cannot be read now
+// included [judgement: the cache is rebuildable]. A cache of a newer schema
+// sets StopStateNewer, as every state file of a newer schema does, and the
+// session never writes the cache (the plan's 2.5). While S4-7 holds, a
+// segment the key lists that the seen set as loaded lacks, its shard file
+// damaged or newer, is kept in the tree and in later keys (cacheState.only),
+// with no catch-up and no rebuild for it (the plan's 2.5). A different
+// release set forces no rebuild: catchUp merges the session's into the
+// tree. Only the context's end is an error.
+func (v *Vault) loadCache(ctx context.Context) (loaded bool, release [32]byte, err error) {
+	var t *tree.Snapshot
+	var key tree.CacheKey
+	lerr := v.ss.dir.LoadCache(func(r io.Reader) error {
+		var derr error
+		t, key, derr = tree.Decode(r, cacheMax, v.hist)
+		return derr
+	})
+	switch {
+	case errors.Is(lerr, state.ErrNewer):
+		v.cache.newer = true
+		v.ss.newer = append(v.ss.newer, cacheFile)
+		return false, release, nil
+	case lerr != nil:
+		return false, release, nil
+	}
+	if inputsOf(&key) != v.inputs() {
+		return false, release, nil
+	}
+	var only []wire.ObjectID
+	for _, id := range key.Segments {
+		switch r := v.seen.row(id); {
+		case r == nil && v.ss.durableBad:
+			only = append(only, id)
+		case r == nil, r.flags&rowGone != 0:
+			return false, release, nil
+		}
+	}
+	log, ok, err := v.openHistory(ctx, &key)
+	if err != nil || !ok {
+		return false, release, err
+	}
+	v.hist.bind(log, key.StoreGen)
+	for _, id := range key.Segments {
+		if r := v.seen.row(id); r != nil {
+			r.flags &^= rowUnmerged
+		}
+	}
+	v.tree = t
+	v.cache.only, v.cache.keyed = only, inputsOf(&key)
+	return true, key.Release, nil
+}
+
+// cacheFile is the name of the cache in this device's state of a vault, as
+// Status's reasons and the plan's 2.5 name it.
+const cacheFile = "tree.cache"
+
+// The tries of opening the history file at Open: the numbers of
+// platform.RenameWithRetry, 10 tries in all, waiting 25 ms and doubling up
+// to 400 ms between them (the plan's 3.4, "At Open"), through
+// Options.Clock, since design 2.1 gives the engine no edge to
+// internal/platform.
+const (
+	historyTries     = 10
+	historyFirstWait = 25 * time.Millisecond
+	historyMaxWait   = 400 * time.Millisecond
+)
+
+// openHistory opens the generation of the history file that the cache key
+// names, cut back to the length it names (state.Dir.OpenLog; layout L-6 and
+// section 7: what follows was appended after the cache was written, and
+// nothing refers to it), and reports whether the cache can use it. A key
+// that names no history file, a length of 0, needs none [judgement]. A
+// missing or shorter file, or a damaged one, means a rebuild (layout 7);
+// one of a newer schema too, setting StopStateNewer, the newer file being
+// left as it is (the plan's 2.5). Any other error, such as another process
+// holding the file without sharing its writing on Windows, is tried again
+// up to historyTries times in all, through Options.Clock, and then means a
+// rebuild into a new generation (layout 4, Windows) [judgement: the engine
+// cannot tell a sharing violation apart, so it tries every such error
+// again]. Only the context's end, while it waits, is an error.
+func (v *Vault) openHistory(ctx context.Context, key *tree.CacheKey) (*state.Log, bool, error) {
+	if key.StoreLen == 0 {
+		return nil, true, nil
+	}
+	wait := historyFirstWait
+	for try := 1; ; try++ {
+		log, err := v.ss.dir.OpenLog(historyFile, key.StoreGen, key.StoreLen)
+		switch {
+		case err == nil:
+			return log, true, nil
+		case errors.Is(err, fs.ErrNotExist), errors.Is(err, state.ErrLogDamaged):
+			return nil, false, nil
+		case errors.Is(err, state.ErrNewer):
+			v.ss.newer = append(v.ss.newer, historyFile)
+			return nil, false, nil
+		case try == historyTries:
+			return nil, false, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
+		case <-v.o.Clock.After(wait):
+		}
+		wait = min(2*wait, historyMaxWait)
+	}
+}
+
+// catchUp merges, at Open, the rows of the seen set that the cache's tree
+// does not hold (the plan's 3.4, "At Open"; layout section 7, "After a
+// crash"): those merged since the cache was written, and those that a
+// rebuild or a merge could not read then, each read at its correct name,
+// in steps of at most stepRecords records, publishing none (Vault.merge).
+// A row that cannot be read now stays unmerged, and Open's listing, which
+// is full, reads its file under any name and merges it once it is delivered
+// (LR-10). When nothing merged and the release set of the orphan clock
+// (listSession.release, which startOrphans set) differs from the one the
+// cache's tree holds, whose SHA-256 is release, that set is merged alone,
+// a merge's release set being a whole set (the M2 design's 6.2 and 3.2).
+// A failure of the history file is returned as merge gives it, wrapping
+// tree.ErrStore.
+func (v *Vault) catchUp(ctx context.Context, release [32]byte) error {
+	pend := map[wire.ObjectID]*pendingSeg{}
+	v.seen.each(func(r *seenRow) {
+		if r.unmerged() {
+			pend[r.id] = &pendingSeg{id: r.id, rel: format.SegmentPath(r.id), key: v.seen.keyID(r), size: r.size}
+		}
+	})
+	before := v.cache.merged
+	if _, err := v.merge(ctx, pend, true); err != nil {
+		return err
+	}
+	if v.cache.merged != before || hashRelease(v.list.release) == release {
+		return nil
+	}
+	next, _, err := tree.Merge(v.tree, tree.Input{Release: v.list.release})
+	if err != nil {
+		return historyFailure(fmt.Errorf("engine: merging the release set into the cache's tree: %w", err), true)
+	}
+	v.tree = next
+	if next.OverlayBytes() >= tree.OverlayCap {
+		sp, err := next.Spill()
+		if err != nil {
+			return historyFailure(fmt.Errorf("engine: spilling the tree to the history file: %w", err), false)
+		}
+		v.tree = sp
+		v.cache.spilled = true
+	}
+	return nil
+}
+
+// treeAtOpen is Open's step 7 (the plan's 3.1 step 7 and 3.4, "At Open"):
+// the tree from the cache, caught up (loadCache, catchUp), or else rebuilt
+// (rebuild). A catch-up that meets a failure of the history file
+// (tree.ErrStore), as a damaged block before the length the cache names
+// gives, drops the cache's tree and rebuilds into a new generation; the
+// generation it read is closed first, nothing having been published from
+// it, so that the removal of the old generations removes it, which on
+// Windows it could not while it was open (finding
+// windows-removes-held-generation-at-open of the check of the design of
+// sub-steps 9 and 10), and the failure is recorded as
+// Status.LastStateWriteFailure. Then every generation of the history file
+// but the session's is removed (removeOldHistory).
+func (v *Vault) treeAtOpen(ctx context.Context) error {
+	loaded, release, err := v.loadCache(ctx)
+	switch {
+	case err != nil:
+		return err
+	case !loaded:
+		err = v.rebuild(ctx)
+	default:
+		err = v.catchUp(ctx, release)
+		if errors.Is(err, tree.ErrStore) {
+			v.noteFailure(err)
+			v.hist.close()
+			v.hist = &sessionStore{dir: v.ss.dir, src: v.o.Source}
+			err = v.rebuild(ctx)
+		}
+	}
+	if err != nil {
+		return err
+	}
+	v.removeOldHistory()
+	return nil
+}
+
+// removeOldHistory removes, at Open only, every generation of the history
+// file but the session's, the one the cache named or the rebuild made, or
+// every one when the session has none (layout 4, "Generations"; the plan's
+// 2.4), no log of them being open in this process then: one that cannot be
+// removed now, as one another process holds open on Windows, is left for
+// the next Open and counted in Status.StaleStoreFiles. A rebuild during a
+// session removes none, since a view held may still read it.
+func (v *Vault) removeOldHistory() {
+	gen, _ := v.hist.made()
+	if err := v.ss.dir.RemoveLogs(historyFile, gen); err != nil {
+		var joined interface{ Unwrap() []error }
+		if errors.As(err, &joined) {
+			v.staleLogs = len(joined.Unwrap())
+		}
+	}
+}
+
+// rebuild builds the tree of the seen set's segments (the slice 4 plan's
+// 3.1 step 7 and 3.4, "Rebuild"; layout section 5 and L-9): at Open, with no
+// usable cache or after a catch-up that met a failure of the history file.
+// A tree.Builder over the session's history store, which makes a new
+// generation of the history file at its first append (sessionStore), is
+// given the records of every row of the seen set, each segment read again
+// at its correct name, which its row records (F-014; the slice 4 plan's
+// question Q29, (b)), at most its length, which the row records, and one
+// byte (loadSegment), and opened under its key, whatever that key is now
+// (S4-2): one that cannot be read or opened now, as a segment that left the
+// folder or whose file sits only under another name, is recorded as not
+// merged, stays out of the tree and the cache key, and is merged once it is
+// delivered again (layout LR-10): Open's listing, which follows and is
+// full, reads its file under any name it lists, a copy under another name
+// included, merges it if it is delivered, and otherwise gives it its
+// first-seen time and back-off, so Open reads such a segment at most twice
+// at its correct name, here and in the listing, and a copy of it under
+// another name once, in the listing. Rows that accepting the folder
+// dropped (M2R-8) are not merged. Then Finish derives every node once, with
+// the refused-version map, empty until slice 6, and the release set of the
 // orphan clock (orphans.go), the roots that the last whole full listing
 // released (listSession.startOrphans). While S4-7 holds the tree is built
-// so too, from the seen set as loaded (the plan's 2.5). The rebuild forces
-// the next write of the cache (cacheDue; LR-10).
-//
-// The old generations of the history file are then removed (layout 4,
-// "Generations"); one that cannot be removed now, as one another process
-// holds open on Windows, is left for the next Open and counted in
-// Status.StaleStoreFiles. Only the context's end and a failure of the
-// history file stop the rebuild.
+// so too, from the seen set as loaded (the plan's 2.5), and holds no
+// segment the seen set lacks. The rebuild forces the next write of the
+// cache (cacheDue; LR-10). Only the context's end and a failure of the
+// history file stop it.
 func (v *Vault) rebuild(ctx context.Context) error {
 	b := tree.NewBuilder(v.hist)
 	var err error
@@ -291,6 +521,7 @@ func (v *Vault) rebuild(ctx context.Context) error {
 		if err != nil || r.flags&rowGone != 0 {
 			return
 		}
+		r.flags |= rowUnmerged
 		if err = ctx.Err(); err != nil {
 			return
 		}
@@ -319,13 +550,6 @@ func (v *Vault) rebuild(ctx context.Context) error {
 	v.tree = t
 	// The rebuild forces the next write of the cache, so that the next Open
 	// does not rebuild again from the old cache (LR-10).
-	v.cache.forced, v.cache.keyed = true, v.inputs()
-	gen, _ := v.hist.made()
-	if err := v.ss.dir.RemoveLogs(historyFile, gen); err != nil {
-		var joined interface{ Unwrap() []error }
-		if errors.As(err, &joined) {
-			v.staleLogs = len(joined.Unwrap())
-		}
-	}
+	v.cache.forced, v.cache.keyed, v.cache.only = true, v.inputs(), nil
 	return nil
 }

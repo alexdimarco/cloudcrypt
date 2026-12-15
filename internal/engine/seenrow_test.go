@@ -101,11 +101,16 @@ func modTimeOf(tb testing.TB, root, rel string) int64 {
 // name once and finds no file there, and its listing, which is full, reads
 // the renamed file once and merges it, the view of each Open being whole;
 // and a full listing within a session reads neither, the renamed file's
-// identification being kept (timers.Misnamed). And a merged segment's file
-// read again under its own name at a new modification time, its bytes
-// unchanged, gives its row that time in seen/xx too, so the next Open reads
-// it once, to rebuild the tree, and its listing does not read it again
-// (design 5.4's change signal).
+// identification being kept (timers.Misnamed). Each restart's Open here is
+// made to rebuild the tree, the cache written under other Unicode tables
+// (forceRebuild; the main Claude session's decision C7 of 2026-12-14), the
+// rebuild's reads being what these checks count; in the first case, an Open
+// that then takes the cache reads neither file, its tree holding the
+// segment, and still shows its folder (the plan's 3.4). And a merged
+// segment's file read again under its own name at a new modification time,
+// its bytes unchanged, gives its row that time in seen/xx too, so the next
+// Open, made to rebuild the tree, reads it once, to rebuild it, and its
+// listing does not read it again (design 5.4's change signal).
 //
 // Findings renamed-seen-segment-dropped-after-restart (fitness) and
 // renamed-merged-segment-never-merged-after-restart (adversarial) of the
@@ -133,15 +138,18 @@ func TestRenamedSeenSegmentStaysMerged(t *testing.T) {
 	lv := newListingVault(t, "renamed seen")
 
 	// restarts opens the folder of s twice with o, as this device after two
-	// restarts. Each Open shows the folders of nodes, its tree listing is a
-	// fresh device's, its rebuild tries each name of correct once, which no
-	// file holds, and its listing reads each name of renamed once; then a
-	// full listing still shows them, reading neither.
-	restarts := func(t *testing.T, s *recordingFolder, o Options, clock *fakeClock, nodes []format.NodeID, correct, renamed []string) {
+	// restarts, each Open made to rebuild the tree (forceRebuild), and
+	// returns the Options of the second, whose session wrote the cache.
+	// Each Open shows the folders of nodes, its tree listing is a fresh
+	// device's, its rebuild tries each name of correct once, which no file
+	// holds, and its listing reads each name of renamed once; then a full
+	// listing still shows them, reading neither.
+	restarts := func(t *testing.T, s *recordingFolder, o Options, clock *fakeClock, nodes []format.NodeID, correct, renamed []string) Options {
 		t.Helper()
 		for i := 1; i <= 2; i++ {
 			when := fmt.Sprintf("restart %d", i)
 			beforeCorrect, beforeRenamed := readsOf(s.Calls(), store.KindSegment, correct), readsOf(s.Calls(), store.KindSegment, renamed)
+			o = forceRebuild(o)
 			v := mustOpen(t, s, lv.u, o)
 			for _, n := range nodes {
 				if _, ok := v.Snapshot().Node(n); !ok {
@@ -177,6 +185,7 @@ func TestRenamedSeenSegmentStaysMerged(t *testing.T) {
 			}
 			v.Close()
 		}
+		return o
 	}
 	// wantRecorded fails t unless the seen/xx entry of b records b's
 	// correct name and size.
@@ -217,7 +226,18 @@ func TestRenamedSeenSegmentStaysMerged(t *testing.T) {
 		}
 		wantRecorded(t, "after the refresh that lists the rename", o, b)
 		v.Close()
-		restarts(t, s, o, clock, []format.NodeID{{7, 1}}, []string{segName(b)}, []string{conflictCopyName(b)})
+		oc := restarts(t, s, o, clock, []format.NodeID{{7, 1}}, []string{segName(b)}, []string{conflictCopyName(b)})
+		// An Open that takes the cache the last restart's session wrote.
+		names := []string{segName(b), conflictCopyName(b)}
+		before := readsOf(s.Calls(), store.KindSegment, names)
+		v = mustOpen(t, s, lv.u, oc)
+		defer v.Close()
+		if got := readsOf(s.Calls(), store.KindSegment, names); !slices.Equal(got, before) {
+			t.Errorf("the Open with the cache read the correct name and the renamed file %v times, then %v; want neither read", before, got)
+		}
+		if _, ok := v.Snapshot().Node(format.NodeID{7, 1}); !ok {
+			t.Error("the Open with the cache does not show the folder of the merged segment")
+		}
 	})
 
 	t.Run("renamed while the device is off", func(t *testing.T) {
@@ -347,7 +367,7 @@ func TestRenamedSeenSegmentStaysMerged(t *testing.T) {
 		v.Close()
 		for i := 1; i <= 2; i++ {
 			beforeRenamed, beforeCorrect := reads(renamed), reads(correct)
-			v = mustOpen(t, s, lv.u, o)
+			v = mustOpen(t, s, lv.u, forceRebuild(o))
 			if got := reads(renamed) - beforeRenamed; got != n {
 				t.Errorf("restart %d: Open read the %d renamed files %d times, want %d: once each, by its listing", i, n, got, n)
 			}
@@ -404,7 +424,7 @@ func TestRenamedSeenSegmentStaysMerged(t *testing.T) {
 		}
 		v.Close()
 		before = gets(s.Calls(), store.KindSegment, segName(b))
-		v = mustOpen(t, s, lv.u, o)
+		v = mustOpen(t, s, lv.u, forceRebuild(o))
 		defer v.Close()
 		if n := gets(s.Calls(), store.KindSegment, segName(b)) - before; n != 1 {
 			t.Errorf("the next Open read the segment %d times, want 1: to rebuild the tree, its listing finding it at the time its row records", n)
@@ -421,7 +441,9 @@ func TestRenamedSeenSegmentStaysMerged(t *testing.T) {
 // back-off, after 1, 2, 4 and so on minutes; the slice 4 plan's 3.2 step 3,
 // 3.3 and 3.4):
 //   - a merged segment cut short at its own name while the device is off,
-//     so present but not delivered (F-018): the next Open reads it twice,
+//     so present but not delivered (F-018): the next Open, made to rebuild
+//     the tree, its cache written under other Unicode tables (forceRebuild;
+//     the main Claude session's decision C7 of 2026-12-14), reads it twice,
 //     once to rebuild the tree, which cannot, and once in its listing,
 //     which gives it its first-seen time; five refreshes within its first
 //     minute read it none of those times, the refresh at its first minute
@@ -453,7 +475,12 @@ func TestRenamedSeenSegmentStaysMerged(t *testing.T) {
 //     owner's decision on question Q24 of the slice 4 plan), the first
 //     session was opened with K1's password and made K2, which listed no
 //     key, current through Unlock with K2's password, which the binding
-//     refuses, and the next session was opened with K1's password.
+//     refuses, and the next session was opened with K1's password. The next
+//     session's Open is made to rebuild the tree (forceRebuild), as in the
+//     first case.
+//
+// With the cache, an Open keeps each of these two segments in its tree,
+// which TestCacheKeepsMergedSegments checks.
 //
 // Finding unmerged-seen-rows-reread-every-refresh (both lenses) of the
 // review of slice 4's part B1.
@@ -478,7 +505,7 @@ func TestUnmergedSeenRowWaitsForItsFile(t *testing.T) {
 		reads := func() int { return gets(s.Calls(), store.KindSegment, name) }
 		before := reads()
 		open := clock.Now()
-		v := mustOpen(t, s, lv.u, o)
+		v := mustOpen(t, s, lv.u, forceRebuild(o))
 		defer v.Close()
 		if n := reads() - before; n != 2 {
 			t.Errorf("Open read the seen segment cut short at its name %d times, want 2: once to rebuild the tree, once by its listing", n)
@@ -677,7 +704,7 @@ func TestUnmergedSeenRowWaitsForItsFile(t *testing.T) {
 
 		reads := func() int { return gets(s.Calls(), store.KindSegment, segName(b)) }
 		before := reads()
-		v = mustOpen(t, s, Unlocker{VaultKey: &lv.k1.Key, KeyID: lv.k1.ID, VaultID: lv.tv.ID}, o)
+		v = mustOpen(t, s, Unlocker{VaultKey: &lv.k1.Key, KeyID: lv.k1.ID, VaultID: lv.tv.ID}, forceRebuild(o))
 		defer v.Close()
 		if n := reads() - before; n != 2 {
 			t.Errorf("Open with K1's keychain key read the seen segment under K2 %d times, want 2: once to rebuild the tree, once by its listing", n)
@@ -811,8 +838,11 @@ func TestSeenSetIndexBytes(t *testing.T) {
 // of the folder with no key then puts, at that correct name, a file past
 // the segment cap (F-117), and a second, real conflict copy; then the first
 // copy leaves. The view still shows the segment's folder, in the session
-// and at the Opens of two restarts after it, whose listings merge it from
-// the second copy; the row keeps its correct name and the segment's size;
+// and at the Opens of two restarts after it, each made to rebuild the tree,
+// the cache written under other Unicode tables (forceRebuild; the main
+// Claude session's decision C7 of 2026-12-14), since this test bounds what
+// a rebuild reads, whose listings merge it from the second copy; the row
+// keeps its correct name and the segment's size;
 // and no listing reads the refused file, since a listing refuses a file
 // listed at a size past the cap before reading it (F-007), while each Open's
 // rebuild, which reads the row's correct name, opens it once and takes at
@@ -878,7 +908,7 @@ func TestRefusedFileIsNoCopy(t *testing.T) {
 	v.Close()
 	for i := 1; i <= 2; i++ {
 		before, took := gets(s.Calls(), store.KindSegment, segName(b)), s.taken(segName(b))
-		w := mustOpen(t, s, lv.u, o)
+		w := mustOpen(t, s, lv.u, forceRebuild(o))
 		shown(fmt.Sprintf("restart %d", i), w)
 		if n := gets(s.Calls(), store.KindSegment, segName(b)) - before; n != 1 {
 			t.Errorf("restart %d: the Open read the file past the segment cap at the correct name %d times, want 1: its rebuild's read of the row's name, and no read by its listing (F-007)", i, n)
@@ -954,9 +984,10 @@ func (r *takenReader) Read(p []byte) (int, error) {
 //     file arrives too while the copy stays: the refresh that lists it reads
 //     it once and the row records its size and time, in its seen/xx file
 //     too; the copy, identified since the Open (timers.Misnamed), is read by
-//     neither of the next two full listings; a restart's Open reads the
-//     correctly named file once, to rebuild the tree, and the copy not at
-//     all.
+//     neither of the next two full listings; a restart's Open, made to
+//     rebuild the tree (forceRebuild; the main Claude session's decision C7
+//     of 2026-12-14), reads the correctly named file once, to rebuild the
+//     tree, and the copy not at all.
 //
 // Rules: F-021, F-019, F-014.
 // Break it by: record in a seen row the name of the file a listing read its
@@ -1041,7 +1072,7 @@ func TestRowTakesCorrectName(t *testing.T) {
 		}
 		v.Close()
 		c0, m0 := correct(), copied()
-		v = mustOpen(t, s, lv.u, o)
+		v = mustOpen(t, s, lv.u, forceRebuild(o))
 		defer v.Close()
 		if c, m := correct()-c0, copied()-m0; c != 1 || m != 0 {
 			t.Errorf("the restart's Open read the correctly named file %d times and the copy %d times, want 1, to rebuild the tree, and 0", c, m)
@@ -1063,7 +1094,13 @@ func TestRowTakesCorrectName(t *testing.T) {
 // the listing finds its file delivered, under the copy's name, and merges
 // it (layout LR-10; F-019, F-021), the file at X's correct name being not
 // delivered (F-018): the view after the reopen and after a full listing
-// shows the folders of both.
+// shows the folders of both. The reopen is made to rebuild the tree, the
+// cache written under other Unicode tables (forceRebuild; the main Claude
+// session's decision C7 of 2026-12-14), since an Open that takes the cache
+// reads no seen segment, and loadSegment's check is what this test checks
+// (finding break-line-masked-by-cache of the check of the design of
+// sub-steps 9 and 10); a further reopen that takes the cache, which holds
+// both segments, shows both folders too.
 //
 // Rules: F-012, F-019, F-021, F-018.
 // Break it by: in loadSegment, drop the check of the object id.
@@ -1086,8 +1123,8 @@ func TestRecordedNameHoldsOtherBytes(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "log", filepath.FromSlash(segName(x))), y, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	o = forceRebuild(o)
 	v = mustOpen(t, f, lv.u, o)
-	defer v.Close()
 	for _, tag := range []byte{7, 8} {
 		if _, ok := v.Snapshot().Node(format.NodeID{tag, 1}); !ok {
 			t.Errorf("after the reopen, the view lacks the folder of segment %d", tag)
@@ -1098,6 +1135,16 @@ func TestRecordedNameHoldsOtherBytes(t *testing.T) {
 	for _, tag := range []byte{7, 8} {
 		if _, ok := v.Snapshot().Node(format.NodeID{tag, 1}); !ok {
 			t.Errorf("after a full listing, the view lacks the folder of segment %d", tag)
+		}
+	}
+	if err := v.Close(); err != nil {
+		t.Fatal(err)
+	}
+	v = mustOpen(t, f, lv.u, o)
+	defer v.Close()
+	for _, tag := range []byte{7, 8} {
+		if _, ok := v.Snapshot().Node(format.NodeID{tag, 1}); !ok {
+			t.Errorf("after a reopen that takes the cache, the view lacks the folder of segment %d", tag)
 		}
 	}
 }
@@ -1121,12 +1168,13 @@ func TestRecordedNameHoldsOtherBytes(t *testing.T) {
 //     correct name, and the next refresh keeps the time of one of those
 //     folders, within the budget, and counts five past it
 //     (Status.Overflow.ShardFolders);
-//   - at each of two restarts, the Open's rebuild tries each moved segment's
-//     correct name once and finds no file there, and its listing, which is
-//     full, reads each moved file once and merges it, so the view shows every
-//     segment and its tree listing is a fresh device's; a full listing after
-//     it reads none of them, their identifications being kept
-//     (timers.Misnamed).
+//   - at each of two restarts, whose Open is made to rebuild the tree
+//     (forceRebuild; the main Claude session's decision C7 of 2026-12-14),
+//     the Open's rebuild tries each moved segment's correct name once and
+//     finds no file there, and its listing, which is full, reads each moved
+//     file once and merges it, so the view shows every segment and its tree
+//     listing is a fresh device's; a full listing after it reads none of
+//     them, their identifications being kept (timers.Misnamed).
 //
 // Rules: F-014, F-019, F-021, F-017.
 // Break it by: record in a seen row the name of the file a listing read its
@@ -1199,7 +1247,7 @@ func TestSeenRowsKeepNoOtherNames(t *testing.T) {
 	for i := 1; i <= 2; i++ {
 		when := fmt.Sprintf("restart %d", i)
 		before := readsOf(s.Calls(), store.KindSegment, all)
-		w := mustOpen(t, s, lv.u, o)
+		w := mustOpen(t, s, lv.u, forceRebuild(o))
 		for j, n := range readsOf(s.Calls(), store.KindSegment, all) {
 			if n-before[j] != 1 {
 				t.Errorf("%s: Open read log/%s %d times, want 1: its rebuild's try of each correct name, its listing's read of each moved file", when, all[j], n-before[j])

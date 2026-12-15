@@ -207,8 +207,13 @@ func listing(t *testing.T, v *Vault) string {
 //   - Status.LastStateWriteFailure gives the time of the failure and its
 //     class: a write that failed, a read that failed, or a value over a cap
 //     (M2R-55);
-//   - after s4 leaves the folder, a reopen gives the tree listing of a fresh
-//     merge, that of another device's Open of the folder;
+//   - the cache the session's Close writes lists only segments whose rows
+//     the seen set holds; and after s4 leaves the folder, a reopen gives the
+//     tree listing of a fresh merge, that of another device's Open of the
+//     folder, the reopen made to rebuild the tree, its cache written under
+//     other Unicode tables (forceRebuild; the main Claude session's
+//     decision C7 of 2026-12-14), since with the cache it keeps s4, which
+//     state remembers, shown, as the sentinel reports it missing;
 //   - the reopen repairs what the crash left apart (the plan's 3.5, "The
 //     pairs, and the repairs at Open"): a keyfiles copy saved without its
 //     anchors entry gets its entry, its key file being in keys/; seen/xx
@@ -394,18 +399,38 @@ func TestRefreshCrashOrder(t *testing.T) {
 			}
 		}
 	}
+	// cacheOfSeen fails t unless the cache that the session's Close left
+	// lists only segments whose rows the seen set holds (layout LR-2; the
+	// plan's 3.4 and 3.5).
+	cacheOfSeen := func(t *testing.T, when string, ss *session) {
+		t.Helper()
+		key, ok := cacheKeyOf(t, ss.o.StateRoot, tv.ID)
+		if !ok {
+			t.Fatalf("%s: no cache loads after Close", when)
+		}
+		rows := map[[16]byte]bool{}
+		for _, e := range readState(t, ss.o.StateRoot, tv.ID).seen {
+			rows[e.ObjectID()] = true
+		}
+		for _, id := range key.Segments {
+			if !rows[id] {
+				t.Errorf("%s: the cache's key lists the segment %x, which the seen set does not hold", when, id)
+			}
+		}
+	}
 	// reopen closes the session, takes s4 out of the folder, and opens it
-	// again with no fault, then opens it on another device: both views give
-	// the same tree listing.
+	// again with no fault, made to rebuild the tree (forceRebuild), then
+	// opens it on another device: both views give the same tree listing.
 	reopen := func(t *testing.T, ss *session, when string) {
 		t.Helper()
 		if err := ss.v.Close(); err != nil {
 			t.Fatal(err)
 		}
+		cacheOfSeen(t, when, ss)
 		if err := os.Remove(filepath.Join(ss.f.Root(), "log", filepath.FromSlash(segName(s4)))); err != nil {
 			t.Fatal(err)
 		}
-		o := ss.o
+		o := forceRebuild(ss.o)
 		o.openDir, o.published = nil, nil
 		v := mustOpen(t, ss.f, lv.u, o)
 		got := listing(t, v)
@@ -435,6 +460,7 @@ func TestRefreshCrashOrder(t *testing.T) {
 		if err := ss.v.Close(); err != nil {
 			t.Fatal(err)
 		}
+		cacheOfSeen(t, when, ss)
 		wantConsistent(t, when, readState(t, ss.o.StateRoot, tv.ID), [][]byte{lv.kf0, kf1}, named)
 	}
 

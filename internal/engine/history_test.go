@@ -143,7 +143,10 @@ func TestRefreshSpillsAtOverlayCap(t *testing.T) {
 // one another process holds open on Windows, and goes on (finding
 // spill-close-stale-logs-untested of the review of slice 4's part B1, which
 // no test reached). Each Open with a seen segment rebuilds the tree into a
-// new generation and then removes the others (Dir.RemoveLogs). The second
+// new generation and then removes the others (Dir.RemoveLogs), each Open
+// here made to rebuild, its cache written under other Unicode tables
+// (forceRebuild; the main Claude session's decision C7 of 2026-12-14),
+// since an Open that takes the cache makes no generation. The second
 // Open of a vault folder of two segments leaves one older generation; the
 // third Open's removal fails through the plan's wrapper of the state folder
 // (faultDir), whose error names each generation left, joined as
@@ -157,7 +160,7 @@ func TestRefreshSpillsAtOverlayCap(t *testing.T) {
 // Q7 allows the weak citation.
 //
 // Rules: F-211.
-// Break it by: in Vault.rebuild, ignore the error of RemoveLogs.
+// Break it by: in Vault.removeOldHistory, ignore the error of RemoveLogs.
 func TestStaleHistoryFilesCounted(t *testing.T) {
 	lv := newListingVault(t, "stale history")
 	o, _ := testOptions(t, "stale history")
@@ -167,8 +170,8 @@ func TestStaleHistoryFilesCounted(t *testing.T) {
 		b := lv.tv.segmentOf(lv.k1, tag, 1, [32]byte{}, folderPut(tag, 1, 1))
 		plantFile(t, f.Root(), "log/"+segName(b), b)
 	}
-	mustOpen(t, f, lv.u, o).Close()
-	mustOpen(t, f, lv.u, o).Close()
+	mustOpen(t, f, lv.u, forceRebuild(o)).Close()
+	mustOpen(t, f, lv.u, forceRebuild(o)).Close()
 	old := historyGens(t, o.StateRoot, lv.tv.ID)
 	if len(old) != 1 {
 		t.Fatalf("after the second Open, the state folder holds the history files %q; want the one generation its rebuild made", old)
@@ -182,7 +185,7 @@ func TestStaleHistoryFilesCounted(t *testing.T) {
 	// The third Open's removal fails as Dir.RemoveLogs fails for a
 	// generation that another process holds open: with one error for each
 	// generation left, joined.
-	o3 := o
+	o3 := forceRebuild(o)
 	o3.openDir = func(root string, vault [16]byte) (stateDir, error) {
 		d, err := state.Open(root, vault)
 		if err != nil {
@@ -215,7 +218,7 @@ func TestStaleHistoryFilesCounted(t *testing.T) {
 		t.Errorf("after the third Open, the state folder holds the history files %q; want the older generation left and the third Open's", gens)
 	}
 
-	v = mustOpen(t, f, lv.u, o)
+	v = mustOpen(t, f, lv.u, forceRebuild(o))
 	st = v.Status()
 	v.Close()
 	if st.StaleStoreFiles != 0 {

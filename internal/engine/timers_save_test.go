@@ -31,10 +31,13 @@ import (
 //   - its Open reads each of the six files once; timers then identifies the
 //     two copies of the least names, and the session all three, so the full
 //     listing that follows reads none of the six again;
-//   - a restart's Open reads each correctly named file once, to rebuild the
-//     tree, the copy that timers left out once, by content (F-019), and the
-//     two others not at all, and the view shows the three segments' folders,
-//     each copy one object with its segment's file (F-021).
+//   - a restart's Open, made to rebuild the tree (forceRebuild; the main
+//     Claude session's decision C7 of 2026-12-14, since an Open that takes
+//     the cache reads no correctly named file), reads each correctly named
+//     file once, to rebuild the tree, the copy that timers left out once, by
+//     content (F-019), and the two others not at all, and the view shows the
+//     three segments' folders, each copy one object with its segment's file
+//     (F-021).
 //
 // Rules: F-019, F-021.
 // Break it by: keep every identification in timers (listSession.timers):
@@ -96,7 +99,7 @@ func TestTimersKeepMisnamedShare(t *testing.T) {
 				t.Fatal(err)
 			}
 			before = readsOf(s.Calls(), store.KindSegment, names)
-			v = mustOpen(t, s, lv.u, o)
+			v = mustOpen(t, s, lv.u, forceRebuild(o))
 			after := readsOf(s.Calls(), store.KindSegment, names)
 			for i, want := range []int{1, 1, 1, 0, 0, 1} {
 				if got := after[i] - before[i]; got != want {

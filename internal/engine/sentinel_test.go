@@ -129,6 +129,8 @@ type sentFix struct {
 	partial  map[string]bool // shard folders whose ListEach hands one file over and fails
 	packsOut bool
 	n        int
+	// rebuild makes each restart's Open rebuild the tree (forceRebuild).
+	rebuild bool
 }
 
 // newSentFix returns the fixture, its session opened; edit, when set, is
@@ -289,9 +291,15 @@ func (x *sentFix) shows() int {
 	return n
 }
 
+// restart closes the session and opens the vault folder again, the Open
+// made to rebuild the tree when x.rebuild is set (forceRebuild).
 func (x *sentFix) restart() {
 	x.v.Close()
-	x.v = mustOpen(x.t, x.wrap(), x.lv.u, x.o)
+	o := x.o
+	if x.rebuild {
+		o = forceRebuild(o)
+	}
+	x.v = mustOpen(x.t, x.wrap(), x.lv.u, o)
 }
 
 // at sets the clock to t0 and d, and refreshes.
@@ -440,7 +448,11 @@ func sentinelIDs(n int) []wire.ObjectID {
 //     its recorded size, across listings of its folder, full listings and a
 //     restart, within S4-11's budget and past it (its folder's files left
 //     unread between full listings), and report-only at once when removed
-//     (the revision's blocker);
+//     (the revision's blocker); each Open of a session without the key is
+//     made to rebuild the tree (forceRebuild; the main Claude session's
+//     decision C7 of 2026-12-14), so that the row stays unmerged, as this
+//     case asks, since an Open that takes the cache keeps the segment's
+//     records (TestCacheKeepsMergedSegments);
 //   - a seen segment's whole shard folder gone, with an arrival in folders
 //     listed before it: every view the refresh publishes is report-only,
 //     the folder being folded before the first batch;
@@ -742,7 +754,7 @@ func missingKeyNotHeld(t *testing.T, past bool) {
 	}
 	v.Close()
 	k1 := Unlocker{VaultKey: &lv.k1.Key, KeyID: lv.k1.ID, VaultID: lv.tv.ID}
-	v = mustOpen(t, s, k1, o)
+	v = mustOpen(t, s, k1, forceRebuild(o))
 	defer func() { v.Close() }()
 	if r := v.seen.row(id); r == nil || !r.unmerged() {
 		t.Fatal("setup: the row is not an unmerged seen row")
@@ -763,7 +775,7 @@ func missingKeyNotHeld(t *testing.T, past bool) {
 	wantReportOnly(t, v, "a full listing", false, 0)
 	between("again between full listings")
 	v.Close()
-	v = mustOpen(t, s, k1, o)
+	v = mustOpen(t, s, k1, forceRebuild(o))
 	wantReportOnly(t, v, "after a restart", false, 0)
 	clock.Advance(o.Limits.FullListing)
 	mustRefresh(t, v)
@@ -1258,8 +1270,10 @@ func missingVerdictBeforeFailure(t *testing.T, save bool) {
 //     not be listed, that copy then gone, its own file not ready;
 //   - a copy under another name in its shard folder, and its file in a
 //     renamed shard folder, handed over by the listing of an Open after a
-//     restart that then fails; a whole listing of that folder within the
-//     minute after such an Open;
+//     restart that then fails, that Open made to rebuild the tree
+//     (forceRebuild; decision C7), so that its rows are unmerged and their
+//     files read, as before the cache; a whole listing of that folder
+//     within the minute after such an Open;
 //   - a file first seen in a listing that failed part way, or at a restart's
 //     Open, that later counts as a seen segment's file;
 //   - a folder that cannot be listed while its files can be read by name, a
@@ -1817,6 +1831,7 @@ func graceMergedFromCopyElsewhere(t *testing.T) {
 
 func graceCopyHandedOverAtOpen(t *testing.T) {
 	x := newSentFix(t, "copy handed over", nil)
+	x.rebuild = true
 	copyName := x.shard + "/" + x.ids[0].String() + " (1).ccj"
 	renameFile(t, x.root, "log/"+x.file(0), "log/"+copyName)
 	x.bumpFolder(x.shard)
@@ -1841,6 +1856,7 @@ func graceCopyHandedOverAtOpen(t *testing.T) {
 
 func graceRenamedFolderHandedOverAtOpen(t *testing.T) {
 	x := newSentFix(t, "renamed folder handed over", nil)
+	x.rebuild = true
 	renamed := x.shard + " (1)"
 	x.v.Close()
 	renameFile(t, x.root, "log/"+x.shard, "log/"+renamed)

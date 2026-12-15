@@ -151,9 +151,13 @@ func (u *Unlocker) check() error {
 //     and seen/tags is brought up to rows of the seen set above it, and at
 //     a fork's tie to the row of the smaller object id, as a crash between
 //     the seen/xx files and seen/tags leaves them (repairSeenTags).
-//  7. The tree of the seen set is rebuilt, each segment of it read again
-//     (rebuild; the plan's 3.1 step 7 and 3.4); loading the tree's cache
-//     instead comes with sub-step 9 of the plan. The facts files that no
+//  7. The tree of the seen set is loaded from the tree's cache, when its
+//     key's inputs are the session's and every segment it lists a row of
+//     the seen set not dropped, with the history file cut back to the
+//     length the cache names, and the rows it lacks merged (loadCache,
+//     catchUp); or else rebuilt, each segment of the seen set read again
+//     (rebuild; the plan's 3.1 step 7 and 3.4); then the other generations
+//     of the history file are removed (treeAtOpen). The facts files that no
 //     row of the seen set names, and that are not own, are removed
 //     (cleanFacts; the plan's 3.1 step 8).
 //  8. A full listing of log/ and packs/, one shard folder at a time, which
@@ -166,7 +170,8 @@ func (u *Unlocker) check() error {
 //     (presence.go), and the orphan clock runs once the listing ends, so
 //     the view Open publishes releases the orphan roots that are due
 //     (orphans.go; its 3.2 step 8). The rebuild of step 7 is given the
-//     release set of the roots that the last whole full listing released.
+//     release set of the roots that the last whole full listing released,
+//     and a tree from the cache is merged with it (catchUp).
 //
 // Open publishes one view, at its end. Status lists the stops that hold.
 func Open(ctx context.Context, s store.Store, u Unlocker, o Options) (*Vault, error) {
@@ -1091,8 +1096,9 @@ func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha
 	ss.keyFiles = nil
 	// The repair of seen/tags of the plan's 3.5 (its 3.1 step 6; the repair
 	// of a keyfiles copy and its anchors entry is the key-file pass's);
-	// the tree of the seen set, rebuilt with no cache (step 7); the clean-up
-	// of facts files (step 8); then a full listing of log/ and packs/, which
+	// the tree of the seen set, from the cache and caught up, or rebuilt
+	// (step 7); the clean-up of facts files (step 8); then a full listing
+	// of log/ and packs/, which
 	// classifies what it reads by the keys this pass found current, and
 	// merges what it admits (step 9). Open publishes once, at its end.
 	v.anchors = res.anchors
@@ -1107,7 +1113,7 @@ func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha
 		v.abandon()
 		return nil, err
 	}
-	if err := v.rebuild(op.ctx); err != nil {
+	if err := v.treeAtOpen(op.ctx); err != nil {
 		v.abandon()
 		return nil, err
 	}

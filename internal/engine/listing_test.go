@@ -666,13 +666,20 @@ func TestReadErrorIsNotReady(t *testing.T) {
 // correct name has, is read by content and identified (F-019;
 // timers.Misnamed), as is a conflict copy new in a shard of log/; the
 // listing does not read either again while its name, size and time stay
-// the same within a session (design 5.4). Open with no cache of the tree
-// reads each segment of the seen set once more to rebuild the tree, at the
-// correct name its row records (design 5.2 step 6 and 5.4.1; the plan's 3.1
-// step 7 and 3.4); a segment whose only file is misnamed is not there, so
-// that Open's listing reads its file once more by content and merges it
-// (the plan's question Q29, (b), as the owner decided on 2026-12-13), and
-// after a restart each has been read twice, the tree holding both. Open
+// the same within a session (design 5.4). Across a restart, the second Open
+// takes the tree from the cache that the first refresh after the first
+// Open wrote, that Open having rebuilt the tree (the plan's 3.4; LR-10): the
+// file of AB/, whose segment the cache holds, is not read again, its
+// identification kept (timers.Misnamed), so after the restart it has been
+// read once; the conflict copy, which arrived after that write, its merge
+// writing no cache (the policy's 2,000 segments after a refresh and 200 at
+// Close not reached), is read once more by the second Open's listing, since
+// its segment's row is not in the cache and no file is at the correct name
+// it records (the plan's question Q29, (b)), so after the restart it has
+// been read twice; the tree holds both (the main Claude session's decision
+// C7 of 2026-12-14, the owner told: before the cache, each was read twice,
+// the second Open's rebuild finding no file at the correct name its row
+// records and its listing reading the misnamed file again). Open
 // lists every shard of both; a refresh lists
 // only the shards whose time changed; every Limits.FullListing, and after
 // the clock went back, every shard again. A store that lists in batches
@@ -798,23 +805,29 @@ func TestListingOneShardAtATime(t *testing.T) {
 			want("after the clock went back", segShards, packShards)
 
 			// The misnamed files' identifications are kept by name, size and
-			// time, across a restart too. The second Open, with no cache of
-			// the tree, finds no file at either segment's correct name,
-			// which its row records, so its listing reads each once to merge
-			// it, and the tree then holds the folder each segment puts
-			// (testVault.segment).
+			// time, across a restart too. The second Open takes the tree from
+			// the cache, which holds the segment of AB/'s file, not read
+			// again, and not the conflict copy's, which merged after the
+			// cache was written: the catch-up finds no file at its correct
+			// name, and the listing reads the copy again to merge it. The
+			// tree holds the folder each segment puts (testVault.segment).
 			v.Close()
 			v = mustOpen(t, s, lv.u, o)
 			want("at a second Open", segShards, packShards)
 			for _, c := range []struct {
-				name string
-				tag  byte
-			}{{oddName, 3}, {lateName, 4}} {
-				if got := gets(s.Calls(), store.KindSegment, c.name); got != 2 {
-					t.Errorf("after three full listings and a restart, log/%s was read %d times, want 2: once by the first Open's listing, once by the second Open's listing, its rebuild finding no file at the correct name", c.name, got)
+				name  string
+				tag   byte
+				reads int
+				why   string
+			}{
+				{oddName, 3, 1, "by the first Open's listing, the second Open taking its segment from the cache"},
+				{lateName, 4, 2, "by the listing it arrived in, and by the second Open's listing, the cache predating its merge"},
+			} {
+				if got := gets(s.Calls(), store.KindSegment, c.name); got != c.reads {
+					t.Errorf("after three full listings and a restart, log/%s was read %d times, want %d: %s", c.name, got, c.reads, c.why)
 				}
 				if _, ok := v.Snapshot().Node(format.NodeID{c.tag, 1}); !ok {
-					t.Errorf("after a restart, the rebuilt tree does not hold the folder that log/%s puts", c.name)
+					t.Errorf("after a restart, the tree does not hold the folder that log/%s puts", c.name)
 				}
 			}
 		})
@@ -986,6 +999,20 @@ var errUnlistable = errors.New("engine test: the shard folder cannot be listed n
 //
 // So each file keeps its own F-188 time, and a seen segment's 24 hours run
 // from its row's first-missing time (F-222; the plan's sub-step 8).
+//
+// In the far, hand-off, restart, new-file and partial-listing-at-Open
+// cases, each Open after the first is made to rebuild the tree, the cache
+// written under other Unicode tables (forceRebuild), every assertion
+// unchanged (the main Claude session's decision C7 of 2026-12-14, the cases
+// designed on sub-step 8 as built, finding unlistable-folder-test-undesigned
+// of the check of the design of sub-steps 9 and 10): their checks rest on
+// the rebuild, which cannot read a seen segment whose file or shard folder
+// cannot be read now, so that its row is unmerged, its view lacks the
+// segment, and its listing reads the file, which F-188 then counts. An
+// Open that takes the cache keeps such a segment in its tree, shown, and
+// does not read a file listed at the size and time its row records, which
+// TestCacheKeepsMergedSegments checks for a shard folder that cannot be
+// listed.
 //
 // Rules: F-188, F-023, F-017, F-014.
 // Break it by: stop the listing with the store's error when a shard folder
@@ -1222,7 +1249,7 @@ func unlistableFolderHandOff(t *testing.T, lv *listingVault) {
 	v := mustOpen(t, s, lv.u, o)
 	v.Close()
 	renameFile(t, root, "log/"+shard, "log/"+renamed)
-	v = mustOpen(t, s, lv.u, o)
+	v = mustOpen(t, s, lv.u, forceRebuild(o))
 	if n := shows(v, 3); n != 3 {
 		t.Fatalf("after %s/ was renamed, Open shows %d of the 3 folders, want 3", shard, n)
 	}
@@ -1250,7 +1277,7 @@ func unlistableFolderHandOff(t *testing.T, lv *listingVault) {
 	})
 	clock.Advance(time.Minute)
 	first := clock.Now()
-	v = mustOpen(t, s, lv.u, o)
+	v = mustOpen(t, s, lv.u, forceRebuild(o))
 	defer func() { v.Close() }()
 	wantWait(t, "once the renamed folder cannot be listed", v.Status().Waiting.NotDelivered, 1, 0, first)
 	clock.Set(first.Add(o.Limits.Grace - time.Hour))
@@ -1357,7 +1384,7 @@ func unlistableFolderRestart(t *testing.T, lv *listingVault) {
 	})
 	clock.Advance(time.Minute)
 	first := clock.Now()
-	v = mustOpen(t, s, lv.u, o)
+	v = mustOpen(t, s, lv.u, forceRebuild(o))
 	defer func() { v.Close() }()
 	wantWait(t, "once the files cannot be read", v.Status().Waiting.NotDelivered, len(files), 0, first)
 	unlistable.Store(true)
@@ -1371,7 +1398,7 @@ func unlistableFolderRestart(t *testing.T, lv *listingVault) {
 		t.Fatal(err)
 	}
 	clock.Set(first.Add(21 * time.Hour))
-	v = mustOpen(t, s, lv.u, o)
+	v = mustOpen(t, s, lv.u, forceRebuild(o))
 	tm := loadTimers(t, o.StateRoot, lv.tv.ID)
 	for _, name := range files {
 		if got, ok := firstSeenOf(tm, name); !ok || !got.Equal(first) {
@@ -1464,14 +1491,14 @@ func unlistableFolderNewFile(t *testing.T, lv *listingVault) {
 	})
 	clock.Advance(time.Minute)
 	first := clock.Now()
-	v = mustOpen(t, s, lv.u, o)
+	v = mustOpen(t, s, lv.u, forceRebuild(o))
 	defer func() { v.Close() }()
 	wantWait(t, "once the folder cannot be listed", v.Status().Waiting.NotDelivered, 1, 0, first)
 	if err := v.Close(); err != nil {
 		t.Fatal(err)
 	}
 	clock.Set(first.Add(30 * time.Hour))
-	v = mustOpen(t, s, lv.u, o)
+	v = mustOpen(t, s, lv.u, forceRebuild(o))
 	wantWait(t, "after a restart 30 hours on", v.Status().Waiting.NotDelivered, 1, 1, first)
 	wantReportOnly(t, v, "after a restart 30 hours on", true, 3)
 
@@ -1660,7 +1687,7 @@ func unlistableFolderPartialAtOpen(t *testing.T, lv *listingVault) {
 	})
 	clock.Advance(time.Minute)
 	first := clock.Now()
-	v = mustOpen(t, s, lv.u, o)
+	v = mustOpen(t, s, lv.u, forceRebuild(o))
 	defer func() { v.Close() }()
 	wantWait(t, "once the folder cannot be listed", v.Status().Waiting.NotDelivered, 1, 0, first)
 	if err := v.Close(); err != nil {
@@ -1672,7 +1699,7 @@ func unlistableFolderPartialAtOpen(t *testing.T, lv *listingVault) {
 	unlistable.Store(false)
 	s.partial.Store(true)
 	clock.Set(first.Add(20 * time.Hour))
-	v = mustOpen(t, s, lv.u, o)
+	v = mustOpen(t, s, lv.u, forceRebuild(o))
 	wantWait(t, "after a restart whose listing of the folder failed part way", v.Status().Waiting.NotDelivered, 2, 0, first)
 
 	// The folder is listed whole: the seen segment's file keeps the time of
@@ -1857,7 +1884,7 @@ func unlistableFarFolder(t *testing.T, lv *listingVault) {
 	}
 	v.Close()
 	renameFile(t, root, "log/"+shard, "log/"+renamed)
-	v = mustOpen(t, s, lv.u, o)
+	v = mustOpen(t, s, lv.u, forceRebuild(o))
 	if n := shows(v); n != 3 {
 		t.Fatalf("after %s/ was renamed, Open shows %d of the 3 folders, want 3", shard, n)
 	}
@@ -1894,7 +1921,7 @@ func unlistableFarFolder(t *testing.T, lv *listingVault) {
 	clock.Advance(time.Minute)
 	first := clock.Now()
 	folder := "log/" + renamed + "/"
-	v = mustOpen(t, s, lv.u, o)
+	v = mustOpen(t, s, lv.u, forceRebuild(o))
 	defer func() { v.Close() }()
 	// residual fails t unless the view lacks the three folders and Status
 	// counts nothing not delivered: question Q29's residual, until sub-step
@@ -1932,7 +1959,7 @@ func unlistableFarFolder(t *testing.T, lv *listingVault) {
 	mustRefresh(t, v)
 	residual("at 24 hours")
 	v.Close()
-	v = mustOpen(t, s, lv.u, o)
+	v = mustOpen(t, s, lv.u, forceRebuild(o))
 	residual("after a restart")
 
 	s.failCalls(nil)
@@ -3173,7 +3200,11 @@ func TestPastBudgetFilesWaitForFullListing(t *testing.T) {
 //   - A segment under K2, merged in a session that held K2, a first Open
 //     with the recovery key that met K1's and K2's key files in one pass,
 //     F-076 refusing the password slot of K2's (F-083), waits for its key in
-//     the next session, opened with K1's password (F-023). (Before the
+//     the next session, opened with K1's password (F-023), whose Open is
+//     made to rebuild the tree (forceRebuild; the main Claude session's
+//     decision C7 of 2026-12-14), since an Open that takes the cache keeps
+//     the segment's records, merged before (TestCacheKeepsMergedSegments).
+//     (Before the
 //     binding of a key id to its key, the owner's decision on question Q24
 //     of the slice 4 plan, the first session was opened with K1's password
 //     and made K2, which listed no key, current through Unlock with K2's
@@ -3279,7 +3310,7 @@ func TestSeenRowFileWhileFolderWaits(t *testing.T) {
 		}
 		v.Close()
 
-		v = mustOpen(t, s, lv.u, o)
+		v = mustOpen(t, s, lv.u, forceRebuild(o))
 		defer v.Close()
 		if r := v.seen.row(wire.ObjectIDOf(b)); r == nil || r.flags&rowUnmerged == 0 {
 			t.Fatal("the session that does not hold K2's key holds the records of the segment under K2")
