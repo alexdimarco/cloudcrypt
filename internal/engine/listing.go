@@ -563,8 +563,8 @@ type listFacts struct {
 	// packs found missing or short and the orphan roots past S4-10's shares
 	// of their kinds (Status.Overflow.Timers).
 	overTimers int
-	// releasedUnread counts the orphan roots of the tree's release set that
-	// no whole full listing released (orphans.go;
+	// releasedUnread counts the orphan roots that the tree's release state
+	// releases and that no whole full listing released (orphans.go;
 	// Status.OrphansReleasedUnread).
 	releasedUnread int
 	// withheld holds the first-seen times of the tags withholding found
@@ -741,15 +741,15 @@ func (v *Vault) noteKeyFiles(rows []keyRow, now time.Time) error {
 }
 
 // saveListing saves timers once a listing ends (saveTimers); then merges the
-// release set the orphan clock decided, publishing the view but at Open
+// release state the orphan clock decided, publishing the view but at Open
 // (Vault.releaseRoots; orphans.go); and then publishes what Status reports
 // of the listing, with the packs missing or short for Limits.Grace at now,
-// the listing's time (missingData), and the roots of the release set that
-// no whole full listing released, so that the facts Status reports change
-// only once state holds what they rest on (design 6.3), and the view shows
-// what Status counts. A failed merge of the release set still publishes
-// those facts, of the release set the tree keeps, before it returns its
-// error. It reports whether it published a view.
+// the listing's time (missingData), and the roots that the release state
+// releases and that no whole full listing released, so that the facts
+// Status reports change only once state holds what they rest on (design
+// 6.3), and the view shows what Status counts. A failed merge of the release
+// state still publishes those facts, of the release state the tree keeps,
+// before it returns its error. It reports whether it published a view.
 func (v *Vault) saveListing(now time.Time, atOpen bool) (published bool, err error) {
 	if err := v.saveTimers(); err != nil {
 		return false, err

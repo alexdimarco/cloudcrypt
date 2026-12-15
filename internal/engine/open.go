@@ -171,8 +171,9 @@ func (u *Unlocker) check() error {
 //     (presence.go), and the orphan clock runs once the listing ends, so
 //     the view Open publishes releases the orphan roots that are due
 //     (orphans.go; its 3.2 step 8). The rebuild of step 7 is given the
-//     release set of the roots that the last whole full listing released,
-//     and a tree from the cache is merged with it (catchUp).
+//     release state that the last whole full listing gave, its set and its
+//     mode (the main Claude session's decision G1 of 2026-12-15), and a
+//     tree from the cache is merged with it (catchUp).
 //
 // A failure of the history file that the catch-up of step 7 or the merges
 // of step 8 meet makes Open rebuild the tree into a new generation before it

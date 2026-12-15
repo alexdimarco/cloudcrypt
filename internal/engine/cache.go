@@ -244,7 +244,7 @@ func (v *Vault) cacheDue(now time.Time, atClose bool) bool {
 // 3.5, "the cache last, after Log.Sync"): the history file is flushed
 // first (L-11), then SaveCache writes the snapshot with its key, which lists
 // the segments it holds in full (heldSegments; LR-2), its inputs, the
-// release set it holds, and the generation and length of the history
+// release state it holds, and the generation and length of the history
 // file, or the zero generation and 0 when the session has none, which the
 // next Open then needs none of [judgement]. A cache file of a newer schema
 // is never written (state.ErrNewer; design 6.1): the session then writes no
