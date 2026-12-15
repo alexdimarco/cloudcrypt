@@ -875,3 +875,89 @@ func (t *inlineTables) keep(id wire.ObjectID, seg *format.Segment) *format.Segme
 	}
 	return table
 }
+
+// MatchContent splits r at the plain lengths of chunks, computes each
+// piece's chunk id under the key keyID names, and reports whether every id
+// and length matches, with nothing left over (design 5.1; M2-D29): M3
+// compares a mirror file with a version at that version's own chunk
+// boundaries, whatever chunk sizes its writer used (F-158), with Content's
+// key id and chunk list. A chunk id is the HMAC-SHA256 of the plaintext
+// under the chunk-id key of the vault key (F-045): under each key the
+// session holds for keyID, the proven ones first, the chunk-id key is
+// derived once, and only the keys under which every piece so far matched
+// are kept. It holds one piece at a time, in one buffer of the largest
+// plain length, so a short read, a piece that does not match, or a byte
+// left over is a mismatch, not an error; a plain length that no chunk can
+// have (0, or above 16 MiB, F-092) cannot match. No key held for keyID
+// waits (F-187). It stops when ctx ends, gives ErrClosed from the moment
+// Close begins, and never takes the gate (design 4.2). A candidate key
+// under which the pieces match is not made proven (the main Claude
+// session's decision C1 of 2026-12-14).
+func (v *Vault) MatchContent(ctx context.Context, keyID [16]byte, chunks []format.ChunkRef, r io.Reader) (bool, error) {
+	if v.shut.Load() {
+		return false, ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	var idKeys []seal.Key
+	defer func() { wipeKeys(idKeys) }()
+	err := v.withKeys(keyID, func(keys []seal.Key) error {
+		for i := range keys {
+			k, err := seal.ChunkIDKey(&keys[i])
+			if err != nil {
+				return err
+			}
+			idKeys = append(idKeys, k)
+		}
+		return nil
+	})
+	switch {
+	case err != nil:
+		return false, err
+	case len(idKeys) == 0:
+		return false, waiting(errWaitingForKey)
+	}
+	var most uint32
+	for _, c := range chunks {
+		if c.PlainLen == 0 || c.PlainLen > format.MaxChunkSize {
+			return false, nil
+		}
+		most = max(most, c.PlainLen)
+	}
+	buf := make([]byte, most)
+	live := idKeys
+	for _, c := range chunks {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if v.shut.Load() {
+			return false, ErrClosed
+		}
+		piece := buf[:c.PlainLen]
+		if _, err := io.ReadFull(r, piece); err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return false, nil
+			}
+			return false, err
+		}
+		kept := live[:0]
+		for i := range live {
+			if id, err := seal.ChunkID(&live[i], piece); err == nil && format.ChunkID(id) == c.ChunkID {
+				kept = append(kept, live[i])
+			}
+		}
+		if live = kept; len(live) == 0 {
+			return false, nil
+		}
+	}
+	var one [1]byte
+	n, err := io.ReadFull(r, one[:])
+	switch {
+	case n > 0:
+		return false, nil
+	case err != nil && !errors.Is(err, io.EOF):
+		return false, err
+	}
+	return true, nil
+}

@@ -540,3 +540,69 @@ func TestReadMovedFileWhosePutIsNotAHead(t *testing.T) {
 		t.Errorf("Content of the move gives %x, %v, %v; want the put's key id and chunk list", k, chunks, err)
 	}
 }
+
+// TestMatchContentAtVersionLengths checks MatchContent (design 5.1, M2-D29;
+// the slice 4 plan's 6.8): 10,000 bytes cut into chunks of 1, 4,096 and
+// 5,903 bytes, not the default chunk sizes (F-158), each chunk id computed
+// under the vault key K1 (F-045), as a version's chunk list gives them. The
+// same bytes match, read in small pieces too; a changed byte, a byte left
+// over, and a byte short do not, nor do the bytes with two chunks' lengths
+// swapped. A key id the session does not hold waits (wire.Waiting; F-187
+// comes with the plan's part 10.5).
+//
+// Rules: F-045, F-158.
+// Break it by: split the reader with DefaultChunkParams instead of the
+// version's plain lengths (the same bytes do not match).
+func TestMatchContentAtVersionLengths(t *testing.T) {
+	lv := newListingVault(t, "match content")
+	v, _, _, _ := lv.open(t, "match content")
+	content := bytes.Repeat([]byte("0123456789"), 1000)
+	k1 := lv.k1
+	var chunks []format.ChunkRef
+	for _, cut := range [][2]int{{0, 1}, {1, 4097}, {4097, 10000}} {
+		id, err := format.ChunkIDOf(&k1.Key, content[cut[0]:cut[1]])
+		if err != nil {
+			t.Fatal(err)
+		}
+		chunks = append(chunks, format.ChunkRef{Location: format.InPack, ChunkID: id, PlainLen: uint32(cut[1] - cut[0])})
+	}
+	swapped := slices.Clone(chunks)
+	swapped[1].PlainLen, swapped[2].PlainLen = swapped[2].PlainLen, swapped[1].PlainLen
+	changed := bytes.Clone(content)
+	changed[5000] ^= 1
+	for _, c := range []struct {
+		name   string
+		chunks []format.ChunkRef
+		r      io.Reader
+		want   bool
+	}{
+		{"the same bytes", chunks, bytes.NewReader(content), true},
+		{"the same bytes, read 7 at a time", chunks, &smallReads{b: content, n: 7}, true},
+		{"a changed byte", chunks, bytes.NewReader(changed), false},
+		{"a byte left over", chunks, bytes.NewReader(append(bytes.Clone(content), 'x')), false},
+		{"a byte short", chunks, bytes.NewReader(content[:len(content)-1]), false},
+		{"two chunks' lengths swapped", swapped, bytes.NewReader(content), false},
+	} {
+		if ok, err := v.MatchContent(t.Context(), k1.ID, c.chunks, c.r); err != nil || ok != c.want {
+			t.Errorf("%s: MatchContent gives %v, %v; want %v", c.name, ok, err, c.want)
+		}
+	}
+	if _, err := v.MatchContent(t.Context(), [16]byte{0xee}, chunks, bytes.NewReader(content)); wire.ClassOf(err) != wire.Waiting {
+		t.Errorf("a key id the session does not hold: MatchContent gives %v; want an error of class waiting", err)
+	}
+}
+
+// smallReads is a reader that gives at most n bytes of b at each Read.
+type smallReads struct {
+	b []byte
+	n int
+}
+
+func (s *smallReads) Read(p []byte) (int, error) {
+	if len(s.b) == 0 {
+		return 0, io.EOF
+	}
+	k := copy(p[:min(len(p), s.n)], s.b)
+	s.b = s.b[k:]
+	return k, nil
+}
