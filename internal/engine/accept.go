@@ -36,8 +36,9 @@ package engine
 // crash-order test of step 7, and the own versions of own segments with
 // gone rows are listed again when accepted is damaged (decision S7); a
 // dropped segment that comes back merges again (J2; listing.go, seen.go).
-// Not here yet: decision J22; J11's two cases of 11.4; and the dated notes
-// the decisions ask for.
+// Decision J22, which builds no code, and the notes the decisions ask for
+// are dated notes beside the plan, the format specification and the M2
+// design. Not here yet: J11's two cases of 11.4.
 
 import (
 	"bytes"
@@ -188,8 +189,9 @@ type AcceptedSegment struct {
 // of a current key can be read (keyBinding.blind), or a key-file pass of
 // this session ran so (keyPass.blind), so accepting would record what was
 // never checked (the main Claude session's decision (3) of 2026-12-14).
-// PROTOTYPE of the accept-whole design's open item 1 [judgement: the name
-// and the text are the main Claude session's to confirm].
+// The accept-whole design's open item 1, as the main Claude session's
+// decisions J1 and J33 of 2026-12-15 confirm it: the error that wraps it
+// names the way out of each case (acceptUnlock), this text neither.
 var ErrUncheckable = errors.New("engine: this device cannot check the key against its own records of the vault's keys")
 
 // errPlanAwaitsRebuild: a rebuild of the tree during the session failed on
@@ -1143,11 +1145,11 @@ func seededAnchors(vault [16]byte, copies [][]byte, floor seal.Floor) *state.Anc
 // records what such a pass trusts (the note of 2026-12-14 beside the plan's
 // 4.8 step 1). When the stored anchors record nothing, as with anchors and
 // keyfiles both lost, there is nothing to check against, and u is checked
-// as at a first Open (design 13.1 item 7's residual) [judgement, for the
-// main Claude session]. When anchors must be rebuilt, a stored copy that
-// the pass did not authenticate, whose header key generation is above that
-// of every key file the pass authenticated, gives ErrStaleKey (M2R-5;
-// F-226).
+// as at a first Open (design 13.1 item 7's residual; the main Claude
+// session's decision J7 of 2026-12-15). When anchors must be rebuilt, a
+// stored copy that the pass did not authenticate, whose header key
+// generation is above that of every key file the pass authenticated, gives
+// ErrStaleKey (M2R-5; F-226).
 func (v *Vault) acceptUnlock(ctx, live context.Context, u Unlocker, now time.Time, copies [][]byte) (*acceptPass, error) {
 	if v.blind {
 		return nil, fmt.Errorf("%w: a key-file pass of this session could not check its keys; close and open the vault again, then accept", ErrUncheckable)

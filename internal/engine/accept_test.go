@@ -512,7 +512,8 @@ func TestAcceptResultNamesOwnVersions(t *testing.T) {
 // TestAcceptWithDamagedState. Changed by the revision of sub-steps 11 and
 // 12 (revise-11-12): the expected error was ErrStaleKey, and is
 // ErrUncheckable, the accept-whole design's open item 1 as recommended,
-// pending the main Claude session's decision.
+// which the main Claude session's decisions J1 and J12 of 2026-12-15
+// confirm.
 //
 // Rules: F-213.
 // Break it by: let AcceptFolder authenticate the unlocker under a blind
