@@ -445,6 +445,11 @@ type opener struct {
 	// read them, which the key-file pass takes rather than read that file
 	// again (keyPass.pinned).
 	opened []byte
+	// first, when set, holds the SHA-256 of the key files of its current
+	// keys that this device records, which step 1 of accepting the folder
+	// tries before any other file (unlockRecordedFirst; the main Claude
+	// session's decision J21 of 2026-12-15); Open and Unlock leave it nil.
+	first map[[sha256.Size]byte]bool
 }
 
 // keyBinding answers, at the unlocker's tries, whether a key under which
@@ -825,6 +830,9 @@ func (op *opener) storedBinding(vault [16]byte) *keyBinding {
 // pass then refuses unless it is a key replacement (keyPass.refused).
 func (op *opener) unlockOwn(ss *sessionState, vault [16]byte) (*format.OpenedKeyFile, [sha256.Size]byte, error) {
 	stale := staleKeys(ss.anchors)
+	if op.first != nil {
+		return op.unlockRecordedFirst(ss, vault, stale)
+	}
 	opened, sum, err := op.unlockPresent(vault, &tryBudget{}, stale)
 	if err == nil && !stale(opened.Header.KeyID) {
 		return opened, sum, nil
@@ -879,13 +887,19 @@ func (op *opener) unlockOwn(ss *sessionState, vault [16]byte) (*format.OpenedKey
 // waits for one try, not for the rest (finding close-waits-for-unlock of
 // the third fix round of the review of slice 4's part B1).
 func (op *opener) unlockPresent(vault [16]byte, budget *tryBudget, stale func(id [16]byte) bool) (*format.OpenedKeyFile, [sha256.Size]byte, error) {
+	return op.unlockPresentOf(vault, budget, stale, nil)
+}
+
+// unlockPresentOf is unlockPresent over the parsed key files of the vault
+// that only reports true of, or over all of them when only is nil.
+func (op *opener) unlockPresentOf(vault [16]byte, budget *tryBudget, stale func(id [16]byte) bool, only func(r *keyRow) bool) (*format.OpenedKeyFile, [sha256.Size]byte, error) {
 	if op.u.VaultKey != nil {
 		stale = nil
 	}
 	var none [sha256.Size]byte
 	var idx []int
 	for i := range op.rows {
-		if op.rows[i].class == keyParsed && op.rows[i].hdr.VaultID == vault {
+		if op.rows[i].class == keyParsed && op.rows[i].hdr.VaultID == vault && (only == nil || only(&op.rows[i])) {
 			idx = append(idx, i)
 		}
 	}

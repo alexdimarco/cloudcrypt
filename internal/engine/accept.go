@@ -29,10 +29,13 @@ package engine
 // after the seen reset (J18); while anchors must be rebuilt, the plan's
 // write-back is computed over anchors seeded from the stored copies (J19);
 // the dependency on sub-step 9's rebuild, which leaves a row it cannot read
-// unmerged, is stated and checked (J20). Not here yet: decisions J2, J21
-// and J22; J11's two cases of 11.4; of J23, the crash-order test and the
-// own versions of own segments with gone rows listed again when accepted
-// is damaged; and the dated notes the decisions ask for.
+// unmerged, is stated and checked (J20); step 1 tries this device's
+// recorded key files first, and a file that would Lock is not set aside
+// when the session's bound key of its key id authenticates it (J21). Not
+// here yet: decisions J2 and J22; J11's two cases of 11.4; of J23, the
+// crash-order test and the own versions of own segments with gone rows
+// listed again when accepted is damaged; and the dated notes the decisions
+// ask for.
 
 import (
 	"bytes"
@@ -456,13 +459,20 @@ type keysReading struct {
 // Locks when its unverified fileGen is above the recorded mark or its key
 // generation above the current key generation (F-082, F-224 without the
 // hold), with the weaker-settings reason when F-076 refused its password
-// slot (F-191). A set-aside file Locks nothing (F-225). It holds at most
-// Rule E's budget and one more SHA-256s of such files, and the set-aside
-// entries found, so a keys/ that someone filled costs no more memory than
-// the list it may give [judgement]. It stops between two files once ctx or
-// the session has ended (Vault.ended).
+// slot (F-191), unless the session's own key of its key id authenticates it
+// under the binding of a key id to its key as built (sessionOpens; the main
+// Claude session's decision J21 of 2026-12-15): such a file, which Locks
+// only because no reading of keys/ gave it a row, as when files planted at
+// higher fileGens fill S4-11's cap, is one the device can authenticate,
+// and is not set aside (finding honest-file-set-aside-behind-flood). A
+// set-aside file Locks nothing (F-225). It holds at most Rule E's budget
+// and one more SHA-256s of such files, and the set-aside entries found, so
+// a keys/ that someone filled costs no more memory than the list it may
+// give [judgement]. It stops between two files once ctx or the session has
+// ended (Vault.ended).
 func (v *Vault) readKeysForAccept(ctx context.Context) (*keysReading, error) {
 	stop := func() error { return v.ended(ctx) }
+	bind := newKeyBinding(ctx, v.s, v.o.Floor, v.anchors, v.keys.rows, nil, v.sessionKeyOf, v.ss.durableBad)
 	rec := recordedOf(v.anchors)
 	aside := setAsideOf(v.anchors)
 	byID := map[wire.ObjectID][sha256.Size]byte{}
@@ -497,6 +507,10 @@ func (v *Vault) readKeysForAccept(ctx context.Context) (*keysReading, error) {
 			reason = asideNewKey
 			if row.pwRefused {
 				reason = asideWeaker
+				break
+			}
+			if ok, err := v.sessionOpens(ctx, stop, &row, bind); err != nil || ok {
+				return err
 			}
 		default:
 			return nil
@@ -514,6 +528,49 @@ func (v *Vault) readKeysForAccept(ctx context.Context) (*keysReading, error) {
 		return nil, fmt.Errorf("engine: reading keys/: %w", err)
 	}
 	return kr, nil
+}
+
+// sessionOpens reports whether the session's own key of the key id of row, a
+// parsed key file of the vault that would Lock, authenticates it under the
+// binding of a key id to its key as built (keyBinding.opens): a proven key
+// the session's ring holds for that id, which for a current key is the key
+// that opens a key file of it this device records (B1 and B3 of the owner's
+// decision on question Q24 of the slice 4 plan), tried with
+// UnlockWithVaultKey as a key-file pass tries it (F-073, F-079, F-080;
+// keyPass.tryFile). This adds no trust: a pass that gave the file a row
+// would authenticate it under the same key (the main Claude session's
+// decision J21 of 2026-12-15). A session whose key-file pass ran blind, or
+// a binding that is blind, binds nothing, and no file is tried so; a file
+// whose password slot F-076 refused is authenticated only through the
+// recovery key (F-083), and is not tried here. The file is read again, one
+// at a time; one that cannot be read now, or that changed since, is judged
+// as before. Only the end of ctx or of the session is an error.
+func (v *Vault) sessionOpens(ctx context.Context, stop func() error, row *keyRow, bind *keyBinding) (bool, error) {
+	id := row.hdr.KeyID
+	if v.blind || v.ring.provenKey(id) == nil || bind.blind() {
+		return false, nil
+	}
+	if err := stop(); err != nil {
+		return false, err
+	}
+	kf, _, err := loadKeyFile(ctx, v.s, row, v.o.Floor)
+	if err != nil {
+		return false, stop()
+	}
+	for _, k := range v.ring.keys[id] {
+		if !k.proven || k.dropped {
+			continue
+		}
+		o, err := kf.UnlockWithVaultKey(&k.key)
+		if err != nil {
+			continue
+		}
+		o.Wipe()
+		if bind.opens(id, &k.key) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // curKeyGenOf returns the current key generation that a records (F-221):
@@ -1102,7 +1159,12 @@ func (v *Vault) acceptUnlock(ctx, live context.Context, u Unlocker, now time.Tim
 	if len(stored.Entries) > 0 && bind.blind() {
 		return nil, fmt.Errorf("%w: no key file of a current key that this device records can be read; put it back in keys/, or remove this device's state of the vault", ErrUncheckable)
 	}
-	op := &opener{ctx: live, life: v.life, s: v.s, u: &u, o: &v.o, now: now, rows: rows, over: v.keys.over, bind: bind}
+	op := &opener{ctx: live, life: v.life, s: v.s, u: &u, o: &v.o, now: now, rows: rows, over: v.keys.over, bind: bind, first: map[[sha256.Size]byte]bool{}}
+	for _, sums := range currentRecorded(stored) {
+		for _, sum := range sums {
+			op.first[sum] = true
+		}
+	}
 	opened, sum, err := op.unlockOwn(&sessionState{anchors: stored, keyFiles: &state.KeyFiles{Files: copies}}, v.vaultID)
 	if err != nil {
 		if errors.Is(err, ErrStaleKey) {
@@ -1150,6 +1212,96 @@ func (v *Vault) acceptUnlock(ctx, live context.Context, u Unlocker, now time.Tim
 	}
 	ap.res = res
 	return ap, nil
+}
+
+// unlockRecordedFirst is unlockOwn's order for step 1 of accepting the
+// folder, which F-077's last sentence suggests (finding
+// junk-blocks-password-at-accept of the checks of the revision of sub-steps
+// 11 and 12; the main Claude session's decision J21 of 2026-12-15, and the
+// note of that date beside F-077): u is tried first on the key files of
+// keys/ of the current keys that this device records (opener.first), in
+// F-077's order and, for a password, within F-077's caps; then on this
+// device's stored copies of its current keys' key files that are not in
+// keys/, within their own caps (unlockStored); then on the other key files
+// of keys/, in F-077's order, within what the first tries left of the caps.
+// So key files planted at higher fileGens no longer use up a password's
+// tries before the device's own key file is tried. Only the order changes:
+// a file opens and counts as at unlockOwn, under the binding as built, and
+// it returns, as unlockOwn does, the first file that opens of a key that
+// stale does not report, or else the first key file of a stale key that u
+// opened, with its bytes in opener.opened; when none opens, an error of a
+// file u was tried on, as unlockOwn gives it. Open and Unlock keep F-077's
+// order as written [judgement: the decision names step 1 only].
+func (op *opener) unlockRecordedFirst(ss *sessionState, vault [16]byte, stale func(id [16]byte) bool) (*format.OpenedKeyFile, [sha256.Size]byte, error) {
+	var none [sha256.Size]byte
+	budget := &tryBudget{}
+	recorded := func(r *keyRow) bool { return op.first[r.sha] }
+	other := func(r *keyRow) bool { return !op.first[r.sha] }
+	// held is the first file that opened of a stale key, with its SHA-256
+	// and bytes.
+	var held *format.OpenedKeyFile
+	var heldSum [sha256.Size]byte
+	var heldBytes []byte
+	done := func(o *format.OpenedKeyFile, sum [sha256.Size]byte) bool {
+		switch {
+		case o == nil:
+			return false
+		case !stale(o.Header.KeyID):
+			if held != nil {
+				held.Wipe()
+			}
+			return true
+		case held == nil:
+			held, heldSum, heldBytes = o, sum, op.opened
+		default:
+			o.Wipe()
+		}
+		return false
+	}
+	stopped := func() error {
+		err := op.stopped()
+		if err != nil && held != nil {
+			held.Wipe()
+		}
+		return err
+	}
+	o, sum, err := op.unlockPresentOf(vault, budget, stale, recorded)
+	if done(o, sum) {
+		return o, sum, nil
+	}
+	if serr := stopped(); serr != nil {
+		return nil, none, serr
+	}
+	presentErr := err
+	if held != nil {
+		presentErr = ErrStaleKey
+	}
+	o, sum, serr := op.unlockStored(ss, presentErr)
+	if serr == nil {
+		if held != nil {
+			held.Wipe()
+		}
+		return o, sum, nil
+	}
+	if serr := stopped(); serr != nil {
+		return nil, none, serr
+	}
+	o, sum, oerr := op.unlockPresentOf(vault, budget, stale, other)
+	if done(o, sum) {
+		return o, sum, nil
+	}
+	if held != nil {
+		op.opened = heldBytes
+		return held, heldSum, nil
+	}
+	// No file opened: the error of a file u was tried on, as unlockOwn
+	// gives it, before one that no file's vault id matched.
+	for _, e := range []error{oerr, serr, err} {
+		if e != nil && !errors.Is(e, format.ErrRecoveryKeyOtherVault) && !errors.Is(e, ErrStaleKey) {
+			return nil, none, e
+		}
+	}
+	return nil, none, oerr
 }
 
 // m2r5 is M2R-5's check when anchors must be rebuilt (F-226): a stored copy

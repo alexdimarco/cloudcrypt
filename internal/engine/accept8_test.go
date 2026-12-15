@@ -212,3 +212,109 @@ func TestAcceptRebuildRechecksUnreadRow(t *testing.T) {
 		t.Errorf("at the next refresh, the view shows 3-1 %v and 2-1 %v; want 3-1 merged again and 2-1 still gone", inView(a.v, format.NodeID{3, 1}), inView(a.v, format.NodeID{2, 1}))
 	}
 }
+
+// TestAcceptTriesRecordedKeyFilesFirst checks the order in which step 1 of
+// accepting the folder tries a password (finding
+// junk-blocks-password-at-accept of the checks of the revision of
+// sub-steps 11 and 12, F-077's residual; the main Claude session's
+// decision J21 of 2026-12-15, as F-077's last sentence suggests): a writer
+// with no key plants 8 key files of the vault under a key of its own at
+// fileGens 1 to 8, which Lock the vault. In F-077's order they fill the
+// password's 8 tries, and the owner's correct password would never reach
+// the device's own key file, at fileGen 0, whose stored copy is not tried
+// since its file is in keys/. Step 1 tries the key files this device
+// records first, so accepting with the owner's password succeeds, sets the
+// 8 files aside, and nothing Locks. Only the order changes: the planted
+// files are still tried after, within what is left of the caps.
+//
+// Rules: F-077.
+// Break it by: in acceptUnlock, leave opener.first unset, so step 1 tries
+// in F-077's order alone.
+func TestAcceptTriesRecordedKeyFilesFirst(t *testing.T) {
+	a := newAcceptFixture(t, "accept tries recorded key files first")
+	k3 := a.tv.newKey(0)
+	for gen := uint64(1); gen <= 8; gen++ {
+		putKeyFile(t, a.f, gen, a.tv.keyFile(k3, gen, "a planter's password"))
+	}
+	mustRefresh(t, a.v)
+	if !hasStop(a.v.Status(), StopLockedNewKey) {
+		t.Fatal("the planted key files do not Lock the vault, so this case does not hold")
+	}
+	if _, err := a.v.AcceptFolder(t.Context(), a.pw(a.p1), a.plan()); err != nil {
+		t.Fatalf("AcceptFolder with the owner's correct password, 8 planted key files at higher fileGens: %v", err)
+	}
+	if n := len(loadAnchors(t, a.o.StateRoot, a.tv.ID).SetAside); n != 8 {
+		t.Errorf("accepting set aside %d key files, want the 8 planted ones", n)
+	}
+	mustRefresh(t, a.v)
+	if st := a.v.Status(); len(st.Locked) > 0 {
+		t.Errorf("after accepting, Status.Locked is %+v; want none", st.Locked)
+	}
+}
+
+// TestAcceptKeepsKeyFileSessionKeyOpens checks that accepting the folder
+// does not set aside a key file that would Lock only because no reading of
+// keys/ gave it a row, when the session's own key of its key id, the key
+// bound to that id, authenticates it (finding
+// honest-file-set-aside-behind-flood of the checks of the revision of
+// sub-steps 11 and 12; the main Claude session's decision J21 of
+// 2026-12-15): with S4-11's cap lowered to 2 rows of keys/ besides the key
+// files this device records, a writer with no key plants 4 key files of the
+// vault under a key of its own at fileGens 10 to 13, and the owner's
+// password change made on another device lands, a key file of the current
+// key at fileGen 1, which the 4 keep from a row, so the session never tries
+// it. The plan lists the 4 planted files and not the owner's; accepting
+// sets the 4 aside and not the owner's; then, the set-aside files ranking
+// last (decision J9), the owner's file takes a row at the next reading,
+// the session authenticates and records it, nothing Locks, and a fresh
+// Open with the new password opens. No key is trusted that was not: the key
+// that opens the file is the session's key that the binding of a key id to
+// its key bound to K1 (F-081's authentication).
+//
+// Rules: F-081.
+// Break it by: in readKeysForAccept, judge a file that would Lock without
+// trying the session's key of its key id (make sessionOpens report false
+// for every file).
+func TestAcceptKeepsKeyFileSessionKeyOpens(t *testing.T) {
+	a := newCappedAcceptFixture(t, "accept keeps a key file the session key opens", 2)
+	k3 := a.tv.newKey(0)
+	for gen := uint64(10); gen <= 13; gen++ {
+		putKeyFile(t, a.f, gen, a.tv.keyFile(k3, gen, "a planter's password"))
+	}
+	const changed = "the owner's new password"
+	changedFile := a.tv.keyFile(a.k1, 1, changed)
+	putKeyFile(t, a.f, 1, changedFile)
+	a.clock.Advance(a.o.Limits.FullListing + 1)
+	mustRefresh(t, a.v)
+	csum := sha256.Sum256(changedFile)
+	if a.v.keys.authenticated(csum) {
+		t.Fatal("the session authenticated the owner's key file, which the planted files were to keep from a row, so this case does not hold")
+	}
+	p := a.plan()
+	for _, k := range p.Unreadable {
+		if k.KeyFile == wire.ObjectIDOf(changedFile) {
+			t.Error("the plan lists the owner's key file as one the device cannot authenticate, though the session's bound key of K1 opens it")
+		}
+	}
+	if n := len(p.Unreadable) + p.UnreadableMore; n != 4 {
+		t.Errorf("the plan counts %d key files to set aside, want the 4 planted ones", n)
+	}
+	a.acceptOK(p)
+	if asideSHAs(t, a.o.StateRoot, a.tv.ID)[csum] {
+		t.Error("accepting set aside the owner's key file of the current key")
+	}
+	a.clock.Advance(a.o.Limits.FullListing + 1)
+	mustRefresh(t, a.v)
+	if st := a.v.Status(); len(st.Locked) > 0 {
+		t.Errorf("after accepting and a full reading of keys/, Status.Locked is %+v; want none", st.Locked)
+	}
+	if !recordedOf(loadAnchors(t, a.o.StateRoot, a.tv.ID)).sha[csum] {
+		t.Error("anchors does not record the owner's key file after accepting and a full reading of keys/")
+	}
+	a.v.Close()
+	v, err := Open(t.Context(), a.s, a.pw(changed), a.o)
+	if err != nil {
+		t.Fatalf("Open with the owner's new password: %v", err)
+	}
+	v.Close()
+}
