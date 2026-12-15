@@ -1830,14 +1830,17 @@ type newAccepted struct {
 // acceptBudget returns the budget of the accepted list [judgement, for the
 // owner: 2^15 versions and 2^13 segments in Unknown, the owner's cap, and
 // the list holds about 1.9 MiB (50 and 40 bytes)]. One SaveAccepted of a
-// full list allocates about 12.0 MiB, 12,574,192 to 12,579,736 bytes
-// [measured: three runs on darwin/arm64, Go 1.26.0; the review of
-// sub-step 11 measured 12,579,624], only 3 to 9 KiB under the 12 MiB
-// (12,582,912 bytes) the main Claude session took as its threshold for one
-// save (the note of 2026-12-14 beside the slice 4 plan's question Q31), so
-// a field added to accepted would pass it; sub-step 12.4's benchmark pins
-// one save at the cap (the main Claude session's decision J48 of
-// 2026-12-15, note accepted-save-at-threshold).
+// full list allocates about 0.19 MiB, 198,288 bytes, the smallest of eight
+// runs and the same in each [measured: the review's probe, darwin/arm64,
+// Go 1.26.0], since it streams its body a piece at a time (state's
+// writeAcceptedBody; the main Claude session's decision J55 of 2026-12-15,
+// note accepted-save-measure-noise); holding the body whole and decoding it
+// again to check it had allocated about 12.0 MiB, 12,574,192 to 12,584,944
+// bytes in eight runs, at the 12 MiB (12,582,912 bytes) the main Claude
+// session took as its threshold for one save (the note of 2026-12-14
+// beside the slice 4 plan's question Q31), and over it in one. Sub-step
+// 12.4's benchmark pins one save at the cap, the smallest of several runs
+// (decisions J48 and J55).
 func (o *Options) acceptBudget() acceptedBudget {
 	if o.acceptCaps != nil {
 		return *o.acceptCaps

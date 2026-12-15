@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strconv"
 	"strings"
@@ -551,19 +552,36 @@ func decodeRefused(body []byte) (*Refused, error) {
 	return &Refused{Segments: segs}, nil
 }
 
+// writeAcceptedVersion and writeAcceptedSegment encode one entry of each of
+// accepted's lists, as readAcceptedVersion and readAcceptedSegment decode
+// it; encodeAccepted, decodeAccepted and writeAcceptedBody share them.
+func writeAcceptedVersion(e *encoder, v AcceptedVersion) {
+	e.raw(v.Version[:])
+	e.raw(v.Node[:])
+	e.u8(v.Kind)
+	e.flag(v.Own)
+}
+
+func writeAcceptedSegment(e *encoder, s AcceptedSegment) {
+	e.raw(s.ObjectID[:])
+	e.raw(s.Tag[:])
+	e.u64(s.Seq)
+}
+
+func readAcceptedVersion(r *reader) AcceptedVersion {
+	return AcceptedVersion{Version: r.hash32(), Node: r.id16(), Kind: r.u8(), Own: r.flag()}
+}
+
+func readAcceptedSegment(r *reader) AcceptedSegment {
+	return AcceptedSegment{ObjectID: r.id16(), Tag: r.id16(), Seq: r.u64()}
+}
+
+// encodeAccepted returns the whole file of accepted, as SaveAccepted
+// streams it (writeAcceptedBody) between the header and the hash.
 func encodeAccepted(a *Accepted) ([]byte, error) {
 	e := newEncoder(kindAccepted)
-	writeList(e, a.Versions, maxAcceptedVersions, "versions", func(e *encoder, v AcceptedVersion) {
-		e.raw(v.Version[:])
-		e.raw(v.Node[:])
-		e.u8(v.Kind)
-		e.flag(v.Own)
-	})
-	writeList(e, a.Unknown, maxAcceptedSegments, "segments with versions unknown", func(e *encoder, s AcceptedSegment) {
-		e.raw(s.ObjectID[:])
-		e.raw(s.Tag[:])
-		e.u64(s.Seq)
-	})
+	writeList(e, a.Versions, maxAcceptedVersions, "versions", writeAcceptedVersion)
+	writeList(e, a.Unknown, maxAcceptedSegments, "segments with versions unknown", writeAcceptedSegment)
 	// The Incomplete mark ends the body (the main Claude session's decision
 	// J17 of 2026-12-15). It came into schema 1's body of accepted before
 	// any build that writes accepted left development, so no file without
@@ -575,17 +593,94 @@ func encodeAccepted(a *Accepted) ([]byte, error) {
 func decodeAccepted(body []byte) (*Accepted, error) {
 	r := newReader(kindAccepted, body)
 	a := &Accepted{}
-	a.Versions = readList(r, maxAcceptedVersions, acceptedVerSize, "versions", func(r *reader) AcceptedVersion {
-		return AcceptedVersion{Version: r.hash32(), Node: r.id16(), Kind: r.u8(), Own: r.flag()}
-	})
-	a.Unknown = readList(r, maxAcceptedSegments, acceptedSegSize, "segments with versions unknown", func(r *reader) AcceptedSegment {
-		return AcceptedSegment{ObjectID: r.id16(), Tag: r.id16(), Seq: r.u64()}
-	})
+	a.Versions = readList(r, maxAcceptedVersions, acceptedVerSize, "versions", readAcceptedVersion)
+	a.Unknown = readList(r, maxAcceptedSegments, acceptedSegSize, "segments with versions unknown", readAcceptedSegment)
 	a.Incomplete = r.flag()
 	if err := r.done(); err != nil {
 		return nil, err
 	}
 	return a, nil
+}
+
+// acceptedPiece is the most entries of one of accepted's lists that a piece
+// of its streamed body holds (writeAcceptedBody) [judgement: 50 KiB of
+// versions, or 40 KiB of segments].
+const acceptedPiece = 1024
+
+// writeAcceptedBody writes to w the body of accepted a, the bytes
+// encodeAccepted puts between the header and the hash, a piece at a time,
+// each piece at most acceptedPiece entries of a list, so the body is never
+// held whole (the main Claude session's decision J55 of 2026-12-15): one
+// buffer of a piece, reused. Each piece is read again with decodeAccepted's
+// own readers before it is written, and must give back what was encoded,
+// every byte of it read, as checkWritten reads back a file held whole, so
+// that no file this build could not read back is written. A list over its
+// cap is refused (ErrOverCap) before any of it is written.
+func writeAcceptedBody(w io.Writer, a *Accepted) error {
+	e := &encoder{k: kindAccepted, b: make([]byte, 0, acceptedPiece*acceptedVerSize)}
+	// put checks the piece the encoder holds with check, then writes it.
+	put := func(check func(r *reader)) error {
+		if e.err != nil {
+			return e.err
+		}
+		r := newReader(kindAccepted, e.b)
+		check(r)
+		if err := r.done(); err != nil {
+			return fmt.Errorf("state: refusing to write a file this build could not read back: %w", err)
+		}
+		_, err := w.Write(e.b)
+		e.b = e.b[:0]
+		return err
+	}
+	// count writes a list's count, refusing one over max.
+	count := func(n, max int, what string) error {
+		e.count(n, max, what)
+		return put(func(r *reader) {
+			if c := r.u32(); r.err == nil && int64(c) != int64(n) {
+				r.fail(fmt.Sprintf("%s: a count of %d reads back as %d", what, n, c))
+			}
+		})
+	}
+	if err := count(len(a.Versions), maxAcceptedVersions, "versions"); err != nil {
+		return err
+	}
+	for vs := range slices.Chunk(a.Versions, acceptedPiece) {
+		for _, v := range vs {
+			writeAcceptedVersion(e, v)
+		}
+		if err := put(func(r *reader) {
+			for _, v := range vs {
+				if got := readAcceptedVersion(r); r.err == nil && got != v {
+					r.fail("a version reads back otherwise")
+				}
+			}
+		}); err != nil {
+			return err
+		}
+	}
+	if err := count(len(a.Unknown), maxAcceptedSegments, "segments with versions unknown"); err != nil {
+		return err
+	}
+	for ss := range slices.Chunk(a.Unknown, acceptedPiece) {
+		for _, x := range ss {
+			writeAcceptedSegment(e, x)
+		}
+		if err := put(func(r *reader) {
+			for _, x := range ss {
+				if got := readAcceptedSegment(r); r.err == nil && got != x {
+					r.fail("a segment with versions unknown reads back otherwise")
+				}
+			}
+		}); err != nil {
+			return err
+		}
+	}
+	e.flag(a.Incomplete)
+	return put(func(r *reader) {
+		if got := r.flag(); r.err == nil && got != a.Incomplete {
+			r.fail("the Incomplete mark reads back otherwise")
+		}
+	})
 }
 
 // A facts file's body starts with its object id, so a file put under
