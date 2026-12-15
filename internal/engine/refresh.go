@@ -425,9 +425,9 @@ const stepRecords = 16
 // and published, the overlay past tree.OverlayCap, and the merge goes on
 // without spilling again [judgement: the next merge, or the rebuild, tries
 // again; each try encodes the whole overlay]. The failure asks for a
-// rebuild of the tree at the next refresh, or at Open (layout L-5;
-// rebuildDue; the plan's 3.3 and 3.4, "When"). It reports whether it
-// published a view.
+// rebuild of the tree at the next refresh, also when Open met it (layout
+// L-5; rebuildDue; the plan's 3.3 and 3.4, "When"; decision G7). It
+// reports whether it published a view.
 func (v *Vault) merge(ctx context.Context, pend map[wire.ObjectID]*pendingSeg, now time.Time, atOpen bool) (published bool, err error) {
 	if len(pend) == 0 {
 		return false, nil

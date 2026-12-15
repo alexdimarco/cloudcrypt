@@ -176,8 +176,14 @@ func (u *Unlocker) check() error {
 //     tree from the cache is merged with it (catchUp).
 //
 // A failure of the history file that the catch-up of step 7 or the merges
-// of step 8 meet makes Open rebuild the tree into a new generation before it
-// publishes (rebuildAtOpen), recorded as Status.LastStateWriteFailure.
+// of step 8 meet is recorded as Status.LastStateWriteFailure, and holds back
+// only the segments whose merge meets it: Open publishes the cache's tree as
+// far as it is caught up, and the rebuild that the failure asks for comes
+// at the first refresh, where LR-10's wait applies (rebuildInSession; the
+// main Claude session's decision G7 of 2026-12-15). Only when settling the
+// release state of the view Open publishes fails to read the history file
+// does Open rebuild the tree into a new generation before it publishes
+// (rebuildAtOpen) [judgement].
 //
 // Open publishes one view, at its end. Status lists the stops that hold.
 func Open(ctx context.Context, s store.Store, u Unlocker, o Options) (*Vault, error) {
@@ -1138,20 +1144,22 @@ func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha
 		}
 		v.noteFailure(err)
 	}
-	// A failure of the history file that the listing's merges met, or the
-	// merge of the release set, asks for a rebuild, made now, into a new
-	// generation, before Open publishes (the plan's 3.4, "When").
-	if v.rebuildDue() {
-		if err := v.rebuildAtOpen(op.ctx); err != nil {
-			v.abandon()
-			return nil, err
+	// A failure of the history file that the catch-up or the listing's
+	// merges met leaves the rebuild it asks for to the first refresh, where
+	// LR-10's wait applies (the main Claude session's decision G7 of
+	// 2026-12-15). The one view Open publishes has its release state
+	// settled: a rebuild at Open, or a merge after the listing's end of the
+	// rows a stopped merge left, can bring a root that the orphan clock
+	// holds back (Vault.settled; decision G1). A settling that fails to read
+	// the history file makes Open rebuild now, into a new generation, and
+	// settle the rebuilt tree [judgement: no view may show such a root].
+	t, err := v.settled(v.tree, op.now)
+	if errors.Is(err, tree.ErrStore) {
+		v.noteFailure(err)
+		if err = v.rebuildAtOpen(op.ctx); err == nil {
+			t, err = v.settled(v.tree, op.now)
 		}
 	}
-	// The one view Open publishes has its release state settled: a rebuild
-	// at Open, or a merge after the listing's end of the rows a stopped
-	// merge left, can bring a root that the orphan clock holds back
-	// (Vault.settled; the main Claude session's decision G1 of 2026-12-15).
-	t, err := v.settled(v.tree, op.now)
 	if err != nil {
 		v.abandon()
 		return nil, err
