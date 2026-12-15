@@ -178,7 +178,8 @@ type listSession struct {
 	arriving map[string]*arrival
 	// misnamed holds the identifications of misnamed files of log/, by
 	// name relative to the vault folder: what timers.Misnamed keeps across
-	// restarts (design 5.4).
+	// restarts (design 5.4), within S4-10's share of that kind, those of
+	// the least names (timers.go).
 	misnamed map[string]*misnamedFile
 	// misRefused holds, by name relative to the vault folder, each
 	// misnamed file of log/ refused since the last full listing: its size
@@ -661,12 +662,14 @@ func (v *Vault) listFolder(ctx context.Context, now time.Time, atOpen bool, asid
 // showing the batch; and once it ends (saveListing), after the sentinel's
 // verdict. The next listing saves what a failed save left. Each kind of
 // timers keeps to S4-10's shares (timers.go): the files and folders of log/
-// and packs/ as the listing takes them, the key files as noteKeyFiles does,
+// and packs/ as the listing takes them, the identifications of misnamed
+// files as listSession.timers does, the key files as noteKeyFiles does,
 // and every other kind as fitTimers cuts it, so no save passes state's caps
 // (state.ErrOverCap).
 func (v *Vault) saveTimers() error {
-	t, changed := v.list.timers(v.ss.timers)
-	t, cut := v.ss.fitTimers(t, v.o.timerShares())
+	sh := v.o.timerShares()
+	t, changed := v.list.timers(v.ss.timers, sh)
+	t, cut := v.ss.fitTimers(t, sh)
 	if (changed || cut || v.ss.timersCutUnsaved) && !v.ss.timersNewer {
 		if err := v.ss.dir.SaveTimers(t); err != nil {
 			return failed(fmt.Errorf("engine: saving timers: %w", err), false)
@@ -821,7 +824,9 @@ func (ls *listSession) dueShards(now time.Time) map[string]bool {
 // for each shard folder of either that cannot be listed now, named relative
 // to the vault folder with a final "/", so no file's name is the same
 // [judgement: timers.NotDelivered names files, and F-188's clock is the
-// same for a folder]; and the identification of each misnamed file of log/;
+// same for a folder]; and the identifications of the misnamed files of log/
+// that fit sh's share of timers.Misnamed, those of the least names, until
+// the next does not fit (timers.go), the session keeping the others;
 // each in name order after the entries of other folders, which are kept as
 // t holds them; and, once they changed (listsDirty), the tags withholding
 // found withheld, in byte order of tag, the packs found missing or short,
@@ -829,7 +834,7 @@ func (ls *listSession) dueShards(now time.Time) map[string]bool {
 // roots in byte order of node and parent id, the last whole full listing
 // and the start of the spell of roots past the share (orphans.go). It returns t itself, and false, when the entries
 // of log/ and packs/, and those lists, are those t holds.
-func (ls *listSession) timers(t *state.Timers) (*state.Timers, bool) {
+func (ls *listSession) timers(t *state.Timers, sh timerShares) (*state.Timers, bool) {
 	inLog := func(name string) bool { return strings.HasPrefix(name, "log/") }
 	listed := func(name string) bool { return inLog(name) || strings.HasPrefix(name, "packs/") }
 	firsts := map[string]int64{}
@@ -846,7 +851,12 @@ func (ls *listSession) timers(t *state.Timers) (*state.Timers, bool) {
 		nd = append(nd, state.NotDeliveredFile{Name: rel, FirstSeen: firsts[rel]})
 	}
 	var mis []state.MisnamedFile
+	var misUse shareUse
 	for _, rel := range slices.Sorted(maps.Keys(ls.misnamed)) {
+		if !sh.fitsMisnamed(rel, misUse) {
+			break
+		}
+		misUse.add(rel)
 		m := ls.misnamed[rel]
 		mis = append(mis, state.MisnamedFile{Name: rel, Size: uint64(m.sig.size), ModTime: m.sig.mtime, ObjectID: m.id})
 	}

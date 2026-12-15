@@ -15,13 +15,17 @@ import (
 )
 
 // The budget of timers, S4-10 of the slice 4 plan (its 5.7), with the shape
-// and figures of the revised design of the plan's sub-step 8, as the main
-// Claude session's decision D7 of 2026-12-14 takes them [judgement for each
-// figure; the dated note beside the plan's 5.7 gives what a save at them
-// allocates]. Anyone who can write the vault folder decides how many files
-// are not delivered or not ready, so timers.NotDelivered would grow without
-// bound, past state's cap of 2^20 entries (state.ErrOverCap), which stopped
-// every Open. So:
+// of the revised design of the plan's sub-step 8, as the main Claude
+// session's decision D7 of 2026-12-14 takes it, and the shares that a
+// writer of the vault folder with no key can fill lowered under the owner's
+// word of 2026-12-14 on S4-10's figures ("The clock file - lower its
+// limits"), so that one changed save of timers with each of them full and
+// the protected entries at the plan's scale allocates under 12 MiB
+// [judgement for each figure; the dated notes beside the plan's 5.7 give
+// what a save at them allocates]. Anyone who can write the vault folder
+// decides how many files are not delivered or not ready, so
+// timers.NotDelivered would grow without bound, past state's cap of 2^20
+// entries (state.ErrOverCap), which stopped every Open. So:
 //   - protected clocks never give way: the not-delivered time of a key file
 //     at the name of a key file this device records, which decides an older
 //     vault (F-223; keyKeeper.exempt keeps its row whatever S4-11's cap), the
@@ -55,17 +59,37 @@ import (
 //     root, one past the share keeping no time and counted; fit cuts them
 //     as timers loads too, the oldest kept, and a tag, pack or root that cut
 //     drops is counted once its check finds it again, not as dropped
-//     (fitTimers).
+//     (fitTimers);
+//   - the identifications of misnamed files of log/ (timers.Misnamed), which
+//     spare a copy its reading after a restart (design 5.4), are kept in the
+//     session within S4-11's budget of rows (caps.go), and in timers only
+//     within a share of their own, timerShares.misnamed entries and
+//     timerShares.misnamedBytes bytes, each counting nameCost, those of the
+//     least names (listSession.timers): a copy past it is read again, by
+//     content, at the next Open (F-019), which costs time, not memory.
+//
+// A writer with no key can fill the share of unknown names, the
+// identifications of misnamed files, WaitingForKey (segments under a key
+// this device lacks), DataMissing (packs removed) and OrphanRoots (the
+// segments that hold the parents' records removed), so those shares are the
+// lowered ones. Withheld, WaitingRuns and UnreadableKeyFiles keep their
+// shares as built: only a key holder's records or later slices fill them,
+// and the shape of timers changes, one file per kind or a lighter save,
+// before slice 6 fills them (the owner's word above).
 
 // timerShares holds S4-10's shares of timers.
 type timerShares struct {
 	// names and nameBytes bound the entries of unknown names of
 	// timers.NotDelivered, counted by nameCost.
 	names, nameBytes int
+	// misnamed and misnamedBytes bound the identifications of misnamed
+	// files of log/ that timers.Misnamed keeps, counted by nameCost
+	// (listSession.timers).
+	misnamed, misnamedBytes int
 	// waitingForKey, dataMissing, withheld, orphanRoots, waitingRuns and
 	// unreadable bound the entries of timers.WaitingForKey, DataMissing,
 	// Withheld, OrphanRoots, WaitingRuns and UnreadableKeyFiles.
-	// waitingForKey is the most rows by object id that S4-11's table of
+	// waitingForKey is at most the rows by object id that S4-11's table of
 	// log/ keeps (tableCaps.segBytes over namedRowCost): a segment waiting
 	// for its key gets a time only while that table keeps its row.
 	waitingForKey, dataMissing, withheld, orphanRoots, waitingRuns, unreadable int
@@ -81,12 +105,21 @@ const nameEntryCost = 160
 func nameCost(name string) int { return nameEntryCost + len(name) }
 
 // defaultTimerShares returns the shares outside tests, with caps the caps of
-// S4-11 that this session keeps to.
+// S4-11 that this session keeps to. The shares a writer with no key can
+// fill are those of the revised design lowered under the owner's word of
+// 2026-12-14: the unknown names' 65,536 entries and 2 MiB to 16,384 and
+// 512 KiB, WaitingForKey's 16,384 to 4,096, DataMissing's 16,384 to 4,096
+// and OrphanRoots' 65,536 to 4,096, and the identifications of misnamed
+// files, which S4-11's 2 MiB of rows alone bounded, to 4,096 and 128 KiB.
+// For the unknown names and the identifications, the bytes bind before the
+// entries, an entry counting at least nameEntryCost [arithmetic]. Withheld,
+// WaitingRuns and UnreadableKeyFiles keep the revised design's 65,536.
 func defaultTimerShares(caps tableCaps) timerShares {
 	return timerShares{
-		names: 1 << 16, nameBytes: 2 << 20,
-		waitingForKey: caps.segBytes / namedRowCost, dataMissing: 1 << 14,
-		withheld: 1 << 16, orphanRoots: 1 << 16, waitingRuns: 1 << 16, unreadable: 1 << 16,
+		names: 1 << 14, nameBytes: 512 << 10,
+		misnamed: 1 << 12, misnamedBytes: 128 << 10,
+		waitingForKey: min(caps.segBytes/namedRowCost, 1<<12), dataMissing: 1 << 12,
+		withheld: 1 << 16, orphanRoots: 1 << 12, waitingRuns: 1 << 16, unreadable: 1 << 16,
 	}
 }
 
@@ -125,6 +158,12 @@ func (sh timerShares) fits(name string, used ...shareUse) bool {
 		b += u.bytes
 	}
 	return n <= sh.names && b <= sh.nameBytes
+}
+
+// fitsMisnamed reports whether one more identification of the misnamed
+// file name fits the share of timers.Misnamed beside what used take of it.
+func (sh timerShares) fitsMisnamed(name string, used shareUse) bool {
+	return used.n+1 <= sh.misnamed && used.bytes+nameCost(name) <= sh.misnamedBytes
 }
 
 // shardFolderEntry reports whether name, an entry of timers.NotDelivered,
