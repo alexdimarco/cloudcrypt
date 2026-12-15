@@ -28,21 +28,33 @@ import (
 
 // TestSetAsideKeyFilesRankLast checks the rank of a set-aside key file
 // within S4-11's cap of rows of keys/ (keyKeeper; the main Claude session's
-// decision J9 of 2026-12-15): with the cap lowered through Options to one
-// row besides the key files this device records, a writer with no key
-// plants two key files of the vault under a key of its own at fileGens 10
-// and 11, which Lock the vault; accepting the folder sets both aside. The
-// owner's password change made on another device then lands, a key file of
-// the current key at fileGen 1: it ranks above both set-aside files,
-// whatever their fileGens, so it takes the one row, the next refresh
-// authenticates it under the session's key and records it, nothing Locks,
-// and a fresh Open with the new password opens. A set-aside file is one the
-// device cannot read and that Locks nothing (F-081), so ranking it last
-// changes which files get a row, never which keys the device trusts.
+// decisions J9 and J41 of 2026-12-15): last among the key files of the
+// vault that parse, and above every file that does not parse. With the cap
+// lowered through Options to one row besides the key files this device
+// records, a writer with no key plants two key files of the vault under a
+// key of its own at fileGens 10 and 11, which Lock the vault; accepting the
+// folder sets both aside. The owner's password change made on another
+// device then lands, a key file of the current key at fileGen 1: it ranks
+// above both set-aside files, whatever their fileGens, so it takes the one
+// row, the next refresh authenticates it under the session's key and
+// records it, nothing Locks, and a fresh Open with the new password opens.
+// In the case "above files that do not parse" (decision J41), the cap at
+// two rows, the owner's password change is itself the set-aside file
+// (written into anchors here, as an acceptance leaves an honest file in
+// the narrow cases of finding j9-junk-outranks-set-aside-honest-file),
+// beside three files that do not parse, two of them at names that fit
+// F-015 with higher fileGens: it ranks above all three, so the next refresh
+// authenticates it under the session's key, records it and takes it off
+// the set-aside list (F-225: unlocking still tries a set-aside file), and a
+// fresh Open with the new password opens. A set-aside file is one the
+// device cannot read and that Locks nothing (F-081), so its rank changes
+// which files get a row, never which keys the device trusts.
 //
 // Rules: F-081, F-015.
 // Break it by: in keyHeap.tier, rank a set-aside key file by its tier and
-// fileGen as any other file.
+// fileGen as any other file; or rank it below every other file, as decision
+// J9 first had it; or rank it just above the files at names that do not
+// fit F-015.
 func TestSetAsideKeyFilesRankLast(t *testing.T) {
 	a := newAcceptFixture(t, "set-aside files rank last")
 	a.v.Close()
@@ -77,6 +89,55 @@ func TestSetAsideKeyFilesRankLast(t *testing.T) {
 		t.Fatalf("Open with the owner's new password, the set-aside files still in keys/: %v", err)
 	}
 	v.Close()
+
+	t.Run("above files that do not parse", func(t *testing.T) {
+		a := newCappedAcceptFixture(t, "set-aside files rank above junk", 2)
+		a.v.Close()
+		const changed = "the owner's new password"
+		changedFile := a.tv.keyFile(a.k1, 1, changed)
+		putKeyFile(t, a.f, 1, changedFile)
+		sum := sha256.Sum256(changedFile)
+		// The owner's password change, set aside as an acceptance leaves an
+		// honest file in its narrow cases (decision J41), written into
+		// anchors here.
+		d, err := state.Open(a.o.StateRoot, a.tv.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		an, err := d.LoadAnchors()
+		if err != nil {
+			t.Fatal(err)
+		}
+		an.SetAside = append(an.SetAside, state.SetAside{ObjectID: [16]byte(sum[:16]), SHA256: sum, Reason: asideNewKey, Date: 1})
+		if err := d.SaveAnchors(an); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.Close(); err != nil {
+			t.Fatal(err)
+		}
+		// Files that do not parse: two at names that fit F-015, of higher
+		// fileGens, which fill the two rows by themselves, and one at a name
+		// that does not fit.
+		for gen := uint64(100); gen <= 101; gen++ {
+			putKeyFile(t, a.f, gen, []byte(fmt.Sprintf("junk of a writer with no key, fileGen %d", gen)))
+		}
+		plantFile(t, a.f.Root(), "keys/junk of a writer with no key.cck", []byte("junk at a name that does not fit"))
+		a.open()
+		a.clock.Advance(a.o.Limits.FullListing + 1)
+		mustRefresh(t, a.v)
+		if !recordedOf(loadAnchors(t, a.o.StateRoot, a.tv.ID)).sha[sum] {
+			t.Error("anchors does not record the owner's set-aside password change, which files that do not parse kept from a row")
+		}
+		if asideSHAs(t, a.o.StateRoot, a.tv.ID)[sum] {
+			t.Error("the owner's password change is still set aside after a refresh: unlocking never tried it")
+		}
+		a.v.Close()
+		v, err := Open(t.Context(), a.s, a.pw(changed), a.o)
+		if err != nil {
+			t.Fatalf("Open with the owner's new password, the files that do not parse still in keys/: %v", err)
+		}
+		v.Close()
+	})
 }
 
 // TestAcceptIncompleteIsDurable checks that the accepted list keeps its

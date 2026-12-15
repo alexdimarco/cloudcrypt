@@ -221,11 +221,12 @@ func setAsideOf(a *state.Anchors) map[[sha256.Size]byte]bool {
 // records, which are not counted (one for each recorded key file that
 // parses, and one for each listed at its recorded name and not delivered,
 // which decide an older vault, F-223), and those it pins; then, within the
-// cap, a key file of the vault that parses, then a file at a name that fits
-// F-015, then the rest, each by descending fileGen, the header's of a key
-// file that parses and the name's of one that does not, then by name, and a
-// set-aside key file below them all (keyHeap.below; the main Claude
-// session's decision J9 of 2026-12-15) [judgement: the plan's "correctly named ones by
+// cap, a key file of the vault that parses, then a set-aside key file, by
+// name alone, then a file at a name that fits F-015, then the rest, each
+// but the set-aside ones by descending fileGen, the header's of a key file
+// that parses and the name's of one that does not, then by name
+// (keyHeap.below; the main Claude session's decisions J9 and J41 of
+// 2026-12-15) [judgement: the plan's "correctly named ones by
 // descending fileGen" with a key file of the vault that parses first, since
 // only such a file can be unlocked, authenticated or Lock the vault, and the
 // key files of other vaults are ignored for each of these (F-171), while a
@@ -428,22 +429,31 @@ func (h *keyHeap) below(a, b *keyRow) bool {
 	return a.name > b.name
 }
 
-// tier returns r's tier and fileGen for below: -1 for a key file set aside,
-// read whole, below every other file whatever its fileGen, so that key
-// files planted at high fileGens and set aside by accepting the folder keep
-// no other file from a row, such as a later password change of a current
-// key (the main Claude session's decision J9 of 2026-12-15; a set-aside
-// file Locks nothing, F-225, so its rank decides only which files get a
-// row, never which keys the device trusts); 2 and the header's for a key
+// tier returns r's tier and fileGen for below: 3 and the header's for a key
 // file of the vault that parses, or of any vault while the vault is not
-// known; 1 and the name's for a file at a name that fits F-015; and 0
-// otherwise.
+// known; 2 for a key file set aside, read whole, whatever its fileGen; 1
+// and the name's for a file at a name that fits F-015; and 0 otherwise. A
+// set-aside file so ranks below every other key file of the vault that
+// parses, so that key files planted at high fileGens and set aside by
+// accepting the folder keep none of those from a row, such as a later
+// password change of a current key (the main Claude session's decision J9
+// of 2026-12-15); and above every file that does not parse, which Locks
+// nothing and can be planted by anyone who can write the folder, so that
+// such files keep no set-aside file from the row that unlocking needs to
+// try it (F-225), as the owner's password change set aside in J41's narrow
+// cases, or, from M7, a set-aside key replacement (decision J41 of
+// 2026-12-15, which narrows J9; notes j9-junk-outranks-set-aside-honest-file
+// and set-aside-rank-hides-replacement-m7). A key file of another vault
+// ranks with the files that do not parse, by its name [judgement: no
+// decision of the vault reads it but the other-vault fact, which a fold
+// keeps]. A set-aside file Locks nothing (F-225), so its rank decides only
+// which files get a row, never which keys the device trusts.
 func (h *keyHeap) tier(r *keyRow) (int, uint64) {
 	switch {
 	case !r.arriving() && h.setAside[r.sha]:
-		return -1, 0
+		return 2, 0
 	case r.class == keyParsed && (h.vault == [16]byte{} || r.hdr.VaultID == h.vault):
-		return 2, r.hdr.FileGen
+		return 3, r.hdr.FileGen
 	case r.fits:
 		return 1, r.nameGen
 	}
