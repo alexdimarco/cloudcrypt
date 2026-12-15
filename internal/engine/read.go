@@ -284,9 +284,11 @@ func (v *Vault) holdsKey(id [16]byte) (bool, error) {
 // sub-steps 9 and 10) [judgement: one chunk per reader, at most 16 MiB
 // (F-092)]. Errors keep their class:
 // wire.Waiting for a pack or segment not in the vault folder (F-023), whose
-// key the device does not hold (F-187), or, for a segment, held (F-176);
-// wire.NotDelivered for a pack whose bytes are not checked against its
-// name (F-163), or a segment that does not hash to its name; and a refused
+// key the device does not hold (F-187), or, for a segment, held, and for
+// the segment of a location-0x03 entry also not delivered (F-176; the main
+// Claude session's decision G14 of 2026-12-15); wire.NotDelivered for a
+// pack whose bytes are not checked against its name (F-163), or a content
+// home that does not hash to its name or cannot be read now; and a refused
 // chunk, of class wire.Malformed wrapping format.ErrChunkIDMismatch (F-095,
 // F-163, F-176). A nil chunk list waits (L-8), and plain lengths that do
 // not add up to the size are an error. Read gives ErrClosed, and so does
@@ -740,14 +742,23 @@ func (p *packHeaders) drop(id wire.ObjectID) {
 // checked under the segment's key when it was decoded (F-111), and an entry
 // the table does not hold refuses the chunk (F-095, F-176). A segment that a
 // location-0x03 entry names, not in the vault folder, it hands to the next
-// refresh's presence check (readFound).
+// refresh's presence check (readFound); and one not delivered leaves the
+// chunk waiting, as F-176 has it while that segment is "missing, not
+// delivered, or held" (the main Claude session's decision G14 of
+// 2026-12-15), where a content home (0x02) not delivered keeps that class,
+// as a pack not checked against its name does (F-163).
 func (v *Vault) inlineChunk(ctx context.Context, id wire.ObjectID, c *format.ChunkRef) ([]byte, error) {
 	t := v.inline.get(id)
 	if t == nil {
 		var err error
 		if t, err = v.inlineTable(ctx, id); err != nil {
-			if c.Location == format.InlineElsewhere && errors.Is(err, errWaitingForData) {
-				v.found.add(id, readNeed{seg: true})
+			if c.Location == format.InlineElsewhere {
+				switch {
+				case errors.Is(err, errWaitingForData):
+					v.found.add(id, readNeed{seg: true})
+				case wire.ClassOf(err) == wire.NotDelivered:
+					err = waiting(err)
+				}
 			}
 			return nil, err
 		}
@@ -766,7 +777,8 @@ func (v *Vault) inlineChunk(ctx context.Context, id wire.ObjectID, c *format.Chu
 // (inlineTables.keep), as F-176 resolves an entry only in a segment that is
 // present, hashes to its id, and authenticated and decoded fully:
 //   - missing, it waits (F-023); one that cannot be read now, past the cap,
-//     or not hashing to its name, is not delivered;
+//     or not hashing to its name, is not delivered, which inlineChunk makes
+//     waiting for a location-0x03 entry (F-176);
 //   - a header of another format minor or for a newer reader waits
 //     [judgement: as a newer-format segment, which F-176 makes waiting];
 //     any other refusal of the header refuses the chunk;

@@ -800,12 +800,12 @@ func readsWith(t *testing.T, when string, v *Vault, node format.NodeID, class wi
 //
 // A segment at its correct name that does not hash to it is counted in
 // Status.Waiting.NotDelivered from the listing that reads it (F-188), as
-// any file not delivered is. The ways that only two keys of a vault
-// reach, as after a key replacement (M7), are filed with question Q32 (b)
-// of the slice 4 plan: a content home or a 0x03 segment merged under a key
-// this session does not hold, which no fact counts (the main Claude
-// session's note (c) of 2026-12-15), one that no key held opens, and a held
-// segment under a retired key.
+// any file not delivered is (TestReadInlineNotDelivered). The ways that
+// only two keys of a vault reach, as after a key replacement (M7), are
+// filed with question Q32 (b) of the slice 4 plan: a content home or a
+// 0x03 segment merged under a key this session does not hold, which no fact
+// counts (the main Claude session's note (c) of 2026-12-15), one that no
+// key held opens, and a held segment under a retired key.
 //
 // Rules: F-023, F-187, F-036, F-028.
 // Break it by: give no segment of a location-0x03 entry a first-seen time
@@ -889,4 +889,52 @@ func TestReadWaitShowsInStatus(t *testing.T) {
 				st.Waiting.ForKey.Count, st.NeedsNewer.NewerFormat, st.Stops, st.NewerFiles, st.Waiting.DataMissing.Count)
 		}
 	})
+}
+
+// TestReadInlineNotDelivered checks Read of an inline chunk whose segment's
+// correct name holds a file that does not hash to it, as a copy still
+// arriving (F-018: not delivered, never damage; F-176; finding
+// inline-not-delivered-untested of the review of the slice 4 plan's
+// sub-step 10 and the main Claude session's decision G14 of 2026-12-15),
+// with the files of TestReadCopiesUnderOtherNames: F1's chunk inline (0x02)
+// in its own segment S1, and G1's named by a location-0x03 entry in S1. In
+// sessions whose cache of inline tables is empty, with S1's correct name
+// holding a file of zeros of S1's length, then S1's first half:
+//   - F1's chunk is not delivered (wire.NotDelivered), S1 not hashing to
+//     its name, as a pack still arriving is (F-163);
+//   - G1's chunk waits (wire.Waiting), S1 not hashing to its name: F-176
+//     has a chunk of a location-0x03 entry wait while its segment is not
+//     delivered;
+//   - neither is refused, and Status.Waiting.NotDelivered counts S1's file
+//     (F-188).
+//
+// Rules: F-018, F-176, F-188.
+// Break it by: drop the hash check of a segment read for its inline table
+// (the files of zeros refuse both chunks, and the halves wait for a key
+// that opens them); or give the chunk of a location-0x03 entry whose
+// segment is not delivered the class not delivered (G1's reads fail).
+func TestReadInlineNotDelivered(t *testing.T) {
+	x := newCopiesFixture(t, "read inline not delivered")
+	o, clock := testOptions(t, "read inline not delivered")
+	mustOpen(t, x.f, x.lv.u, o).Close()
+	for _, c := range []struct {
+		name string
+		b    []byte
+	}{{"S1's name holding zeros", make([]byte, len(x.s1))}, {"S1's name holding its first half", x.s1[:len(x.s1)/2]}} {
+		plantFile(t, x.root, "log/"+segName(x.s1), c.b)
+		clock.Advance(time.Minute)
+		v := mustOpen(t, x.f, x.lv.u, o)
+		if _, err := readAll(t, v, headEntry(t, v, x.f1)); wire.ClassOf(err) != wire.NotDelivered || !errors.Is(err, errSegmentNotItsName) {
+			t.Errorf("%s: F1's chunk, inline in S1 (0x02), reads with %v; want not delivered, S1 not hashing to its name", c.name, err)
+		}
+		if _, err := readAll(t, v, headEntry(t, v, x.g1)); wire.ClassOf(err) != wire.Waiting || !errors.Is(err, errSegmentNotItsName) {
+			t.Errorf("%s: G1's chunk, named in S1 (0x03), reads with %v; want waiting, S1 not hashing to its name (F-176)", c.name, err)
+		}
+		if w := v.Status().Waiting.NotDelivered; w.Count != 1 {
+			t.Errorf("%s: Status counts %d files not delivered; want 1, S1's", c.name, w.Count)
+		}
+		if err := v.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
