@@ -311,8 +311,8 @@ type listSession struct {
 	// the segments their location-0x03 entries name, each in ascending
 	// order of object id, kept until the tree changes, shared and never
 	// changed (lister.objectsOf; the main Claude session's decision G17 of
-	// 2026-12-15). segNeeds is objSegs itself while Read handed over no
-	// segment.
+	// 2026-12-15), and let go as a rebuild begins (forgetTree; decision
+	// G19). segNeeds is objSegs itself while Read handed over no segment.
 	objsTree *tree.Snapshot
 	objPacks []packNeed
 	objSegs  []wire.ObjectID
@@ -332,10 +332,13 @@ type listSession struct {
 	// given, its map shared with the tree, and releaseNext, when not nil,
 	// the one the clock's last run decided, until the tree takes it
 	// (Vault.releaseRoots, Vault.settled). orphanTree is the tree the clock
-	// last read, and orphanStart, until the clock's first run, the tree
-	// Open's listing started from, which that run takes as the one it last
-	// read (decision G2); orphansDue and orphansWhole are how many roots its
-	// last run found due for release, and released by a whole full listing.
+	// last read, and orphanStart, until the clock's next run, the tree
+	// Open's listing started from or the one a rebuild made, which that run
+	// takes as the one it last read (decision G2), set only while timers
+	// holds a spell (startFrom; decision G20); a rebuild lets go of both
+	// before its Builder runs (forgetTree; decision G19). orphansDue and
+	// orphansWhole are how many roots its last run found due for release,
+	// and released by a whole full listing.
 	// A change of orphans, of lastWhole after the clock went back, or of
 	// those two counts sets listsDirty too.
 	orphans                  map[tree.Root]int64

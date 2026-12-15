@@ -566,7 +566,9 @@ func (v *Vault) heldMissing() bool {
 // segment present. Otherwise it
 // first publishes a placeholder, an empty tree, Rebuilding and report-only,
 // whose Entry waits (LR-13), so that only the Builder is alive once M3 lets
-// go of the old views; then rebuilds into a new generation, the old one
+// go of the old views, the session holding nothing of the old tree while
+// the Builder runs (Vault.rebuild; the main Claude session's decision G19
+// of 2026-12-15); then rebuilds into a new generation, the old one
 // staying open until Close for the views still held (the plan's 2.4); and
 // publishes the rebuilt view, which forces the next write of the cache
 // (LR-10). The rows it could not read stay unmerged, and the same
@@ -635,8 +637,10 @@ func (v *Vault) rebuildInSession(ctx context.Context, now time.Time, wait bool) 
 // its file removed; a file that cannot be removed now, as one another
 // process holds open on Windows, is left for the next Open, whose removal
 // of the old generations takes it (removeOldHistory). The session then has
-// no tree and a store over no file yet, and the next try waits
-// Limits.FullListing from now (decision G6).
+// no tree and a store over no file yet, and the listing session holds
+// nothing of the tree the rebuild made, which a settling that failed had
+// the orphan clock read (listSession.forgetTree; decision G19); the next
+// try waits Limits.FullListing from now (decision G6).
 func (v *Vault) dropRebuild(now time.Time) {
 	failed := v.hist
 	failed.close()
@@ -646,6 +650,21 @@ func (v *Vault) dropRebuild(now time.Time) {
 	}
 	v.hist = v.newSessionStore()
 	v.tree, v.rebuildFailed = nil, now
+	v.list.forgetTree()
+}
+
+// forgetTree lets go of what the listing session holds of the session's
+// tree, as a rebuild begins (Vault.rebuild) and once one failed
+// (Vault.dropRebuild): the tree whose kept heads the presence checks last
+// walked, with what that walk found (lister.objectsOf), and the trees the
+// orphan clock last read and was to start from (lister.tickOrphansOn), so
+// that nothing of the session holds the tree a rebuild replaces while its
+// Builder runs (layout LR-13; the main Claude session's decision G19 of
+// 2026-12-15). The next listing walks the tree it is given again, and the
+// orphan clock's next run reads its tree whatever it last read.
+func (ls *listSession) forgetTree() {
+	ls.objsTree, ls.objPacks, ls.objSegs = nil, nil, nil
+	ls.orphanTree, ls.orphanStart = nil, nil
 }
 
 // placeholderStore is the tree.Store of the placeholder that a rebuild
@@ -711,7 +730,20 @@ func (v *Vault) removeOldHistory() {
 // segment the seen set lacks. The rebuild forces the next write of the
 // cache (cacheDue; LR-10). Only the context's end and a failure of the
 // history file stop it.
+//
+// Before the Builder runs, the listing session lets go of the tree it
+// replaces (listSession.forgetTree): the tree the presence checks last
+// walked and the tree the orphan clock last read, which would otherwise
+// keep the whole old tree alive beside the Builder, which LR-13's
+// unpublishing exists to stop (the main Claude session's decision G19 of
+// 2026-12-15, findings rebuild-in-session-keeps-old-tree and
+// clock-holds-old-tree-through-rebuild of the reviews of the slice 4 plan's
+// sub-steps 8 to 10). The orphan clock's first run after the rebuild then
+// takes the rebuilt tree as the one it last read (listSession.startFrom;
+// decision G2) [judgement, the reviews': it holds the old tree's seen
+// segments' records, but those it could not read].
 func (v *Vault) rebuild(ctx context.Context) error {
+	v.list.forgetTree()
 	b := tree.NewBuilder(v.hist)
 	var err error
 	v.seen.each(func(r *seenRow) {
@@ -745,6 +777,7 @@ func (v *Vault) rebuild(ctx context.Context) error {
 		return historyFailure(fmt.Errorf("engine: rebuilding the tree: %w", err), false)
 	}
 	v.tree = t
+	v.list.startFrom(t)
 	// The rebuild forces the next write of the cache, so that the next Open
 	// does not rebuild again from the old cache (LR-10), and makes the next
 	// listing full, which finds the segments it could not read at their

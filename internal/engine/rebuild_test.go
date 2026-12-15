@@ -18,11 +18,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
 	"github.com/alexdimarco/cloudcrypt/internal/tree"
@@ -960,4 +962,118 @@ func TestFailedSpillGoesOn(t *testing.T) {
 		t.Errorf("once the disk has room, the refresh published %d placeholders, the view shows %d of the %d arrivals, its overlay %d bytes; want the rebuild, all, below tree.OverlayCap",
 			placeholders(views), n, segments, v.Snapshot().OverlayBytes())
 	}
+}
+
+// TestRebuildLetsGoOfOldTree checks that a rebuild of the tree during a
+// session holds nothing of the tree it replaces while its Builder runs (the
+// slice 4 plan's 3.4, "Unpublish first"; layout LR-13; the main Claude
+// session's decision G19 of 2026-12-15, findings
+// rebuild-in-session-keeps-old-tree and clock-holds-old-tree-through-rebuild
+// of the reviews of the plan's sub-steps 8 to 10), and that the orphan
+// clock's first run after it takes the rebuilt tree as the one it last read
+// (decision G2):
+//   - a session, opened made to rebuild the tree (forceRebuild), whose full
+//     listing had the presence checks walk its tree and the orphan clock
+//     read it: after a failed read of the history
+//     file, the refresh that rebuilds publishes the placeholder, the test
+//     holding no view, and when the Builder first appends to the new
+//     generation of the history file (Options.histFault), the old tree,
+//     which a weak pointer names, is no longer reachable (runtime.GC);
+//   - the orphan roots C1 and C2 of
+//     TestOrphanReleasedAfterHourAndFullListing, S4-10's share of them
+//     lowered to one, so C2 shares the time of the spell past the share,
+//     neither due, after a restart made to rebuild the tree: 30 minutes
+//     on, after a failed read of the history file,
+//     the refresh that rebuilds also merges P1's segment, so C1 goes home
+//     and C2 takes its room; the rebuilt tree, which the clock's first run
+//     after the rebuild takes as the one it last read, reported C2, so C2
+//     keeps the spell's time, and the spell ends; 69 minutes on, at a whole
+//     full listing, C2 shows under Recovered.
+//
+// Rules: F-211, F-210.
+// Break it by: keep the tree the orphan clock last read through a rebuild
+// (listSession.forgetTree leaves orphanTree: the first case's old tree is
+// reachable as the Builder appends); or keep the tree the presence checks
+// last walked (forgetTree leaves objsTree: the same); or give the clock's
+// first run after a rebuild no tree as the one it last read (Vault.rebuild
+// without listSession.startFrom: C2 takes the time now, 31 minutes on, and
+// waits 69 minutes on).
+func TestRebuildLetsGoOfOldTree(t *testing.T) {
+	t.Run("the old tree let go while the Builder runs", func(t *testing.T) {
+		cv := newCacheVault(t, "rebuild lets go")
+		o, clock := testOptions(t, "rebuild lets go")
+		faults := &histFaults{}
+		var old weak.Pointer[tree.Snapshot]
+		var oldGen [16]byte
+		armed, appended, reachable := false, false, false
+		o.histFault = func(gen [16]byte, write bool) error {
+			if armed && write && !appended && gen != oldGen {
+				appended = true
+				runtime.GC()
+				runtime.GC()
+				reachable = old.Value() != nil
+			}
+			return faults.fault(gen, write)
+		}
+		cv.plant(t, 4, 50)
+		if err := mustOpen(t, cv.f, cv.u, o).Close(); err != nil {
+			t.Fatal(err)
+		}
+		v := mustOpen(t, cv.f, cv.u, forceRebuild(o))
+		defer v.Close()
+		clock.Advance(o.Limits.FullListing)
+		mustRefresh(t, v)
+		if v.list.orphanTree != v.tree || v.list.objsTree != v.tree {
+			t.Fatalf("setup: after a full listing, the orphan clock last read the session's tree: %v, and the presence checks walked it: %v; want both",
+				v.list.orphanTree == v.tree, v.list.objsTree == v.tree)
+		}
+		node := format.NodeID{1, 0, 0}
+		faults.failRead(t, v.Snapshot(), node, oneHead(t, v.Snapshot(), node))
+		oldGen, _ = v.hist.made()
+		old, armed = weak.Make(v.tree), true
+		clock.Advance(time.Minute)
+		mustRefresh(t, v)
+		if !appended || reachable {
+			t.Errorf("as the rebuild's Builder first appended to a new generation of the history file (appended %v), the tree it replaces was reachable: %v; want it let go (LR-13)", appended, reachable)
+		}
+		if _, ok := v.Snapshot().Node(node); !ok || v.Snapshot().Rebuilding() {
+			t.Errorf("after the refresh that rebuilt the tree, the view shows the folder: %v, and is the placeholder: %v; want the rebuilt view", ok, v.Snapshot().Rebuilding())
+		}
+	})
+
+	t.Run("the clock's first run after the rebuild reads the rebuilt tree", func(t *testing.T) {
+		faults := &histFaults{}
+		var rebuilds atomic.Int32
+		x := newOrphanFix(t, "rebuild clock reads rebuilt tree", func(o *Options) {
+			o.shares = lowShares(o, func(sh *timerShares) { sh.orphanRoots = 1 })
+			o.histFault = faults.fault
+			o.published = func(s *Snapshot) {
+				if s.Rebuilding() {
+					rebuilds.Add(1)
+				}
+			}
+		})
+		t0 := fakeEpoch
+		// A restart made to rebuild the tree puts C1's version in the
+		// history file, which the failed read below reads.
+		x.o = forceRebuild(x.o)
+		x.restart()
+		x.at(30 * time.Minute)
+		x.waits("30 minutes on", orphanC1, orphanC2)
+		x.holds("30 minutes on", t0, map[byte]time.Time{orphanC1: t0})
+		x.over("30 minutes on", 1, t0)
+		c1 := format.NodeID{tagO, orphanC1}
+		faults.failRead(t, x.v.Snapshot(), c1, oneHead(t, x.v.Snapshot(), c1))
+		plantFile(t, x.root, "log/"+segName(x.parent), x.parent)
+		x.at(31 * time.Minute)
+		if n := rebuilds.Load(); n != 1 {
+			t.Fatalf("31 minutes on, the refresh after the failed read published %d placeholders; want 1, the rebuild's", n)
+		}
+		x.home("31 minutes on, P1 arrived", orphanC1)
+		x.waits("31 minutes on, C2 in C1's room", orphanC2)
+		x.holds("31 minutes on", t0.Add(31*time.Minute), map[byte]time.Time{orphanC2: t0})
+		x.over("31 minutes on", 0, time.Time{})
+		x.at(69 * time.Minute)
+		x.released("69 minutes on, at a whole full listing an hour after the spell began", orphanC2)
+	})
 }

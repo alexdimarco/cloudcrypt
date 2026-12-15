@@ -1131,8 +1131,9 @@ func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha
 	}
 	// The orphan clock's first run takes the tree Open's listing starts
 	// from as the one it last read (orphans.go; the main Claude session's
-	// decision G2 of 2026-12-15).
-	v.list.orphanStart = v.tree
+	// decision G2 of 2026-12-15), held through the listing only while
+	// timers holds a spell of roots past the share (decision G20).
+	v.list.startFrom(v.tree)
 	if err := v.cleanFacts(op.ctx); err != nil {
 		v.abandon()
 		return nil, err

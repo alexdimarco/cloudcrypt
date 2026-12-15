@@ -90,8 +90,11 @@ import (
 // Claude session's decision G2 of 2026-12-15). At a session's first run the
 // tree the clock last read is the one Open's listing started from, the
 // cache's or the rebuilt one [judgement: a root that the device's seen
-// segments held before the restart is not new]. The spell ends once no
-// root is past the share. Status counts the roots past the share in
+// segments held before the restart is not new]; at the first run after a
+// rebuild during the session it is the rebuilt tree, the old one let go
+// before the Builder ran (decision G19); and either is held for that run
+// only while timers holds a spell (listSession.startFrom; decision G20).
+// The spell ends once no root is past the share. Status counts the roots past the share in
 // Overflow.Timers, and in OrphansReleasedUnread those that a full listing
 // released while a folder could not be read.
 //
@@ -177,6 +180,24 @@ func (ls *listSession) startOrphans(now time.Time, lim Limits) {
 		spellDue, _ = ls.orphanDue(ls.orphanSpell, lim.OrphanHold, lim.Grace)
 	}
 	ls.release = ls.releaseOf(spellDue, lim)
+}
+
+// startFrom makes t, the tree Open's listing starts from (Open) or the one
+// a rebuild made (Vault.rebuild), the tree the orphan clock's next run
+// takes as the one it last read (the main Claude session's decisions G2
+// and, for a rebuild, G19 of 2026-12-15). That run reads it only to give a
+// root that takes room in the share the spell's time, which it does only
+// while a spell of roots past the share lasts, so t is held only while
+// timers holds one (orphanSpell, which only a run of the clock changes
+// before that run reads it); otherwise such a root takes the time now
+// whatever the clock last read, and t is not held through Open's listing
+// (decision G20, finding open-start-tree-held-through-listing of the
+// review of sub-step 8's round 3).
+func (ls *listSession) startFrom(t *tree.Snapshot) {
+	ls.orphanTree, ls.orphanStart = nil, nil
+	if ls.orphanSpell != 0 {
+		ls.orphanStart = t
+	}
 }
 
 // countListing notes, once a listing of log/ and packs/ ended, what it was
