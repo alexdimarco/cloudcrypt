@@ -275,10 +275,23 @@ func TestPlantedKeyFileSetAside(t *testing.T) {
 // byte, the older vault ends, and a second device opens with the recovery
 // key on the current key; with other bytes at that name for over 24 hours,
 // the file goes under "-restored-" and 16 hexadecimal characters, the
-// other bytes staying. PROTOTYPE.
+// other bytes staying. PROTOTYPE. Two cases follow the main Claude
+// session's decision J46 of 2026-12-15 (finding
+// nocopy-refusal-and-emptied-keys-untested of the review of sub-step 11).
+// "keys/ emptied", the plan's 6.9 row: after the only key file leaves
+// keys/, a restarted device opens with the password, through its stored
+// copy, as an older vault with a write-back; accepting writes the file back
+// at its name, byte for byte, the older vault ends, and a second device
+// opens with the password. "no stored copy" (decision J6, F-226 as
+// written): after a password change, the newest key file and this device's
+// stored copy of it are both gone; the device opens with the old password
+// as an older vault, the plan shows the write-back marked NoCopy, and
+// accepting refuses with ErrWriteBack, writing nothing, in the folder or in
+// this device's durable state, the older vault lasting.
 //
 // Rules: F-154, F-156, F-019.
-// Break it by: skip step 2 of AcceptFolder.
+// Break it by: skip step 2 of AcceptFolder; or, in writeBack, pass over an
+// item with no stored copy instead of refusing with ErrWriteBack.
 func TestAcceptWritesBackCurrentKeyFile(t *testing.T) {
 	t.Run("rolled back", func(t *testing.T) {
 		r := newReplaced(t, "accept writes back")
@@ -349,6 +362,82 @@ func TestAcceptWritesBackCurrentKeyFile(t *testing.T) {
 		mustRefresh(t, v)
 		if st := v.Status(); st.OlderVault != nil {
 			t.Errorf("the older vault lasts after accepting: %+v", st.OlderVault)
+		}
+	})
+	t.Run("keys/ emptied", func(t *testing.T) {
+		a := newAcceptFixture(t, "accept writes back after keys/ is emptied")
+		a.v.Close()
+		removeKeyFiles(t, a.f.Root(), a.n1)
+		a.open()
+		if st := a.v.Status(); st.OlderVault == nil || !st.OlderVault.WriteBack {
+			t.Fatalf("after keys/ is emptied and a restart, the older vault is %+v; want one with a write-back", st.OlderVault)
+		}
+		p := a.plan()
+		if len(p.WriteBack) != 1 || p.WriteBack[0].KeyID != a.k1.ID || p.WriteBack[0].OtherName || p.WriteBack[0].NoCopy {
+			t.Fatalf("the plan's write-back is %+v, want K1's key file at its name, from its stored copy", p.WriteBack)
+		}
+		a.acceptOK(p)
+		if got := readFile(t, a.f.Root(), "keys/"+a.n1); !bytes.Equal(got, a.f1) {
+			t.Error("keys/ does not hold K1's key file back at its name, byte for byte")
+		}
+		mustRefresh(t, a.v)
+		if st := a.v.Status(); st.OlderVault != nil {
+			t.Errorf("the older vault lasts after accepting: %+v", st.OlderVault)
+		}
+		o2, _ := testOptions(t, "accept writes back after keys/ is emptied, a second device")
+		v2, err := Open(t.Context(), a.f, a.pw(a.p1), o2)
+		if err != nil {
+			t.Fatalf("a second device's Open with the password: %v", err)
+		}
+		v2.Close()
+	})
+	t.Run("no stored copy", func(t *testing.T) {
+		a := newAcceptFixture(t, "accept refuses a write-back with no stored copy")
+		const changed = "the changed password"
+		fb := a.tv.keyFile(a.k1, 1, changed)
+		nb := putKeyFile(t, a.f, 1, fb)
+		mustRefresh(t, a.v)
+		sum := sha256.Sum256(fb)
+		if !recordedOf(loadAnchors(t, a.o.StateRoot, a.tv.ID)).sha[sum] {
+			t.Fatal("setup: the password change is not recorded")
+		}
+		a.v.Close()
+		removeKeyFiles(t, a.f.Root(), nb)
+		// The device's stored copy of the newest key file is gone too, as
+		// when no device holds it (the note beside the plan's 4.8 step 2).
+		d, err := state.Open(a.o.StateRoot, a.tv.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		kf, err := d.LoadKeyFiles()
+		if err != nil {
+			t.Fatal(err)
+		}
+		kf.Files = slices.DeleteFunc(kf.Files, func(b []byte) bool { return sha256.Sum256(b) == sum })
+		if err := d.SaveKeyFiles(kf); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.Close(); err != nil {
+			t.Fatal(err)
+		}
+		a.open()
+		if st := a.v.Status(); st.KeyFileCopiesMissing != 1 || st.OlderVault == nil {
+			t.Fatalf("setup: after a restart, %d key file copies are missing and the older vault is %+v; want 1, and an older vault", st.KeyFileCopiesMissing, st.OlderVault)
+		}
+		p := a.plan()
+		if len(p.WriteBack) != 1 || p.WriteBack[0].KeyID != a.k1.ID || p.WriteBack[0].FileGen != 1 || !p.WriteBack[0].NoCopy {
+			t.Fatalf("the plan's write-back is %+v, want K1's key file of fileGen 1, marked NoCopy", p.WriteBack)
+		}
+		before, puts := a.protected(), a.puts()
+		if _, err := a.v.AcceptFolder(t.Context(), a.pw(a.p1), p); !errors.Is(err, ErrWriteBack) {
+			t.Errorf("AcceptFolder with no stored copy of the file to write back gives %v, want ErrWriteBack", err)
+		}
+		wantKept(t, "after the refusal", before, a.protected())
+		if n := a.puts() - puts; n != 0 {
+			t.Errorf("the refused acceptance made %d PutNew calls, want none", n)
+		}
+		if st := a.v.Status(); st.OlderVault == nil {
+			t.Error("after the refused acceptance, the older vault has ended")
 		}
 	})
 }
