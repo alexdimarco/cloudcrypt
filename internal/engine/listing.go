@@ -305,6 +305,17 @@ type listSession struct {
 	segNeeds   []wire.ObjectID
 	segMissing map[wire.ObjectID]int64
 	segOver    [256]int
+	// objsTree is the tree whose kept heads the presence checks last
+	// walked (tree.Snapshot.Objects), and objPacks and objSegs what that
+	// walk found: the packs they name, with the end each must reach, and
+	// the segments their location-0x03 entries name, each in ascending
+	// order of object id, kept until the tree changes, shared and never
+	// changed (lister.objectsOf; the main Claude session's decision G17 of
+	// 2026-12-15). segNeeds is objSegs itself while Read handed over no
+	// segment.
+	objsTree *tree.Snapshot
+	objPacks []packNeed
+	objSegs  []wire.ObjectID
 	// The orphan clock (orphans.go): orphans holds the first-seen time of
 	// each orphan root the tree reported, by its node and the parent id
 	// that holds it back, within S4-10's share of the kind, what

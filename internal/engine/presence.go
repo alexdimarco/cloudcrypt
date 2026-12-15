@@ -96,27 +96,25 @@ type packNeeds struct {
 
 // packNeeds returns the packs this listing checks, taken from the tree the
 // listing merged into once, when first needed: the listing of packs/ comes
-// after that of log/, whose merges it follows (the plan's 3.2 step 8).
+// after that of log/, whose merges it follows (the plan's 3.2 step 8). The
+// tree's packs come from the walk objectsOf keeps until the tree changes.
 func (l *lister) packNeeds() *packNeeds {
 	if l.needs != nil {
 		return l.needs
 	}
 	n := &packNeeds{}
-	if t := l.v.tree; t != nil {
-		t.Objects(func(o tree.ObjectUse) bool {
-			if o.Location != format.InPack {
-				return false
-			}
-			n.list = append(n.list, packNeed{id: o.Object, end: o.End})
-			return true
-		})
-	}
+	n.list, _ = l.objectsOf(l.v.tree)
 	// The packs Read handed over, which a pack that a kept head names too
-	// takes the larger end of (lister.takeFound).
+	// takes the larger end of (lister.takeFound), in a copy of the list
+	// the walk gave, which is shared.
 	heads := len(n.list)
+	copied := false
 	for id, rn := range l.ls.readNeeds {
 		if rn.seg {
 			continue
+		}
+		if !copied {
+			n.list, copied = slices.Clone(n.list), true
 		}
 		i, ok := slices.BinarySearchFunc(n.list[:heads], id, func(p packNeed, id wire.ObjectID) int { return bytes.Compare(p.id[:], id[:]) })
 		if ok {
@@ -398,33 +396,63 @@ func (l *lister) takeFound() {
 // compareIDs orders object ids by their bytes.
 func compareIDs(a, b wire.ObjectID) int { return bytes.Compare(a[:], b[:]) }
 
+// objectsOf returns the packs that the kept heads of the tree t name, with
+// the end of the last frame each must reach, and the segments their
+// location-0x03 entries name, each in ascending order of object id, from
+// one walk of t's kept heads (tree.Snapshot.Objects) that the listing
+// session keeps until the tree changes: so the listings of log/ and of
+// packs/ walk a tree once between them, and a listing whose tree has not
+// changed since walks none (finding objects-walk-per-full-listing-unrecorded
+// of the fitness review of the plan's sub-steps 8 to 10, with finding
+// packneeds-allocs-per-listing of the review of sub-step 8's parts 6 and 7,
+// and the main Claude session's decision G17 of 2026-12-15). The slices are
+// shared and never changed, so a caller that adds to them copies them
+// first; they are clipped, so slices.Insert and append copy them too.
+func (l *lister) objectsOf(t *tree.Snapshot) (packs []packNeed, segs []wire.ObjectID) {
+	ls := l.ls
+	if t == nil {
+		return nil, nil
+	}
+	if ls.objsTree != t {
+		packs, segs = nil, nil
+		t.Objects(func(o tree.ObjectUse) bool {
+			switch o.Location {
+			case format.InPack:
+				packs = append(packs, packNeed{id: o.Object, end: o.End})
+			case format.InlineElsewhere:
+				segs = append(segs, o.Object)
+			}
+			return true
+		})
+		ls.objsTree, ls.objPacks, ls.objSegs = t, slices.Clip(packs), slices.Clip(segs)
+	}
+	return ls.objPacks, ls.objSegs
+}
+
 // startSegs begins the check of the segments that location-0x03 entries
 // name (F-176), as a listing of log/ begins: at a full listing, those that
-// the kept heads of the tree name now (tree.Snapshot.Objects), with those
-// Read handed over, in ascending order (listSession.segNeeds), each such
-// segment's first-seen time that timers held among the packs', as at Open,
-// moving to the segments' times; then, while there are any, a mark for
-// each, which the listing sets once it finds the segment at its correct
-// name (segAt).
+// the kept heads of the tree name now, from the walk objectsOf keeps until
+// the tree changes, with those Read handed over, in ascending order
+// (listSession.segNeeds), each such segment's first-seen time that timers
+// held among the packs', as at Open, moving to the segments' times; then,
+// while there are any, a mark for each, which the listing sets once it
+// finds the segment at its correct name (segAt).
 func (l *lister) startSegs() {
 	ls := l.ls
 	if l.full {
-		var need []wire.ObjectID
-		if t := l.v.tree; t != nil {
-			t.Objects(func(o tree.ObjectUse) bool {
-				if o.Location == format.InlineElsewhere {
-					need = append(need, o.Object)
-				}
-				return true
-			})
-		}
+		_, segs := l.objectsOf(l.v.tree)
+		var read []wire.ObjectID
 		for id, rn := range ls.readNeeds {
 			if rn.seg {
-				need = append(need, id)
+				read = append(read, id)
 			}
 		}
-		slices.SortFunc(need, compareIDs)
-		ls.segNeeds = slices.Compact(need)
+		ls.segNeeds = segs
+		if len(read) > 0 {
+			need := append(slices.Clone(segs), read...)
+			slices.SortFunc(need, compareIDs)
+			ls.segNeeds = slices.Compact(need)
+		}
 		for _, id := range ls.segNeeds {
 			if first, ok := ls.missing[id]; ok {
 				delete(ls.missing, id)
