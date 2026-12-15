@@ -183,7 +183,15 @@ func (l *lister) checkPacks(b byte, listed bool) {
 // and that the listing found gone: the packs of each such shard, and at a
 // full listing of every shard whose folder the listing did not find, are
 // missing; and a pack that no kept head names any more loses its time, as
-// does a shard's count past the share once it has no pack named.
+// does a shard's count past the share once it has no pack named. It loses
+// it only while the tree holds the records of every seen segment
+// (seenSet.anyUnmerged): a seen segment that could not be read, as at an
+// Open whose rebuild met its shard folder not ready, leaves out of the
+// tree the versions that name its packs, and their times stay, so a
+// restart while it cannot be read does not start their 24 hours again
+// (finding pack-time-dropped-at-open-without-its-segment of the reviews of
+// the plan's sub-step 8, parts 6 and 7). A pack no kept head names keeps
+// counting meanwhile [judgement: until every seen segment is merged].
 func (l *lister) endPacks(there func(shard string) bool, gone map[string]bool) {
 	if l.needs == nil && !l.full && len(gone) == 0 {
 		return
@@ -198,10 +206,12 @@ func (l *lister) endPacks(there func(shard string) bool, gone map[string]bool) {
 		lo = hi
 	}
 	ls := l.ls
-	for id := range ls.missing {
-		if _, ok := n.index(id); !ok {
-			delete(ls.missing, id)
-			ls.listsDirty = true
+	if !l.set.anyUnmerged() {
+		for id := range ls.missing {
+			if _, ok := n.index(id); !ok {
+				delete(ls.missing, id)
+				ls.listsDirty = true
+			}
 		}
 	}
 	for b := range ls.missingOver {
@@ -224,7 +234,10 @@ const (
 // missingData returns what Status lists of the packs missing or short for
 // Limits.Grace at now (design 5.7): the oldest missingDataList of them, by
 // first-seen time and then object id, each with the versions of the tree
-// the session merged last whose content it holds, at most missingVersions.
+// the session merged last whose content it holds, at most missingVersions,
+// copied out of what the tree gives (tree.Snapshot.Using), so the facts a
+// listing keeps hold at most missingVersions of each (finding
+// missing-data-versions-keep-using-array).
 func (v *Vault) missingData(now time.Time) []MissingDataFact {
 	type due struct {
 		id    wire.ObjectID
@@ -247,7 +260,7 @@ func (v *Vault) missingData(now time.Time) []MissingDataFact {
 		f := MissingDataFact{Object: d.id, Since: time.Unix(0, d.first)}
 		if v.tree != nil {
 			refs := v.tree.Using(d.id)
-			f.Versions = slices.Clip(refs[:min(len(refs), missingVersions)])
+			f.Versions = slices.Clone(refs[:min(len(refs), missingVersions)])
 			f.More = len(refs) - len(f.Versions)
 		}
 		out = append(out, f)

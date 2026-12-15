@@ -45,7 +45,10 @@ type Status struct {
 	// oldest first-seen first, then by object id, as the last listing found
 	// them; Waiting.DataMissing counts them all [judgement: the bound keeps
 	// what each listing reads of the tree small; the main Claude session's
-	// decision E4 of 2026-12-14 confirms it].
+	// decision E4 of 2026-12-14 confirms it]. Waiting.DataMissing counts past
+	// the grace at the time Status is called, and this list at the time of
+	// the last listing, so between listings its PastGrace can count packs
+	// this list does not hold yet (finding missing-data-caps-unpinned).
 	MissingData []MissingDataFact
 	// SetAside lists the set-aside key files (7.7 step 3).
 	SetAside []SetAsideFact

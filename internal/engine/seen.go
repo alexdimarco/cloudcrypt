@@ -317,6 +317,20 @@ func (s *seenSet) each(fn func(r *seenRow)) {
 	}
 }
 
+// anyUnmerged reports whether a row of the set holds records that belong in
+// the tree and are not there (seenRow.unmerged), so that the tree may not
+// hold every version that names a pack.
+func (s *seenSet) anyUnmerged() bool {
+	for b := range s.shards {
+		for i := range s.shards[b].rows {
+			if s.shards[b].rows[i].unmerged() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // pendingSeg is a segment a refresh merges: one admitted now, whose row the
 // refresh adds to the seen set before the first published step that shows
 // it (fresh), or a row of the seen set whose records are not in the tree
