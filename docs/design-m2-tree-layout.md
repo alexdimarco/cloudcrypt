@@ -366,6 +366,8 @@ func Decode(r io.Reader, max int64, st Store) (*Snapshot, CacheKey, error)
 
 *(Note beside the original, 2026-12-12, by an agent for the main Claude session: finding rules/rules/release-apart-overstated of the review of slice 2's fixes, MINOR. The note above, of 2026-12-11, says that the release set names roots "so that a node's winner and each of its conflict copies are released on their own". That holds for roots that different parent ids hold back. Two of them that one parent id holds back are one root, as the comment on `Root` in `internal/tree/api.go` says, with one first-seen time, and the one pair that names it releases both: a winner and a conflict copy that wait for one missing folder show together. The note of 2026-12-11 beside the M2 design's 3.2 says so, and F-207 now does too (its amendment of 2026-12-12, which names an orphan root by its node id and that parent id).)*
 
+*(Note beside the original, 2026-12-15, by an agent for the main Claude session: beside the two notes above, after the main Claude session's decision G1 of 2026-12-15 (the slice 4 plan's note of this date beside its sub-step 8): the release set has a mode, `Input.ReleaseAllBut`, and `FinishAllBut(refused, held)` is `Finish` with every orphan root released but those `held` names. `Finish`, `FinishAllBut` and `Merge` keep the release set's map by reference and never change it, so the engine's session and the tree share one copy. The cache (section 7) holds the mode in one byte after the set, its last, since `CodeVersion` 11.)*
+
 ```go
 package engine
 
