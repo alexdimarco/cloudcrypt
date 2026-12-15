@@ -822,16 +822,16 @@ func (v *Vault) inlineTable(ctx context.Context, id wire.ObjectID) (*format.Segm
 
 // segmentBytes reads the segment id whole, within the segment cap: at its
 // correct name (F-014), and, when no file is there or the file there does
-// not hash to id, a file past the cap included, at the name of each copy of
-// it that the listing identified (copyIndex), in byte order, the first whose
-// bytes hash to id giving them (F-019: a misnamed file is used exactly as if
-// it were correctly named; F-021: any copy of an object is that object; the
-// main Claude session's decision G12 of 2026-12-15). Otherwise it gives what
-// the correct name gave: missing, it waits (F-023); a file there that does
-// not hash to id, or that cannot be read now, is not delivered (F-018;
-// design 5.4, "Read errors"), and a file there that cannot be read now
-// sends Read to no copy [the decision's words: "missing or does not hash to
-// its id"].
+// not hash to id, a file past the cap included, at the name of the copy of
+// it that the listing identified (copyIndex), whose bytes must hash to id
+// too (F-019: a misnamed file is used exactly as if it were correctly
+// named; F-021: a reader uses any one of several files with the same object
+// id; the main Claude session's decision G12 of 2026-12-15). Otherwise it
+// gives what the correct name gave: missing, it waits (F-023); a file there
+// that does not hash to id, or that cannot be read now, is not delivered
+// (F-018; design 5.4, "Read errors"), and a file there that cannot be read
+// now sends Read to no copy [the decision's words: "missing or does not
+// hash to its id"].
 func (v *Vault) segmentBytes(ctx context.Context, id wire.ObjectID) ([]byte, error) {
 	b, err := readSegment(ctx, v.s, trimLog(format.SegmentPath(id)), format.SegmentMaxSize)
 	switch {
@@ -848,12 +848,12 @@ func (v *Vault) segmentBytes(ctx context.Context, id wire.ObjectID) ([]byte, err
 	default:
 		return nil, notDelivered(err)
 	}
-	for _, c := range v.copies.Load().of(id) {
-		cb, cerr := readSegment(ctx, v.s, trimLog(c.rel), format.SegmentMaxSize)
-		if ctx.Err() != nil {
+	if rel, ok := v.copies.Load().of(id); ok {
+		cb, cerr := readSegment(ctx, v.s, trimLog(rel), format.SegmentMaxSize)
+		switch {
+		case ctx.Err() != nil:
 			return nil, ctx.Err()
-		}
-		if cerr == nil && wire.ObjectIDOf(cb) == id {
+		case cerr == nil && wire.ObjectIDOf(cb) == id:
 			return cb, nil
 		}
 	}
@@ -861,20 +861,26 @@ func (v *Vault) segmentBytes(ctx context.Context, id wire.ObjectID) ([]byte, err
 }
 
 // copyIndex is the index of the copies of segments under other names that
-// the listing identified (listSession.misnamed), by object id, which Read
-// reads a segment from when its correct name holds no file or not its bytes
-// (segmentBytes; the main Claude session's decision G12 of 2026-12-15).
-// Vault.publishCopies publishes it whole, beside the copy of the keys
-// (readRing), and nothing changes it after, so Read, which never takes the
-// gate, reads it as it is.
+// the listing identified (listSession.misnamed), from object id to the name
+// of one copy, which Read reads a segment from when its correct name holds
+// no file or not its bytes (segmentBytes; the main Claude session's
+// decision G12 of 2026-12-15): of several copies of one segment, the first
+// in byte order of path, the one F-021 has doctor treat as the object when
+// no file is correctly named. So Read reads one copy at most [judgement:
+// should that one not give the segment's bytes while another would, as
+// when its folder cannot be read now, Read waits until the listing's
+// identifications change; a writer who changes a copy's bytes, keeping
+// its size and time, costs a Read one read]. Vault.publishCopies publishes
+// it whole, beside the copy of the keys (readRing), and nothing changes it
+// after, so Read, which never takes the gate, reads it as it is.
 type copyIndex struct {
-	// copies holds each identification's object id and its file's name
-	// relative to the vault folder, in ascending order of object id and
-	// then of name.
+	// copies holds, in ascending order of object id, each object id that
+	// the session identified a copy of, once, with the name of that copy
+	// relative to the vault folder.
 	copies []segCopy
 }
 
-// segCopy is one identification of a misnamed file of log/: the object id
+// segCopy is an identification of a misnamed file of log/: the object id
 // its bytes hashed to when the listing read it, and its name relative to
 // the vault folder.
 type segCopy struct {
@@ -882,18 +888,17 @@ type segCopy struct {
 	rel string
 }
 
-// of returns the copies of the segment id that x holds, in byte order of
-// name; none for a nil x.
-func (x *copyIndex) of(id wire.ObjectID) []segCopy {
+// of returns the name of the copy of the segment id that x holds, relative
+// to the vault folder, and false when it holds none, as a nil x does.
+func (x *copyIndex) of(id wire.ObjectID) (string, bool) {
 	if x == nil {
-		return nil
+		return "", false
 	}
-	lo := sort.Search(len(x.copies), func(i int) bool { return bytes.Compare(x.copies[i].id[:], id[:]) >= 0 })
-	hi := lo
-	for hi < len(x.copies) && x.copies[hi].id == id {
-		hi++
+	i, ok := slices.BinarySearchFunc(x.copies, id, func(c segCopy, id wire.ObjectID) int { return bytes.Compare(c.id[:], id[:]) })
+	if !ok {
+		return "", false
 	}
-	return x.copies[lo:hi]
+	return x.copies[i].rel, true
 }
 
 // publishCopies publishes the index of the copies of segments under other
@@ -907,8 +912,8 @@ func (x *copyIndex) of(id wire.ObjectID) []segCopy {
 // listSession.misnamed holds, which the budget of S4-11 bounds, with the
 // identifications timers.Misnamed kept within S4-10's share of the kind
 // across a restart (newListSession): its names are those strings, shared,
-// and it adds 32 bytes an entry [arithmetic: a 16-byte object id and a
-// string header].
+// and it adds at most 32 bytes an identification [arithmetic: a 16-byte
+// object id and a string header].
 func (v *Vault) publishCopies() {
 	ls := v.list
 	if ls == nil || !ls.copiesChanged {
@@ -922,6 +927,7 @@ func (v *Vault) publishCopies() {
 	slices.SortFunc(x.copies, func(a, b segCopy) int {
 		return cmp.Or(bytes.Compare(a.id[:], b.id[:]), strings.Compare(a.rel, b.rel))
 	})
+	x.copies = slices.CompactFunc(x.copies, func(a, b segCopy) bool { return a.id == b.id })
 	v.copies.Store(x)
 }
 
