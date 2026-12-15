@@ -198,7 +198,12 @@ type historyRun struct {
 // batches, and historyBatchBytes, counting its array of views whole and
 // each view's bases, name and chunk list, and holds at least one view
 // (decision J26, finding batches-outside-bound of the check of the
-// history-limit design).
+// history-limit design). So where the room is less than a view, beside a
+// set larger than the limit or beside batches that fill it, each batch
+// holds one view, and a run whose set another derivation dropped between
+// two of its batches derives it again for each version it gives: a cost
+// the dated notes of 2026-12-15 beside the slice 4 plan's note of
+// 2026-12-11 under its 2.2 measure.
 func (h *historyRun) batch() ([]VersionView, bool, error) {
 	b := h.s.bound
 	if err := b.lock(h.ctx); err != nil {
