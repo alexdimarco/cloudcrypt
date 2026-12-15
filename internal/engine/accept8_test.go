@@ -162,10 +162,13 @@ func TestAcceptIncompleteIsDurable(t *testing.T) {
 // rebuilt from the rows kept, the store fails each read of 3-1's segment,
 // as a passing error does. The rebuild marks each row unmerged before it
 // reads it (Vault.rebuild), so 3-1's row stays unmerged, and the
-// acceptance still succeeds, the view showing neither folder; once reads
-// work again, the next refresh, whose listing is full, merges 3-1's segment,
-// with 2-1 still gone. F-211 is the rule the rebuild during the session
-// keeps (its tree from the rows kept).
+// acceptance still succeeds, the view showing neither folder; since the
+// view showed 3-1 before the acceptance, it stays report-only for it,
+// Status naming its segment (decision J35 of 2026-12-15); once reads work
+// again, the next refresh, whose listing is full, merges 3-1's segment,
+// with 2-1 still gone, and the view is no longer report-only. F-211 is the
+// rule the rebuild during the session keeps (its tree from the rows
+// kept).
 //
 // Rules: F-211.
 // Break it by: in Vault.rebuild, leave a row it cannot read marked merged
@@ -210,10 +213,14 @@ func TestAcceptRebuildRechecksUnreadRow(t *testing.T) {
 	if !unmerged || inView(a.v, format.NodeID{3, 1}) || inView(a.v, format.NodeID{2, 1}) {
 		t.Errorf("right after the acceptance: 3-1's row unmerged %v, the view shows 3-1 %v and 2-1 %v; want the row unmerged and neither folder", unmerged, inView(a.v, format.NodeID{3, 1}), inView(a.v, format.NodeID{2, 1}))
 	}
+	st := a.v.Status()
+	if named := slices.ContainsFunc(st.ReportOnly.Segments, func(s SegmentRef) bool { return s.ObjectID == wire.ObjectIDOf(s3) }); !a.v.Snapshot().ReportOnly() || !hasStop(st, StopReportOnly) || !named {
+		t.Errorf("right after the acceptance: the view report-only %v, StopReportOnly %v, Status names 3-1's segment %v; want all three, 3-1's versions having left the view unlisted (decision J35)", a.v.Snapshot().ReportOnly(), hasStop(st, StopReportOnly), named)
+	}
 	a.clock.Advance(time.Minute)
 	mustRefresh(t, a.v)
-	if !inView(a.v, format.NodeID{3, 1}) || inView(a.v, format.NodeID{2, 1}) {
-		t.Errorf("at the next refresh, the view shows 3-1 %v and 2-1 %v; want 3-1 merged again and 2-1 still gone", inView(a.v, format.NodeID{3, 1}), inView(a.v, format.NodeID{2, 1}))
+	if !inView(a.v, format.NodeID{3, 1}) || inView(a.v, format.NodeID{2, 1}) || a.v.Snapshot().ReportOnly() {
+		t.Errorf("at the next refresh, the view shows 3-1 %v and 2-1 %v, report-only %v; want 3-1 merged again, 2-1 still gone, and not report-only", inView(a.v, format.NodeID{3, 1}), inView(a.v, format.NodeID{2, 1}), a.v.Snapshot().ReportOnly())
 	}
 }
 

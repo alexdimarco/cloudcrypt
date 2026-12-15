@@ -10,6 +10,7 @@ import (
 	"cmp"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
@@ -119,11 +120,15 @@ type LockedFact struct {
 // also report-only while the tree is rebuilt (Status.Rebuilding).
 type ReportOnlyFact struct {
 	// Segments lists each seen segment that is missing, or that has been
-	// present but not delivered for Limits.Grace, 24 hours (F-222, M2-D18):
-	// at most 1,024 of them, those whose first-missing times are oldest
-	// first, then by object id; More counts the rest (the main Claude
-	// session's decision D5 of 2026-12-14, against decision Q3's memory
-	// limit).
+	// present but not delivered for Limits.Grace, 24 hours (F-222, M2-D18),
+	// and each that accepting the folder kept, whose versions the view
+	// showed before it and that the tree's rebuild could not read, so they
+	// left the view, until it is read again or a later acceptance drops it
+	// (the main Claude session's decision J35 of 2026-12-15): at most 1,024
+	// of them, those whose first-missing times are oldest first, the time of
+	// the verdict standing in for none, then by object id; More counts the
+	// rest (the main Claude session's decision D5 of 2026-12-14, against
+	// decision Q3's memory limit).
 	Segments []SegmentRef
 	More     int
 	// OtherVault is true when no key file present carries the recorded
@@ -415,14 +420,15 @@ func (v *Vault) Status() Status {
 			st.MissingData = append(st.MissingData, m)
 		}
 	}
-	seen := v.provisional.Load()
+	seen, hidden := v.provisional.Load(), false
 	if sf := v.sfacts.Load(); sf != nil {
 		st.ReportOnly.Segments, st.ReportOnly.More = slices.Clone(sf.segs), sf.more
-		seen = seen || sf.reportOnly
+		seen = seen || sf.reportOnly && len(sf.segs)+sf.more > sf.hidden
+		hidden = sf.hidden > 0
 	}
 	st.Stops = f.stops()
-	if seen || f.otherVault {
-		st.Stops = append(st.Stops, WriteStop{Reason: StopReportOnly, Detail: reportOnlyDetail(seen, f.otherVault)})
+	if seen || hidden || f.otherVault {
+		st.Stops = append(st.Stops, WriteStop{Reason: StopReportOnly, Detail: reportOnlyDetail(seen, hidden, f.otherVault)})
 	}
 	if lf != nil && lf.held > 0 {
 		st.Stops = append(st.Stops, WriteStop{Reason: StopNewerFormat, Detail: "an admitted segment holds a change from a newer CloudCrypt"})
@@ -509,21 +515,27 @@ func (f *keyFacts) stops() []WriteStop {
 // of 2026-12-14): a seen segment missing, or not delivered for
 // Limits.Grace (seen), by the sentinel's last verdict or by the provisional
 // one a listing under way set (Vault.provisional), which may come before
-// Status.ReportOnly lists the segment; or keys/ holding another vault's
-// key files and none of this vault's (other; M2R-26). It names no file
-// (5.8).
-func reportOnlyDetail(seen, other bool) string {
+// Status.ReportOnly lists the segment; a seen segment that accepting the
+// folder kept and could not read again, so its versions left the view
+// (hidden; rowHidden, the main Claude session's decision J35 of
+// 2026-12-15); or keys/ holding another vault's key files and none of this
+// vault's (other; M2R-26). It names no file (5.8).
+func reportOnlyDetail(seen, hidden, other bool) string {
 	const (
 		segs  = "a segment this device merged is missing from the vault folder, or not delivered for 24 hours"
+		kept  = "a segment kept by accepting the folder could not be read again, so its versions left the view"
 		vault = "the vault folder holds another vault's key files and none of this vault's"
 	)
-	switch {
-	case seen && other:
-		return segs + "; " + vault
-	case seen:
-		return segs
+	var parts []string
+	for _, p := range []struct {
+		on   bool
+		text string
+	}{{seen, segs}, {hidden, kept}, {other, vault}} {
+		if p.on {
+			parts = append(parts, p.text)
+		}
 	}
-	return vault
+	return strings.Join(parts, "; ")
 }
 
 // waitCount counts first-seen times (5.8): how many, the oldest, and how

@@ -38,17 +38,23 @@ func seenGone(v *Vault, id wire.ObjectID) bool {
 // 8's verdict), a segment missing at once, and one whose file at its name
 // is not delivered only once 24 hours have passed since its first-missing
 // time; a row still within its grace is kept, so its segment merges if it
-// arrives whole. Right after each acceptance, before any refresh, the view
-// is no longer report-only and Status lists no segment behind report-only,
-// the sentinel's verdict being judged again over the rows kept (finding
+// arrives whole. Right after each acceptance, before any refresh, Status
+// lists no segment that counted behind report-only, the sentinel's verdict
+// being judged again over the rows kept (finding
 // report-only-right-after-accept; the main Claude session's decision J18
-// of 2026-12-15). PROTOTYPE: a case of TestAcceptResultNamesOwnVersions.
+// of 2026-12-15): past B's grace, the view is no longer report-only; within
+// it, B's row, which the acceptance keeps and whose versions the view
+// showed before, cannot be read by the acceptance's rebuild, its file cut
+// in half, so the view stays report-only for it and Status names B's
+// segment alone (decision J35 of 2026-12-15, which changed this case's
+// expectation, a view no longer report-only, that J18 had given it).
+// PROTOTYPE: a case of TestAcceptResultNamesOwnVersions.
 //
 // Rules: F-188, F-018.
 // Break it by: keep every row whose file is listed at its correct name,
 // delivered or not, as the accept-whole prototype's missingRows did; or, in
 // AcceptFolder, leave the sentinel's verdict of step 0's listing standing
-// after the seen reset (drop the call of rejudge).
+// after the seen reset (drop the calls of rejudge).
 func TestAcceptDropsRowsThatCount(t *testing.T) {
 	a := newAcceptFixture(t, "accept drops the rows that count")
 	segA := a.tv.segmentOf(a.k1, 2, 1, [32]byte{}, folderPut(2, 1, 1))
@@ -78,7 +84,13 @@ func TestAcceptDropsRowsThatCount(t *testing.T) {
 				when, a.v.Snapshot().ReportOnly(), hasStop(st, StopReportOnly), len(st.ReportOnly.Segments), st.ReportOnly.More)
 		}
 	}
-	rightAfter("within B's grace")
+	// Within B's grace, B's row is kept and its versions left the view, its
+	// file cut in half: the view stays report-only for it, Status naming
+	// B's segment alone, no row that counted (decisions J18 and J35).
+	if st := a.v.Status(); !a.v.Snapshot().ReportOnly() || !hasStop(st, StopReportOnly) || len(st.ReportOnly.Segments) != 1 || st.ReportOnly.More != 0 || st.ReportOnly.Segments[0].ObjectID != idB {
+		t.Errorf("right after accepting within B's grace: the view report-only %v, StopReportOnly %v, Status.ReportOnly lists %+v and %d more; want report-only for B's segment alone, kept and not read again (decision J35), no row that counted (decision J18)",
+			a.v.Snapshot().ReportOnly(), hasStop(st, StopReportOnly), st.ReportOnly.Segments, st.ReportOnly.More)
+	}
 	if !seenGone(a.v, idA) || seenGone(a.v, idB) {
 		t.Errorf("after accepting within B's grace: A gone %v, B gone %v; want A gone and B kept", seenGone(a.v, idA), seenGone(a.v, idB))
 	}

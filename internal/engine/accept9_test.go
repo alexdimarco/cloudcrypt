@@ -305,3 +305,125 @@ func TestCacheKeyNamesGoneRowTreeHolds(t *testing.T) {
 		t.Errorf("after a reopen, the view shows 2-1 %v and 3-1 %v; want 3-1, and not 2-1, whose row is gone", inView(a.v, format.NodeID{2, 1}), inView(a.v, format.NodeID{3, 1}))
 	}
 }
+
+// TestAcceptKeptUnreadRowStaysReportOnly checks that a row the acceptance
+// keeps, whose versions the view showed before it and which its rebuild
+// cannot read, keeps the view report-only until it merges again or a later
+// acceptance drops it, Status naming it (finding
+// kept-arriving-hidden-after-accept of the review of sub-step 11's landing;
+// the main Claude session's decision J35 of 2026-12-15, its option 1). In a
+// keyless writer's order: folders 2-1 and 3-1 each have a segment, merged;
+// the writer removes 2-1's and, a minute later, zero-fills 3-1's at its
+// name, so a refresh finds 2-1's missing and 3-1's not delivered, within its
+// grace. Accepting drops 2-1's row, listing its version, and keeps 3-1's,
+// still arriving, which the rebuild cannot read: right after it, and at
+// refreshes a minute and an hour later, the view is report-only, shows
+// neither folder, and Status lists StopReportOnly and names 3-1's segment
+// alone; no view published from the acceptance on that is not report-only
+// lacks 3-1 until it merges again or is listed. Then either:
+//   - 3-1's segment arrives whole: the next refresh merges it, and the view
+//     shows 3-1 and is not report-only; or
+//   - its grace ends: the view is report-only for it, and a later
+//     acceptance drops it and lists its version, the view no longer
+//     report-only.
+//
+// F-018 and F-188 (a file not delivered is never an error for 24 hours) are
+// the rules of the row kept; F-222, report-only, stays in
+// ci/rules-later.txt until slice 5, so they are the closest rules (decision
+// Q7).
+//
+// Rules: F-018, F-188.
+// Break it by: in AcceptFolder, leave unmarked the rows the tree from before
+// the acceptance held (drop markHeld: the view right after the acceptance is
+// not report-only and lacks 3-1); or publish the rebuilt view with no
+// provisional verdict (drop the provisional mark before the rebuild: during
+// the acceptance a view that is not report-only lacks 3-1); or, in judge,
+// leave a hidden row out of the verdict (the view turns not report-only at
+// the refresh a minute later, 3-1 still unread).
+func TestAcceptKeptUnreadRowStaysReportOnly(t *testing.T) {
+	for _, arrives := range []bool{true, false} {
+		name := "its grace ends and a later acceptance drops it"
+		if arrives {
+			name = "the segment arrives whole"
+		}
+		t.Run(name, func(t *testing.T) {
+			a := newAcceptFixture(t, "accept keeps an unread row report-only")
+			s2 := a.tv.segmentOf(a.k1, 2, 1, [32]byte{}, folderPut(2, 1, 1))
+			s3 := a.tv.segmentOf(a.k1, 3, 1, [32]byte{}, folderPut(3, 1, 1))
+			id3 := wire.ObjectIDOf(s3)
+			plantFile(t, a.f.Root(), "log/"+segName(s2), s2)
+			plantFile(t, a.f.Root(), "log/"+segName(s3), s3)
+			mustRefresh(t, a.v)
+			v3 := versionOf(t, a, s3)
+			a.v.Close()
+			log := newViewLog(format.NodeID{3, 1})
+			a.o.published = log.note
+			a.open()
+			if err := os.Remove(filepath.Join(a.f.Root(), "log", filepath.FromSlash(segName(s2)))); err != nil {
+				t.Fatal(err)
+			}
+			a.clock.Advance(time.Minute)
+			plantFile(t, a.f.Root(), "log/"+segName(s3), make([]byte, len(s3)))
+			a.clock.Advance(time.Minute)
+			mustRefresh(t, a.v)
+			p := a.plan()
+			if len(p.Missing) != 1 || p.Missing[0].ObjectID != wire.ObjectIDOf(s2) || p.StillArriving != 1 {
+				t.Fatalf("setup: the plan drops %+v and counts %d still arriving; want 2-1's segment dropped and 3-1's arriving", p.Missing, p.StillArriving)
+			}
+			log.mark("hidden")
+			a.acceptOK(p)
+			hidden := func(when string) {
+				t.Helper()
+				st := a.v.Status()
+				named := slices.ContainsFunc(st.ReportOnly.Segments, func(s SegmentRef) bool { return s.ObjectID == id3 })
+				if !a.v.Snapshot().ReportOnly() || !hasStop(st, StopReportOnly) || !named || len(st.ReportOnly.Segments)+st.ReportOnly.More != 1 {
+					t.Errorf("%s: the view report-only %v, StopReportOnly %v, Status names 3-1's segment %v among %d and %d more; want report-only, the stop, and 3-1's segment alone named",
+						when, a.v.Snapshot().ReportOnly(), hasStop(st, StopReportOnly), named, len(st.ReportOnly.Segments), st.ReportOnly.More)
+				}
+				if inView(a.v, format.NodeID{2, 1}) || inView(a.v, format.NodeID{3, 1}) {
+					t.Errorf("%s: the view shows 2-1 %v and 3-1 %v; want neither", when, inView(a.v, format.NodeID{2, 1}), inView(a.v, format.NodeID{3, 1}))
+				}
+			}
+			hidden("right after the acceptance")
+			for _, d := range []time.Duration{time.Minute, time.Hour} {
+				a.clock.Advance(d)
+				mustRefresh(t, a.v)
+				hidden(fmt.Sprintf("a refresh %v later", d))
+			}
+			if arrives {
+				plantFile(t, a.f.Root(), "log/"+segName(s3), s3)
+				a.clock.Advance(a.o.Limits.FullListing + 1)
+				mustRefresh(t, a.v)
+				log.mark("merged")
+				if !inView(a.v, format.NodeID{3, 1}) || a.v.Snapshot().ReportOnly() || hasStop(a.v.Status(), StopReportOnly) {
+					t.Errorf("once 3-1's segment arrived whole, after a refresh: 3-1 in the view %v, report-only %v, StopReportOnly %v; want 3-1 merged again, nothing report-only",
+						inView(a.v, format.NodeID{3, 1}), a.v.Snapshot().ReportOnly(), hasStop(a.v.Status(), StopReportOnly))
+				}
+			} else {
+				a.clock.Advance(a.o.Limits.Grace)
+				mustRefresh(t, a.v)
+				if !a.v.Snapshot().ReportOnly() {
+					t.Error("past its grace, 3-1's segment not delivered does not hold the view report-only")
+				}
+				p := a.plan()
+				if len(p.Missing) != 1 || p.Missing[0].ObjectID != id3 {
+					t.Fatalf("past its grace the plan drops %+v, want 3-1's segment", p.Missing)
+				}
+				// From this acceptance's save of accepted on, 3-1's version
+				// is listed; the views before it, of its step 0, are
+				// report-only, 3-1's row counting.
+				log.mark("listed")
+				r := a.acceptOK(p)
+				if !listsVersion(r, v3) || a.v.Snapshot().ReportOnly() || hasStop(a.v.Status(), StopReportOnly) {
+					t.Errorf("the later acceptance lists 3-1's version %v, the view report-only %v, StopReportOnly %v; want it listed, nothing report-only",
+						listsVersion(r, v3), a.v.Snapshot().ReportOnly(), hasStop(a.v.Status(), StopReportOnly))
+				}
+			}
+			for _, s := range log.views("hidden") {
+				if !s.reportOnly && !s.shows {
+					t.Error("before 3-1's segment merged again or was listed, a view that is not report-only lacked 3-1")
+				}
+			}
+		})
+	}
+}

@@ -41,7 +41,9 @@ package engine
 // design. Not here yet: J11's two cases of 11.4. The fixes after the
 // build's reviews (the main Claude session's decisions J34 to J40 of
 // 2026-12-15): step 6 lets go of the tree before the seen reset, and the
-// closing key-file pass follows the rebuild (J34).
+// closing key-file pass follows the rebuild (J34); a kept row whose
+// versions the view showed and that the rebuild cannot read keeps the view
+// report-only until it is read again or dropped (J35; rowHidden).
 
 import (
 	"bytes"
@@ -1030,6 +1032,10 @@ func (v *Vault) AcceptFolder(ctx context.Context, u Unlocker, p AcceptPlan) (res
 	// failed-accept-keeps-dropped-tree and
 	// accept-error-after-seen-reset-keeps-dropped-versions).
 	v.unpublishTree()
+	// The rows that tree held are marked, so that the rebuild leaves each it
+	// cannot read hidden, holding the view report-only until it is read
+	// again or a later acceptance drops it (markHeld; decision J35).
+	held := v.markHeld()
 	// The seen reset, with the damaged seen/xx files and seen/tags of step
 	// 7, then seen/tags.
 	if err := v.resetSeen(live, pl.dropped, acc.own, dmg, cands, copies); err != nil {
@@ -1047,6 +1053,14 @@ func (v *Vault) AcceptFolder(ctx context.Context, u Unlocker, p AcceptPlan) (res
 	// Status no longer show report-only for the rows the acceptance dropped
 	// (rejudge; the main Claude session's decision J18 of 2026-12-15).
 	v.rejudge(now)
+	// Until the rebuild has shown which rows the tree held it cannot read,
+	// the views it publishes are report-only, as a listing's provisional
+	// verdict makes them, the verdict being judged again after it
+	// (decision J35).
+	if held && v.sent != nil {
+		v.sent.provisional = true
+		v.provisional.Store(true)
+	}
 	// The result is made once, and the list in state's form dropped, before
 	// the tree is rebuilt (finding accept-memory-past-q3).
 	result := resultOf(&acc.Accepted)
@@ -1063,17 +1077,27 @@ func (v *Vault) AcceptFolder(ctx context.Context, u Unlocker, p AcceptPlan) (res
 	// rows it cannot read stay unmerged, since Vault.rebuild marks each row
 	// unmerged before it reads it, a dependency of this step on sub-step
 	// 9's rebuild (decision J20), their shard folders listed again, and the
-	// next listing is full (decision G5), so a later refresh merges them;
-	// the rebuilt view's release state is settled before it is published
-	// (decision G1); and the next write of the cache is forced. A rebuild
-	// that fails gives its error, what the acceptance saved staying, and
-	// leaves the placeholder, which shows no version the acceptance
-	// dropped; the next refresh tries again, at once after the end of the
-	// context or another error, and once Limits.FullListing has passed
-	// after a failure of the history file (decisions G6 and G26).
+	// next listing is full (decision G5), so a later refresh merges them
+	// once they are delivered; those of them whose records the tree from
+	// before the acceptance held are hidden (rowHidden; decision J35); the
+	// rebuilt view's release state is settled before it is published
+	// (decision G1), report-only while any row is held; and the next write
+	// of the cache is forced. A rebuild that fails gives its error, what the
+	// acceptance saved staying, and leaves the placeholder, which shows no
+	// version the acceptance dropped; the next refresh tries again, at once
+	// after the end of the context or another error, and once
+	// Limits.FullListing has passed after a failure of the history file
+	// (decisions G6 and G26), its rebuild hiding the held rows it cannot
+	// read.
 	if _, err := v.rebuildInSession(live, now, false); err != nil {
 		return AcceptResult{}, err
 	}
+	// The verdict is judged again with the rows the rebuild left hidden:
+	// while any is, the view stays report-only and Status names each; else
+	// the rebuilt view is published again, not report-only for them
+	// (decision J35).
+	v.rejudge(now)
+	v.republish()
 	// The session's own key-file pass, on the anchors accepted, gives the
 	// facts Status reports (Locked, an older vault, the set-aside list). It
 	// comes after the rebuild, so a pass that fails, as when keys/ cannot be
@@ -1901,7 +1925,12 @@ func (v *Vault) resetSeen(ctx context.Context, dropped []wire.ObjectID, own []st
 		name := fmt.Sprintf("seen/%02x", b)
 		var out *state.SeenShard
 		var restored []state.SeenEntry
+		// prior holds the rows of a damaged shard that the tree from before
+		// the acceptance held (rowHeld), whose mark a row restored for the
+		// same segment takes (decision J35).
+		var prior map[wire.ObjectID]bool
 		if dmg.seen[b] {
+			prior = v.heldIn(b)
 			v.clearShard(b)
 			var err error
 			if restored, err = v.restoreShard(ctx, b, cands, copies, &fold, dropped); err != nil {
@@ -1939,13 +1968,17 @@ func (v *Vault) resetSeen(ctx context.Context, dropped []wire.ObjectID, own []st
 			}
 		}
 		for i := range restored {
-			v.seen.add(&restored[i], rowUnmerged)
-			v.list.dropNamed(wire.ObjectID(restored[i].ObjectID()))
+			id := wire.ObjectID(restored[i].ObjectID())
+			r := v.seen.add(&restored[i], rowUnmerged)
+			if r.flags&rowGone == 0 && (prior[id] || holds(v.cache.only, id)) {
+				r.flags |= rowHeld
+			}
+			v.list.dropNamed(id)
 		}
 	}
 	for _, id := range dropped {
 		if r := v.seen.row(id); r != nil {
-			r.flags |= rowGone
+			r.flags = r.flags&^(rowHeld|rowHidden) | rowGone
 		}
 	}
 	for i := range own {
@@ -1988,12 +2021,14 @@ func (v *Vault) resetSeen(ctx context.Context, dropped []wire.ObjectID, own []st
 // sub-steps 11 and 12; the main Claude session's decision J18 of
 // 2026-12-15): a gone row never counts and keeps no first-missing time, as
 // judge has it (M2R-8); a row the last verdict counted (rowCounts) still
-// counts, with the time it keeps, or now when its shard kept none; any
-// other row, a restored one among them, counts no more than the last
-// verdict said, the next listing, which is full after S4-7, judging it.
-// Status and every view published from now take the verdict, as after a
-// listing (showVerdict); the sentinel/xx files whose times changed are
-// saved at the next listing's save.
+// counts, with the time it keeps, or now when its shard kept none; a row
+// an acceptance kept and could not read again (rowHidden; the main Claude
+// session's decision J35 of 2026-12-15) holds the verdict report-only, as
+// judge has it, without counting; any other row, a restored one among
+// them, counts no more than the last verdict said, the next listing, which
+// is full after S4-7, judging it. Status and every view published from now
+// take the verdict, as after a listing (showVerdict); the sentinel/xx files
+// whose times changed are saved at the next listing's save.
 func (v *Vault) rejudge(now time.Time) {
 	s := v.sent
 	if s == nil {
@@ -2005,22 +2040,59 @@ func (v *Vault) rejudge(now time.Time) {
 		sh := &v.seen.shards[b]
 		for i := range sh.rows {
 			r := &sh.rows[i]
-			switch {
-			case r.flags&rowGone != 0:
+			if r.flags&rowGone != 0 {
 				r.flags &^= rowCounts
 				s.clear(byte(b), i)
-			case r.flags&rowCounts != 0:
-				first := s.timeOf(byte(b), i)
-				if first == 0 {
-					first = at
-				}
-				vl.add(pick{first: first, ref: SegmentRef{Tag: v.seen.tag(r), Seq: r.seq, ObjectID: r.id}})
+				continue
+			}
+			first := s.timeOf(byte(b), i)
+			if first == 0 {
+				first = at
+			}
+			pk := pick{first: first, ref: SegmentRef{Tag: v.seen.tag(r), Seq: r.seq, ObjectID: r.id}}
+			if r.flags&rowCounts != 0 {
+				vl.add(pk)
+			} else {
+				vl.addHidden(r, pk)
 			}
 		}
 	}
 	vl.done(s)
-	v.sfacts.Store(&sentFacts{segs: s.segs, more: s.more, reportOnly: s.reportOnly})
+	v.sfacts.Store(s.facts())
 	v.provisional.Store(false)
+}
+
+// markHeld marks rowHeld on each row of the seen set, not gone, whose
+// records the tree from before the acceptance holds, merged, as step 6
+// begins, so that the acceptance's rebuild leaves rowHidden each of them it
+// cannot read (rebuildInSession; the main Claude session's decision J35 of
+// 2026-12-15); a row step 7 restores in a damaged seen/xx file takes the
+// mark of the row it replaces, or of a segment of the loaded cache that the
+// seen set lacked (resetSeen). It reports whether the tree held any row
+// or such a segment.
+func (v *Vault) markHeld() bool {
+	held := len(v.cache.only) > 0
+	v.seen.each(func(r *seenRow) {
+		if r.flags&(rowGone|rowUnmerged) == 0 {
+			r.flags |= rowHeld
+			held = true
+		}
+	})
+	return held
+}
+
+// heldIn returns the object ids of the rows of shard b of the seen set
+// marked rowHeld (markHeld), held only while step 7 writes that shard's
+// damaged seen/xx file again (resetSeen).
+func (v *Vault) heldIn(b byte) map[wire.ObjectID]bool {
+	m := map[wire.ObjectID]bool{}
+	sh := &v.seen.shards[b]
+	for i := range sh.rows {
+		if r := &sh.rows[i]; r.flags&rowHeld != 0 {
+			m[r.id] = true
+		}
+	}
+	return m
 }
 
 // lowerTags returns t with the entry of each tag of lower, by the seen set's

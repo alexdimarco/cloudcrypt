@@ -596,8 +596,11 @@ func (v *Vault) heldMissing() bool {
 // refresh's listing is full (Vault.rebuild; decision G5), which merges a
 // row found delivered under any name, in any shard folder it lists; their
 // shard folders are also marked to be listed, for a refresh whose listing
-// leaves a folder stood in for out and is not full. The rebuilt tree's
-// release state is settled
+// leaves a folder stood in for out and is not full. A row whose records the
+// tree from before an acceptance held (rowHeld) that it could not read is
+// hidden, holding the views report-only until it is read again, and a row
+// it read is hidden no more (rowHidden; the main Claude session's decision
+// J35 of 2026-12-15). The rebuilt tree's release state is settled
 // at now, the refresh's time, before it is published (Vault.settled; the
 // main Claude session's decision G1 of 2026-12-15). A rebuild that fails,
 // or whose settling fails, leaves the placeholder and no tree, and gives
@@ -642,9 +645,20 @@ func (v *Vault) rebuildInSession(ctx context.Context, now time.Time, wait bool) 
 		return published, err
 	}
 	v.tree, v.rebuildFailed = t, time.Time{}
+	// A row the tree from before an acceptance held (rowHeld) that the
+	// rebuild could not read is hidden, and a row it read is no longer
+	// (rowHidden; the main Claude session's decision J35 of 2026-12-15).
 	v.seen.each(func(r *seenRow) {
-		if r.unmerged() {
+		held := r.flags&rowHeld != 0
+		r.flags &^= rowHeld
+		switch {
+		case r.unmerged():
 			v.list.recheck[shardNames[r.id[0]]] = true
+			if held {
+				r.flags |= rowHidden
+			}
+		case r.flags&rowUnmerged == 0:
+			r.flags &^= rowHidden
 		}
 	})
 	v.publishView(v.tree)

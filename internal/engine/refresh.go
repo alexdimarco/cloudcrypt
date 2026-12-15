@@ -512,7 +512,7 @@ func (v *Vault) merge(ctx context.Context, pend map[wire.ObjectID]*pendingSeg, n
 		}
 		for _, p := range in {
 			if r := v.seen.row(p.id); r != nil {
-				r.flags &^= rowUnmerged
+				r.flags &^= rowUnmerged | rowHidden
 			}
 		}
 		v.cache.merged += len(in)

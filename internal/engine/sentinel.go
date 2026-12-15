@@ -109,6 +109,23 @@ const (
 	// PROTOTYPE of the revision of sub-step 11, finding
 	// sentinel-gives-no-full-verdict).
 	rowCounts
+	// rowHidden: accepting the folder kept the row, whose records the tree
+	// from before the acceptance held, and the tree's rebuild could not read
+	// it, so its versions left the view, named in no accepted list (finding
+	// kept-arriving-hidden-after-accept of the review of sub-step 11's
+	// landing; the main Claude session's decision J35 of 2026-12-15, its
+	// option 1). Until a merge or a rebuild reads it again (Vault.merge,
+	// rebuildInSession), or a later acceptance drops it (resetSeen), the
+	// verdict holds the view report-only for it and Status names it, though
+	// it does not count toward what accepting drops (judge, rejudge): the
+	// acceptance keeps such a row while it is still arriving, and drops it
+	// once it counts.
+	rowHidden
+	// rowHeld: the tree from before an acceptance held the row's records,
+	// marked as the acceptance's step 6 begins (Vault.markHeld); the next
+	// rebuild during the session that ends makes a row it could not read
+	// rowHidden, and clears the mark (rebuildInSession).
+	rowHeld
 )
 
 // here marks that this listing found the row's file at its correct name,
@@ -172,9 +189,12 @@ type sentinel struct {
 	// more the count of the rest. provisional is set during a listing once a
 	// row of a shard folder it listed whole, or found gone, is missing by
 	// the same rule, so the views published after it are report-only.
+	// hidden counts the rows of the verdict that hold it report-only only
+	// as rows an acceptance kept and could not read again (rowHidden;
+	// decision J35).
 	reportOnly, provisional bool
 	segs                    []SegmentRef
-	more, listCap           int
+	more, listCap, hidden   int
 }
 
 // newSentinel returns the sentinel of a session whose options are o and
@@ -640,9 +660,12 @@ func (h *picks) Pop() any {
 // counts as past the grace (the plan's 5.7); a time ahead of now, after the
 // clock went back, is set to now (design 6.4). A gone row (M2R-8) never
 // counts and keeps no time. The view is report-only while a row is
-// missing, or not delivered for Limits.Grace since its first-missing time;
-// the oldest listCap of those rows are kept for Status, by a bounded
-// selection, and the rest counted.
+// missing, or not delivered for Limits.Grace since its first-missing time,
+// and while a row an acceptance kept could not be read again (rowHidden;
+// the main Claude session's decision J35 of 2026-12-15), which does not
+// count toward what accepting drops, with its first-missing time, or the
+// listing's time when it keeps none; the oldest listCap of those rows are
+// kept for Status, by a bounded selection, and the rest counted.
 func (l *lister) judge() {
 	s := l.v.sent
 	at := max(l.now.UnixNano(), 1)
@@ -658,9 +681,11 @@ func (l *lister) judge() {
 				s.clear(byte(b), i)
 				continue
 			}
+			ref := SegmentRef{Tag: l.set.tag(r), Seq: r.seq, ObjectID: r.id}
 			vd := l.verdict(r, byte(b), own)
 			if vd == rowPresent {
 				s.clear(byte(b), i)
+				vl.addHidden(r, pick{first: at, ref: ref})
 				continue
 			}
 			first, fresh, past := s.clock(byte(b), i, at)
@@ -668,10 +693,11 @@ func (l *lister) judge() {
 				s.set(byte(b), i, at, len(sh.rows))
 			}
 			if vd == rowWaiting && !past && at-first < grace {
+				vl.addHidden(r, pick{first: first, ref: ref})
 				continue
 			}
 			r.flags |= rowCounts
-			vl.add(pick{first: first, ref: SegmentRef{Tag: l.set.tag(r), Seq: r.seq, ObjectID: r.id}})
+			vl.add(pick{first: first, ref: ref})
 		}
 	}
 	vl.done(s)
@@ -682,9 +708,10 @@ func (l *lister) judge() {
 // them, in a heap whose top is the newest, and the count of every row that
 // counts toward report-only.
 type verdictList struct {
-	h     picks
-	total int
-	cap   int
+	h      picks
+	total  int
+	cap    int
+	hidden int
 }
 
 func newVerdictList(listCap int) *verdictList {
@@ -704,8 +731,20 @@ func (vl *verdictList) add(pk pick) {
 	}
 }
 
-// done makes the selection s's verdict: report-only while a row counts,
-// the oldest of them for Status, and the count of the rest.
+// addHidden adds the row r of pk, which does not count toward what
+// accepting drops, as add does when an acceptance kept it and could not
+// read it again (rowHidden; decision J35), and counts it in hidden.
+func (vl *verdictList) addHidden(r *seenRow, pk pick) {
+	if r.flags&rowHidden == 0 {
+		return
+	}
+	vl.hidden++
+	vl.add(pk)
+}
+
+// done makes the selection s's verdict: report-only while a row counts, or
+// is hidden (addHidden), the oldest of them for Status, and the count of
+// the rest.
 func (vl *verdictList) done(s *sentinel) {
 	slices.SortFunc(vl.h, func(a, b pick) int {
 		switch {
@@ -721,7 +760,7 @@ func (vl *verdictList) done(s *sentinel) {
 		s.segs[i] = pk.ref
 	}
 	s.more = vl.total - len(vl.h)
-	s.reportOnly, s.provisional = vl.total > 0, false
+	s.reportOnly, s.provisional, s.hidden = vl.total > 0, false, vl.hidden
 }
 
 // showVerdict makes the sentinel's verdict, judged once a listing of log/
@@ -745,9 +784,14 @@ func (v *Vault) showVerdict(atOpen bool) (published bool, err error) {
 	if !atOpen {
 		published = v.republish()
 	}
-	v.sfacts.Store(&sentFacts{segs: v.sent.segs, more: v.sent.more, reportOnly: v.sent.reportOnly})
+	v.sfacts.Store(v.sent.facts())
 	v.provisional.Store(v.sent.provisional)
 	return published, err
+}
+
+// facts returns what s's last verdict gives Status.
+func (s *sentinel) facts() *sentFacts {
+	return &sentFacts{segs: s.segs, more: s.more, reportOnly: s.reportOnly, hidden: s.hidden}
 }
 
 // clock returns the first-missing time of row i of shard b, not present,
@@ -769,11 +813,13 @@ func (s *sentinel) clock(b byte, i int, at int64) (first int64, fresh, past bool
 // sentFacts is what the sentinel's last verdict gives Status: the oldest
 // seen segments behind report-only, how many more there are, and whether
 // it holds the view report-only, for StopReportOnly (the main Claude
-// session's decision E5 of 2026-12-14).
+// session's decision E5 of 2026-12-14); hidden counts those of them that
+// an acceptance kept and could not read again (rowHidden; decision J35).
 type sentFacts struct {
 	segs       []SegmentRef
 	more       int
 	reportOnly bool
+	hidden     int
 }
 
 // shardPrefix returns the first byte of the object ids whose shard name the
