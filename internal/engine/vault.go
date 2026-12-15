@@ -124,8 +124,8 @@ type Options struct {
 	// that asks for a rebuild (the plan's 2.4 and 3.3).
 	histFault func(gen [16]byte, write bool) error
 	// acceptCaps lowers the budget of the accepted list (acceptedBudget), so
-	// a test reaches it with a few versions; nil gives the default.
-	// PROTOTYPE of the revision of sub-step 11.
+	// a test reaches it with a few versions; nil gives the default (the
+	// revision of sub-step 11).
 	acceptCaps *acceptedBudget
 }
 
@@ -584,7 +584,7 @@ func (v *Vault) publishKeys(res *passResult) (published bool) {
 	v.anchors = res.anchors
 	f := res.facts
 	f.stateDamaged, f.stateNewer = len(v.ss.damaged) > 0, len(v.ss.newer) > 0
-	// PROTOTYPE of sub-step 11: Status lists the set-aside key files.
+	// Status lists the set-aside key files (sub-step 11).
 	for _, s := range res.anchors.SetAside {
 		f.setAside = append(f.setAside, SetAsideFact{KeyFile: wire.ObjectID(s.ObjectID), Date: time.Unix(0, s.Date).UTC()})
 	}

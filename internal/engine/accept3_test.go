@@ -6,8 +6,9 @@
 
 package engine
 
-// PROTOTYPE tests of the revision of sub-step 11: step 1's anchors as
-// saved, and the key half of step 7, the rebuild of anchors and keyfiles.
+// Tests of the revision of sub-step 11, first written for its prototype:
+// step 1's anchors as saved, and the key half of step 7, the rebuild of
+// anchors and keyfiles.
 
 import (
 	"bytes"
@@ -152,7 +153,7 @@ func notStopped(t *testing.T, when string, v *Vault) {
 //     written, also once the recorded key file is back, until the vault is
 //     opened again, after which accepting rebuilds keyfiles.
 //
-// PROTOTYPE: cases of TestAcceptWithDamagedState.
+// Cases of TestAcceptWithDamagedState.
 //
 // Rules: F-213, F-022.
 // Break it by: rebuild anchors from the folder's key files only, ignoring

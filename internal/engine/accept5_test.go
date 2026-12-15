@@ -6,7 +6,7 @@
 
 package engine
 
-// PROTOTYPE tests of the "step7" prototype: the rest of accepting step 7
+// Tests first written for the "step7" prototype: the rest of accepting step 7
 // (the slice 4 plan's 4.8 step 7 and design 7.7's table), the rows of
 // TestAcceptWithDamagedState that the key half left, and the refusal of
 // every durable file of a newer schema.
@@ -224,7 +224,7 @@ func (a *acceptFixture) settled(when string) {
 // id, under its correct name), F-102 and F-104 (a fresh tag of 16 random
 // bytes, sequence 1, a zero previous hash) and F-108 (seen/tags) are the
 // rules these cases touch; no rule covers local state's own files (the
-// plan's decision Q15). PROTOTYPE (step7).
+// plan's decision Q15).
 //
 // Rules: F-012, F-014, F-102, F-104, F-108.
 // Break it by: refuse in AcceptFolder every damaged durable file but anchors
@@ -523,7 +523,7 @@ func versionOf(t *testing.T, a *acceptFixture, b []byte) [32]byte {
 // accepting), refused, accepted, the manifest and anchors (keyfiles is
 // TestAcceptRebuildsKeyState's); and that the plan lists the file as newer.
 // F-108 is the closest rule (decision Q7; no rule covers local state's own
-// files, the plan's decision Q15). PROTOTYPE (step7).
+// files, the plan's decision Q15).
 //
 // Rules: F-108.
 // Break it by: let stateRefusal pass a durable file of a newer schema.
@@ -589,7 +589,7 @@ func TestAcceptRefusesNewerState(t *testing.T) {
 // once S4-7 has ended. Before the step7 prototype, ownGone judged it gone, so
 // the device listed its version and never merged it again (a finding of the
 // step7 prototype, own-present-under-s4-7-judged-gone). F-012 and F-014 are
-// the rules of a segment delivered at its correct name. PROTOTYPE (step7).
+// the rules of a segment delivered at its correct name.
 //
 // Rules: F-012, F-014.
 // Break it by: judge an own segment with no seen row from the listing's

@@ -585,8 +585,8 @@ func (v *Vault) repairSeenTags(ctx context.Context) error {
 	}
 	// A crash between an acceptance's seen/xx files and its seen/tags leaves
 	// a tag whose highest merged row is gone; the tag comes down to the rows
-	// kept, as the acceptance would have saved it (lowerTags; PROTOTYPE of
-	// the revision of sub-step 11, finding seen-tags-lowering-not-crash-safe).
+	// kept, as the acceptance would have saved it (lowerTags; the revision
+	// of sub-step 11, finding seen-tags-lowering-not-crash-safe).
 	lowered, err := v.lowerGoneTops()
 	if err != nil {
 		return err

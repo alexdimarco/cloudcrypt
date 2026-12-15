@@ -106,7 +106,7 @@ const (
 	// report-only, missing or not delivered for Limits.Grace since its
 	// first-missing time, or past the times its shard keeps; accepting the
 	// folder drops exactly these rows (the slice 4 plan's 4.8 steps 5 and 6;
-	// PROTOTYPE of the revision of sub-step 11, finding
+	// the revision of sub-step 11, finding
 	// sentinel-gives-no-full-verdict).
 	rowCounts
 	// rowHidden: accepting the folder kept the row, whose records the tree

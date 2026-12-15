@@ -475,7 +475,7 @@ type keyFacts struct {
 	// (keyPass.otherVault; M2R-26), so every view is report-only
 	// (Vault.viewReportOnly).
 	otherVault bool
-	// setAside lists the set-aside key files (PROTOTYPE of sub-step 11).
+	// setAside lists the set-aside key files (sub-step 11).
 	setAside []SetAsideFact
 }
 

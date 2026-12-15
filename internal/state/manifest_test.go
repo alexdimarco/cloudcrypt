@@ -392,8 +392,8 @@ func TestManifestMissingBesideOwnFilesOnly(t *testing.T) {
 // durable files of which a copy is present, a file missing in both copies
 // left out and the manifest itself never listed, as RebuildManifest would
 // name them, and it writes nothing, the manifest staying damaged. Accepting
-// the folder reads it to find the own files then (PROTOTYPE of the M2 slice
-// 4 plan's 4.8 step 7, its step7 prototype).
+// the folder reads it to find the own files then (the M2 slice 4 plan's
+// 4.8 step 7, from its step7 prototype).
 // Break it by: in DurablePresent, return the names the manifest lists.
 func TestDurablePresentWithoutManifest(t *testing.T) {
 	d, root := openTest(t)

@@ -6,10 +6,11 @@
 
 package engine
 
-// PROTOTYPE tests of sub-step 11 (the slice 4 plan's 6.9), the core cases
-// of each, written on a scratch copy of 2ce153c and ported unchanged to
-// 8f26e92 by the revision (revise-11-12), but for TestAcceptRefusesBlindBinding's
-// expected error.
+// Tests of sub-step 11 (the slice 4 plan's 6.9), the core cases of each,
+// first written for its prototype on a scratch copy of 2ce153c and ported
+// unchanged to 8f26e92 by the revision (revise-11-12), but for
+// TestAcceptRefusesBlindBinding's expected error, then landed with the port
+// of sub-step 11.
 
 import (
 	"bytes"
@@ -110,7 +111,7 @@ func asideSHAs(tb testing.TB, root string, vault [16]byte) map[[32]byte]bool {
 // ErrOtherVault (M2R-26); a correct password typed while its key file is
 // still arriving gets an error of class wire.Waiting (M2R-21). In each
 // case nothing is written: no PutNew in the vault folder and no durable
-// state file changed. PROTOTYPE.
+// state file changed.
 //
 // Rules: F-171, F-213.
 // Break it by: accept a keychain key in AcceptFolder.
@@ -190,7 +191,7 @@ func TestAcceptNeedsFreshUnlock(t *testing.T) {
 // planted the same way, a key replacement, set aside by a second
 // acceptance, leaves the list once Unlock records it (F-225); and the
 // entry of a planted file that has left the folder is dropped at the next
-// acceptance (S4-12). PROTOTYPE.
+// acceptance (S4-12).
 //
 // Scenario: SC-35 (partial).
 // Rules: F-081.
@@ -275,7 +276,7 @@ func TestPlantedKeyFileSetAside(t *testing.T) {
 // byte, the older vault ends, and a second device opens with the recovery
 // key on the current key; with other bytes at that name for over 24 hours,
 // the file goes under "-restored-" and 16 hexadecimal characters, the
-// other bytes staying. PROTOTYPE. Two cases follow the main Claude
+// other bytes staying. Two cases follow the main Claude
 // session's decision J46 of 2026-12-15 (finding
 // nocopy-refusal-and-emptied-keys-untested of the review of sub-step 11).
 // "keys/ emptied", the plan's 6.9 row: after the only key file leaves
@@ -451,7 +452,7 @@ func TestAcceptWritesBackCurrentKeyFile(t *testing.T) {
 // its nodes; a reopen gives the same list through PendingAccepted, and
 // AckAccepted removes what the caller confirms; a crash partway through the
 // seen reset leaves the list pending, and a second acceptance lists both
-// rounds once each. F-129 is the closest rule (decision Q7). PROTOTYPE.
+// rounds once each. F-129 is the closest rule (decision Q7).
 //
 // Rules: F-129.
 // Break it by: take the dropped versions from the tree instead of the facts
@@ -597,7 +598,7 @@ func TestAcceptResultNamesOwnVersions(t *testing.T) {
 // while a key file of K1 at a higher fileGen, from a password change this
 // device never met, is there: Open with its password opens read-only, its
 // pass blind; AcceptFolder with the same password refuses with
-// ErrUncheckable and writes nothing. PROTOTYPE: a case of
+// ErrUncheckable and writes nothing. A case of
 // TestAcceptWithDamagedState. Changed by the revision of sub-steps 11 and
 // 12 (revise-11-12): the expected error was ErrStaleKey, and is
 // ErrUncheckable, the accept-whole design's open item 1 as recommended,
@@ -643,7 +644,7 @@ func TestAcceptRefusesBlindBinding(t *testing.T) {
 // ErrStaleKey; accepting the folder with K2b's password is refused the same
 // way, writing nothing; accepting with K2a's password sets K2b's key file
 // aside, so neither the next refresh nor the next Open shows Locked.
-// PROTOTYPE: a case of TestPlantedKeyFileSetAside.
+// A case of TestPlantedKeyFileSetAside.
 //
 // Rules: F-081, F-213.
 // Break it by: make the Locked check ignore the set-aside list.

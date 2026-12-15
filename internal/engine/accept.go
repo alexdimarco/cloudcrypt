@@ -465,7 +465,7 @@ func (l *nodeList) add(id format.NodeID) {
 }
 
 // keysReading is what an acceptance's own reading of keys/ finds (the slice
-// 4 plan's 4.8 step 3 and S4-12; PROTOTYPE of the revision of sub-step 11,
+// 4 plan's 4.8 step 3 and S4-12; the revision of sub-step 11,
 // findings flood-past-key-cap-never-clears,
 // folded-locking-files-never-set-aside and
 // set-aside-entry-dropped-while-not-delivered of the checks of the

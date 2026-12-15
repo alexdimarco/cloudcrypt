@@ -650,7 +650,7 @@ func (d *Dir) LoadManifest() ([]string, error) {
 // the manifest left out, in sorted order: the names RebuildManifest would
 // write, whatever the manifest says (6.1, M2R-25). Accepting the folder reads
 // it to find the own files while the manifest is damaged and cannot name
-// them (design 7.7; PROTOTYPE of the M2 slice 4 plan's 4.8 step 7). It writes
+// them (design 7.7; the M2 slice 4 plan's 4.8 step 7). It writes
 // nothing.
 func (d *Dir) DurablePresent() ([]string, error) {
 	d.mu.Lock()

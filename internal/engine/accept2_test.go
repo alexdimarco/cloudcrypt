@@ -6,9 +6,10 @@
 
 package engine
 
-// PROTOTYPE tests of the revision of sub-steps 11 and 12 (revise-11-12),
-// each a case of a test of the slice 4 plan's 6.9, folded from the two
-// checks of the accept-whole design.
+// Tests of the revision of sub-steps 11 and 12 (revise-11-12), first
+// written for its prototype, each a case of a test of the slice 4 plan's
+// 6.9, folded from the two checks of the accept-whole design, then landed
+// with the port of sub-step 11.
 
 import (
 	"crypto/sha256"
@@ -48,7 +49,7 @@ func seenGone(v *Vault, id wire.ObjectID) bool {
 // in half, so the view stays report-only for it and Status names B's
 // segment alone (decision J35 of 2026-12-15, which changed this case's
 // expectation, a view no longer report-only, that J18 had given it).
-// PROTOTYPE: a case of TestAcceptResultNamesOwnVersions.
+// A case of TestAcceptResultNamesOwnVersions.
 //
 // Rules: F-188, F-018.
 // Break it by: keep every row whose file is listed at its correct name,
@@ -148,7 +149,7 @@ func lockedNow(v *Vault) bool { return len(v.Status().Locked) > 0 }
 // set-aside-entry-dropped-while-not-delivered); one that has left the
 // folder loses it (S4-12, Q20), while those past the cap keep theirs. Past
 // Rule E's budget, lowered to 3, accepting refuses with ErrSetAsideFull and
-// writes nothing. PROTOTYPE: a case of TestPlantedKeyFileSetAside.
+// writes nothing. A case of TestPlantedKeyFileSetAside.
 //
 // Rules: F-081, F-018.
 // Break it by: judge, in the acceptance's own reading of keys/, only the
@@ -246,7 +247,7 @@ func TestAcceptSetsAsideFloodPastKeyCap(t *testing.T) {
 // (F-191); accepting with the recovery key, which opens its recovery slot
 // (F-083), records it once, so keyfiles holds one copy of it, the next
 // refresh shows no Locked and records no failed state write, and a reopen
-// with the password keeps it recorded. PROTOTYPE: a case of
+// with the password keeps it recorded. A case of
 // TestPlantedKeyFileSetAside.
 //
 // Rules: F-083, F-076.
@@ -294,7 +295,7 @@ func TestAcceptRecordsWeakerSettingsFileOnce(t *testing.T) {
 // write-back, and an acceptance made for another reason, a planted key
 // file, makes no PutNew call; once it has not been delivered for 24 hours,
 // the plan lists it under another name and accepting writes it back so.
-// PROTOTYPE: a case of TestAcceptWritesBackCurrentKeyFile.
+// A case of TestAcceptWritesBackCurrentKeyFile.
 //
 // Rules: F-154, F-018.
 // Break it by: count a recorded key file listed at its name while it
@@ -374,7 +375,7 @@ func listsVersion(r AcceptResult, ver [32]byte) bool {
 // hours; so bytes at its name that are not its own, a truncated upload,
 // hide it only for those 24 hours, after which accepting lists its version;
 // and a version listed and confirmed with AckAccepted is not listed again
-// by a later acceptance. PROTOTYPE: a case of
+// by a later acceptance. A case of
 // TestAcceptResultNamesOwnVersions. F-129 (the version ids listed) is the
 // closest rule, as for that test's row, with F-018 for when a file counts
 // as delivered; F-226, accepting the folder, stays in ci/rules-later.txt
@@ -448,7 +449,7 @@ func seenTagHighest(t *testing.T, a *acceptFixture, tag [16]byte) (uint64, bool)
 // down to the rows kept, so this device's next seen list claims no dropped
 // segment (F-197); and after a crash between the seen/xx files and
 // seen/tags, the next Open brings it down, as its repair of the plan's 3.5
-// brings a tag up. PROTOTYPE: a case of TestAcceptResultNamesOwnVersions.
+// brings a tag up. A case of TestAcceptResultNamesOwnVersions.
 // F-129 is the closest rule, as for that test's row (decision Q7): F-197,
 // which the lowered tags serve, and F-226, accepting the folder, stay in
 // ci/rules-later.txt.
@@ -516,7 +517,7 @@ func TestAcceptLowersSeenTags(t *testing.T) {
 // holds, AckAccepted saves nothing and refuses with an error wrapping
 // state.ErrDamaged, so the caller knows its confirmation was not kept; and
 // a failed read of accepted by PendingAccepted is noted in
-// Status.LastStateWriteFailure (M2R-55). PROTOTYPE: a case of
+// Status.LastStateWriteFailure (M2R-55). A case of
 // TestAcceptResultNamesOwnVersions. F-129 (the version ids a confirmation
 // names) is the closest rule, as for that test's row; F-226, accepting the
 // folder, stays in ci/rules-later.txt until slice 6, and no rule covers
@@ -579,7 +580,7 @@ func TestAckAcceptedUnderDamagedState(t *testing.T) {
 // compares the whole mirror with the view; PendingAccepted gives the same
 // after a reopen. Here the budget is lowered to 3 versions and 2 segments,
 // and an acceptance drops one own segment of 2 versions and three other
-// devices' segments of 2 versions each. PROTOTYPE: a case of
+// devices' segments of 2 versions each. A case of
 // TestAcceptResultNamesOwnVersions. F-129 (the version ids listed) is the
 // closest rule, as for that test's row; F-226, accepting the folder, stays
 // in ci/rules-later.txt until slice 6 (decision Q7).

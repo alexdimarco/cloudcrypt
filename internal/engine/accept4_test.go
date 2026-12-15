@@ -6,7 +6,7 @@
 
 package engine
 
-// PROTOTYPE tests of the "step7" prototype: the two MAJOR fixes of the
+// Tests first written for the "step7" prototype: the two MAJOR fixes of the
 // checks of the revision of sub-steps 11 and 12 that the revision left
 // (per-row-maps-break-q3 with accept-holds-every-dropped-seen-entry, and
 // s4-7-carry-reachable-before-m7, the latter a case of
@@ -86,7 +86,7 @@ func (a *acceptFixture) dropChain(n int) [][]byte {
 // reset, while the plan's Missing and AcceptResult's Unknown, for a dropped
 // segment whose facts file is lost, carry each segment's tag and sequence
 // number. F-103 and F-129 are the closest rules (decision Q7): the sequence
-// numbers and version ids listed. PROTOTYPE (step7).
+// numbers and version ids listed.
 //
 // Rules: F-103, F-129.
 // Break it by: load the seen entries of the dropped rows again
@@ -147,7 +147,7 @@ func TestAcceptReadsDroppedRowsFromMemory(t *testing.T) {
 // node apart, measured with runtime.MemStats (allocations do not depend on
 // the machine's load); the plan lists the 1,024 smallest nodes, NodesMore
 // counting the versions of the others. F-129 is the closest rule (decision
-// Q7). PROTOTYPE (step7).
+// Q7).
 //
 // Rules: F-129.
 // Break it by: collect the nodes of every dropped version in a map, as
