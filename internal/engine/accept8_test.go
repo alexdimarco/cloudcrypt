@@ -12,7 +12,11 @@ package engine
 
 import (
 	"crypto/sha256"
+	"os"
+	"path/filepath"
 	"testing"
+
+	"github.com/alexdimarco/cloudcrypt/internal/wire"
 )
 
 // TestSetAsideKeyFilesRankLast checks the rank of a set-aside key file
@@ -66,4 +70,78 @@ func TestSetAsideKeyFilesRankLast(t *testing.T) {
 		t.Fatalf("Open with the owner's new password, the set-aside files still in keys/: %v", err)
 	}
 	v.Close()
+}
+
+// TestAcceptIncompleteIsDurable checks that the accepted list keeps its
+// Incomplete mark on disk (findings incomplete-cleared-by-ack and
+// incomplete-not-durable of the checks of the revision of sub-steps 11 and
+// 12; the main Claude session's decision J17 of 2026-12-15): with the
+// budget lowered to 1 version and 2 segments, an acceptance drops three
+// other devices' segments of 2 versions each, whose versions do not fit, so
+// two segments go into Unknown and the third finds no room: the result is
+// Incomplete. After AckAccepted confirms one segment of Unknown and the
+// vault is opened again, PendingAccepted still says Incomplete, and so does
+// a later acceptance that drops nothing; once the caller confirms the whole
+// list, the mark is gone, after a reopen too. F-129 is the closest rule
+// (decision Q7).
+//
+// Rules: F-129.
+// Break it by: in AckAccepted, clear the Incomplete mark at any
+// confirmation, whatever is left of the list; or, in acceptedList, start
+// the list without the mark of the list pending.
+func TestAcceptIncompleteIsDurable(t *testing.T) {
+	a := newAcceptFixture(t, "accept incomplete is durable")
+	a.v.Close()
+	a.o.acceptCaps = &acceptedBudget{versions: 1, unknown: 2}
+	a.open()
+	var segs [][]byte
+	for tag := byte(2); tag <= 4; tag++ {
+		seg := a.tv.segmentOf(a.k1, tag, 1, [32]byte{}, folderPut(tag, 1, 1), folderPut(tag, 2, 2))
+		plantFile(t, a.f.Root(), "log/"+segName(seg), seg)
+		segs = append(segs, seg)
+	}
+	mustRefresh(t, a.v)
+	for _, seg := range segs {
+		if err := os.Remove(filepath.Join(a.f.Root(), "log", filepath.FromSlash(segName(seg)))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustRefresh(t, a.v)
+	r := a.accept(a.pw(a.p1))
+	if len(r.Versions) != 0 || len(r.Unknown) != 2 || !r.Incomplete {
+		t.Fatalf("the acceptance lists %d versions and %d segments in Unknown, Incomplete %v; want 0, 2 and true, so this case does not hold", len(r.Versions), len(r.Unknown), r.Incomplete)
+	}
+	pending := func(when string) AcceptResult {
+		t.Helper()
+		p, err := a.v.PendingAccepted()
+		if err != nil {
+			t.Fatalf("%s: PendingAccepted: %v", when, err)
+		}
+		return p
+	}
+	if err := a.v.AckAccepted(nil, []wire.ObjectID{r.Unknown[0].ObjectID}); err != nil {
+		t.Fatalf("AckAccepted of one segment: %v", err)
+	}
+	if p := pending("after a partial AckAccepted"); len(p.Unknown) != 1 || !p.Incomplete {
+		t.Errorf("after AckAccepted of one segment of Unknown, PendingAccepted gives %d segments, Incomplete %v; want 1 and true: a dropped segment is still named nowhere", len(p.Unknown), p.Incomplete)
+	}
+	a.v.Close()
+	a.open()
+	if p := pending("after a reopen"); len(p.Unknown) != 1 || !p.Incomplete {
+		t.Errorf("after a partial AckAccepted and a reopen, PendingAccepted gives %d segments, Incomplete %v; want 1 and true", len(p.Unknown), p.Incomplete)
+	}
+	if r2 := a.accept(a.pw(a.p1)); len(r2.Unknown) != 1 || !r2.Incomplete {
+		t.Errorf("a later acceptance that drops nothing gives %d segments, Incomplete %v; want 1 and true", len(r2.Unknown), r2.Incomplete)
+	}
+	if err := a.v.AckAccepted(nil, []wire.ObjectID{r.Unknown[1].ObjectID}); err != nil {
+		t.Fatalf("AckAccepted of the rest: %v", err)
+	}
+	if p := pending("after the whole list is confirmed"); len(p.Versions)+len(p.Unknown) != 0 || p.Incomplete {
+		t.Errorf("once the whole list is confirmed, PendingAccepted gives %d versions, %d segments, Incomplete %v; want an empty list, not Incomplete", len(p.Versions), len(p.Unknown), p.Incomplete)
+	}
+	a.v.Close()
+	a.open()
+	if p := pending("after the whole list is confirmed and a reopen"); p.Incomplete {
+		t.Error("once the whole list is confirmed, PendingAccepted after a reopen still says Incomplete")
+	}
 }

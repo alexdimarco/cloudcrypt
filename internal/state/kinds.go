@@ -564,6 +564,11 @@ func encodeAccepted(a *Accepted) ([]byte, error) {
 		e.raw(s.Tag[:])
 		e.u64(s.Seq)
 	})
+	// The Incomplete mark ends the body (the main Claude session's decision
+	// J17 of 2026-12-15). It came into schema 1's body of accepted before
+	// any build that writes accepted left development, so no file without
+	// it is read [judgement].
+	e.flag(a.Incomplete)
 	return e.finish()
 }
 
@@ -576,6 +581,7 @@ func decodeAccepted(body []byte) (*Accepted, error) {
 	a.Unknown = readList(r, maxAcceptedSegments, acceptedSegSize, "segments with versions unknown", func(r *reader) AcceptedSegment {
 		return AcceptedSegment{ObjectID: r.id16(), Tag: r.id16(), Seq: r.u64()}
 	})
+	a.Incomplete = r.flag()
 	if err := r.done(); err != nil {
 		return nil, err
 	}

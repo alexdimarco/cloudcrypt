@@ -413,6 +413,13 @@ type Accepted struct {
 	// (M2R-9's residual) [judgement: the note names them and gives no
 	// file for them].
 	Unknown []AcceptedSegment
+	// Incomplete marks a list that could not hold every acceptance whole:
+	// since the caller last confirmed the whole list, an entry found no
+	// room within the engine's budget, so a segment that left the view may
+	// be named nowhere. The engine clears it only once the caller confirms
+	// the whole list (the main Claude session's decision J17 of 2026-12-15,
+	// for M2's slice 4).
+	Incomplete bool
 }
 
 // AcceptedVersion is one version that left the view when the person

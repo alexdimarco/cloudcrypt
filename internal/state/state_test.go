@@ -234,6 +234,9 @@ func sampleAccepted() *Accepted {
 	return &Accepted{
 		Versions: []AcceptedVersion{{Version: fill32(0xe1), Node: fill16(0x41), Kind: 0x03, Own: true}, {Version: fill32(0xe3), Node: fill16(0x43), Kind: 0x02}},
 		Unknown:  []AcceptedSegment{{ObjectID: fill16(0xcd), Tag: fill16(0x24), Seq: 4}},
+		// Incomplete came with the main Claude session's decision J17 of
+		// 2026-12-15, set so the sample still has every field set.
+		Incomplete: true,
 	}
 }
 

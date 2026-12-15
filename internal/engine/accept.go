@@ -23,10 +23,12 @@ package engine
 // a newer schema pass, as timers; and the swap of rings publishes the copy
 // that Read uses again (sub-step 10). AcceptFolder rebuilds the tree as a
 // rebuild during the session does, unpublishing first (rebuildInSession;
-// decision J31). Not here yet: decisions J2, J9 and J17 to J22; J11's two
-// cases of 11.4; of J23, the crash-order test and the own versions of own
-// segments with gone rows listed again when accepted is damaged; and the
-// dated notes the decisions ask for.
+// decision J31). The gaps the port left, closed since: set-aside key files
+// rank last within S4-11's cap of keys/ (J9, caps.go); the accepted list
+// keeps its Incomplete mark (J17). Not here yet: decisions J2 and J18 to
+// J22; J11's two cases of 11.4; of J23, the crash-order test and the own
+// versions of own segments with gone rows listed again when accepted is
+// damaged; and the dated notes the decisions ask for.
 
 import (
 	"bytes"
@@ -134,11 +136,16 @@ type DamagedFile struct {
 type AcceptResult struct {
 	Versions []AcceptedVersion
 	Unknown  []AcceptedSegment
-	// Incomplete: the list holds as many segments in Unknown as its budget
-	// allows (acceptedBudget), so segments that left the view may be named
+	// Incomplete: since the caller last confirmed the whole list, an entry
+	// of an acceptance found no room within the list's budget
+	// (acceptedBudget), so segments that left the view may be named
 	// nowhere; M3 then compares the whole mirror with the view before it
 	// confirms anything [judgement: the name, and the rule, are the
-	// owner's to confirm with the budget].
+	// owner's to confirm with the budget]. The mark is kept in accepted,
+	// after a restart and a partial AckAccepted too, and is cleared only
+	// once the caller confirms the whole list (the main Claude session's
+	// decision J17 of 2026-12-15; findings incomplete-cleared-by-ack and
+	// incomplete-not-durable).
 	Incomplete bool
 }
 
@@ -146,7 +153,7 @@ type AcceptResult struct {
 // 5.7, lowered to fit decision Q3; finding accepted-list-memory-over-q3):
 // versions, and segments with their versions unknown. Past the versions, a
 // segment's versions go whole into Unknown, own segments first; past the
-// segments, the result is Incomplete.
+// segments, the list is marked Incomplete (decision J17).
 type acceptedBudget struct {
 	versions, unknown int
 }
@@ -941,7 +948,7 @@ func (v *Vault) AcceptFolder(ctx context.Context, u Unlocker, p AcceptPlan) (res
 	}
 	// The result is made once, and the list in state's form dropped, before
 	// the tree is rebuilt (finding accept-memory-past-q3).
-	result := resultOf(&acc.Accepted, v.o.acceptBudget())
+	result := resultOf(&acc.Accepted)
 	acc = nil
 	// The session's own key-file pass, on the anchors accepted, gives the
 	// facts Status reports (Locked, an older vault, the set-aside list).
@@ -1340,16 +1347,14 @@ func marks(a *state.Anchors, sup map[[16]byte]bool, present map[[sha256.Size]byt
 // files (decision Q9); then the versions of the dropped segments, from
 // their facts files. One entry per version id and one Unknown entry per
 // segment.
-// newAccepted is the list step 5 saves, and whether this acceptance added
-// to the entries pending.
+// newAccepted is the list step 5 saves, and whether this acceptance
+// changed the list pending: added to its entries, or marked it Incomplete.
 type newAccepted struct {
 	state.Accepted
 	added bool
 	// own holds the gone entries of the own segments no seen row held
 	// (ownGone), which step 6 saves.
 	own []state.SeenEntry
-	// incomplete: a segment found no room in Unknown.
-	incomplete bool
 }
 
 // acceptBudget returns the budget of the accepted list [judgement, for the
@@ -1387,6 +1392,7 @@ func (v *Vault) acceptedList(ctx context.Context, dropped []wire.ObjectID, now t
 	if pending != nil {
 		out.Versions = slices.Clone(pending.Versions)
 		out.Unknown = slices.Clone(pending.Unknown)
+		out.Incomplete = pending.Incomplete
 		for _, x := range out.Versions {
 			seenV[x.Version] = true
 		}
@@ -1397,9 +1403,10 @@ func (v *Vault) acceptedList(ctx context.Context, dropped []wire.ObjectID, now t
 	budget := v.o.acceptBudget()
 	// addFacts lists a segment's versions whole from its facts file, within
 	// the versions budget, or else the segment in Unknown, within that
-	// budget, or else marks the list Incomplete; a missing or damaged facts
-	// file puts the segment in Unknown (M2R-9's residual). The id sets are
-	// bounded by the budget [judgement: about 2 MiB at 2^15 versions].
+	// budget, or else marks the list Incomplete, a mark the list keeps until
+	// the caller confirms all of it (decision J17); a missing or damaged
+	// facts file puts the segment in Unknown (M2R-9's residual). The id sets
+	// are bounded by the budget [judgement: about 2 MiB at 2^15 versions].
 	addFacts := func(id wire.ObjectID, own bool, tag [16]byte, seq uint64) {
 		fs, err := v.ss.dir.LoadFacts(id)
 		if err == nil && fs != nil {
@@ -1430,8 +1437,8 @@ func (v *Vault) acceptedList(ctx context.Context, dropped []wire.ObjectID, now t
 			seenS[id] = true
 			res.added = true
 			out.Unknown = append(out.Unknown, state.AcceptedSegment{ObjectID: id, Tag: tag, Seq: seq})
-		default:
-			res.incomplete = true
+		case !out.Incomplete:
+			out.Incomplete, res.added = true, true
 		}
 	}
 	ownGone, err := v.ownGone(ctx, dropped, now, dmg, cands, copies)
@@ -1805,11 +1812,10 @@ func mapsKeys[K comparable, V any](m map[K]V) func(func(K) bool) {
 	}
 }
 
-// resultOf returns the stored list as an AcceptResult: Incomplete when
-// Unknown is at its budget, which a list keeps durably without a field of
-// its own [judgement].
-func resultOf(a *state.Accepted, b acceptedBudget) AcceptResult {
-	r := AcceptResult{Incomplete: len(a.Unknown) >= b.unknown}
+// resultOf returns the stored list as an AcceptResult, with the list's
+// Incomplete mark (decision J17).
+func resultOf(a *state.Accepted) AcceptResult {
+	r := AcceptResult{Incomplete: a.Incomplete}
 	for _, x := range a.Versions {
 		r.Versions = append(r.Versions, AcceptedVersion{Version: format.VersionID(x.Version), Node: format.NodeID(x.Node), Kind: format.RecordKind(x.Kind), Own: x.Own})
 	}
@@ -1832,11 +1838,14 @@ func (v *Vault) PendingAccepted() (res AcceptResult, err error) {
 	if err != nil {
 		return AcceptResult{}, failed(fmt.Errorf("engine: loading accepted: %w", err), true)
 	}
-	return resultOf(a, v.o.acceptBudget()), nil
+	return resultOf(a), nil
 }
 
 // AckAccepted removes from the stored list the versions and segments the
-// caller confirms (M2R-9). Ids the list does not hold are ignored. While
+// caller confirms (M2R-9). Ids the list does not hold are ignored. The
+// list's Incomplete mark is cleared once no entry is left, the caller
+// having confirmed the whole list, and kept while any is (decision J17;
+// finding incomplete-cleared-by-ack). While
 // S4-7 holds nothing is saved, and it refuses with an error wrapping
 // state.ErrDamaged, or state.ErrNewer when no file is damaged, so the
 // caller knows the confirmation was not kept (the accept-whole design's
@@ -1870,8 +1879,13 @@ func (v *Vault) AckAccepted(versions []format.VersionID, unknown []wire.ObjectID
 	n := len(a.Versions) + len(a.Unknown)
 	a.Versions = slices.DeleteFunc(a.Versions, func(x state.AcceptedVersion) bool { return drop[x.Version] })
 	a.Unknown = slices.DeleteFunc(a.Unknown, func(x state.AcceptedSegment) bool { return dropS[x.ObjectID] })
-	if len(a.Versions)+len(a.Unknown) == n {
+	left := len(a.Versions) + len(a.Unknown)
+	cleared := a.Incomplete && left == 0
+	if left == n && !cleared {
 		return nil
+	}
+	if cleared {
+		a.Incomplete = false
 	}
 	if err := v.ss.dir.SaveAccepted(a); err != nil {
 		return failed(fmt.Errorf("engine: saving accepted: %w", err), false)
