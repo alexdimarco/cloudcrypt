@@ -119,7 +119,11 @@ func notStopped(t *testing.T, when string, v *Vault) {
 //     accepting with the current password, anchors records no planted file
 //     and KeyForKeychain gives the current key, right after and after the
 //     next refresh (the swap of the main Claude session's decision J16 of
-//     2026-12-15, finding s4-7-carry-reachable-before-m7);
+//     2026-12-15, finding s4-7-carry-reachable-before-m7); and the plan,
+//     judging the key files against anchors as stored, not by what that
+//     session authenticated, lists the planted file, which accepting sets
+//     aside, so nothing Locks right after accepting (finding
+//     s4-7-accept-leaves-planted-file-locking; decision J40 of 2026-12-15);
 //   - anchors lost, keyfiles intact, the newest key file of the current
 //     key gone from keys/ and the session opened with the older password:
 //     the plan computes its write-back over anchors seeded from the stored
@@ -160,7 +164,10 @@ func notStopped(t *testing.T, when string, v *Vault) {
 // as before decision J39 (the plan shows the write-back of K1's file of
 // fileGen 0, which accepting does not make); or add to them every key file
 // the session authenticated, whatever the key (the planted file hides the
-// write-back of K1's file of fileGen 1).
+// write-back of K1's file of fileGen 1); or, in readKeysForAccept, judge
+// the key files while S4-7 holds by the session's anchors and what its
+// passes authenticated, as before decision J40 (the planted file is not
+// listed, not set aside, and Locks right after accepting).
 func TestAcceptRebuildsKeyState(t *testing.T) {
 	t.Run("keyfiles damaged after a first session", func(t *testing.T) {
 		a := newAcceptFixture(t, "accept rebuilds keyfiles, first session")
@@ -347,8 +354,14 @@ func TestAcceptRebuildsKeyState(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if !slices.ContainsFunc(p.Unreadable, func(k KeyFileIssue) bool { return k.KeyFile == wire.ObjectIDOf(planted) }) {
+			t.Errorf("the plan lists %+v as key files to set aside, without the planted one, which the session opened with the old password authenticated (decision J40)", p.Unreadable)
+		}
 		if _, err := v.AcceptFolder(t.Context(), Unlocker{Password: []byte(p1), VaultID: tv.ID}, p); err != nil {
 			t.Fatalf("AcceptFolder with the current password: %v", err)
+		}
+		if st := v.Status(); len(st.Locked) > 0 || !asideSHAs(t, o.StateRoot, tv.ID)[psum] {
+			t.Errorf("right after accepting, Status.Locked is %+v and the planted key file set aside %v; want nothing Locked, the planted file set aside (decision J40)", st.Locked, asideSHAs(t, o.StateRoot, tv.ID)[psum])
 		}
 		check := func(when string) {
 			an := loadAnchors(t, o.StateRoot, tv.ID)

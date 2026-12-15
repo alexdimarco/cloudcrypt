@@ -50,7 +50,9 @@ package engine
 // through the rebuild (J37); once the list is saved, AcceptFolder gives it
 // with any later error (J38); while anchors must be rebuilt, the plan's
 // write-back counts the key files the session authenticated under the key
-// the copies bind, as step 2 counts them (J39; plannedAnchors).
+// the copies bind, as step 2 counts them (J39; plannedAnchors); while S4-7
+// holds, the plan judges key files against anchors as stored, with no trust
+// of the session's (J40).
 
 import (
 	"bytes"
@@ -94,7 +96,11 @@ type AcceptPlan struct {
 	// Unreadable lists the key files that cannot be authenticated and would
 	// Lock, each with its reason: the files the acceptance sets aside, those
 	// past S4-11's cap of rows of keys/ included, at most planListCap of
-	// them, UnreadableMore counting the rest [judgement: the name].
+	// them, UnreadableMore counting the rest [judgement: the name]. While
+	// this device's state must be rebuilt (S4-7), they are judged against
+	// anchors as stored, with no trust of the session's, so the list may
+	// name a file that step 1's own pass then authenticates, which the
+	// acceptance keeps (readKeysForAccept; decision J40).
 	Unreadable     []KeyFileIssue
 	UnreadableMore int
 	// WriteBack lists, for each current key, its newest recorded key file
@@ -333,7 +339,19 @@ func (v *Vault) buildPlan(ctx context.Context, now time.Time) (*planned, error) 
 	} else {
 		p.Marks.FolderFileGen, p.Marks.FolderKeyGen = v.anchors.MarkFileGen, v.anchors.MarkKeyGen
 	}
-	kr, err := v.readKeysForAccept(ctx)
+	// The durable files the plan reads (4.8: the damaged durable files,
+	// accepted included) are loaded now, so damage found here is noted,
+	// listed and stops the vault (S4-7) before the person types anything
+	// (finding keyfiles-damage-found-by-accept); keyfiles first, whose
+	// copies the reading of keys/ needs while S4-7 holds (decision J40).
+	kf, err := v.ss.dir.LoadKeyFiles()
+	if err := v.noteLoad("keyfiles", err); err != nil {
+		return nil, err
+	}
+	if kf != nil && err == nil {
+		pl.copies = kf.Files
+	}
+	kr, err := v.readKeysForAccept(ctx, pl.copies)
 	if err != nil {
 		return nil, err
 	}
@@ -345,21 +363,10 @@ func (v *Vault) buildPlan(ctx context.Context, now time.Time) (*planned, error) 
 		p.Unreadable = append(p.Unreadable, KeyFileIssue{KeyFile: wire.ObjectID(sum[:wire.ObjectIDSize]), Reason: stopOf(kr.lock[sum])})
 	}
 	p.UnreadableMore = kr.count - len(p.Unreadable)
-	for _, s := range v.anchors.SetAside {
+	for _, s := range kr.judged.SetAside {
 		if !s.AbsentWhenSetAside && !kr.present[s.SHA256] {
 			pl.left[s.SHA256] = true
 		}
-	}
-	// The durable files the plan reads (4.8: the damaged durable files,
-	// accepted included) are loaded now, so damage found here is noted,
-	// listed and stops the vault (S4-7) before the person types anything
-	// (finding keyfiles-damage-found-by-accept).
-	kf, err := v.ss.dir.LoadKeyFiles()
-	if err := v.noteLoad("keyfiles", err); err != nil {
-		return nil, err
-	}
-	if kf != nil && err == nil {
-		pl.copies = kf.Files
 	}
 	if _, err := v.ss.dir.LoadAccepted(); err != nil {
 		if err := v.noteLoad("accepted", err); err != nil {
@@ -470,6 +477,9 @@ type keysReading struct {
 	lock    map[[sha256.Size]byte]uint8
 	count   int
 	present map[[sha256.Size]byte]bool
+	// judged are the anchors the files were judged against: the
+	// session's, or while S4-7 holds the stored ones (decision J40).
+	judged *state.Anchors
 }
 
 // readKeysForAccept reads every file of keys/ once, one at a time, as
@@ -491,19 +501,55 @@ type keysReading struct {
 // a keys/ that someone filled costs no more memory than the list it may
 // give [judgement]. It stops between two files once ctx or the session has
 // ended (Vault.ended).
-func (v *Vault) readKeysForAccept(ctx context.Context) (*keysReading, error) {
+//
+// While S4-7 holds, the files are judged against the anchors step 1 checks
+// the unlocker against (storedAnchors: as last saved, or seeded from the
+// stored copies, with marks over their entries, when anchors must be
+// rebuilt, or the session's while anchors is of a newer schema, which
+// accepting refuses), and neither what the session's passes authenticated
+// nor its keys (sessionOpens) exempt a file: the swap of step 1's key
+// session and ring throws that trust away (decision J16), so a file only the
+// session trusted, as one planted under a current key's id with a key of the
+// planter's that an old password opened, would Lock right after the
+// acceptance had the plan not listed it (finding
+// s4-7-accept-leaves-planted-file-locking of the review of sub-step 11's
+// gaps; the main Claude session's decision J40 of 2026-12-15). Each such
+// file is a candidate, which step 3 sets aside unless step 1's own pass
+// records or authenticates it (setAsideFrom), so the plan may list a file
+// that accepting then keeps [judgement]. This narrows trust and widens none.
+func (v *Vault) readKeysForAccept(ctx context.Context, copies [][]byte) (*keysReading, error) {
 	stop := func() error { return v.ended(ctx) }
-	bind := newKeyBinding(ctx, v.s, v.o.Floor, v.anchors, v.keys.rows, nil, v.sessionKeyOf, v.ss.durableBad)
-	rec := recordedOf(v.anchors)
-	aside := setAsideOf(v.anchors)
+	a, session := v.anchors, !v.ss.durableBad
+	if !session {
+		stored, seeded, err := v.storedAnchors(copies)
+		switch {
+		case errors.Is(err, state.ErrNewer):
+			// anchors of a newer schema, which accepting refuses before step
+			// 1 (stateRefusal): the plan judges against the session's
+			// anchors, with no trust of the session's either.
+			stored = v.anchors
+		case err != nil:
+			return nil, err
+		case seeded:
+			stored = cloneAnchors(stored)
+			marks(stored, setOf(stored.Superseded), nil)
+		}
+		a = stored
+	}
+	var bind *keyBinding
+	if session {
+		bind = newKeyBinding(ctx, v.s, v.o.Floor, a, v.keys.rows, nil, v.sessionKeyOf, v.ss.durableBad)
+	}
+	rec := recordedOf(a)
+	aside := setAsideOf(a)
 	byID := map[wire.ObjectID][sha256.Size]byte{}
-	for _, s := range v.anchors.SetAside {
+	for _, s := range a.SetAside {
 		if s.SHA256 != ([sha256.Size]byte{}) {
 			byID[wire.ObjectID(s.ObjectID)] = s.SHA256
 		}
 	}
-	mark, cur := v.anchors.MarkFileGen, curKeyGenOf(v.anchors)
-	kr := &keysReading{lock: map[[sha256.Size]byte]uint8{}, present: map[[sha256.Size]byte]bool{}}
+	mark, cur := a.MarkFileGen, curKeyGenOf(a)
+	kr := &keysReading{lock: map[[sha256.Size]byte]uint8{}, present: map[[sha256.Size]byte]bool{}, judged: a}
 	err := listKeys(ctx, stop, v.s, func(it store.Item) error {
 		row, ok, err := readKeyRow(ctx, stop, v.s, it, v.o.Floor)
 		if err != nil || !ok {
@@ -523,11 +569,14 @@ func (v *Vault) readKeysForAccept(ctx context.Context) (*keysReading, error) {
 		switch {
 		case row.class == keyOtherBuild:
 			reason = asideOther
-		case row.class == keyParsed && row.hdr.VaultID == v.vaultID && !rec.sha[row.sha] && !v.keys.authenticated(row.sha) &&
+		case row.class == keyParsed && row.hdr.VaultID == v.vaultID && !rec.sha[row.sha] && !(session && v.keys.authenticated(row.sha)) &&
 			(row.hdr.FileGen > mark || row.hdr.KeyGen > cur):
 			reason = asideNewKey
 			if row.pwRefused {
 				reason = asideWeaker
+				break
+			}
+			if !session {
 				break
 			}
 			if ok, err := v.sessionOpens(ctx, stop, &row, bind); err != nil || ok {
