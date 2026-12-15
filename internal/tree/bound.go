@@ -7,6 +7,8 @@
 package tree
 
 import (
+	"context"
+	"fmt"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -14,8 +16,9 @@ import (
 	"github.com/alexdimarco/cloudcrypt/internal/format"
 )
 
-// DeriveBound bounds what the chain derivations of history queries hold at
-// once (the slice 4 plan's note of 2026-12-11 beside 2.2), across every
+// DeriveBound bounds what the history queries hold at once (the slice 4
+// plan's note of 2026-12-11 beside 2.2): the sets their chain derivations
+// make and the batches of views History makes from them, across every
 // snapshot that derives under it: the one Bind returns, and every snapshot
 // Merge and Spill make from that one, older ones included, so that the
 // engine's session counts its queries once whichever view they read.
@@ -25,43 +28,68 @@ import (
 // HeadSetDigest of a node that is not live; History) takes it for its
 // derivation and its answer, and lets it go before it returns or yields: a
 // caller may ask any query, History included, while it reads a History,
-// and the lock is never held while a caller runs. Waiting for it is bounded
-// by one derivation or History batch, or by one of the engine's holds. A
-// query of a node whose set a History of the same snapshot keeps reads that
-// set, and History iterations of one node in one snapshot share one.
+// and the lock is never held while a caller runs. A query of a node whose
+// set a History of the same snapshot keeps reads that set, and History
+// iterations of one node in one snapshot share one. The lock is handed on
+// first come, first served, as Go's mutex hands it on once waiters queue,
+// so a query waits for one derivation or History batch for each query
+// queued before it, and for each of the engine's holds queued before it:
+// about 45 to 60 ms each on the plan's largest chain [recorded: the
+// layout's note of 2026-12-11 beside its section 4; the check of the
+// history-limit design of 2026-12-14 measured a query waiting behind 5
+// derivations]. A query asked through its Context form (VersionContext and
+// the others) waits at most until its context ends, and then gives the
+// context's error, and no answer (the main Claude session's decision H1 of
+// 2026-12-14); the other forms wait as long as it takes.
 //
-// History keeps its derived set between its batches (historyBatch), counted
-// in the bound, so that it reads the chain once. A derivation that would
-// hold, with the sets kept, more than the limit drops kept sets, the least
+// History keeps its derived set between its batches, counted in the
+// bound, so that it reads the chain once, and the batch of views it has
+// made and not yet all given is counted too, as bytes the bound cannot
+// drop. A new batch takes at most the room the limit leaves beside the
+// sets kept, the set it is made from and the other batches, and at least
+// one view (historyRun.batch). A derivation that would hold, with the sets
+// kept and the batches, more than the limit drops kept sets, the least
 // recently used first, as it grows, block by block of its chain; the
 // History whose set was dropped derives it again at its next batch and
 // goes on after the version it gave last. A derivation that holds more
 // than the limit with every kept set dropped runs alone. So the derived
 // sets of the queries hold at most the limit, or one derivation's set when
-// that is larger, besides the batches of views not yet given.
+// that is larger; and sets and batches together hold at most the limit and
+// a view for each History in progress, besides a derivation that finds
+// the batches leave it no room, which runs beside them, and besides a set
+// larger than the limit.
 //
-// Hold keeps every derivation out, once the running one ends, and drops
-// every kept set, until Release: the engine holds it while it saves and
-// merges a batch of a listing, and while it rebuilds, beside which no
-// derived set of the largest chain fits in the memory decision Q3 leaves
-// (the plan's note of 2026-12-12 beside 2.2).
+// Hold keeps every derivation and batch out, once the running one and
+// those queued before it end, and drops every kept set, until Release: the
+// engine holds it while it saves, while it merges a step and spills, and
+// while it rebuilds, beside which no derived set of the largest chain fits
+// in the memory decision Q3 leaves (the plan's note of 2026-12-12 beside
+// 2.2). The batches of views not yet given stay with their Histories.
 // A DeriveBound is safe for concurrent use; a nil one bounds nothing.
 type DeriveBound struct {
-	mu sync.Mutex
-	// waiting counts the goroutines waiting for mu, for Facts.
-	waiting atomic.Int64
-	limit   int
-	// What follows is read and changed only under mu. kept holds the
+	// sem is the lock: a channel of one slot, so that a wait for it can end
+	// with the waiter's context (lock).
+	sem chan struct{}
+	// waiting counts the goroutines waiting for the lock and cancelled the
+	// waits a context ended, for Facts. batches is the bytes of the batches
+	// of views that History iterations made and have not yet all given:
+	// added under the lock as a batch is made, and taken off without it as
+	// an iteration ends (historyRun.end). held says a Hold is in force.
+	waiting, cancelled atomic.Int64
+	batches            atomic.Int64
+	held               atomic.Bool
+	limit              int
+	// What follows is read and changed only under the lock. kept holds the
 	// derived sets of History iterations between their batches, the least
 	// recently used first, and keptBytes their bytes; active is what the
-	// derivation or the batch running under mu holds, as last charged, and
-	// over says it held more than the limit alone.
+	// derivation or the batch running under the lock holds of derived sets,
+	// as last charged, and over says it held more than the limit alone.
 	kept      []*keptSet
 	keptBytes int
 	active    int
 	over      bool
-	// fmu guards facts, which is changed under mu too, so that Facts
-	// reads it while mu is held.
+	// fmu guards facts, which is changed under the lock too, so that Facts
+	// reads it while the lock is held.
 	fmu   sync.Mutex
 	facts DeriveFacts
 }
@@ -69,28 +97,34 @@ type DeriveBound struct {
 // DeriveFacts is what a DeriveBound has counted since it was made, for the
 // engine's tests and its memory benchmark.
 type DeriveFacts struct {
-	Limit   int // the limit, in bytes
-	Kept    int // bytes of the History sets kept now
-	Peak    int // the most bytes derived sets held at once, kept and running, by the bound's count
-	Derives int // derivations run under the bound
-	Drops   int // kept sets dropped, to make room or by Hold
-	Alone   int // derivations that held more than the limit with nothing kept
-	Holds   int // calls of Hold
-	Waiting int // goroutines waiting for the bound now
+	Limit     int  // the limit, in bytes
+	Kept      int  // bytes of the History sets kept now
+	Batches   int  // bytes of the batches of views History iterations made and have not yet all given, now
+	Peak      int  // the most bytes derived sets held at once, kept and running, by the bound's count
+	PeakAll   int  // the most bytes derived sets and batches of views held at once, by the bound's count
+	Derives   int  // derivations run under the bound
+	Drops     int  // kept sets dropped, to make room or by Hold
+	Alone     int  // derivations that held more than the limit with nothing kept
+	Holds     int  // calls of Hold
+	Held      bool // a Hold is in force now
+	Waiting   int  // goroutines waiting for the bound now
+	Cancelled int  // waits for the bound that the waiter's context ended
 }
 
 // keptSet is the derived set of node's chain in snap, with its versions in
 // order (order), which the History iterations of that node in that
 // snapshot share (users), and which a query of the node asked meanwhile
 // reads rather than derive the chain again (derive); d is nil once the
-// set is dropped or let go.
+// set is dropped or let go. users is changed without the lock as an
+// iteration ends (historyRun.end); a kept set no iteration uses any more
+// is let go by the next holder of the lock (sweep, keep).
 type keptSet struct {
 	d     *derived
 	order []int32
 	bytes int
 	snap  *Snapshot
 	node  format.NodeID
-	users int
+	users atomic.Int32
 }
 
 // find returns the kept set of node's chain in s, or nil.
@@ -109,7 +143,7 @@ func (b *DeriveBound) find(s *Snapshot, node format.NodeID) *keptSet {
 // NewDeriveBound returns a bound whose derived sets hold at most limit
 // bytes at once, besides a single derivation larger than that.
 func NewDeriveBound(limit int) *DeriveBound {
-	b := &DeriveBound{limit: max(0, limit)}
+	b := &DeriveBound{sem: make(chan struct{}, 1), limit: max(0, limit)}
 	b.facts.Limit = b.limit
 	return b
 }
@@ -123,23 +157,30 @@ func (b *DeriveBound) Bind(s *Snapshot) *Snapshot {
 	return c
 }
 
-// Hold waits for the derivation or batch running under b, if any, then
-// drops every kept set and keeps every derivation out until Release. The
-// caller must not ask a history query of a snapshot bound to b, nor call
-// Hold again, before it calls Release.
+// Hold waits for the derivation or batch running under b, and for those
+// queued before it, then drops every kept set and keeps every derivation
+// and batch out until Release. The caller must not ask a history query of
+// a snapshot bound to b, nor call Hold again, before it calls Release.
 func (b *DeriveBound) Hold() {
 	if b == nil {
 		return
 	}
-	b.lock()
+	_ = b.lock(context.Background())
 	for len(b.kept) > 0 {
 		b.drop(b.kept[0], true)
 	}
+	b.held.Store(true)
 	b.count(func(f *DeriveFacts) { f.Holds++ })
 }
 
 // Release ends a Hold.
-func (b *DeriveBound) Release() { b.unlock() }
+func (b *DeriveBound) Release() {
+	if b == nil {
+		return
+	}
+	b.held.Store(false)
+	b.unlock()
+}
 
 // Facts returns what b has counted.
 func (b *DeriveBound) Facts() DeriveFacts {
@@ -149,33 +190,86 @@ func (b *DeriveBound) Facts() DeriveFacts {
 	b.fmu.Lock()
 	f := b.facts
 	b.fmu.Unlock()
+	f.Batches = int(b.batches.Load())
+	f.Held = b.held.Load()
 	f.Waiting = int(b.waiting.Load())
+	f.Cancelled = int(b.cancelled.Load())
 	return f
 }
 
-func (b *DeriveBound) lock() {
+// lock takes b's lock, waiting for it at most until ctx ends, and then
+// returns ctx's error (waited). A lock that is free is taken whatever ctx
+// says. Once taken, the kept sets no iteration uses any more are let go
+// (sweep), as unlock lets them go too.
+func (b *DeriveBound) lock(ctx context.Context) error {
 	if b == nil {
-		return
+		return nil
+	}
+	select {
+	case b.sem <- struct{}{}:
+		b.sweep()
+		return nil
+	default:
 	}
 	b.waiting.Add(1)
-	b.mu.Lock()
-	b.waiting.Add(-1)
-}
-
-func (b *DeriveBound) unlock() {
-	if b != nil {
-		b.mu.Unlock()
+	defer b.waiting.Add(-1)
+	select {
+	case b.sem <- struct{}{}:
+		b.sweep()
+		return nil
+	case <-ctx.Done():
+		b.cancelled.Add(1)
+		return waited(ctx)
 	}
 }
 
-// count changes the facts; mu must be held.
+// tryLock takes b's lock if it is free, and reports whether it did.
+func (b *DeriveBound) tryLock() bool {
+	select {
+	case b.sem <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+// unlock lets b's lock go, once the kept sets no iteration uses any more
+// are let go (sweep): an iteration that ended while the lock was held left
+// its set to the holder.
+func (b *DeriveBound) unlock() {
+	if b != nil {
+		b.sweep()
+		<-b.sem
+	}
+}
+
+// waited returns the error of a query whose context ended while it waited
+// for its snapshot's bound: ctx's error, wrapped, never ErrStore.
+func waited(ctx context.Context) error {
+	return fmt.Errorf("tree: waiting for the bound of history queries: %w", ctx.Err())
+}
+
+// sweep lets go the kept sets that no History iteration uses any more, as
+// one that ended while another held the lock leaves its set (historyRun.end).
+// The lock must be held; lock and unlock call it.
+func (b *DeriveBound) sweep() {
+	for i := 0; i < len(b.kept); {
+		if k := b.kept[i]; k.users.Load() <= 0 {
+			b.drop(k, false)
+			continue
+		}
+		i++
+	}
+}
+
+// count changes the facts; the lock must be held.
 func (b *DeriveBound) count(fn func(f *DeriveFacts)) {
 	b.fmu.Lock()
 	fn(&b.facts)
 	b.facts.Kept = b.keptBytes
-	if t := b.keptBytes + b.active; t > b.facts.Peak {
-		b.facts.Peak = t
-	}
+	sets := b.keptBytes + b.active
+	b.facts.Peak = max(b.facts.Peak, sets)
+	b.facts.PeakAll = max(b.facts.PeakAll, sets+int(b.batches.Load()))
 	b.fmu.Unlock()
 }
 
@@ -189,20 +283,30 @@ func (b *DeriveBound) begin() {
 }
 
 // charge records that the derivation or batch running under b holds n
-// bytes, and drops kept sets, the least recently used first, until what
-// is kept and n fit in the limit, or nothing is kept.
+// bytes of derived sets, and drops kept sets, the least recently used
+// first, until what is kept, n and the batches of views fit in the limit,
+// or nothing is kept.
 func (b *DeriveBound) charge(n int) {
 	if b == nil {
 		return
 	}
 	b.active = n
-	for len(b.kept) > 0 && b.keptBytes+b.active > b.limit {
+	for len(b.kept) > 0 && b.keptBytes+b.active+int(b.batches.Load()) > b.limit {
 		b.drop(b.kept[0], true)
 	}
 	if b.active > b.limit {
 		b.over = true
 	}
 	b.count(func(*DeriveFacts) {})
+}
+
+// room returns the bytes the limit leaves beside what is kept, what runs
+// under b and the batches of views; with no bound, one whole batch.
+func (b *DeriveBound) room() int {
+	if b == nil {
+		return historyBatchBytes
+	}
+	return b.limit - b.keptBytes - b.active - int(b.batches.Load())
 }
 
 // done ends what runs under b: it holds nothing more.
@@ -220,9 +324,15 @@ func (b *DeriveBound) done() {
 }
 
 // keep moves k, the set of the History batch running under b, to the kept
-// sets, as the most recently used; the batch then holds nothing more.
+// sets, as the most recently used, or lets it go when no iteration uses it
+// any more; the batch then holds nothing more.
 func (b *DeriveBound) keep(k *keptSet) {
 	if b == nil {
+		return
+	}
+	if k.users.Load() <= 0 {
+		b.drop(k, false)
+		b.done()
 		return
 	}
 	k.bytes = b.active
@@ -262,13 +372,28 @@ func (b *DeriveBound) drop(k *keptSet, dropped bool) {
 	})
 }
 
+// addBatch counts n bytes more of the batches of views; the lock must be
+// held when n is positive.
+func (b *DeriveBound) addBatch(n int) {
+	if b == nil || n == 0 {
+		return
+	}
+	b.batches.Add(int64(n))
+	if n > 0 {
+		b.count(func(*DeriveFacts) {})
+	}
+}
+
 // derive runs fn on the derived set of the chain c names (deriveChain),
-// under s's bound: one derivation at a time, the set charged to the bound
-// as it grows and let go when fn returns, before the bound is. A set the
-// bound keeps of that chain for a History of s serves in its place.
-func (s *Snapshot) derive(c *nodeChain, views bool, fn func(d *derived) error) error {
+// under s's bound: one derivation at a time, its wait for the bound ending
+// with ctx (lock), the set charged to the bound as it grows and let go when
+// fn returns, before the bound is. A set the bound keeps of that chain for
+// a History of s serves in its place.
+func (s *Snapshot) derive(ctx context.Context, c *nodeChain, views bool, fn func(d *derived) error) error {
 	b := s.bound
-	b.lock()
+	if err := b.lock(ctx); err != nil {
+		return err
+	}
 	defer b.unlock()
 	if k := b.find(s, c.id); k != nil {
 		b.take(k)

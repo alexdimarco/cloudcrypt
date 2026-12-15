@@ -7,6 +7,8 @@
 package tree
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"slices"
@@ -141,7 +143,10 @@ func stoppedTogether(t *testing.T, s *Snapshot, readers int, of func(i int) form
 //     batch's, Version, Descends, Present and Heads of the file, a History
 //     of the small file and one of the same file return the unbound
 //     snapshot's answers, the queries of the same file reading the
-//     History's kept set, and the outer History gives every version.
+//     History's kept set, and the outer History gives every version. This
+//     clause's limit is one batch of views larger, since the bound counts
+//     the outer History's batch, beside which the small file's chain read
+//     would otherwise not fit (the main Claude session's decision J26).
 //   - Hold drops the kept set of a History stopped after its first
 //     version; a Version asked meanwhile waits, deriving nothing, until
 //     Release; the History then derives its set again and gives the rest.
@@ -242,7 +247,7 @@ func TestHistoryQueriesBounded(t *testing.T) {
 	})
 
 	t.Run("queries inside a History's loop", func(t *testing.T) {
-		b := NewDeriveBound(limit)
+		b := NewDeriveBound(limit + batch)
 		s := b.Bind(s0)
 		within(t, 2*time.Minute, "a History with queries in its loop", func() {
 			var outer []format.VersionID
@@ -377,4 +382,338 @@ func TestHistoryQueriesBounded(t *testing.T) {
 			t.Errorf("under a limit of half a set, the bound counted %+v; want the History alone, its peak within its own set %d and an eighth", f, set)
 		}
 	})
+}
+
+// inProgress runs a History of each of nodes of s at once, each stopping
+// after its first version until every one has; it returns the live heap
+// then, above the live heap before they started, and the bound's facts
+// then, and what each gave in all, once they went on to their ends.
+func inProgress(t *testing.T, s *Snapshot, b *DeriveBound, nodes []format.NodeID) (uint64, DeriveFacts, [][]format.VersionID, bool) {
+	t.Helper()
+	var stopped, all sync.WaitGroup
+	stopped.Add(len(nodes))
+	goOn := make(chan struct{})
+	got := make([][]format.VersionID, len(nodes))
+	base := liveLeast()
+	for i, n := range nodes {
+		all.Go(func() {
+			first := true
+			for v, err := range s.History(n, false) {
+				if err != nil {
+					t.Errorf("History %d: %v", i, err)
+					break
+				}
+				got[i] = append(got[i], v.ID)
+				if first {
+					first = false
+					stopped.Done()
+					<-goOn
+				}
+			}
+			if first {
+				stopped.Done()
+			}
+		})
+	}
+	var held uint64
+	var f DeriveFacts
+	ok := within(t, 2*time.Minute, "the Histories' first versions", func() {
+		stopped.Wait()
+		held = liveLeast() - min(liveLeast(), base)
+		f = b.Facts()
+	})
+	close(goOn)
+	if !ok || !within(t, 2*time.Minute, "the Histories' ends", all.Wait) {
+		return 0, DeriveFacts{}, nil, false
+	}
+	return held, f, got, true
+}
+
+// TestHistoriesInProgressBounded checks that the batches of views History
+// iterations hold count in their bound (DeriveBound; the main Claude
+// session's decision J26, finding batches-outside-bound of the check of
+// the history-limit design of 2026-12-14): K Histories of K files, each
+// stopped after its first version, so that each holds the batch it made
+// and has not yet given, raise the live heap by at most the bound's
+// limit, a view for each History and 1 MiB; by the bound's own count
+// their sets and batches hold at most the limit, a view for each History
+// and one file's set; and each then gives every version of its file in
+// F-205's order, and nothing stays counted. The files hold 500 versions,
+// whose whole history one batch held before the batches counted, or
+// 2,000; 16 and 64 Histories run, under a limit of 2.5 MiB, about
+// TestHistoryQueriesBounded's.
+//
+// Break it by: make DeriveBound.addBatch count nothing, as before decision
+// J26 (64 Histories of the 500-version files then raise the live heap by
+// about 13 MiB, as the check measured on the prototype).
+func TestHistoriesInProgressBounded(t *testing.T) {
+	const limit = 5 << 19
+	for _, c := range []struct{ histories, versions int }{{16, 500}, {64, 500}, {64, 2000}} {
+		t.Run(fmt.Sprintf("%d Histories of %d versions", c.histories, c.versions), func(t *testing.T) {
+			bld := NewBuilder(newMemStore())
+			var nodes []format.NodeID
+			for i := range c.histories {
+				n := nid(byte(0x80 + i))
+				nodes = append(nodes, n)
+				if err := bld.Add(boundChain(n, fmt.Sprintf("p%d-%02d-", c.versions, i), c.versions, byte(1+i), 1, 0)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s0, err := bld.Finish(nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := make([][]format.VersionID, len(nodes))
+			for i, n := range nodes {
+				if want[i] = historyIDs(t, s0, n); len(want[i]) != c.versions {
+					t.Fatalf("History of the unbound snapshot gave %d versions of file %d, want %d", len(want[i]), i, c.versions)
+				}
+			}
+			ch, _ := s0.chainOf(nodes[0])
+			d, err := s0.deriveChain(&ch, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			set := d.bytes() + 4*c.versions
+			d = nil
+			view := viewBytes + 32 + len(fmt.Sprintf("p%d-%02d-.txt", c.versions, 0))
+			b := NewDeriveBound(limit)
+			held, f, got, ok := inProgress(t, b.Bind(s0), b, nodes)
+			if !ok {
+				return
+			}
+			heapBound := uint64(limit + c.histories*view + 1<<20)
+			countBound := limit + c.histories*view + set
+			t.Logf("in progress: live heap %.2f MiB above the start, bound %.2f MiB; the bound's count %d bytes of sets and %d of batches, bound %d; facts %+v",
+				float64(held)/(1<<20), float64(heapBound)/(1<<20), f.Kept, f.Batches, countBound, f)
+			if held > heapBound {
+				t.Errorf("%d Histories in progress raised the live heap by %.2f MiB, past the limit, a view each and 1 MiB: %.2f MiB", c.histories, float64(held)/(1<<20), float64(heapBound)/(1<<20))
+			}
+			if f.Kept+f.Batches > countBound || f.Batches == 0 {
+				t.Errorf("%d Histories in progress: the bound counts %d bytes of kept sets and %d of batches; want batches counted, and both within the limit, a view each and one set: %d", c.histories, f.Kept, f.Batches, countBound)
+			}
+			for i := range nodes {
+				if !slices.Equal(got[i], want[i]) {
+					t.Errorf("History %d gave %d versions; want the unbound snapshot's %d in its order", i, len(got[i]), c.versions)
+				}
+			}
+			if f := b.Facts(); f.Kept != 0 || f.Batches != 0 || f.Waiting != 0 {
+				t.Errorf("once every History ended, the bound counted %+v; want nothing kept, no batch and no one waiting", f)
+			}
+		})
+	}
+}
+
+// TestHistoryEndWaitsForNothing checks that stopping a History never waits
+// for its bound (decision J26, finding hold-spans-folder-reads of the check
+// of the history-limit design): a History of a file of 2,000 versions,
+// stopped after its first version, is stopped while the engine's Hold is
+// in force, and returns at once, its batch leaving the bound's count; and
+// another, whose set the bound keeps, is stopped while a derivation of
+// another file holds the bound's lock, and returns at once too, its set
+// still counted until that derivation ends and then let go, which no
+// iteration uses any more.
+//
+// Break it by: in historyRun.end, wait for the bound's lock (b.lock) in
+// place of trying it.
+func TestHistoryEndWaitsForNothing(t *testing.T) {
+	a, other := nid(0x71), nid(0x72)
+	bld := NewBuilder(newMemStore())
+	for _, chain := range [][]Entry{boundChain(a, "ea", 2000, 1, 20, 0), boundChain(other, "eo", 2000, 21, 20, 0)} {
+		if err := bld.Add(chain); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s0, err := bld.Finish(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := NewDeriveBound(64 << 20)
+	s := b.Bind(s0)
+	start := func(what string) func() {
+		t.Helper()
+		next, stop := iter.Pull2(s.History(a, false))
+		if _, err, ok := next(); !ok || err != nil {
+			t.Fatalf("%s: the History's first version: %v, %v", what, err, ok)
+		}
+		if f := b.Facts(); f.Kept == 0 || f.Batches == 0 {
+			t.Fatalf("%s: a History stopped after its first version keeps no set or counts no batch: %+v", what, f)
+		}
+		return stop
+	}
+
+	stop := start("while the bound is held")
+	b.Hold()
+	if within(t, 30*time.Second, "stopping a History while the bound is held", stop) {
+		if f := b.Facts(); f.Batches != 0 || f.Kept != 0 {
+			t.Errorf("a History stopped while the bound is held left %+v; want its batch off the count, and nothing kept", f)
+		}
+	}
+	b.Release()
+
+	stop = start("while a derivation holds the bound")
+	entered, goOn := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	chainDerived = func(id format.NodeID) {
+		if id == other {
+			once.Do(func() { close(entered) })
+			<-goOn
+		}
+	}
+	defer func() { chainDerived = nil }()
+	answered := make(chan error, 1)
+	go func() {
+		_, ok, err := s.Version(other, vid("eo10"))
+		if err == nil && !ok {
+			err = fmt.Errorf("Version found no version %s", lbl(vid("eo10")))
+		}
+		answered <- err
+	}()
+	<-entered
+	stopped := within(t, 30*time.Second, "stopping a History while a derivation holds the bound", stop)
+	during := b.Facts()
+	close(goOn)
+	if err := <-answered; err != nil {
+		t.Fatal(err)
+	}
+	if after := b.Facts(); stopped && (during.Kept == 0 || during.Batches != 0 || after.Kept != 0) {
+		t.Errorf("a History whose set the bound keeps, stopped while a derivation held the bound: %+v during it, %+v once it ended; want the set still counted during it, its batch off the count, and the set let go once the derivation ended", during, after)
+	}
+}
+
+// TestQueryWaitEndsWithContext checks the main Claude session's decision
+// H1 (decision J26): while the bound is held, each query asked through its
+// Context form, VersionContext, PresentContext and DescendsContext of a
+// file, HeadsContext and HeadSetDigestContext of a deleted folder, and the
+// next batch of a HistoryContext in progress, stops waiting once its
+// context ends, giving the context's error, wrapped, never ErrStore, and
+// no answer, each counted as cancelled, none deriving, and the History
+// gives no version after its error; after Release the same queries,
+// through Context forms whose context has not ended and through the forms
+// without one, answer as the unbound snapshot does, and nobody waits.
+//
+// Break it by: in DeriveBound.lock, wait for the lock whatever ctx says.
+func TestQueryWaitEndsWithContext(t *testing.T) {
+	a, dir := nid(0x73), nid(0x74)
+	bld := NewBuilder(newMemStore())
+	for _, chain := range [][]Entry{
+		boundChain(a, "ca", 600, 1, 6, 0),
+		{in(folderPut("cd0", dir, root, "gone", 1), 7, 0), in(del("cd1", dir, 2, "cd0"), 7, 1)},
+	} {
+		if err := bld.Add(chain); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s0, err := bld.Finish(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	top, old := vid("ca599"), vid("ca10")
+	type answer struct {
+		version  VersionView
+		ok, pres bool
+		desc     bool
+		heads    []Head
+		digest   [32]byte
+	}
+	ask := func(ctx context.Context, s *Snapshot) (answer, []error) {
+		var x answer
+		var errs [5]error
+		x.version, x.ok, errs[0] = s.VersionContext(ctx, a, old)
+		x.pres, errs[1] = s.PresentContext(ctx, a, old)
+		x.desc, errs[2] = s.DescendsContext(ctx, a, top, old)
+		x.heads, errs[3] = s.HeadsContext(ctx, dir)
+		x.digest, errs[4] = s.HeadSetDigestContext(ctx, dir)
+		return x, errs[:]
+	}
+	want, errs := ask(t.Context(), s0)
+	if errors.Join(errs...) != nil || !want.ok || !want.pres || !want.desc || len(want.heads) != 1 {
+		t.Fatalf("the unbound snapshot answers %+v, %v; want version %s present, descending from %s, and the deleted folder's one head", want, errs, lbl(old), lbl(top))
+	}
+	wantHist := historyIDs(t, s0, a)
+
+	b := NewDeriveBound(64 << 20)
+	s := b.Bind(s0)
+	hctx, hcancel := context.WithCancel(t.Context())
+	defer hcancel()
+	next, stop := iter.Pull2(s.HistoryContext(hctx, a, false))
+	defer stop()
+	var gave []format.VersionID
+	for len(gave) < historyBatch {
+		v, err, ok := next()
+		if !ok || err != nil {
+			t.Fatalf("the History's first batch: %d versions, then %v, %v", len(gave), err, ok)
+		}
+		gave = append(gave, v.ID)
+	}
+	b.Hold()
+	before := b.Facts()
+	var got answer
+	var qerrs []error
+	var herr error
+	var hok bool
+	within(t, 30*time.Second, "the queries whose context ends while the bound is held", func() {
+		hdone := make(chan struct{})
+		go func() {
+			defer close(hdone)
+			var v VersionView
+			v, herr, hok = next()
+			if hok && herr == nil {
+				gave = append(gave, v.ID)
+			}
+		}()
+		for waiting := false; !waiting; {
+			select {
+			case <-hdone:
+				waiting = true
+			case <-time.After(time.Millisecond):
+				waiting = b.Facts().Waiting > 0
+			}
+		}
+		qctx, qcancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer qcancel()
+		got, qerrs = ask(qctx, s)
+		hcancel()
+		<-hdone
+	})
+	during := b.Facts()
+	b.Release()
+	for i, err := range qerrs {
+		if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrStore) {
+			t.Errorf("query %d of VersionContext, PresentContext, DescendsContext, HeadsContext and HeadSetDigestContext while the bound is held gives %v; want the context's deadline, not ErrStore", i, err)
+		}
+	}
+	if got.ok || got.pres || got.desc || got.heads != nil {
+		t.Errorf("the queries whose context ended answer %+v; want no answer", got)
+	}
+	if !hok || !errors.Is(herr, context.Canceled) || errors.Is(herr, ErrStore) {
+		t.Errorf("the History's next batch while the bound is held gives %v, %v; want the context's end, not ErrStore", herr, hok)
+	}
+	if _, err, ok := next(); ok {
+		t.Errorf("the History gave more after its error: %v", err)
+	}
+	if !slices.Equal(gave, wantHist[:historyBatch]) {
+		t.Errorf("the History gave %d versions before its error; want its first batch, %d, in order", len(gave), historyBatch)
+	}
+	if n := during.Cancelled - before.Cancelled; n != 6 || during.Derives != before.Derives {
+		t.Errorf("while the bound was held, %d waits ended with their context and %d derivations ran; want 6 and none", n, during.Derives-before.Derives)
+	}
+	for _, ctx := range []context.Context{t.Context(), nil} {
+		var x answer
+		if ctx != nil {
+			x, errs = ask(ctx, s)
+		} else {
+			x.version, x.ok, errs[0] = s.Version(a, old)
+			x.pres, errs[1] = s.Present(a, old)
+			x.desc, errs[2] = s.Descends(a, top, old)
+			x.heads, errs[3] = s.Heads(dir)
+			x.digest, errs[4] = s.HeadSetDigest(dir)
+		}
+		if errors.Join(errs...) != nil || fmt.Sprint(x) != fmt.Sprint(want) {
+			t.Errorf("after Release, with context %v: %+v, %v; want the unbound snapshot's %+v", ctx != nil, x, errs, want)
+		}
+	}
+	if f := b.Facts(); f.Waiting != 0 || f.Held {
+		t.Errorf("after Release, the bound counted %+v; want nobody waiting and no hold", f)
+	}
 }

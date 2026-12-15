@@ -9,6 +9,7 @@ package tree
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"slices"
@@ -273,6 +274,14 @@ type rootMemo struct {
 // or, for a deleted node out of memory, from its entry in the directory
 // (layout section 8, cut 3). An error wraps ErrStore.
 func (s *Snapshot) Heads(n format.NodeID) ([]Head, error) {
+	return s.HeadsContext(context.Background(), n)
+}
+
+// HeadsContext is Heads, but its wait for the snapshot's bound
+// (DeriveBound), which only a node that is not live makes, ends when ctx
+// ends, with ctx's error, wrapped, never ErrStore (the main Claude
+// session's decision H1).
+func (s *Snapshot) HeadsContext(ctx context.Context, n format.NodeID) ([]Head, error) {
 	c, ok := s.chainOf(n)
 	if !ok {
 		return nil, nil
@@ -295,7 +304,7 @@ func (s *Snapshot) Heads(n format.NodeID) ([]Head, error) {
 		return out, nil
 	case StateDeleted, StateKept:
 		var out []Head
-		err := s.derive(&c, false, func(d *derived) error {
+		err := s.derive(ctx, &c, false, func(d *derived) error {
 			out = make([]Head, len(d.heads))
 			for i, x := range d.heads {
 				var err error
@@ -320,6 +329,14 @@ func (s *Snapshot) Heads(n format.NodeID) ([]Head, error) {
 // commit (F-229). For a live node it reads only memory; for a deleted node
 // it reads the Store as Heads does.
 func (s *Snapshot) HeadSetDigest(n format.NodeID) ([32]byte, error) {
+	return s.HeadSetDigestContext(context.Background(), n)
+}
+
+// HeadSetDigestContext is HeadSetDigest, but its wait for the snapshot's
+// bound (DeriveBound), which only a node that is not live makes, ends when
+// ctx ends, with ctx's error, wrapped, never ErrStore (the main Claude
+// session's decision H1).
+func (s *Snapshot) HeadSetDigestContext(ctx context.Context, n format.NodeID) ([32]byte, error) {
 	var heads []Head
 	if r, ok := s.nodeRowOf(n); ok && s.nodes.at(r).state() == StateLive {
 		lh := s.headsOf(r)
@@ -329,7 +346,7 @@ func (s *Snapshot) HeadSetDigest(n format.NodeID) ([32]byte, error) {
 		}
 	} else {
 		var err error
-		if heads, err = s.Heads(n); err != nil {
+		if heads, err = s.HeadsContext(ctx, n); err != nil {
 			return [32]byte{}, err
 		}
 	}
@@ -392,6 +409,13 @@ func (s *Snapshot) isHead(r uint32, v format.VersionID) bool {
 // Store when v is not a head in memory and the Bloom filter does not rule
 // it out; an error wraps ErrStore.
 func (s *Snapshot) Present(n format.NodeID, v format.VersionID) (bool, error) {
+	return s.PresentContext(context.Background(), n, v)
+}
+
+// PresentContext is Present, but its wait for the snapshot's bound
+// (DeriveBound) ends when ctx ends, with ctx's error, wrapped, never
+// ErrStore (the main Claude session's decision H1).
+func (s *Snapshot) PresentContext(ctx context.Context, n format.NodeID, v format.VersionID) (bool, error) {
 	c, ok := s.chainOf(n)
 	if !ok {
 		return false, nil
@@ -403,7 +427,7 @@ func (s *Snapshot) Present(n format.NodeID, v format.VersionID) (bool, error) {
 		return false, nil
 	}
 	var present bool
-	err := s.derive(&c, false, func(d *derived) error {
+	err := s.derive(ctx, &c, false, func(d *derived) error {
 		x, ok := d.find(&v)
 		present = ok && d.version(x)
 		return nil
@@ -415,13 +439,20 @@ func (s *Snapshot) Present(n format.NodeID, v format.VersionID) (bool, error) {
 // when v is not a version of n. It reads n's history from the Store; an
 // error wraps ErrStore.
 func (s *Snapshot) Version(n format.NodeID, v format.VersionID) (VersionView, bool, error) {
+	return s.VersionContext(context.Background(), n, v)
+}
+
+// VersionContext is Version, but its wait for the snapshot's bound
+// (DeriveBound) ends when ctx ends, with ctx's error, wrapped, never
+// ErrStore (the main Claude session's decision H1).
+func (s *Snapshot) VersionContext(ctx context.Context, n format.NodeID, v format.VersionID) (VersionView, bool, error) {
 	c, ok := s.chainOf(n)
 	if !ok || !s.bloom.mayContain(&v) && !(c.mem && s.isHead(c.r, v)) {
 		return VersionView{}, false, nil
 	}
 	var view VersionView
 	found := false
-	err := s.derive(&c, false, func(d *derived) error {
+	err := s.derive(ctx, &c, false, func(d *derived) error {
 		x, ok := d.find(&v)
 		if !ok || !d.version(x) {
 			return nil
