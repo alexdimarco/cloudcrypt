@@ -83,6 +83,14 @@ type cacheState struct {
 	// every later key lists them; it is empty otherwise, and a rebuild
 	// empties it.
 	only []wire.ObjectID
+	// onDisk is the store of the generation of the history file that the
+	// cache on disk names: the one the cache Open loaded names (loadCache),
+	// or the one the session's last successful write of the cache named
+	// (writeCache); nil when that cache names none, or the session took no
+	// cache and wrote none, or the cache file is of a newer schema. Close
+	// removes the generations only after a failed read of it (the main
+	// Claude session's decision J52 of 2026-12-15).
+	onDisk *sessionStore
 }
 
 // keyInputs are the inputs of the cache key whose change makes an Open
@@ -284,14 +292,21 @@ func (v *Vault) writeCache(now time.Time) error {
 		case err == nil:
 			c.merged, c.spilled, c.forced, c.keyed = 0, false, false, in
 			c.last, c.failedAt = now, time.Time{}
+			// The cache on disk now names the session's generation, or none
+			// (decision J52).
+			c.onDisk = nil
+			if key.StoreLen > 0 {
+				c.onDisk = v.hist
+			}
 			return nil
 		case errors.Is(err, state.ErrNewer):
 			// Another process wrote a cache of a newer schema into this
 			// state folder during the session: it sets StopStateNewer, as
 			// a state file of a newer schema does at Open, the view turning
 			// report-only (the plan's 2.5; the main Claude session's
-			// decision G9 of 2026-12-15).
-			c.newer = true
+			// decision G9 of 2026-12-15). No cache this build takes is on
+			// disk then (decision J52).
+			c.newer, c.onDisk = true, nil
 			v.ss.newer = append(v.ss.newer, cacheFile)
 			v.noteStateBad(false)
 			return nil
@@ -364,6 +379,10 @@ func (v *Vault) loadCache(ctx context.Context) (loaded bool, release [32]byte, e
 		return false, release, err
 	}
 	v.hist.bind(log, key.StoreGen)
+	if log != nil {
+		// The generation the cache on disk names (decision J52).
+		v.cache.onDisk = v.hist
+	}
 	for _, id := range key.Segments {
 		if r := v.seen.row(id); r != nil {
 			r.flags &^= rowUnmerged

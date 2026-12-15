@@ -90,11 +90,12 @@ func (s *treeStore) Scan(fn func(r tree.Ref, block []byte) error) error {
 // generation, so a failed read of a view held over an older generation,
 // which a rebuild in the session left open, asks for none. A failed read
 // or scan also sets readFailed, which a failed append does not: Close
-// removes the generations a session held only after a failed read of one
-// of them, which the next Open would meet again in the generation the
-// cache names, and keeps them after failed appends alone, as on a full
-// disk, the cache's generation reading as before (the main Claude
-// session's decision G31 of 2026-12-15).
+// removes the generations a session held only after a failed read of the
+// generation the cache on disk names (cacheState.onDisk), which the next
+// Open would meet again, and keeps them after failed appends alone, as on
+// a full disk, and after a failed read of another generation, the cache's
+// generation reading as before (the main Claude session's decisions G31
+// and J52 of 2026-12-15).
 type sessionStore struct {
 	dir stateDir
 	src *seal.Source
