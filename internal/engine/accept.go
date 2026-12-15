@@ -47,7 +47,8 @@ package engine
 // candidate step 5 kept that step 6 cannot restore is listed, accepted
 // saved again before its seen/xx file (J36; listLost); step 1's pass
 // result is dropped before step 6, so no stored copy of a key file is held
-// through the rebuild (J37).
+// through the rebuild (J37); once the list is saved, AcceptFolder gives it
+// with any later error (J38).
 
 import (
 	"bytes"
@@ -151,7 +152,10 @@ type DamagedFile struct {
 }
 
 // AcceptResult lists the versions that left the view, own versions first
-// (M2-D47, M2R-9), and the segments whose versions are unknown.
+// (M2-D47, M2R-9), and the segments whose versions are unknown: the
+// accepted list as saved, which AcceptFolder gives also together with an
+// error that comes after the list's save (decision J38), and
+// PendingAccepted gives until the caller confirms it.
 type AcceptResult struct {
 	Versions []AcceptedVersion
 	Unknown  []AcceptedSegment
@@ -890,6 +894,15 @@ func (v *Vault) stateRefusal() error {
 // saved staying, and the placeholder stays the view until a refresh
 // rebuilds. Last, the session's own key-file pass on the anchors accepted
 // (refreshKeys), after the rebuild (decision J34).
+//
+// Once step 5 has saved the accepted list, or found nothing to add to it,
+// AcceptFolder gives that list, filled, together with any later error,
+// such as a failed write of step 6 or 7, a failed rebuild or a failed
+// closing key-file pass: the list is saved, so PendingAccepted gives the
+// same list, after a restart too, and the caller need not ask it. An error
+// before that comes with an empty result, nothing having been listed (the
+// main Claude session's decision J38 of 2026-12-15; notes
+// error-after-commit-hides-result and accept-failed-rebuild-empty-result).
 func (v *Vault) AcceptFolder(ctx context.Context, u Unlocker, p AcceptPlan) (res AcceptResult, err error) {
 	if err := u.check(); err != nil {
 		return AcceptResult{}, err
@@ -1032,6 +1045,9 @@ func (v *Vault) AcceptFolder(ctx context.Context, u Unlocker, p AcceptPlan) (res
 			return AcceptResult{}, failed(fmt.Errorf("engine: saving accepted: %w", err), false)
 		}
 	}
+	// From here on, the list is saved, and an error comes with it, as
+	// PendingAccepted gives it (the main Claude session's decision J38 of
+	// 2026-12-15).
 	// Step 6 lets go of the tree first (the plan's 3.4, "Unpublish first",
 	// and 4.8 step 6; layout LR-13): the placeholder is published, and the
 	// session holds no tree from before the acceptance, which holds the
@@ -1049,13 +1065,13 @@ func (v *Vault) AcceptFolder(ctx context.Context, u Unlocker, p AcceptPlan) (res
 	// The seen reset, with the damaged seen/xx files and seen/tags of step
 	// 7, then seen/tags.
 	if err := v.resetSeen(live, pl.dropped, acc, dmg, cands, copies); err != nil {
-		return AcceptResult{}, err
+		return resultOf(&acc.Accepted), err
 	}
 	cands = nil
 	// The rest of step 7: own, refused, then the manifest; S4-7 ends.
 	if rebuild {
 		if err := v.rebuildRest(dmg); err != nil {
-			return AcceptResult{}, err
+			return resultOf(&acc.Accepted), err
 		}
 	}
 	// The sentinel's verdict of step 0's listing is judged again over the
@@ -1100,7 +1116,7 @@ func (v *Vault) AcceptFolder(ctx context.Context, u Unlocker, p AcceptPlan) (res
 	// (decisions G6 and G26), its rebuild hiding the held rows it cannot
 	// read.
 	if _, err := v.rebuildInSession(live, now, false); err != nil {
-		return AcceptResult{}, err
+		return result, err
 	}
 	// The verdict is judged again with the rows the rebuild left hidden:
 	// while any is, the view stays report-only and Status names each; else
@@ -1114,7 +1130,7 @@ func (v *Vault) AcceptFolder(ctx context.Context, u Unlocker, p AcceptPlan) (res
 	// listed now, leaves the rebuilt tree, and the next refresh's pass gives
 	// those facts (decision J34).
 	if _, err := v.refreshKeys(live, now); err != nil {
-		return AcceptResult{}, err
+		return result, err
 	}
 	return result, nil
 }
@@ -2075,8 +2091,12 @@ func (v *Vault) resetSeen(ctx context.Context, dropped []wire.ObjectID, acc *new
 // landing; the main Claude session's decision J36 of 2026-12-15, its option
 // 1). A failed save stops the acceptance before the file is written, which
 // stays damaged, S4-7 holding, so the next acceptance judges the segment
-// again. Nothing is saved when the list holds them all already.
+// again, and leaves the list as last saved, which AcceptFolder gives with
+// the error (decision J38). Nothing is saved when the list holds them all
+// already.
 func (v *Vault) listLost(ad *acceptedAdder, lost []factsCand) error {
+	saved := ad.res.Accepted
+	saved.Versions, saved.Unknown = slices.Clone(saved.Versions), slices.Clone(saved.Unknown)
 	was := ad.res.added
 	ad.res.added = false
 	for _, c := range lost {
@@ -2089,6 +2109,9 @@ func (v *Vault) listLost(ad *acceptedAdder, lost []factsCand) error {
 	}
 	ad.res.ownFirst()
 	if err := v.ss.dir.SaveAccepted(&ad.res.Accepted); err != nil {
+		// The list stays as last saved, which AcceptFolder gives with the
+		// error (decision J38).
+		ad.res.Accepted = saved
 		return failed(fmt.Errorf("engine: saving accepted: %w", err), false)
 	}
 	return nil

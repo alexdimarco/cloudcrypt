@@ -652,3 +652,175 @@ func TestAcceptLetsGoOfKeyFileCopies(t *testing.T) {
 		})
 	}
 }
+
+// sameList reports whether r and pend list the same versions and segments,
+// in the same order, with the same Incomplete mark.
+func sameList(r, pend AcceptResult) bool {
+	return slices.Equal(r.Versions, pend.Versions) && slices.Equal(r.Unknown, pend.Unknown) && r.Incomplete == pend.Incomplete
+}
+
+// TestAcceptGivesSavedListWithLaterError checks that, once accepting the
+// folder has saved its accepted list, AcceptFolder gives that list, filled,
+// together with any later error, so that the caller need not ask
+// PendingAccepted to learn what left the view (notes
+// error-after-commit-hides-result of the review of sub-step 11's landing
+// and accept-failed-rebuild-empty-result of the review of the whole
+// sub-step; the main Claude session's decision J38 of 2026-12-15): folders
+// 2-1 and 3-1 each have a segment, merged, and the one of 2-1 leaves the
+// folder, so the acceptance drops it; then:
+//   - the save of accepted fails: nothing is listed, and the result is
+//     empty;
+//   - after it, the save of seen/tags fails; with refused damaged (S4-7),
+//     the save of refused fails; the rebuild of the tree fails, every
+//     append to the history file failing; or the closing key-file pass
+//     cannot list keys/: the result lists 2-1's version with the error.
+//
+// And, with two seen/xx files damaged and a segment step 5 kept removed
+// before step 6 (TestAcceptListsCandidateStep6CannotRestore's case), the
+// save of accepted that would list it fails: the result lists what was
+// saved, without it. In each case the result is the list PendingAccepted
+// gives. F-129 (the version ids listed) is the closest rule; F-226 stays in
+// ci/rules-later.txt until slice 6 (decision Q7).
+//
+// Rules: F-129.
+// Break it by: in AcceptFolder, give an empty result with an error that
+// comes after the save of accepted, as before decision J38 (the result
+// lacks 2-1's version, which PendingAccepted lists); or, in listLost, keep
+// in the list what a failed save did not save (the result lists the lost
+// candidate's version, which PendingAccepted does not).
+func TestAcceptGivesSavedListWithLaterError(t *testing.T) {
+	type setup struct {
+		name string
+		// s47 damages refused; lost is the J36 case.
+		s47, lost bool
+		// dir fails a call of this device's state (after accepted's first
+		// save when saved is set), keys fails the closing pass's listing,
+		// hist every append to the history file once armed.
+		dir         func(call string, saved bool) error
+		keys, hist  bool
+		wantVersion bool
+	}
+	full := func(call string) error { return fmt.Errorf("%w: the disk is full, at %s", errInjected, call) }
+	cases := []setup{
+		{name: "accepted cannot be saved", dir: func(call string, saved bool) error {
+			if call == "SaveAccepted" {
+				return full(call)
+			}
+			return nil
+		}},
+		{name: "seen/tags cannot be saved", wantVersion: true, dir: func(call string, saved bool) error {
+			if saved && call == "SaveSeenTags" {
+				return full(call)
+			}
+			return nil
+		}},
+		{name: "refused cannot be saved under S4-7", s47: true, wantVersion: true, dir: func(call string, saved bool) error {
+			if saved && call == "SaveRefused" {
+				return full(call)
+			}
+			return nil
+		}},
+		{name: "the rebuild fails", hist: true, wantVersion: true},
+		{name: "keys/ cannot be listed by the closing pass", keys: true, wantVersion: true},
+		{name: "a lost candidate cannot be listed", lost: true, dir: func(call string, saved bool) error {
+			if call == "SaveAccepted" {
+				return full(call)
+			}
+			return nil
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			a := newAcceptFixture(t, "accept gives the saved list with a later error")
+			var gone []byte
+			if c.lost {
+				sa := a.tv.segmentOf(a.k1, 2, 1, [32]byte{}, folderPut(2, 1, 1))
+				gone = a.tv.segmentOf(a.k1, 2, 2, sha256Of(sa), folderPut(2, 2, 2))
+				for _, b := range [][]byte{sa, gone} {
+					plantFile(t, a.f.Root(), "log/"+segName(b), b)
+				}
+			} else {
+				gone = a.tv.segmentOf(a.k1, 2, 1, [32]byte{}, folderPut(2, 1, 1))
+				s3 := a.tv.segmentOf(a.k1, 3, 1, [32]byte{}, folderPut(3, 1, 1))
+				plantFile(t, a.f.Root(), "log/"+segName(gone), gone)
+				plantFile(t, a.f.Root(), "log/"+segName(s3), s3)
+			}
+			mustRefresh(t, a.v)
+			ver := versionOf(t, a, gone)
+			a.v.Close()
+			if c.s47 {
+				spoilState(t, a.o.StateRoot, a.tv.ID, "refused")
+			}
+			if c.lost {
+				spoilState(t, a.o.StateRoot, a.tv.ID, seenShardOf(gone))
+			}
+			var mu sync.Mutex
+			armed, saved, removed := false, false, false
+			a.o.histFault = func(gen [16]byte, write bool) error {
+				mu.Lock()
+				defer mu.Unlock()
+				if c.hist && armed && write {
+					return fmt.Errorf("%w: the disk is full", errInjected)
+				}
+				return nil
+			}
+			fd := a.faultOpen()
+			if !c.lost {
+				if err := os.Remove(filepath.Join(a.f.Root(), "log", filepath.FromSlash(segName(gone)))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			p := a.plan()
+			fd.failCalls(func(call string) error {
+				mu.Lock()
+				defer mu.Unlock()
+				if c.lost && call == "SaveAnchors" && !removed {
+					removed = true
+					if err := os.Remove(filepath.Join(a.f.Root(), "log", filepath.FromSlash(segName(gone)))); err != nil {
+						t.Error(err)
+					}
+				}
+				if call == "SaveAccepted" {
+					defer func() { saved = true }()
+				}
+				if call == "SaveSeenTags" && saved {
+					armed = true
+				}
+				if c.dir != nil {
+					return c.dir(call, saved)
+				}
+				return nil
+			})
+			a.s.failCalls(func(sc storeCall) error {
+				mu.Lock()
+				defer mu.Unlock()
+				if c.keys && armed && sc.Kind == store.KindKey && (sc.Method == "List" || sc.Method == "ListEach") {
+					return fmt.Errorf("%w: keys/ cannot be listed now", errInjected)
+				}
+				return nil
+			})
+			r, err := a.v.AcceptFolder(t.Context(), a.pw(a.p1), p)
+			fd.failCalls(nil)
+			a.s.failCalls(nil)
+			mu.Lock()
+			armed = false
+			mu.Unlock()
+			if !errors.Is(err, errInjected) {
+				t.Fatalf("AcceptFolder gives %v, want the injected failure", err)
+			}
+			if c.lost && !removed {
+				t.Fatal("the candidate was not removed between step 5 and step 6, so this case does not hold")
+			}
+			pend, perr := a.v.PendingAccepted()
+			if perr != nil {
+				t.Fatal(perr)
+			}
+			if !sameList(r, pend) {
+				t.Errorf("AcceptFolder gives the list %+v and %+v with the error; PendingAccepted gives %+v and %+v; want the list saved", r.Versions, r.Unknown, pend.Versions, pend.Unknown)
+			}
+			if listsVersion(r, ver) != c.wantVersion {
+				t.Errorf("the result lists the dropped or lost version %v, want %v", listsVersion(r, ver), c.wantVersion)
+			}
+		})
+	}
+}
