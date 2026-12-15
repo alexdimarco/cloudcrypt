@@ -457,19 +457,27 @@ func (v *Vault) Snapshot() *Snapshot { return v.snap.Load() }
 // and joined into Close's error, so that the caller can log it, and the
 // session closes all the same, the next Open starting from the older cache
 // or rebuilding (the main Claude session's decisions C2 and C8 of
-// 2026-12-14). A session that closes while a rebuild is due after a failure
-// of the history file (rebuildDue), which writes no cache, leaves none the
-// next Open would take: once closed, every generation of the history file
-// it held is removed, the one the cache names among them, so the next Open
-// finds that generation missing and rebuilds (layout 7), where it would
-// otherwise take the cache and meet the same failure, a record the failure
-// held back staying out of every view of a session that closes before its
-// first refresh (the main Claude session's decision G24 of 2026-12-15,
-// finding g7-no-rebuild-without-refresh of the review of sub-step 9's round
-// 2); a generation that cannot be removed now, as one another process holds
-// open on Windows, stays, and the next Open may take the cache
-// [judgement]. Read, Content and MatchContent, which never take the gate,
-// give ErrClosed from the moment Close begins. A second Close does nothing.
+// 2026-12-14). A session in which a read of a generation of the history
+// file it held failed (sessionStore.readFailed), which writes no cache over
+// it, a rebuild being due, leaves none the next Open would take: once
+// closed, every generation of the history file it held is removed, the one
+// the cache names among them, so the next Open finds that generation
+// missing and rebuilds (layout 7), where it would otherwise take the cache
+// and meet the same failure, a record the failure held back staying out of
+// every view of a session that closes before its first refresh (the main
+// Claude session's decision G24 of 2026-12-15, finding
+// g7-no-rebuild-without-refresh of the review of sub-step 9's round 2).
+// After failed appends alone, as on a full disk, the session writes no
+// cache either, but keeps the generations, whose reads work, so the next
+// Open takes the cache and catches up as far as the failure lets it
+// (decision G7), where a rebuild would fail while appends still fail
+// (decision G31 of 2026-12-15, finding
+// g24-drop-after-append-failure-fails-next-open of the review of sub-step
+// 9's round 3). A generation that cannot be removed now, as one another
+// process holds open on Windows, stays, and the next Open may take the
+// cache [judgement]. Read, Content and MatchContent, which never take the
+// gate, give ErrClosed from the moment Close begins. A second Close does
+// nothing.
 func (v *Vault) Close() error {
 	v.shut.Store(true)
 	if v.end != nil {
@@ -501,15 +509,19 @@ func (v *Vault) Close() error {
 	// A view held past Close answers what it holds in memory, and its
 	// history reads fail (layout 4), over every generation the session
 	// opened.
-	drop := v.rebuildDue()
 	stores := append([]*sessionStore{v.hist}, v.oldHists...)
+	drop := false
+	for _, h := range stores {
+		drop = drop || h.readFailed.Load()
+	}
 	errs := []error{cerr}
 	for _, h := range stores {
 		errs = append(errs, h.close())
 	}
 	if drop {
 		// The cache names one of these generations, or one gone already
-		// (decision G24). An error leaves the file for the next Open.
+		// (decisions G24 and G31). An error leaves the file for the next
+		// Open.
 		for _, h := range stores {
 			if gen, ok := h.made(); ok {
 				_ = v.ss.dir.RemoveLog(historyFile, gen)

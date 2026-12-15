@@ -1135,12 +1135,15 @@ func TestRebuildEndedByContextTriesAgain(t *testing.T) {
 // catch-up meets the failure publishes the cache's tree, the folder live,
 // the delete held back (decision G7), and closes with no refresh; the next
 // Open finds no cache it would take, rebuilds, and shows the folder
-// deleted, the generation that failed gone from the state folder.
+// deleted, the generation that failed gone from the state folder. Since
+// decision G31 of 2026-12-15, Close removes the generations only after a
+// failed read, as here; after failed appends alone it keeps them
+// (TestCloseAfterAppendFailuresKeepsCache).
 //
 // Rules: F-211.
 // Break it by: keep the generations of the history file when a session
-// closes with a rebuild due (Vault.Close: the next Open takes the cache
-// and meets the failure again, the folder live).
+// closes with a rebuild due after a failed read (Vault.Close: the next Open
+// takes the cache and meets the failure again, the folder live).
 func TestCloseWithRebuildDueDropsCache(t *testing.T) {
 	cv := newCacheVault(t, "close with rebuild due")
 	o, _ := testOptions(t, "close with rebuild due")
@@ -1187,6 +1190,89 @@ func TestCloseWithRebuildDueDropsCache(t *testing.T) {
 	old := fmt.Sprintf("%s-%x", historyFile, key.StoreGen)
 	if gens := historyGens(t, o.StateRoot, cv.tv.ID); n.State != tree.StateDeleted || slices.Contains(gens, old) {
 		t.Errorf("the next Open shows the folder in state %v, the state folder holding the history files %q; want it deleted, and the generation that failed, %s, gone", n.State, gens, old)
+	}
+}
+
+// TestCloseAfterAppendFailuresKeepsCache checks a session whose appends to
+// the history file fail, as on a full disk, while no read of it fails (the
+// slice 4 plan's 3.4, "At Open"; the main Claude session's decision G31 of
+// 2026-12-15, finding g24-drop-after-append-failure-fails-next-open of the
+// review of sub-step 9's round 3): three folders merged into a cache over
+// a generation a rebuild made; then a session in which every append fails
+// through the seam Options.histFault, with 12 arrivals of 1,000 folders,
+// so that its spill fails and a rebuild is due, Status giving a failed
+// write. Close keeps the generation the cache names, since no read of it
+// failed, and the next Open, the disk still full, takes the cache and
+// opens, showing the cache's folders and the first arrival, Status giving
+// the failed write; once the disk has room, the next Open opens too. A
+// failed read still removes the generations at Close
+// (TestCloseWithRebuildDueDropsCache). F-211 (the tree listing, here the
+// cache's tree caught up) is the closest rule (decision Q7).
+//
+// Rules: F-211.
+// Break it by: remove the generations at Close after any failure of the
+// history file, an append's included, as decision G24 first had it
+// (Vault.Close: the next Open, the disk still full, rebuilds and fails).
+func TestCloseAfterAppendFailuresKeepsCache(t *testing.T) {
+	const records = 1000
+	cv := newCacheVault(t, "close after append failures keeps the cache")
+	o, clock := testOptions(t, "close after append failures keeps the cache")
+	disk := &diskFull{}
+	o.histFault = disk.fault
+	cv.plant(t, 3, 0)
+	if err := mustOpen(t, cv.f, cv.u, o).Close(); err != nil {
+		t.Fatal(err)
+	}
+	o = forceRebuild(o)
+	if err := mustOpen(t, cv.f, cv.u, o).Close(); err != nil {
+		t.Fatal(err)
+	}
+	key, ok := cacheKeyOf(t, o.StateRoot, cv.tv.ID)
+	if !ok || key.StoreLen == 0 {
+		t.Fatalf("setup: the cache loads %v, naming a history file of %d bytes; want the rebuild's", ok, key.StoreLen)
+	}
+	gen := fmt.Sprintf("%s-%x", historyFile, key.StoreGen)
+	v := mustOpen(t, cv.f, cv.u, o)
+	disk.full.Store(true)
+	first := format.NodeID{0x40, 0, 0}
+	for tag := byte(0x40); tag < 0x40+12; tag++ {
+		b := cv.tv.segmentOf(cv.k1, tag, 1, [32]byte{}, manyFolders(tag, records)...)
+		plantFile(t, cv.f.Root(), "log/"+segName(b), b)
+	}
+	clock.Advance(time.Minute)
+	mustRefresh(t, v)
+	if f := v.Status().LastStateWriteFailure; !v.rebuildDue() || f == nil || f.Class != StateWriteFailed {
+		t.Fatalf("setup: after the refresh with the disk full, a rebuild is due: %v, and Status.LastStateWriteFailure is %+v; want one due, and a failed write", v.rebuildDue(), f)
+	}
+	if err := v.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if gens := historyGens(t, o.StateRoot, cv.tv.ID); !slices.Contains(gens, gen) {
+		t.Errorf("after Close, the state folder holds the history files %q; want the generation the cache names, %s, kept, since no read of it failed", gens, gen)
+	}
+	clock.Advance(time.Minute)
+	v, err := Open(t.Context(), cv.f, cv.u, o)
+	if err != nil {
+		t.Fatalf("the next Open, the disk still full: %v; want it to take the cache and open", err)
+	}
+	if !inView(v, format.NodeID{1, 1}) || !inView(v, first) {
+		t.Errorf("the next Open, the disk still full, shows the cache's folder %v and the first arrival %v; want both", inView(v, format.NodeID{1, 1}), inView(v, first))
+	}
+	if f := v.Status().LastStateWriteFailure; f == nil || f.Class != StateWriteFailed {
+		t.Errorf("the next Open, the disk still full: Status.LastStateWriteFailure is %+v, want a failed write", f)
+	}
+	if err := v.Close(); err != nil {
+		t.Fatalf("Close, the disk still full: %v", err)
+	}
+	disk.full.Store(false)
+	clock.Advance(time.Minute)
+	v, err = Open(t.Context(), cv.f, cv.u, o)
+	if err != nil {
+		t.Fatalf("the Open once the disk has room: %v", err)
+	}
+	defer v.Close()
+	if !inView(v, format.NodeID{1, 1}) || !inView(v, first) {
+		t.Errorf("the Open once the disk has room shows the cache's folder %v and the first arrival %v; want both", inView(v, format.NodeID{1, 1}), inView(v, first))
 	}
 }
 

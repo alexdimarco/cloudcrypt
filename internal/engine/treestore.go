@@ -88,16 +88,23 @@ func (s *treeStore) Scan(fn func(r tree.Ref, block []byte) error) error {
 // file, which asks the next refresh for a rebuild (layout L-5; the plan's
 // 2.4 and 3.3; Vault.rebuildDue). The flag belongs to the store's
 // generation, so a failed read of a view held over an older generation,
-// which a rebuild in the session left open, asks for none.
+// which a rebuild in the session left open, asks for none. A failed read
+// or scan also sets readFailed, which a failed append does not: Close
+// removes the generations a session held only after a failed read of one
+// of them, which the next Open would meet again in the generation the
+// cache names, and keeps them after failed appends alone, as on a full
+// disk, the cache's generation reading as before (the main Claude
+// session's decision G31 of 2026-12-15).
 type sessionStore struct {
 	dir stateDir
 	src *seal.Source
 	// gen is the generation made, once ts is set; it is read and written
 	// under the gate.
-	gen    [16]byte
-	ts     atomic.Pointer[treeStore]
-	failed atomic.Bool
-	closed atomic.Bool
+	gen        [16]byte
+	ts         atomic.Pointer[treeStore]
+	failed     atomic.Bool
+	readFailed atomic.Bool
+	closed     atomic.Bool
 	// fault is the tests' seam Options.histFault: when set, it is asked
 	// before each read and append of the store, with the store's
 	// generation, and an error it gives fails the call.
@@ -110,11 +117,15 @@ func (v *Vault) newSessionStore() *sessionStore {
 	return &sessionStore{dir: v.ss.dir, src: v.o.Source, fault: v.o.histFault}
 }
 
-// note records err, a failed use of the history file, in failed, unless the
-// store is closed, and returns it.
-func (s *sessionStore) note(err error) error {
+// note records err, a failed use of the history file, in failed, and in
+// readFailed too for a read or a scan (read set), unless the store is
+// closed, and returns it.
+func (s *sessionStore) note(err error, read bool) error {
 	if err != nil && !s.closed.Load() && !errors.Is(err, state.ErrClosed) {
 		s.failed.Store(true)
+		if read {
+			s.readFailed.Store(true)
+		}
 	}
 	return err
 }
@@ -135,13 +146,13 @@ func (s *sessionStore) faultOf(ts *treeStore, write bool) error {
 func (s *sessionStore) Read(r tree.Ref) ([]byte, error) {
 	ts := s.ts.Load()
 	if err := s.faultOf(ts, false); err != nil {
-		return nil, s.note(err)
+		return nil, s.note(err, true)
 	}
 	if ts != nil {
 		b, err := ts.Read(r)
-		return b, s.note(err)
+		return b, s.note(err, true)
 	}
-	return nil, s.note(errNoHistory)
+	return nil, s.note(errNoHistory, true)
 }
 
 func (s *sessionStore) Append(blocks [][]byte) ([]tree.Ref, error) {
@@ -149,26 +160,26 @@ func (s *sessionStore) Append(blocks [][]byte) ([]tree.Ref, error) {
 	if ts == nil {
 		gen, err := s.src.ID()
 		if err != nil {
-			return nil, s.note(fmt.Errorf("engine: drawing the history file's generation: %w", err))
+			return nil, s.note(fmt.Errorf("engine: drawing the history file's generation: %w", err), false)
 		}
 		log, err := s.dir.CreateLog(historyFile, gen)
 		if err != nil {
-			return nil, s.note(err)
+			return nil, s.note(err, false)
 		}
 		ts = &treeStore{log: log, gen: gen}
 		s.gen = gen
 		s.ts.Store(ts)
 	}
 	if err := s.faultOf(ts, true); err != nil {
-		return nil, s.note(err)
+		return nil, s.note(err, false)
 	}
 	refs, err := ts.Append(blocks)
-	return refs, s.note(err)
+	return refs, s.note(err, false)
 }
 
 func (s *sessionStore) Scan(fn func(r tree.Ref, block []byte) error) error {
 	if ts := s.ts.Load(); ts != nil {
-		return s.note(ts.Scan(fn))
+		return s.note(ts.Scan(fn), true)
 	}
 	return nil
 }
