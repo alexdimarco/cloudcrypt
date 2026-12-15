@@ -232,6 +232,10 @@ type listSession struct {
 	// lister.foldersOut).
 	farFailed       map[string]bool
 	farFailedPrefix [256]bool
+	// farUnlisted: the last full listing could not list a shard folder of
+	// log/ past the budget of folders, whatever the session keeps of it
+	// (Status.Merged; listSession.merged).
+	farUnlisted bool
 	// use is what the entries of arriving, and of unlisted that have a
 	// first-seen time for a shard folder whose name is not a shard name,
 	// take of S4-10's share of unknown names (timers.go): every file of
@@ -993,10 +997,11 @@ func (ls *listSession) timers(t *state.Timers, sh timerShares) (*state.Timers, b
 // waitOver past S4-10's share of their kind), no file past the caps of
 // S4-11 (over, overFar), which keeps no row, so that the listing cannot tell
 // what it waits for, a file not delivered past S4-10's share of unknown
-// names among them, and no shard folder of log/ that could not be listed
-// (unlisted, farFailed).
+// names among them, and no shard folder of log/ that could not be listed,
+// within the budget of folders (unlisted) or past it, as the last full
+// listing found them (farUnlisted).
 func (ls *listSession) merged() bool {
-	if len(ls.arriving) > 0 || len(ls.waitKey) > 0 || ls.waitOver > 0 || len(ls.farFailed) > 0 || ls.overFar.files > 0 {
+	if len(ls.arriving) > 0 || len(ls.waitKey) > 0 || ls.waitOver > 0 || ls.farUnlisted || ls.overFar.files > 0 {
 		return false
 	}
 	for _, o := range ls.over {
@@ -1436,7 +1441,7 @@ func (l *lister) list(kind store.Kind) error {
 		// What a full listing found of the folders past the budget of
 		// folders is the sentinel's from now, the late folds below included.
 		if l.full {
-			ls.farFailed, ls.farFailedPrefix = fl.farFailed, fl.farFailedPrefix
+			ls.farFailed, ls.farFailedPrefix, ls.farUnlisted = fl.farFailed, fl.farFailedPrefix, fl.farAny
 		}
 		// A shard folder of log/ that has gone holds no segment waiting for
 		// a key (lister.waitForKeys), nor any segment of a location-0x03
@@ -1488,7 +1493,7 @@ func (l *lister) listOne(fl *folderListing, shard string, far bool) error {
 	}
 	switch {
 	case failed != nil && far:
-		l.farUnread = true
+		l.farUnread, fl.farAny = true, true
 		if fl.refs[shard] {
 			fl.farFailed[shard] = true
 		}
@@ -1632,6 +1637,9 @@ type folderListing struct {
 	// whose shard name begins the name of a folder past that budget that this
 	// listing could not list (the sentinel's renamed folders).
 	prefixed, farFailedPrefix [256]bool
+	// farAny: this listing could not list a folder past the budget of
+	// folders, whatever the session keeps of it.
+	farAny bool
 }
 
 // newFolderListing returns the folder listing of kind, the times the

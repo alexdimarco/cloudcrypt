@@ -183,18 +183,21 @@ func stopReasons(st Status) []StopReason {
 // KeyFileCopiesMissing; LastStateWriteFailure by its three classes, each on
 // a key-file path (a refresh's save of keyfiles or anchors, and its load
 // of keyfiles); Rebuilding; StaleStoreFiles; and Merged, true while the last
-// listing found no file of log/ not delivered or not ready, no segment
-// waiting for its key or under a retired key, no file past the caps of
-// S4-11, which keeps no row, no shard folder of log/ that cannot be
-// listed, no folder stood in for and no seen segment whose records the tree
-// does not hold, and while no rebuild has unpublished the tree since:
-// false for each of those, and true for a seen segment that is missing
-// while the tree holds its records (report-only), a tag withheld, and data
-// missing, which wait for no segment. It also fails unless the arrangements
-// cover every fact of Status, as reflection lists them (statusFacts), and
-// unless no string of any Status they read holds the name of a file they
-// planted, its base name, or its object id in hex: Status holds counts,
-// reason codes, ids and times, never a file name (design 5.8).
+// listing found no file of log/ not delivered or not ready, within S4-10's
+// share of unknown names or past it, no segment waiting for its key or
+// under a retired key, no file past the caps of S4-11, which keeps no row,
+// though refused, no shard folder of log/ that cannot be listed, within the
+// budget of folders or past it, no folder stood in for, keys/ or log/, and
+// no seen segment whose records the tree does not hold, while the listing
+// did not fail and no rebuild has unpublished the tree since: false for
+// each of those alone, and true for a seen segment that is missing while
+// the tree holds its records (report-only), a tag withheld, data missing,
+// and files of another build within the caps, which wait for no segment.
+// It also fails unless the arrangements cover every fact of Status, as
+// reflection lists them (statusFacts), and unless no string of any Status
+// they read holds the name of a file they planted, its base name, or its
+// object id in hex: Status holds counts, reason codes, ids and times, never
+// a file name (design 5.8).
 //
 // Rules: F-028, F-030, F-188.
 // Break it by: count a file refused by F-030 as a write stop (the case of
@@ -232,7 +235,8 @@ func TestStatusFacts(t *testing.T) {
 		{"a rebuild that failed", []string{"Rebuilding", "Merged"}, statusRebuilding},
 		{"a generation of the history file left", []string{"StaleStoreFiles"}, statusStaleStore},
 		{"a seen segment the tree does not hold", []string{"Merged", "ReportOnly.Segments"}, statusUnmergedRow},
-		{"log/ stood in for", []string{"Merged", "Stops"}, statusStoodIn},
+		{"keys/ or log/ stood in for", []string{"Merged", "Stops"}, statusStoodIn},
+		{"what else Merged counts as waiting", []string{"Merged"}, statusMergedWaiting},
 	}
 
 	facts := statusFacts()
@@ -527,6 +531,8 @@ func statusNewerFiles(t *testing.T, seen *statusSeen) {
 	wantStatus(t, "at Open", "NewerFiles", st.NewerFiles, 2)
 	wantStatus(t, "at Open", "Stops", st.Stops, []WriteStop(nil))
 	wantStatus(t, "at Open", "NeedsNewer", st.NeedsNewer, NeedsNewerFact{})
+	// Refused within the caps of S4-11, they wait for nothing.
+	wantStatus(t, "at Open", "Merged", st.Merged, true)
 }
 
 func statusForKey(t *testing.T, seen *statusSeen) {
@@ -675,9 +681,11 @@ func statusOrphansUnread(t *testing.T, seen *statusSeen) {
 	st := seen.take(x.v)
 	wantStatus(t, "a minute on", "Waiting.NotDelivered", st.Waiting.NotDelivered, WaitCount{Count: 1, Oldest: t1})
 	wantStatus(t, "a minute on", "Merged", st.Merged, false)
-	x.at(x.o.Limits.Grace - 10*time.Minute)
-	st = seen.take(x.v)
-	wantStatus(t, "ten minutes before 24 hours on, at a full listing", "OrphansReleasedUnread", st.OrphansReleasedUnread, 0)
+	for _, at := range []time.Duration{23 * time.Hour, x.o.Limits.Grace - 10*time.Minute} {
+		x.at(at)
+		st = seen.take(x.v)
+		wantStatus(t, fmt.Sprintf("%v on, at a full listing", at), "OrphansReleasedUnread", st.OrphansReleasedUnread, 0)
+	}
 	x.at(x.o.Limits.Grace)
 	st = seen.take(x.v)
 	wantStatus(t, "24 hours on, at a full listing", "OrphansReleasedUnread", st.OrphansReleasedUnread, 2)
@@ -950,4 +958,84 @@ func statusStoodIn(t *testing.T, seen *statusSeen) {
 	st = seen.take(x.v)
 	wantStatus(t, "log/ stood in for", "Stops' reasons", stopReasons(st), []StopReason{StopLayout})
 	wantStatus(t, "log/ stood in for", "Merged", st.Merged, false)
+	x.mu.Lock()
+	x.aside = map[store.Kind]bool{store.KindKey: true}
+	x.mu.Unlock()
+	x.at(x.o.Limits.FullListing + 2*time.Minute)
+	st = seen.take(x.v)
+	wantStatus(t, "keys/ stood in for", "Stops' reasons", stopReasons(st), []StopReason{StopLayout})
+	wantStatus(t, "keys/ stood in for", "Merged", st.Merged, false)
+	x.mu.Lock()
+	x.aside = map[store.Kind]bool{}
+	x.mu.Unlock()
+	x.at(2 * x.o.Limits.FullListing)
+	st = seen.take(x.v)
+	wantStatus(t, "no folder stood in for", "Stops", st.Stops, []WriteStop(nil))
+	wantStatus(t, "no folder stood in for", "Merged", st.Merged, true)
+}
+
+// statusMergedWaiting is the case of what else Merged counts as waiting, each
+// alone: a file past the caps of S4-11, which keeps no row, though refused,
+// a file not delivered past S4-10's share of unknown names, which keeps no
+// time, a listing that fails, and a shard folder of log/ past the budget of
+// folders that cannot be listed.
+func statusMergedWaiting(t *testing.T, seen *statusSeen) {
+	t.Run("a file of another build past the caps of S4-11", func(t *testing.T) {
+		lv := newListingVault(t, "status merged past caps")
+		f, o, _ := statusVault(t, lv, seen, "status merged past caps", patchU16(lv.tv.segment(lv.k1, 3), 6, 2))
+		o.caps = &tableCaps{keyRows: 4096, segBytes: 0, folderBytes: 128 << 10}
+		st := seen.take(openFor(t, f, lv.u, o))
+		wantStatus(t, "at Open, no room for a row of log/", "Overflow.Segments", st.Overflow.Segments, 1)
+		wantStatus(t, "at Open, no room for a row of log/", "NewerFiles", st.NewerFiles, 1)
+		wantStatus(t, "at Open, no room for a row of log/", "Merged", st.Merged, false)
+	})
+	t.Run("a file not delivered past S4-10's share", func(t *testing.T) {
+		lv := newListingVault(t, "status merged past share")
+		f, o, _ := statusVault(t, lv, seen, "status merged past share")
+		o.shares = lowShares(&o, func(sh *timerShares) { sh.names = 0 })
+		seen.planted(plantJunk(t, f.Root(), "", "status merged past share", false, 1)...)
+		st := seen.take(openFor(t, f, lv.u, o))
+		wantStatus(t, "at Open, no room in the share", "Waiting.NotDelivered", st.Waiting.NotDelivered, WaitCount{})
+		wantStatus(t, "at Open, no room in the share", "Overflow.Timers", st.Overflow.Timers, 1)
+		wantStatus(t, "at Open, no room in the share", "Merged", st.Merged, false)
+	})
+	t.Run("a listing that fails", func(t *testing.T) {
+		x := newSentFix(t, "status merged listing fails", nil)
+		wantStatus(t, "at Open", "Merged", seen.take(x.v).Merged, true)
+		x.mu.Lock()
+		x.packsOut = true
+		x.mu.Unlock()
+		x.clock.Advance(time.Minute)
+		if _, err := x.v.Refresh(t.Context()); !errors.Is(err, errPacksOut) {
+			t.Fatalf("the refresh whose listing of packs/ fails gives %v", err)
+		}
+		wantStatus(t, "after a listing that failed", "Merged", seen.take(x.v).Merged, false)
+		x.mu.Lock()
+		x.packsOut = false
+		x.mu.Unlock()
+		x.clock.Advance(time.Minute)
+		mustRefresh(t, x.v)
+		wantStatus(t, "after a listing that succeeded", "Merged", seen.take(x.v).Merged, true)
+	})
+	t.Run("a shard folder past the budget of folders that cannot be listed", func(t *testing.T) {
+		x := newOrphanFix(t, "status merged far folder", func(o *Options) {
+			o.caps = &tableCaps{keyRows: 4096, segBytes: 2 << 20, folderBytes: 0}
+		})
+		folder := wire.ObjectIDOf(x.parent).Shard() + " (1)"
+		x.mu.Lock()
+		x.closed[folder] = true
+		x.mu.Unlock()
+		rel := "log/" + folder + "/" + wire.ObjectIDOf(x.parent).String() + ".ccj"
+		plantFile(t, x.root, rel, x.parent)
+		seen.planted(rel)
+		x.at(x.o.Limits.FullListing)
+		st := seen.take(x.v)
+		wantStatus(t, "at a full listing that cannot list it", "Overflow.ShardFolders", st.Overflow.ShardFolders, 1)
+		wantStatus(t, "at a full listing that cannot list it", "Merged", st.Merged, false)
+		x.mu.Lock()
+		x.closed[folder] = false
+		x.mu.Unlock()
+		x.at(2 * x.o.Limits.FullListing)
+		wantStatus(t, "at a full listing that lists it", "Merged", seen.take(x.v).Merged, true)
+	})
 }
