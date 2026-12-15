@@ -272,6 +272,21 @@ type listSession struct {
 	waitKey   map[wire.ObjectID]*keyWait
 	waitOver  int
 	logListed [256]bool
+	// readNeeds holds the packs and segments that Read found missing, or
+	// short, and handed to a refresh (lister.takeFound), at most
+	// maxReadFound, each checked as those kept heads name until a listing
+	// finds it present (presence.go). segNeeds holds, in ascending order,
+	// the segments that location-0x03 entries of kept heads named at the
+	// last full listing of log/, with those of readNeeds; segMissing the
+	// first-seen time of each of them found missing (lister.checkSegs),
+	// beside missing, which holds the packs', timers.DataMissing keeping
+	// both within one share; and segOver counts, by the first byte of their
+	// object ids, those the last check of their shard found missing past
+	// that share, which keep no time.
+	readNeeds  map[wire.ObjectID]readNeed
+	segNeeds   []wire.ObjectID
+	segMissing map[wire.ObjectID]int64
+	segOver    [256]int
 	// The orphan clock (orphans.go): orphans holds the first-seen time of
 	// each orphan root the tree reported, by its node and the parent id
 	// that holds it back, within S4-10's share of the kind, what
@@ -428,6 +443,8 @@ func newListSession(t *state.Timers, capBytes int, sh timerShares, keyUse shareU
 		withheld:   map[[16]byte]*withheldTag{},
 		missing:    map[wire.ObjectID]int64{},
 		waitKey:    map[wire.ObjectID]*keyWait{},
+		readNeeds:  map[wire.ObjectID]readNeed{},
+		segMissing: map[wire.ObjectID]int64{},
 	}
 	// The tags found withheld, and the packs found missing or short, keep
 	// their first-seen times across a restart, as timers loaded them within
@@ -629,6 +646,9 @@ func (v *Vault) listFolder(ctx context.Context, now time.Time, atOpen bool, asid
 		whole: map[string]bool{},
 	}
 	l.due = ls.dueShards(now)
+	// What Read found missing since the last refresh is checked from now
+	// (presence.go).
+	l.takeFound()
 	// What a listing that stopped or failed part way marked found counts no
 	// more: rowHere is folded only at the end of a folder listed whole, and
 	// rowCopyNow and rowOverNow only at the end of a full listing
@@ -968,8 +988,8 @@ func (ls *listSession) facts(current map[[16]byte]bool) *listFacts {
 	}
 	f.withheld = ls.withheldTimes
 	f.dataMissing = ls.missingFirsts()
-	for _, n := range ls.missingOver {
-		f.overTimers += n
+	for b := range ls.missingOver {
+		f.overTimers += ls.missingOver[b] + ls.segOver[b]
 	}
 	for _, w := range ls.waitKey {
 		if w.retired {
@@ -1070,8 +1090,11 @@ type lister struct {
 	// (countListing).
 	farUnread bool
 	// needs is what the listing of packs/ checks of the packs kept heads
-	// name (packNeeds), taken once it is first needed.
-	needs *packNeeds
+	// name (packNeeds), taken once it is first needed; segFound marks each
+	// segment of listSession.segNeeds that the listing of log/ found at its
+	// correct name, nil while it checks none (lister.startSegs).
+	needs    *packNeeds
+	segFound []bool
 }
 
 // folderCounts is what a listing of the shard folders of one kind held of
@@ -1188,6 +1211,9 @@ const upCost = 96
 // before it asks the store for the shard times (finding
 // close-waits-for-keys-step of the second fix round of that review).
 func (l *lister) list(kind store.Kind) error {
+	if kind == store.KindSegment {
+		l.startSegs()
+	}
 	st, ok := l.s.(store.ShardTimer)
 	if !ok {
 		return l.listWhole(kind)
@@ -1321,12 +1347,14 @@ func (l *lister) list(kind store.Kind) error {
 			ls.farFailed, ls.farFailedPrefix = fl.farFailed, fl.farFailedPrefix
 		}
 		// A shard folder of log/ that has gone holds no segment waiting for
-		// a key (lister.waitForKeys).
+		// a key (lister.waitForKeys), nor any segment of a location-0x03
+		// entry (endSegs).
 		for b, shard := range shardNames {
 			if !fl.there(shard) {
 				ls.logListed[b] = true
 			}
 		}
+		l.endSegs(fl.there)
 		for b := range l.set.shards {
 			if fl.prefixed[b] && len(l.set.shards[b].rows) > 0 && !fl.there(shardNames[b]) {
 				l.foldShard(byte(b), false, true)
@@ -1408,6 +1436,9 @@ func (l *lister) listOne(fl *folderListing, shard string, far bool) error {
 			if isShardName(shard) {
 				l.foldShard(shardByte(shard), failed == nil, false)
 				l.ls.logListed[shardByte(shard)] = l.ls.logListed[shardByte(shard)] || failed == nil && !far
+				// The segments of location-0x03 entries of the folder's shard
+				// are checked once it is listed, whole or not (presence.go).
+				l.checkSegs(shardByte(shard), failed == nil)
 			}
 		}
 	})
@@ -1448,6 +1479,7 @@ func (l *lister) listWhole(kind store.Kind) error {
 			}
 			for b := range l.ls.logListed {
 				l.ls.logListed[b] = true
+				l.checkSegs(byte(b), true)
 			}
 		}
 	}); err != nil {
@@ -1459,6 +1491,8 @@ func (l *lister) listWhole(kind store.Kind) error {
 			l.checkPacks(byte(b), true)
 		}
 		l.endPacks(func(string) bool { return true }, nil)
+	} else {
+		l.endSegs(func(string) bool { return true })
 	}
 	l.sweep(kind, func(string) bool { return true })
 	return nil
@@ -2155,6 +2189,9 @@ func (l *lister) handle(it store.Item) error {
 	rel := "log/" + it.Name
 	sig := sigOf(it)
 	id, fits := segmentNamed(rel)
+	if fits {
+		l.segAt(id)
+	}
 	cur := l.ls.epoch
 	if l.stick && !l.kept(rel, sig, id, fits) {
 		if r := l.set.row(id); !fits || r == nil || r.matches(sig) {

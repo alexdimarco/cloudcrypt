@@ -54,10 +54,25 @@ import (
 // counted missing for them between full listings (the note of 2026-12-12
 // beside the plan's sub-step 8).
 //
-// Not built here: the segments that location-0x03 entries name, which the
-// plan's 3.2 step 8 checks the same way, and a pack that Read finds missing,
-// of a version that is not a kept head, which the next refresh is to give a
-// first-seen time too; Read is the plan's sub-step 10.
+// The plan's sub-step 10 adds two things. The segments that location-0x03
+// entries of kept heads name (F-176) are checked the same way, as their
+// shard folders of log/ are listed (lister.checkSegs): present when the
+// listing finds one at its correct name (F-014), of any length, the tree
+// giving a segment no end its length must reach [judgement]; the segments
+// to check are taken from the tree at each full listing of log/, before the
+// listing merges, so a segment that only a version merged since names is
+// checked from the next full listing on [judgement: up to
+// Limits.FullListing late, against the grace of 24 hours]. And a pack or
+// such a segment that Read finds missing, or a pack short of the frame it
+// read, as for a version that is not a kept head, read through Content or a
+// history Entry, is handed to the next refresh (Vault.found), which gives it
+// a first-seen time at once and checks it from then as the others, until a
+// listing finds it present (lister.takeFound); what Read handed over is
+// kept in memory only, at most maxReadFound, so after a restart such a pack
+// or segment loses its time at the first check that no kept head names it,
+// until Read finds it missing again [judgement]. Packs and segments share
+// S4-10's share of timers.DataMissing, and Status counts and lists both
+// (Status.Waiting.DataMissing, Status.MissingData).
 
 // packNeed is a pack that a kept head names, and the end of the last frame
 // its entries name, which the pack's length must reach (tree.ObjectUse).
@@ -91,6 +106,23 @@ func (l *lister) packNeeds() *packNeeds {
 			n.list = append(n.list, packNeed{id: o.Object, end: o.End})
 			return true
 		})
+	}
+	// The packs Read handed over, which a pack that a kept head names too
+	// takes the larger end of (lister.takeFound).
+	heads := len(n.list)
+	for id, rn := range l.ls.readNeeds {
+		if rn.seg {
+			continue
+		}
+		i, ok := slices.BinarySearchFunc(n.list[:heads], id, func(p packNeed, id wire.ObjectID) int { return bytes.Compare(p.id[:], id[:]) })
+		if ok {
+			n.list[i].end = max(n.list[i].end, rn.end)
+			continue
+		}
+		n.list = append(n.list, packNeed{id: id, end: rn.end})
+	}
+	if len(n.list) > heads {
+		slices.SortFunc(n.list, func(a, b packNeed) int { return bytes.Compare(a.id[:], b.id[:]) })
 	}
 	n.found = make([]bool, len(n.list))
 	l.needs = n
@@ -143,7 +175,8 @@ func packNamed(rel string) (wire.ObjectID, bool) {
 
 // checkPacks ends the check of the packs of the shard of first byte b,
 // whose shard folder of packs/ the listing listed whole (listed) or found
-// not ready or gone (not listed): a pack found clears its first-seen time;
+// not ready or gone (not listed): a pack found clears its first-seen time,
+// and one that Read handed over is checked no more;
 // any other keeps the one it has, or takes the listing's time now while the
 // share of the kind has room (timerShares.dataMissing), the oldest kept and
 // the newest dropped first, each past it counted (missingOver). A time ahead
@@ -164,11 +197,14 @@ func (l *lister) checkPacks(b byte, listed bool) {
 				delete(ls.missing, id)
 				ls.listsDirty = true
 			}
+			if rn, ok := ls.readNeeds[id]; ok && !rn.seg {
+				delete(ls.readNeeds, id)
+			}
 		case ok && first > now:
 			ls.missing[id] = now
 			ls.listsDirty = true
 		case ok:
-		case len(ls.missing) < share:
+		case ls.dataMissingLen() < share:
 			ls.missing[id] = now
 			ls.listsDirty = true
 		default:
@@ -244,7 +280,7 @@ func (v *Vault) missingData(now time.Time) []MissingDataFact {
 		first int64
 	}
 	var all []due
-	for id, first := range v.list.missing {
+	for id, first := range v.list.dataMissing() {
 		if now.Sub(time.Unix(0, first)) >= v.o.Limits.Grace {
 			all = append(all, due{id, first})
 		}
@@ -269,21 +305,230 @@ func (v *Vault) missingData(now time.Time) []MissingDataFact {
 }
 
 // missingFirsts returns the first-seen times of the packs found missing or
-// short (Status.Waiting.DataMissing).
+// short and of the segments of location-0x03 entries found missing
+// (Status.Waiting.DataMissing).
 func (ls *listSession) missingFirsts() []time.Time {
-	out := make([]time.Time, 0, len(ls.missing))
-	for _, first := range ls.missing {
+	all := ls.dataMissing()
+	out := make([]time.Time, 0, len(all))
+	for _, first := range all {
 		out = append(out, time.Unix(0, first))
 	}
 	return out
 }
 
-// missingTimers returns the first-seen times of the packs found missing or
-// short as timers keeps them, in ascending order of object id.
+// missingTimers returns the first-seen times of the packs and segments
+// found missing as timers keeps them, in ascending order of object id.
 func (ls *listSession) missingTimers() []state.MissingObject {
-	out := make([]state.MissingObject, 0, len(ls.missing))
-	for _, id := range slices.SortedFunc(maps.Keys(ls.missing), func(a, b wire.ObjectID) int { return bytes.Compare(a[:], b[:]) }) {
-		out = append(out, state.MissingObject{ObjectID: id, FirstSeen: ls.missing[id]})
+	all := ls.dataMissing()
+	out := make([]state.MissingObject, 0, len(all))
+	for _, id := range slices.SortedFunc(maps.Keys(all), func(a, b wire.ObjectID) int { return bytes.Compare(a[:], b[:]) }) {
+		out = append(out, state.MissingObject{ObjectID: id, FirstSeen: all[id]})
 	}
 	return out
+}
+
+// dataMissing returns the first-seen time of each pack and each segment
+// found missing, by object id: missing itself while no segment is, and
+// otherwise both in one map, an object id that is both, which only records
+// written to do so give, keeping the earlier time.
+func (ls *listSession) dataMissing() map[wire.ObjectID]int64 {
+	if len(ls.segMissing) == 0 {
+		return ls.missing
+	}
+	all := maps.Clone(ls.missing)
+	if all == nil {
+		all = map[wire.ObjectID]int64{}
+	}
+	for id, first := range ls.segMissing {
+		if old, ok := all[id]; !ok || first < old {
+			all[id] = first
+		}
+	}
+	return all
+}
+
+// dataMissingLen returns how many first-seen times of packs and segments
+// found missing the session keeps, within S4-10's one share of
+// timers.DataMissing.
+func (ls *listSession) dataMissingLen() int { return len(ls.missing) + len(ls.segMissing) }
+
+// takeFound hands what Read found missing since the last refresh
+// (Vault.found) to the presence check, as a listing begins (design 5.7,
+// "as does a chunk that Read finds missing"; the slice 4 plan's 3.2 step
+// 8, built in its sub-step 10): each pack or segment is kept in readNeeds,
+// within maxReadFound, the ascending object ids first, and checked from
+// now as those kept heads name, a pack by its name and the end of the frame
+// Read read, until a listing finds it present; and it takes a first-seen
+// time now, as Read found it so, while S4-10's share of timers.DataMissing
+// has room, or keeps the one it has.
+func (l *lister) takeFound() {
+	ls := l.ls
+	found := l.v.found.take()
+	if len(found) == 0 {
+		return
+	}
+	now := max(l.now.UnixNano(), 1)
+	share := l.v.o.timerShares().dataMissing
+	for _, id := range slices.SortedFunc(maps.Keys(found), func(a, b wire.ObjectID) int { return bytes.Compare(a[:], b[:]) }) {
+		rn := found[id]
+		if old, ok := ls.readNeeds[id]; ok {
+			rn.end = max(rn.end, old.end)
+		} else if len(ls.readNeeds) >= maxReadFound {
+			continue
+		}
+		ls.readNeeds[id] = rn
+		times := ls.missing
+		if rn.seg {
+			times = ls.segMissing
+			if i, ok := slices.BinarySearchFunc(ls.segNeeds, id, compareIDs); !ok {
+				ls.segNeeds = slices.Insert(ls.segNeeds, i, id)
+			}
+		}
+		if _, ok := times[id]; !ok && ls.dataMissingLen() < share {
+			times[id] = now
+			ls.listsDirty = true
+		}
+	}
+}
+
+// compareIDs orders object ids by their bytes.
+func compareIDs(a, b wire.ObjectID) int { return bytes.Compare(a[:], b[:]) }
+
+// startSegs begins the check of the segments that location-0x03 entries
+// name (F-176), as a listing of log/ begins: at a full listing, those that
+// the kept heads of the tree name now (tree.Snapshot.Objects), with those
+// Read handed over, in ascending order (listSession.segNeeds), each such
+// segment's first-seen time that timers held among the packs', as at Open,
+// moving to the segments' times; then, while there are any, a mark for
+// each, which the listing sets once it finds the segment at its correct
+// name (segAt).
+func (l *lister) startSegs() {
+	ls := l.ls
+	if l.full {
+		var need []wire.ObjectID
+		if t := l.v.tree; t != nil {
+			t.Objects(func(o tree.ObjectUse) bool {
+				if o.Location == format.InlineElsewhere {
+					need = append(need, o.Object)
+				}
+				return true
+			})
+		}
+		for id, rn := range ls.readNeeds {
+			if rn.seg {
+				need = append(need, id)
+			}
+		}
+		slices.SortFunc(need, compareIDs)
+		ls.segNeeds = slices.Compact(need)
+		for _, id := range ls.segNeeds {
+			if first, ok := ls.missing[id]; ok {
+				delete(ls.missing, id)
+				if _, ok := ls.segMissing[id]; !ok {
+					ls.segMissing[id] = first
+				}
+			}
+		}
+	}
+	l.segFound = nil
+	if len(ls.segNeeds) > 0 {
+		l.segFound = make([]bool, len(ls.segNeeds))
+	}
+}
+
+// segAt marks the segment id found, when the listing of log/ checks it: a
+// file at its correct name in its shard folder (F-014), whatever its length
+// (startSegs).
+func (l *lister) segAt(id wire.ObjectID) {
+	if l.segFound == nil {
+		return
+	}
+	if i, ok := slices.BinarySearchFunc(l.ls.segNeeds, id, compareIDs); ok {
+		l.segFound[i] = true
+	}
+}
+
+// segShard returns the run of listSession.segNeeds of the shard of first
+// byte b.
+func (ls *listSession) segShard(b byte) (lo, hi int) {
+	lo = sort.Search(len(ls.segNeeds), func(i int) bool { return ls.segNeeds[i][0] >= b })
+	hi = sort.Search(len(ls.segNeeds), func(i int) bool { return ls.segNeeds[i][0] > b })
+	return lo, hi
+}
+
+// checkSegs ends the check of the segments of location-0x03 entries of the
+// shard of first byte b, whose shard folder of log/ the listing listed
+// whole (listed) or found not ready or gone (not listed), as checkPacks
+// does for packs: a segment found clears its first-seen time, and one that
+// Read handed over is checked no more; any other keeps the one it has, or
+// takes the listing's time now while the share of timers.DataMissing has
+// room, the others counted past it (segOver). A time ahead of now, after
+// the clock went back, is set to now (design 6.4).
+func (l *lister) checkSegs(b byte, listed bool) {
+	if l.segFound == nil {
+		return
+	}
+	ls := l.ls
+	lo, hi := ls.segShard(b)
+	now := max(l.now.UnixNano(), 1)
+	share := l.v.o.timerShares().dataMissing
+	over := 0
+	for i := lo; i < hi; i++ {
+		id := ls.segNeeds[i]
+		first, ok := ls.segMissing[id]
+		switch {
+		case listed && l.segFound[i]:
+			if ok {
+				delete(ls.segMissing, id)
+				ls.listsDirty = true
+			}
+			if rn, ok := ls.readNeeds[id]; ok && rn.seg {
+				delete(ls.readNeeds, id)
+			}
+		case ok && first > now:
+			ls.segMissing[id] = now
+			ls.listsDirty = true
+		case ok:
+		case ls.dataMissingLen() < share:
+			ls.segMissing[id] = now
+			ls.listsDirty = true
+		default:
+			over++
+		}
+	}
+	ls.segOver[b] = over
+}
+
+// endSegs ends a listing of log/ that checked the segments of
+// location-0x03 entries, with there the shard folders it found: the
+// segments of each shard whose folder it did not find, gone, are missing;
+// at a full listing, a segment that no kept head names any more, and that
+// Read did not hand over, loses its time, but while the tree does not hold
+// the records of every seen segment (seenSet.anyUnmerged), as endPacks
+// does; and a shard with no segment to check counts none past the share.
+func (l *lister) endSegs(there func(shard string) bool) {
+	ls := l.ls
+	if l.segFound != nil {
+		for lo := 0; lo < len(ls.segNeeds); {
+			b := ls.segNeeds[lo][0]
+			_, hi := ls.segShard(b)
+			if !there(shardNames[b]) {
+				l.checkSegs(b, false)
+			}
+			lo = hi
+		}
+	}
+	if l.full && !l.set.anyUnmerged() {
+		for id := range ls.segMissing {
+			if _, ok := slices.BinarySearchFunc(ls.segNeeds, id, compareIDs); !ok {
+				delete(ls.segMissing, id)
+				ls.listsDirty = true
+			}
+		}
+	}
+	for b := range ls.segOver {
+		if lo, hi := ls.segShard(byte(b)); lo == hi {
+			ls.segOver[b] = 0
+		}
+	}
 }

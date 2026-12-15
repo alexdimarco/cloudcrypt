@@ -39,16 +39,19 @@ type Status struct {
 	Stops []WriteStop
 	// Waiting counts what the device waits for.
 	Waiting WaitingFacts
-	// MissingData lists the packs that kept heads name and that have been
-	// missing or short for Limits.Grace (5.7), each with the versions whose
-	// content it holds, so M3 can heal them from the mirror: at most 64, the
-	// oldest first-seen first, then by object id, as the last listing found
-	// them; Waiting.DataMissing counts them all [judgement: the bound keeps
-	// what each listing reads of the tree small; the main Claude session's
-	// decision E4 of 2026-12-14 confirms it]. Waiting.DataMissing counts past
-	// the grace at the time Status is called, and this list at the time of
-	// the last listing, so between listings its PastGrace can count packs
-	// this list does not hold yet (finding missing-data-caps-unpinned).
+	// MissingData lists the packs and the segments of location-0x03 entries
+	// that kept heads name, or that Read found missing, and that have been
+	// missing, or for a pack short, for Limits.Grace (5.7), each with the
+	// kept heads whose content it holds, so M3 can heal them from the mirror
+	// (none for what only Read found, of a version that is not a kept
+	// head): at most 64, the oldest first-seen first, then by object id, as
+	// the last listing found them; Waiting.DataMissing counts them all
+	// [judgement: the bound keeps what each listing reads of the tree small;
+	// the main Claude session's decision E4 of 2026-12-14 confirms it].
+	// Waiting.DataMissing counts past the grace at the time Status is
+	// called, and this list at the time of the last listing, so between
+	// listings its PastGrace can count packs this list does not hold yet
+	// (finding missing-data-caps-unpinned).
 	MissingData []MissingDataFact
 	// SetAside lists the set-aside key files (7.7 step 3).
 	SetAside []SetAsideFact
@@ -188,17 +191,20 @@ type WaitingFacts struct {
 	// for a newer format (F-036) or under a retired key (S4-2). Warn-only:
 	// it never makes a view report-only (lister.withhold).
 	Withheld WaitCount
-	// DataMissing: packs and segments that kept heads name and that are
-	// missing or short (5.7); in slice 4, packs, which the listing of
-	// packs/ checks by name and size (presence.go).
+	// DataMissing: packs and segments that kept heads name, or that Read
+	// found missing, and that are missing, or for a pack short (5.7): the
+	// packs, which the listing of packs/ checks by name and size, and the
+	// segments of location-0x03 entries, which the listing of log/ checks
+	// by name (presence.go).
 	DataMissing WaitCount
 }
 
-// MissingDataFact is one pack that kept heads name and that has been
-// missing or short for Limits.Grace (design 5.7): its object id, when this
-// device first found it so, and the kept heads whose content it holds, by
-// node and version (tree.Snapshot.Using), at most 64, More counting the
-// rest [judgement; decision E4 confirms it].
+// MissingDataFact is one pack, or one segment of a location-0x03 entry,
+// that kept heads name, or that Read found missing, and that has been
+// missing, or for a pack short, for Limits.Grace (design 5.7): its object
+// id, when this device first found it so, and the kept heads whose content
+// it holds, by node and version (tree.Snapshot.Using), at most 64, More
+// counting the rest [judgement; decision E4 confirms it].
 type MissingDataFact struct {
 	Object   wire.ObjectID
 	Since    time.Time

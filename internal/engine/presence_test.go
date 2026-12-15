@@ -266,8 +266,8 @@ func (x *packFix) kept(when string, want map[int]time.Time) {
 // or short for 24 hours, lists it with the versions whose content it holds
 // (tree.Snapshot.Using), so M3 can heal them; the view stays writable and
 // shows those files, the data being "not here yet" (F-023); and a pack
-// that comes back clears its time. No device reads the packs here: nothing
-// calls Read. Its cases:
+// that comes back clears its time. Only the last case reads a pack, through
+// Read. Its cases:
 //   - a pack dropped, found once its shard folder's time changes, and a
 //     pack cut short, found at the next full listing, each reported 24 hours
 //     after it was first found so and not a minute before, across a restart;
@@ -292,11 +292,15 @@ func (x *packFix) kept(when string, want map[int]time.Time) {
 //     Status lists the oldest 64, by first-seen time and then object id,
 //     each with at most 64 versions and More counting the rest, and the
 //     facts the listing keeps hold no more of them (findings
-//     missing-data-caps-unpinned and missing-data-versions-keep-using-array).
-//
-// Not yet: a pack that Read finds missing, of a version that is not a kept
-// head, which the next refresh is to give a first-seen time too (6.6's
-// row); Read is the plan's sub-step 10.
+//     missing-data-caps-unpinned and missing-data-versions-keep-using-array);
+//   - a pack that Read finds missing, of a version that is not a kept head
+//     (6.6's row; the plan's sub-step 10): file 1's version that names
+//     pack 0 superseded by another device's put, no kept head names pack 0,
+//     which has gone, and Status counts none; a Read of that version's Entry,
+//     from the history file, waits, and hands the pack to the next refresh,
+//     which gives it its first-seen time, Status counting it from then and
+//     listing it 24 hours on, not a minute before, with no version, since no
+//     kept head names it; and it clears once it is back.
 //
 // Rules: F-023, F-188.
 // Break it by: check packs only when Read finds one missing (every missing
@@ -309,7 +313,9 @@ func (x *packFix) kept(when string, want map[int]time.Time) {
 // holds it (the renamed case fails); or count a pack present at its correct
 // file name in any shard folder (the renamed case fails at packs/00/); or
 // let a pack that no kept head names lose its time while a seen segment is
-// not merged (the restart that cannot read the segment fails); or list
+// not merged (the restart that cannot read the segment fails); or hand
+// nothing that Read finds missing to the next refresh (the Read case
+// fails); or list
 // every pack missing past the grace, or every version of each (the 66
 // packs' case fails); or keep every version the tree gives of a listed pack
 // (the 66 packs' case fails: the facts keep over 128 KiB alive).
@@ -318,6 +324,72 @@ func TestMissingPackReportedAfter24h(t *testing.T) {
 	t.Run("a shard folder of packs/ that cannot be listed", missingPackUnlistableFolder)
 	t.Run("renamed, Q23", missingPackRenamed)
 	t.Run("64 packs listed, 64 versions of each", missingPackCaps)
+	t.Run("a pack Read finds missing, of a version that is not a kept head", missingPackReadFinds)
+}
+
+func missingPackReadFinds(t *testing.T) {
+	x := newPackFix(t, "missing pack read finds")
+	old := oneHead(t, x.v.Snapshot(), x.nodes[0])
+	newer := junkID("missing pack read finds: the newer pack")
+	plantFile(t, x.root, format.PackPath(newer), make([]byte, packWhole))
+	rec := packPut(tagP, 1, newer)
+	rec.Modified, rec.Written, rec.Base = 2, 2, []format.VersionID{old}
+	b := x.lv.tv.segmentOf(x.lv.k1, 0x0d, 1, [32]byte{}, rec)
+	plantFile(t, x.root, "log/"+segName(b), b)
+	if err := os.Remove(filepath.Join(x.root, filepath.FromSlash(x.pack(0)))); err != nil {
+		t.Fatal(err)
+	}
+	x.bump(x.packs[0].Shard())
+	x.at(x.o.Limits.FullListing)
+	if head := oneHead(t, x.v.Snapshot(), x.nodes[0]); head == old {
+		t.Fatal("the other device's put did not become file 1's head")
+	}
+	wantData := func(when string, count int, first time.Time) {
+		t.Helper()
+		w := x.v.Status().Waiting.DataMissing
+		tm := loadTimers(t, x.o.StateRoot, x.lv.tv.ID)
+		kept := map[wire.ObjectID]int64{}
+		for _, m := range tm.DataMissing {
+			kept[m.ObjectID] = m.FirstSeen
+		}
+		at, ok := kept[x.packs[0]]
+		t.Logf("%s: Status counts %d missing, the oldest first seen at %v; timers keeps pack 0's time %v (%v)", when, w.Count, w.Oldest.UTC(), time.Unix(0, at).UTC(), ok)
+		if w.Count != count || count > 0 && (!w.Oldest.Equal(first) || !ok || at != first.UnixNano()) || count == 0 && (ok || len(kept) != 0) {
+			t.Errorf("%s: Status counts %d missing, the oldest first seen at %v, and timers keeps pack 0's time %v (%v) of %d; want %d, at %v",
+				when, w.Count, w.Oldest.UTC(), time.Unix(0, at).UTC(), ok, len(kept), count, first)
+		}
+		if x.v.Snapshot().ReportOnly() {
+			t.Errorf("%s: the view is report-only; missing data is waiting (F-023)", when)
+		}
+	}
+	wantData("pack 0 gone, named by no kept head", 0, time.Time{})
+
+	e, ok, err := x.v.Snapshot().Entry(x.nodes[0], old)
+	if err != nil || !ok {
+		t.Fatalf("Entry of file 1's version that names pack 0 gives %v, %v", ok, err)
+	}
+	if _, err := readAll(t, x.v, e); wire.ClassOf(err) != wire.Waiting {
+		t.Errorf("a Read of file 1's version that names pack 0: %v; want an error of class waiting", err)
+	}
+	wantData("the Read, before the next refresh", 0, time.Time{})
+	t1 := fakeEpoch.Add(x.o.Limits.FullListing + time.Minute)
+	x.at(x.o.Limits.FullListing + time.Minute)
+	wantData("the refresh after the Read", 1, t1)
+	x.clock.Set(t1.Add(x.o.Limits.Grace - time.Minute))
+	mustRefresh(t, x.v)
+	if st := x.v.Status(); len(st.MissingData) != 0 {
+		t.Errorf("a minute before 24 hours: Status lists %d missing packs; want none", len(st.MissingData))
+	}
+	x.clock.Set(t1.Add(x.o.Limits.Grace))
+	mustRefresh(t, x.v)
+	wantData("24 hours after the refresh after the Read", 1, t1)
+	if st := x.v.Status(); len(st.MissingData) != 1 || st.MissingData[0].Object != x.packs[0] || !st.MissingData[0].Since.Equal(t1) || len(st.MissingData[0].Versions) != 0 || st.MissingData[0].More != 0 {
+		t.Errorf("24 hours on: Status lists %+v; want pack 0 alone, first seen at %v, with no version, no kept head naming it", st.MissingData, t1)
+	}
+	x.plantPack(0, packWhole)
+	x.clock.Set(t1.Add(x.o.Limits.Grace + time.Minute))
+	mustRefresh(t, x.v)
+	wantData("pack 0 back whole", 0, time.Time{})
 }
 
 func missingPackDroppedAndShort(t *testing.T) {
@@ -486,4 +558,152 @@ func missingPackRenamed(t *testing.T) {
 	x.clock.Set(t1.Add(x.o.Limits.Grace))
 	mustRefresh(t, x.v)
 	x.missing("24 hours on", map[int]time.Time{2: t1, 3: t1, early: t1})
+}
+
+// TestMissingInlineSegmentReportedAfter24h checks the presence of the
+// segments that location-0x03 entries name (design 5.7, "Missing data over
+// time"; the slice 4 plan's 3.2 step 8, built in its sub-step 10; F-176):
+// a segment S of K1 puts two files, the first's one chunk inline in a
+// segment X, the second's in a segment Y, both of a key K9 that the device
+// does not hold, so neither is ever merged; Y is in the vault folder, X is
+// not:
+//   - the full listing after the first Open checks both, as their shard
+//     folders of log/ are listed: X gets a first-seen time, Status counting
+//     it and timers keeping it, Y none; the view shows both files and is
+//     not report-only (F-023: "not here yet");
+//   - Y removed, the listing that lists its shard folder, its time changed,
+//     gives it a first-seen time too;
+//   - a restart keeps both times;
+//   - 24 hours after X's time, not a minute before, Status lists X with the
+//     first file's version;
+//   - Y back: its time clears;
+//   - another device's put of the first file, its chunk inline in Y, so no
+//     kept head names X: the full listing after its merge drops X's time;
+//     a Read of the first file's older version, from the history file,
+//     waits, and hands X to the next refresh, which gives it a first-seen
+//     time again; and once X is in the vault folder, its time clears.
+//
+// A version that a device's first Open merges is checked from the next
+// full listing on, the segments to check being taken from the tree as each
+// full listing begins [judgement].
+//
+// Rules: F-023, F-188.
+// Break it by: check the segments of location-0x03 entries only when Read
+// finds one missing (the steps before the Read fail); or keep the time of a
+// segment that comes back (Y's return fails); or drop at Open the times
+// timers kept for such segments (the restart fails); or let a segment that
+// no kept head names keep its time (the step after the other device's put
+// fails); or hand nothing that Read finds missing to the next refresh (the
+// step after the Read fails).
+func TestMissingInlineSegmentReportedAfter24h(t *testing.T) {
+	lv := newListingVault(t, "missing inline segment")
+	o, clock := testOptions(t, "missing inline segment")
+	f := newVaultFolder(t)
+	root := f.Root()
+	putKeyFile(t, f, 0, lv.kf0)
+	k9 := lv.tv.newKey(0)
+	xb := lv.tv.segmentOf(k9, 0x58, 1, [32]byte{}, folderPut(0x58, 1, 1))
+	yb := lv.tv.segmentOf(k9, 0x59, 1, [32]byte{}, folderPut(0x59, 1, 1))
+	idX, idY := wire.ObjectIDOf(xb), wire.ObjectIDOf(yb)
+	plantFile(t, root, "log/"+segName(yb), yb)
+	first, second := format.NodeID{0x5a, 1}, format.NodeID{0x5a, 2}
+	inX := format.ChunkRef{Location: format.InlineElsewhere, ChunkID: format.ChunkID{0x5a, 1}, Object: idX, PlainLen: 100}
+	inY := format.ChunkRef{Location: format.InlineElsewhere, ChunkID: format.ChunkID{0x5a, 2}, Object: idY, PlainLen: 100}
+	s := lv.tv.segmentOf(lv.k1, 0x5a, 1, [32]byte{}, filePut(first, "inline in X", 1, []format.ChunkRef{inX}), filePut(second, "inline in Y", 1, []format.ChunkRef{inY}))
+	plantFile(t, root, "log/"+segName(s), s)
+	ticks := 0
+	bump := func(id wire.ObjectID) {
+		ticks++
+		setModTime(t, root, "log/"+id.Shard(), fakeEpoch.Add(time.Duration(4000+ticks)*time.Second))
+	}
+	v := mustOpen(t, f, lv.u, o)
+	defer func() { v.Close() }()
+	want := func(when string, times map[wire.ObjectID]time.Time) {
+		t.Helper()
+		w := v.Status().Waiting.DataMissing
+		var oldest time.Time
+		for _, at := range times {
+			if oldest.IsZero() || at.Before(oldest) {
+				oldest = at
+			}
+		}
+		kept := map[wire.ObjectID]int64{}
+		for _, m := range loadTimers(t, o.StateRoot, lv.tv.ID).DataMissing {
+			kept[m.ObjectID] = m.FirstSeen
+		}
+		t.Logf("%s: Status counts %d missing, the oldest first seen at %v; timers keeps %d", when, w.Count, w.Oldest.UTC(), len(kept))
+		if w.Count != len(times) || !w.Oldest.Equal(oldest) || len(kept) != len(times) {
+			t.Errorf("%s: Status counts %d missing, the oldest first seen at %v, and timers keeps %d; want %d, at %v", when, w.Count, w.Oldest.UTC(), len(kept), len(times), oldest)
+		}
+		for id, at := range times {
+			if got, ok := kept[id]; !ok || got != at.UnixNano() {
+				t.Errorf("%s: timers gives %v the first-seen time %v (%v); want %v", when, id, time.Unix(0, got).UTC(), ok, at)
+			}
+		}
+		if v.Snapshot().ReportOnly() {
+			t.Errorf("%s: the view is report-only; missing data is waiting (F-023)", when)
+		}
+		for _, n := range []format.NodeID{first, second} {
+			if _, ok := v.Snapshot().Node(n); !ok {
+				t.Errorf("%s: the view does not show file %x", when, n[:2])
+			}
+		}
+	}
+	at := func(d time.Duration) time.Time {
+		t.Helper()
+		clock.Set(fakeEpoch.Add(d))
+		mustRefresh(t, v)
+		return clock.Now()
+	}
+
+	t1 := at(o.Limits.FullListing)
+	want("the full listing after the first Open", map[wire.ObjectID]time.Time{idX: t1})
+	removeFile(t, root, "log/"+segName(yb))
+	bump(idY)
+	t2 := at(o.Limits.FullListing + time.Minute)
+	want("Y removed, its shard folder's time changed", map[wire.ObjectID]time.Time{idX: t1, idY: t2})
+	if err := v.Close(); err != nil {
+		t.Fatal(err)
+	}
+	clock.Set(t1.Add(12 * time.Hour))
+	v = mustOpen(t, f, lv.u, o)
+	want("after a restart", map[wire.ObjectID]time.Time{idX: t1, idY: t2})
+	at(t1.Sub(fakeEpoch) + o.Limits.Grace - time.Minute)
+	if st := v.Status(); len(st.MissingData) != 0 {
+		t.Errorf("a minute before 24 hours after X's time: Status lists %d missing; want none", len(st.MissingData))
+	}
+	at(t1.Sub(fakeEpoch) + o.Limits.Grace)
+	firstHead := oneHead(t, v.Snapshot(), first)
+	if st := v.Status(); len(st.MissingData) != 1 || st.MissingData[0].Object != idX || !st.MissingData[0].Since.Equal(t1) ||
+		!slices.Equal(st.MissingData[0].Versions, []tree.VersionRef{{Node: first, Version: firstHead}}) {
+		t.Errorf("24 hours after X's time: Status lists %+v; want X alone, first seen at %v, with the first file's version", st.MissingData, t1)
+	}
+	plantFile(t, root, "log/"+segName(yb), yb)
+	bump(idY)
+	at(t1.Sub(fakeEpoch) + o.Limits.Grace + time.Minute)
+	want("Y back", map[wire.ObjectID]time.Time{idX: t1})
+
+	put := filePut(first, "inline in Y now", 2, []format.ChunkRef{inY}, firstHead)
+	other := lv.tv.segmentOf(lv.k1, 0x5b, 1, [32]byte{}, put)
+	plantFile(t, root, "log/"+segName(other), other)
+	bump(wire.ObjectIDOf(other))
+	at(t1.Sub(fakeEpoch) + o.Limits.Grace + 2*time.Minute)
+	if head := oneHead(t, v.Snapshot(), first); head == firstHead {
+		t.Fatal("the other device's put did not become the first file's head")
+	}
+	at(t1.Sub(fakeEpoch) + o.Limits.Grace + o.Limits.FullListing + 2*time.Minute)
+	want("the full listing after the other device's put", nil)
+	e, ok, err := v.Snapshot().Entry(first, firstHead)
+	if err != nil || !ok {
+		t.Fatalf("Entry of the first file's older version gives %v, %v", ok, err)
+	}
+	if _, err := readAll(t, v, e); wire.ClassOf(err) != wire.Waiting {
+		t.Errorf("a Read of the first file's older version, inline in X: %v; want an error of class waiting", err)
+	}
+	t3 := at(t1.Sub(fakeEpoch) + o.Limits.Grace + o.Limits.FullListing + 3*time.Minute)
+	want("the refresh after the Read", map[wire.ObjectID]time.Time{idX: t3})
+	plantFile(t, root, "log/"+segName(xb), xb)
+	bump(idX)
+	at(t1.Sub(fakeEpoch) + o.Limits.Grace + o.Limits.FullListing + 4*time.Minute)
+	want("X in the vault folder", nil)
 }

@@ -61,6 +61,9 @@ var (
 	// errSegmentHeld: the segment that holds an inline chunk holds an
 	// unknown must-understand item (F-036), so the chunk waits (F-176).
 	errSegmentHeld = errors.New("engine: the segment holding the chunk is held for a newer CloudCrypt (F-036)")
+	// errPackShort: a pack ends before the frame a chunk-list entry names,
+	// and does not hash to its name (F-163).
+	errPackShort = errors.New("engine: the pack is shorter than the frame it is read for")
 	// errNoKeyOpens: no key the device holds for the key id of the segment
 	// that holds an inline chunk opens it, so the chunk waits for one that
 	// does [judgement; F-176's reading, the dated note beside it].
@@ -426,8 +429,20 @@ func packName(id wire.ObjectID) string { return strings.TrimPrefix(format.PackPa
 // is kept once a frame opened under it, or once the pack hashed to its
 // name, never from unchecked bytes alone (finding
 // header-cache-poisoned-by-unchecked-bytes of the check of the design of
-// the plan's sub-steps 9 and 10).
+// the plan's sub-steps 9 and 10). A pack it finds missing, or shorter than
+// the frame and not hashing to its name, it hands to the next refresh's
+// presence check (readFound) [judgement: a short pack too, as the presence
+// check counts a pack short of its last frame].
 func (v *Vault) packChunk(ctx context.Context, c *format.ChunkRef) ([]byte, error) {
+	plain, err := v.packFrame(ctx, c)
+	if errors.Is(err, errWaitingForData) || errors.Is(err, errPackShort) {
+		v.found.add(c.Object, readNeed{end: c.Offset + uint64(c.SealedLen)})
+	}
+	return plain, err
+}
+
+// packFrame reads chunk c of its pack, as packChunk says.
+func (v *Vault) packFrame(ctx context.Context, c *format.ChunkRef) ([]byte, error) {
 	name := packName(c.Object)
 	h, kept, err := v.packHeader(ctx, c.Object, name)
 	if err != nil {
@@ -488,6 +503,9 @@ func (v *Vault) checkedChunk(ctx context.Context, c *format.ChunkRef, name strin
 	}
 	if !ok {
 		v.packs.drop(c.Object)
+		if errors.Is(ferr, store.ErrNotDelivered) {
+			ferr = fmt.Errorf("%w: %w", errPackShort, ferr)
+		}
 		return nil, notDelivered(ferr)
 	}
 	h, err := format.ReadPackHeader(hb)
@@ -538,6 +556,8 @@ func (v *Vault) packHeader(ctx context.Context, id wire.ObjectID, name string) (
 	switch {
 	case cerr != nil:
 		return h, false, cerr
+	case !ok && errors.Is(err, store.ErrNotDelivered):
+		return h, false, notDelivered(fmt.Errorf("%w: %w", errPackShort, err))
 	case !ok:
 		return h, false, notDelivered(err)
 	}
@@ -713,12 +733,17 @@ func (p *packHeaders) drop(id wire.ObjectID) {
 // session's cache, or from the segment read now (inlineTable); format's
 // Segment.InlineData finds the chunk by its id and plain length, both
 // checked under the segment's key when it was decoded (F-111), and an entry
-// the table does not hold refuses the chunk (F-095, F-176).
+// the table does not hold refuses the chunk (F-095, F-176). A segment that a
+// location-0x03 entry names, not in the vault folder, it hands to the next
+// refresh's presence check (readFound).
 func (v *Vault) inlineChunk(ctx context.Context, id wire.ObjectID, c *format.ChunkRef) ([]byte, error) {
 	t := v.inline.get(id)
 	if t == nil {
 		var err error
 		if t, err = v.inlineTable(ctx, id); err != nil {
+			if c.Location == format.InlineElsewhere && errors.Is(err, errWaitingForData) {
+				v.found.add(id, readNeed{seg: true})
+			}
 			return nil, err
 		}
 	}
@@ -960,4 +985,57 @@ func (v *Vault) MatchContent(ctx context.Context, keyID [16]byte, chunks []forma
 		return false, err
 	}
 	return true, nil
+}
+
+// maxReadFound is the most packs and segments that Read hands to the next
+// refresh as missing, and that the listing session keeps checking
+// (listSession.readNeeds) [judgement: the bound; about 50 bytes each].
+const maxReadFound = 1024
+
+// readNeed is a pack or segment that Read found missing or, for a pack,
+// short (readFound): a segment named by a location-0x03 entry, seg set, or
+// a pack, whose length must reach end, the end of the frame Read read.
+type readNeed struct {
+	seg bool
+	end uint64
+}
+
+// readFound holds what Read found missing since the last refresh took it,
+// by object id, at most maxReadFound, under a mutex: a pack not in the
+// vault folder, or shorter than the frame Read read and not hashing to its
+// name, and a segment that a location-0x03 entry names, not in the vault
+// folder; the content home of a location-0x02 entry is a seen segment,
+// which the sentinel looks for (design 5.6). The next refresh hands it to
+// the presence check (lister.takeFound; design 5.7: "as does a chunk that
+// Read finds missing"), which gives each a first-seen time in
+// timers.DataMissing, as for the packs and segments kept heads name, so a
+// version that is not a kept head, read through Content or a history Entry,
+// is found missing too (the slice 4 plan's 3.2 step 8).
+type readFound struct {
+	mu sync.Mutex
+	m  map[wire.ObjectID]readNeed
+}
+
+// add notes that Read found id missing or short, as need says.
+func (f *readFound) add(id wire.ObjectID, need readNeed) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.m == nil {
+		f.m = map[wire.ObjectID]readNeed{}
+	}
+	if old, ok := f.m[id]; ok {
+		need.end = max(need.end, old.end)
+	} else if len(f.m) >= maxReadFound {
+		return
+	}
+	f.m[id] = need
+}
+
+// take returns what Read found since the last take, and forgets it.
+func (f *readFound) take() map[wire.ObjectID]readNeed {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	m := f.m
+	f.m = nil
+	return m
 }
