@@ -21,9 +21,12 @@ package engine
 // the history file asks for it, as a refresh does, and waits while that
 // rebuild waits; stateRefusal lets sub-step 9's cache and history file of
 // a newer schema pass, as timers; and the swap of rings publishes the copy
-// that Read uses again (sub-step 10). Not here: sub-step 9's unpublished
-// rebuild (rebuildInSession): AcceptFolder ends with rebuild and
-// publishView.
+// that Read uses again (sub-step 10). AcceptFolder rebuilds the tree as a
+// rebuild during the session does, unpublishing first (rebuildInSession;
+// decision J31). Not here yet: decisions J2, J9 and J17 to J22; J11's two
+// cases of 11.4; of J23, the crash-order test and the own versions of own
+// segments with gone rows listed again when accepted is damaged; and the
+// dated notes the decisions ask for.
 
 import (
 	"bytes"
@@ -219,7 +222,10 @@ type planned struct {
 // PlanAcceptFolder looks at the folder as a refresh with a full listing
 // does, and returns what accepting it would do (design 7.7). It writes
 // nothing to the vault folder; it refuses with ErrOtherVault when the
-// folder holds another vault (M2R-26).
+// folder holds another vault (M2R-26); and it gives an error of class
+// wire.Waiting while a rebuild of the tree that a failure of the history
+// file ended waits out its time, as a refresh then lists nothing (planNow;
+// the main Claude session's decisions G6 and J32 of 2026-12-15).
 func (v *Vault) PlanAcceptFolder(ctx context.Context) (p AcceptPlan, err error) {
 	v.gate.Lock()
 	defer v.gate.Unlock()
@@ -243,7 +249,8 @@ func (v *Vault) PlanAcceptFolder(ctx context.Context) (p AcceptPlan, err error) 
 }
 
 // planNow refreshes with a full reading of keys/ and a full listing of
-// log/ and packs/, then builds the plan from what the session holds.
+// log/ and packs/, a rebuild of the tree first when one is due, as Refresh
+// makes it, then builds the plan from what the session holds.
 func (v *Vault) planNow(ctx context.Context) (*planned, error) {
 	now := v.o.Clock.Now()
 	aside, err := v.layoutStoodIn(ctx)
@@ -778,7 +785,12 @@ func (v *Vault) stateRefusal() error {
 // before anything else is saved (keyStateRebuild); the rest of step 7
 // rebuilds the other durable files that loaded damaged: accepted with step
 // 5's list, seen/xx and seen/tags with step 6's reset (resetSeen), then
-// own, refused and the manifest (rebuildRest).
+// own, refused and the manifest (rebuildRest). Last, step 6's rebuild of
+// the tree from the rows kept publishes a placeholder first and lets go of
+// the old tree before its Builder runs (rebuildInSession, with no wait;
+// layout LR-13; the main Claude session's decision J31 of 2026-12-15); a
+// rebuild that fails gives its error, what was saved staying, and the
+// placeholder stays the view until a refresh rebuilds.
 func (v *Vault) AcceptFolder(ctx context.Context, u Unlocker, p AcceptPlan) (res AcceptResult, err error) {
 	if err := u.check(); err != nil {
 		return AcceptResult{}, err
@@ -937,12 +949,26 @@ func (v *Vault) AcceptFolder(ctx context.Context, u Unlocker, p AcceptPlan) (res
 		return AcceptResult{}, err
 	}
 	// The tree is rebuilt from the rows kept, the rows step 7 restored
-	// among them. PROTOTYPE: sub-step 9 unpublishes first (LR-13) and writes
-	// the cache.
-	if err := v.rebuild(live); err != nil {
+	// among them, as a rebuild during the session is, with no wait
+	// (rebuildInSession; the plan's 3.4, "Unpublish first", and 4.8 step 6;
+	// the main Claude session's decision J31 of 2026-12-15): the
+	// placeholder is published first, Rebuilding and report-only, and the
+	// session lets go of the old tree before the Builder runs (Vault.rebuild;
+	// decision G19), so the old and the new tree are never held together
+	// (layout LR-13); the rebuild goes into a new generation of the history
+	// file, the old one staying open for the views still held; the rows it
+	// cannot read stay unmerged, their shard folders listed again, and the
+	// next listing is full (decision G5); the rebuilt view's release state
+	// is settled before it is published (decision G1); and the next write
+	// of the cache is forced. A rebuild that fails gives its error, what the
+	// acceptance saved staying, and leaves the placeholder, which shows no
+	// version the acceptance dropped; the next refresh tries again, at once
+	// after the end of the context or another error, and once
+	// Limits.FullListing has passed after a failure of the history file
+	// (decisions G6 and G26).
+	if _, err := v.rebuildInSession(live, now, false); err != nil {
 		return AcceptResult{}, err
 	}
-	v.publishView(v.tree)
 	return result, nil
 }
 

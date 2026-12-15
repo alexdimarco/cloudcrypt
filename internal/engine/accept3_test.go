@@ -114,6 +114,12 @@ func notStopped(t *testing.T, when string, v *Vault) {
 //     anchors seeded from the stored copies, so the current password
 //     rebuilds anchors, and an old key's password, which opens no copy of
 //     the newest key, gets ErrStaleKey and writes nothing (M2R-5);
+//   - anchors lost, a session opened with an old password, which
+//     authenticated a key file planted under the current key's id: after
+//     accepting with the current password, anchors records no planted file
+//     and KeyForKeychain gives the current key, right after and after the
+//     next refresh (the swap of the main Claude session's decision J16 of
+//     2026-12-15, finding s4-7-carry-reachable-before-m7);
 //   - anchors and keyfiles both lost: the device records nothing, so the
 //     unlocker is checked as at a first Open, and accepting rebuilds both
 //     from the key files present (design 13.1 item 7's residual);
@@ -126,7 +132,9 @@ func notStopped(t *testing.T, when string, v *Vault) {
 //
 // Rules: F-213, F-022.
 // Break it by: rebuild anchors from the folder's key files only, ignoring
-// the keyfiles copies (the slice 4 plan's 6.9 row).
+// the keyfiles copies (the slice 4 plan's 6.9 row); or, in AcceptFolder,
+// keep the session's own key session and ring after an acceptance where
+// S4-7 held (drop the swap: the planted key file is recorded).
 func TestAcceptRebuildsKeyState(t *testing.T) {
 	t.Run("keyfiles damaged after a first session", func(t *testing.T) {
 		a := newAcceptFixture(t, "accept rebuilds keyfiles, first session")
