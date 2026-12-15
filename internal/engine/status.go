@@ -91,7 +91,8 @@ type Status struct {
 	LastStateWriteFailure *StateWriteFailure
 	// Rebuilding is true while the tree is rebuilt in the session: the
 	// published snapshot is then a placeholder that is report-only (layout
-	// LR-13).
+	// LR-13; Snapshot.Rebuilding), and stays so after a rebuild that
+	// failed, until the next refresh rebuilds.
 	Rebuilding bool
 	// StaleStoreFiles counts the old generations of the history file that
 	// the last Open could not remove (layout 4).
@@ -361,6 +362,9 @@ func (v *Vault) Status() Status {
 	st.Overflow.Timers = f.overTimers + int(v.ss.timersCut.Load())
 	st.Overflow.SeenTags = int(v.tagsDropped.Load())
 	st.StaleStoreFiles = v.staleLogs
+	if s := v.snap.Load(); s != nil {
+		st.Rebuilding = s.rebuilding
+	}
 	if fail := v.failure.Load(); fail != nil {
 		last := *fail
 		st.LastStateWriteFailure = &last

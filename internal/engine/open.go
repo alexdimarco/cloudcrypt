@@ -22,6 +22,7 @@ import (
 	"github.com/alexdimarco/cloudcrypt/internal/seal"
 	"github.com/alexdimarco/cloudcrypt/internal/state"
 	"github.com/alexdimarco/cloudcrypt/internal/store"
+	"github.com/alexdimarco/cloudcrypt/internal/tree"
 	"github.com/alexdimarco/cloudcrypt/internal/wire"
 )
 
@@ -172,6 +173,10 @@ func (u *Unlocker) check() error {
 //     (orphans.go; its 3.2 step 8). The rebuild of step 7 is given the
 //     release set of the roots that the last whole full listing released,
 //     and a tree from the cache is merged with it (catchUp).
+//
+// A failure of the history file that the catch-up of step 7 or the merges
+// of step 8 meet makes Open rebuild the tree into a new generation before it
+// publishes (rebuildAtOpen), recorded as Status.LastStateWriteFailure.
 //
 // Open publishes one view, at its end. Status lists the stops that hold.
 func Open(ctx context.Context, s store.Store, u Unlocker, o Options) (*Vault, error) {
@@ -1104,7 +1109,7 @@ func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha
 	v.anchors = res.anchors
 	v.seen = ss.seen
 	v.stopped = map[wire.ObjectID]string{}
-	v.hist = &sessionStore{dir: ss.dir, src: op.o.Source}
+	v.hist = v.newSessionStore()
 	v.life, v.end = context.WithCancel(context.Background())
 	v.list = newListSession(ss.timers, op.o.tableCaps().segBytes, op.o.timerShares(), ss.keyUse)
 	v.list.startOrphans(op.now, op.o.Limits)
@@ -1122,8 +1127,20 @@ func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha
 		return nil, err
 	}
 	if _, err := v.refreshFolder(op.ctx, op.now, true, nil); err != nil {
-		v.abandon()
-		return nil, err
+		if !errors.Is(err, tree.ErrStore) {
+			v.abandon()
+			return nil, err
+		}
+		v.noteFailure(err)
+	}
+	// A failure of the history file that the listing's merges met, or the
+	// merge of the release set, asks for a rebuild, made now, into a new
+	// generation, before Open publishes (the plan's 3.4, "When").
+	if v.rebuildDue() {
+		if err := v.rebuildAtOpen(op.ctx); err != nil {
+			v.abandon()
+			return nil, err
+		}
 	}
 	v.publishView(v.tree)
 	v.publishKeys(res)

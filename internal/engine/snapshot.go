@@ -17,7 +17,7 @@ import (
 // concurrent use.
 type Snapshot struct {
 	*tree.Snapshot
-	reportOnly bool
+	reportOnly, rebuilding bool
 }
 
 // ReportOnly reports whether planning is report-only for this view (design
@@ -28,8 +28,17 @@ type Snapshot struct {
 // a seen segment missing, or not delivered for Limits.Grace, while it is
 // (F-222; Status.ReportOnly.Segments), and keys/ holding another vault's
 // key files and none of this vault's, while it does (M2R-26;
-// Status.ReportOnly.OtherVault).
+// Status.ReportOnly.OtherVault); and so is the placeholder of a rebuild
+// during the session (Rebuilding; S4-5).
 func (s *Snapshot) ReportOnly() bool { return s.reportOnly }
+
+// Rebuilding reports whether this view is the placeholder that a rebuild of
+// the tree during the session publishes first (layout LR-13; the slice 4
+// plan's 3.4, "Unpublish first"): an empty tree, report-only, whose Entry
+// waits (an error of class wire.Waiting), so that M3 lets go of the views
+// it holds of the old tree and waits for the rebuilt view, which the
+// rebuild publishes next. Status.Rebuilding says the same.
+func (s *Snapshot) Rebuilding() bool { return s.rebuilding }
 
 // errNoHistory: a session that appended nothing has no history file, so
 // no block to read (sessionStore).

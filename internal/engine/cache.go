@@ -188,16 +188,20 @@ func (v *Vault) heldSegments() []wire.ObjectID {
 
 // cacheDue reports whether the write policy writes the cache now (the
 // plan's 3.4, "The write policy"; layout L-11 and LR-10): after a refresh,
-// or at Close (atClose). Never while the cache file is of a newer schema
-// or there is no tree. A rebuild since the last write, or a change of the
-// key's inputs, forces a write, whatever was merged and whenever the last
-// write was (LR-10) [judgement: the policy's hour and counts are for
-// merges]; otherwise after a refresh once afterRefresh segments were merged
-// or a spill happened since the last write, and not within the policy's
-// hour of this session's last write, and at Close once atClose were merged
-// or a spill happened. After a failed write, which stays due, no refresh
-// tries again before the policy's hour has passed since it failed, but
-// Close does (the main Claude session's decision C2 of 2026-12-14, finding
+// or at Close (atClose). Never while the cache file is of a newer schema,
+// there is no tree, as after a rebuild that failed, or the current
+// generation of the history file failed, the rebuild it asks for being due
+// [judgement: a cache over a generation that failed would only make the
+// next Open meet the failure; the rebuild forces the next write]. A rebuild
+// since the last write, or a change of the key's inputs, forces a write,
+// whatever was merged and whenever the last write was (LR-10) [judgement:
+// the policy's hour and counts are for merges]; otherwise after a refresh
+// once afterRefresh segments were merged or a spill happened since the last
+// write, and not within the policy's hour of this session's last write, and
+// at Close once atClose were merged or a spill happened. After a failed
+// write, which stays due, no refresh tries again before the policy's hour
+// has passed since it failed, but Close does (the main Claude session's
+// decision C2 of 2026-12-14, finding
 // failed-cache-write-retried-every-refresh): each try flushes the history
 // file and encodes the whole snapshot, about 64 to 69 MB at the year scale,
 // which a full disk would refuse at every refresh. A time of the policy
@@ -205,7 +209,7 @@ func (v *Vault) heldSegments() []wire.ObjectID {
 // 6.4).
 func (v *Vault) cacheDue(now time.Time, atClose bool) bool {
 	c := &v.cache
-	if c.newer || v.tree == nil || v.hist == nil {
+	if c.newer || v.tree == nil || v.hist == nil || v.hist.failed.Load() {
 		return false
 	}
 	if c.last.After(now) {
@@ -459,9 +463,10 @@ func (v *Vault) treeAtOpen(ctx context.Context) error {
 		err = v.catchUp(ctx, release)
 		if errors.Is(err, tree.ErrStore) {
 			v.noteFailure(err)
-			v.hist.close()
-			v.hist = &sessionStore{dir: v.ss.dir, src: v.o.Source}
-			err = v.rebuild(ctx)
+			err = nil
+		}
+		if err == nil && v.rebuildDue() {
+			err = v.rebuildAtOpen(ctx)
 		}
 	}
 	if err != nil {
@@ -470,6 +475,104 @@ func (v *Vault) treeAtOpen(ctx context.Context) error {
 	v.removeOldHistory()
 	return nil
 }
+
+// rebuildAtOpen rebuilds the tree into a new generation of the history file
+// at Open, after a failure of the history file (rebuildDue) that the
+// catch-up or Open's listing met: the generation that failed is closed
+// first, nothing having been published from it, Open publishing once at
+// its end, so that an Open's removal of the old generations removes it,
+// which on Windows it could not while it was open (finding
+// windows-removes-held-generation-at-open of the check of the design of
+// sub-steps 9 and 10).
+func (v *Vault) rebuildAtOpen(ctx context.Context) error {
+	v.hist.close()
+	v.hist = v.newSessionStore()
+	v.tree = nil
+	return v.rebuild(ctx)
+}
+
+// rebuildDue reports whether the tree must be rebuilt (layout L-5; the
+// plan's 3.3 and 3.4, "When"): a read or write of the current generation of
+// the history file failed (sessionStore.failed), by a merge, a spill or a
+// query of any view over it, or a rebuild during the session did not
+// finish, leaving no tree.
+func (v *Vault) rebuildDue() bool { return v.tree == nil || v.hist.failed.Load() }
+
+// heldMissing reports whether a row of the seen set whose records the tree
+// holds, merged and not gone, has a first-missing time: the sentinel found
+// its segment missing or not delivered at the last listing of log/ it
+// judged, and has not found it present since (sentinel.go). A rebuild then
+// could not read it and would drop its versions until it returns, so a
+// rebuild that a failure of the history file asks for waits (layout LR-10),
+// for rows the tree holds only (the main Claude session's decision C5 of
+// 2026-12-14): a row the tree does not hold loses nothing by a rebuild, and
+// one missing for long would otherwise hold every rebuild back for good. A
+// row past the sentinel's cap of first-missing times of its shard keeps no
+// time, and holds no rebuild back [judgement: its shard then holds that many
+// missing rows].
+func (v *Vault) heldMissing() bool {
+	for b := range v.seen.shards {
+		sh := &v.seen.shards[b]
+		for i := range sh.rows {
+			if sh.rows[i].flags&(rowUnmerged|rowGone) == 0 && v.sent.timeOf(byte(b), i) != 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// rebuildInSession rebuilds the tree during a session, at a refresh, after
+// its key-file pass and before its listing, when a failure of the history
+// file asked for it (rebuildDue; the plan's 3.4, "When" and "Unpublish
+// first"). With wait set, as a refresh asks, it waits while a row the tree
+// holds counts as missing or not delivered (heldMissing; LR-10, narrowed by
+// the decision C5): the session keeps the views it has, its merges going on
+// into the current history file, each that meets the failure stopping alone
+// (Vault.merge), until a listing finds the segment present. Otherwise it
+// first publishes a placeholder, an empty tree, Rebuilding and report-only,
+// whose Entry waits (LR-13), so that only the Builder is alive once M3 lets
+// go of the old views; then rebuilds into a new generation, the old one
+// staying open until Close for the views still held (the plan's 2.4); and
+// publishes the rebuilt view, which forces the next write of the cache
+// (LR-10). The rows it could not read stay unmerged, and their shard
+// folders are listed by the same refresh, which merges a row found
+// delivered under any name. A rebuild that fails leaves the placeholder and
+// no tree, and the next refresh rebuilds with no wait. It reports whether
+// it published a view.
+func (v *Vault) rebuildInSession(ctx context.Context, wait bool) (published bool, err error) {
+	if wait && v.tree != nil && v.heldMissing() {
+		return false, nil
+	}
+	v.publishPlaceholder()
+	v.tree = nil
+	v.oldHists = append(v.oldHists, v.hist)
+	v.hist = v.newSessionStore()
+	if err := v.rebuild(ctx); err != nil {
+		v.tree = nil
+		return true, err
+	}
+	v.seen.each(func(r *seenRow) {
+		if r.unmerged() {
+			v.list.recheck[shardNames[r.id[0]]] = true
+		}
+	})
+	v.publishView(v.tree)
+	return true, nil
+}
+
+// placeholderStore is the tree.Store of the placeholder that a rebuild
+// publishes (publishPlaceholder): it holds no block, so a read of it fails,
+// which no query of its empty tree makes.
+type placeholderStore struct{}
+
+func (placeholderStore) Read(tree.Ref) ([]byte, error)                   { return nil, errRebuilding }
+func (placeholderStore) Append([][]byte) ([]tree.Ref, error)             { return nil, errRebuilding }
+func (placeholderStore) Scan(func(r tree.Ref, block []byte) error) error { return nil }
+
+// errRebuilding: the view is the placeholder of a rebuild, which holds
+// nothing; the rebuilt view comes next (LR-13).
+var errRebuilding = errors.New("engine: the tree is being rebuilt; take the next view")
 
 // removeOldHistory removes, at Open only, every generation of the history
 // file but the session's, the one the cache named or the rebuild made, or
@@ -535,7 +638,7 @@ func (v *Vault) rebuild(ctx context.Context) error {
 			return
 		}
 		if aerr := b.Add(ents); aerr != nil {
-			err = fmt.Errorf("engine: rebuilding the tree: %w", aerr)
+			err = historyFailure(fmt.Errorf("engine: rebuilding the tree: %w", aerr), false)
 			return
 		}
 		r.flags &^= rowUnmerged
@@ -545,7 +648,7 @@ func (v *Vault) rebuild(ctx context.Context) error {
 	}
 	t, err := b.Finish(nil, v.list.release)
 	if err != nil {
-		return fmt.Errorf("engine: rebuilding the tree: %w", err)
+		return historyFailure(fmt.Errorf("engine: rebuilding the tree: %w", err), false)
 	}
 	v.tree = t
 	// The rebuild forces the next write of the cache, so that the next Open

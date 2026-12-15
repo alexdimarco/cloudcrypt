@@ -1,0 +1,448 @@
+// Copyright 2026 DiMarco Technology Solutions Inc
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+package engine
+
+// The tests of rebuilds of the tree (the slice 4 plan's 3.4, "When" and
+// "Unpublish first", and 6.7, built in its sub-step 9; layout L-5, LR-10 and
+// LR-13): a rebuild with a seen segment gone, and a rebuild during a session
+// that a failure of the history file asks for.
+
+import (
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/alexdimarco/cloudcrypt/internal/format"
+	"github.com/alexdimarco/cloudcrypt/internal/tree"
+	"github.com/alexdimarco/cloudcrypt/internal/wire"
+)
+
+// histFaults is the tests' seam Options.histFault: while on, every read of
+// the history file fails, of the generation gen only when gen is set.
+type histFaults struct {
+	on  atomic.Bool
+	gen atomic.Pointer[[16]byte]
+}
+
+func (h *histFaults) fault(gen [16]byte, write bool) error {
+	if write || !h.on.Load() {
+		return nil
+	}
+	if g := h.gen.Load(); g != nil && *g != gen {
+		return nil
+	}
+	return fmt.Errorf("%w: a block of the history file cannot be read", errInjected)
+}
+
+// failRead makes one query of w read the history file while every read
+// fails: Version of version id of node, whose row is in the history file,
+// which must give an error wrapping tree.ErrStore.
+func (h *histFaults) failRead(t *testing.T, w *Snapshot, node format.NodeID, id format.VersionID) {
+	t.Helper()
+	h.on.Store(true)
+	_, _, err := w.Version(node, id)
+	h.on.Store(false)
+	if !errors.Is(err, tree.ErrStore) {
+		t.Fatalf("with the history file failing, Version gives %v, want an error wrapping tree.ErrStore", err)
+	}
+}
+
+// oneHead returns the id of the one head of node in w.
+func oneHead(t *testing.T, w *Snapshot, node format.NodeID) format.VersionID {
+	t.Helper()
+	heads, err := w.Heads(node)
+	if err != nil || len(heads) != 1 {
+		t.Fatalf("the view gives node %x the heads %v (%v); want one", node, heads, err)
+	}
+	return heads[0].ID
+}
+
+// rebuildViews records each view a session publishes, and Status.Rebuilding
+// as each is published, through the seam Options.published.
+type rebuildViews struct {
+	v        *Vault
+	views    []*Snapshot
+	statuses []bool
+}
+
+func (r *rebuildViews) watch(o Options) Options {
+	o.published = func(s *Snapshot) {
+		r.views = append(r.views, s)
+		if r.v != nil {
+			r.statuses = append(r.statuses, r.v.Status().Rebuilding)
+		}
+	}
+	return o
+}
+
+// take returns the views and statuses recorded since the last take.
+func (r *rebuildViews) take() ([]*Snapshot, []bool) {
+	views, statuses := r.views, r.statuses
+	r.views, r.statuses = nil, nil
+	return views, statuses
+}
+
+// placeholders counts the placeholders among views.
+func placeholders(views []*Snapshot) int {
+	n := 0
+	for _, s := range views {
+		if s.Rebuilding() {
+			n++
+		}
+	}
+	return n
+}
+
+// TestRebuildUnpublishes checks a rebuild of the tree during a session (the
+// slice 4 plan's 3.4, "When" and "Unpublish first"; layout L-5 and LR-13). A
+// node has two versions, the first no longer a head, both rows in the
+// history file, which a reopen made to rebuild the tree wrote (forceRebuild).
+// A query of the first version from the session's view, made while every
+// read of the history file fails through the seam Options.histFault, gives
+// tree.ErrStore and asks the next refresh for a rebuild (the plan's 2.4).
+// That refresh first publishes a placeholder: Rebuilding and ReportOnly are
+// true, Entry gives an error of class wire.Waiting for the head, and
+// Status.Rebuilding is true as it is published; then the rebuilt view, not
+// Rebuilding, whose Entry gives the head, a folder's, with no content. The
+// rebuild writes a new generation of the history file, the old one staying
+// open: the view taken before the rebuild still reads its history, the
+// first version, until Close, after which that read gives tree.ErrStore
+// (layout section 4). Status.Rebuilding is false once the rebuilt view is
+// published.
+//
+// Rules: F-211.
+// Break it by: rebuild while the old snapshot stays published (no
+// placeholder first).
+func TestRebuildUnpublishes(t *testing.T) {
+	cv := newCacheVault(t, "rebuild unpublishes")
+	o, clock := testOptions(t, "rebuild unpublishes")
+	faults := &histFaults{}
+	o.histFault = faults.fault
+	node := format.NodeID{0x70, 1}
+	first := format.Record{Kind: format.KindPut, NodeID: node, Name: "first", NodeKind: format.NodeFolder, Modified: 1, Written: 1}
+	b1 := cv.tv.segmentOf(cv.k1, 0x70, 1, [32]byte{}, first)
+	plantFile(t, cv.f.Root(), "log/"+segName(b1), b1)
+	v := mustOpen(t, cv.f, cv.u, o)
+	id1 := oneHead(t, v.Snapshot(), node)
+	second := format.Record{Kind: format.KindPut, NodeID: node, Name: "second", NodeKind: format.NodeFolder, Modified: 2, Written: 2, Base: []format.VersionID{id1}}
+	b2 := cv.tv.segmentOf(cv.k1, 0x70, 2, sha256.Sum256(b1), second)
+	plantFile(t, cv.f.Root(), "log/"+segName(b2), b2)
+	clock.Advance(time.Minute)
+	mustRefresh(t, v)
+	if err := v.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	rv := &rebuildViews{}
+	o = rv.watch(forceRebuild(o))
+	v = mustOpen(t, cv.f, cv.u, o)
+	rv.v = v
+	defer v.Close()
+	before := v.Snapshot()
+	id2 := oneHead(t, before, node)
+	if _, ok, err := before.Version(node, id1); err != nil || !ok {
+		t.Fatalf("after the reopen, Version of the first version gives %v, %v; want it from the history file", ok, err)
+	}
+	gens := historyGens(t, o.StateRoot, cv.tv.ID)
+	rv.take()
+	faults.failRead(t, before, node, id1)
+	if st := v.Status(); st.Rebuilding {
+		t.Error("Status gives Rebuilding before the refresh that rebuilds")
+	}
+
+	clock.Advance(time.Minute)
+	mustRefresh(t, v)
+	views, statuses := rv.take()
+	if len(views) < 2 || !views[0].Rebuilding() || views[1].Rebuilding() {
+		rebuilding := make([]bool, len(views))
+		for i, s := range views {
+			rebuilding[i] = s.Rebuilding()
+		}
+		t.Fatalf("the refresh published views of Rebuilding %v; want the placeholder first, then the rebuilt view", rebuilding)
+	}
+	hold := views[0]
+	if !hold.ReportOnly() {
+		t.Error("the placeholder is not report-only")
+	}
+	var we *wire.Error
+	if _, _, err := hold.Entry(node, id2); !errors.As(err, &we) || we.Class != wire.Waiting {
+		t.Errorf("the placeholder's Entry gives %v, want an error of class wire.Waiting", err)
+	}
+	if len(statuses) < 2 || !statuses[0] || statuses[1] {
+		t.Errorf("Status.Rebuilding as each view was published: %v; want true for the placeholder, false for the rebuilt view", statuses)
+	}
+	rebuilt := views[1]
+	e, ok, err := rebuilt.Entry(node, id2)
+	if err != nil || !ok || e.Version != id2 || e.Chunks == nil || len(e.Chunks) != 0 || e.Size != 0 {
+		t.Errorf("the rebuilt view's Entry of the head gives %+v, %v, %v; want the folder's version with an empty chunk list", e, ok, err)
+	}
+	if v.Snapshot() == hold || v.Status().Rebuilding {
+		t.Error("after the refresh, the session's view is the placeholder, or Status gives Rebuilding")
+	}
+	if now := historyGens(t, o.StateRoot, cv.tv.ID); len(now) != len(gens)+1 {
+		t.Errorf("after the rebuild, the state folder holds the history files %q; want the old %q and a new one", now, gens)
+	}
+	if _, ok, err := before.Version(node, id1); err != nil || !ok {
+		t.Errorf("after the rebuild, the view taken before it gives Version of the first version %v, %v; want it read from the old generation", ok, err)
+	}
+	if err := v.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := before.Version(node, id1); !errors.Is(err, tree.ErrStore) {
+		t.Errorf("after Close, the view taken before the rebuild gives Version of the first version %v; want an error wrapping tree.ErrStore", err)
+	}
+}
+
+// TestRebuildWithSeenSegmentGone checks a rebuild of the tree while a seen
+// segment is gone from the vault folder (the slice 4 plan's 3.4, "Rebuild"
+// and "When"; layout LR-10), and the failures of the history file that ask
+// for a rebuild (L-5; the plan's 3.3):
+//   - at an Open whose cache was written under other Unicode tables
+//     (forceRebuild), with the file of one of three merged segments gone,
+//     the rebuild leaves that segment unmerged: the view lacks its folder,
+//     and the cache the session's Close writes lists the other two; once the
+//     file is back, the next Open takes the cache and merges it (F-023: a
+//     segment not delivered is not here yet);
+//   - in a session whose history file holds every row, a full listing finds
+//     the file of a merged segment gone, and a query that fails to read the
+//     history file then asks for a rebuild: the next refresh publishes no
+//     placeholder and keeps the tree, while that segment, which the tree
+//     holds, is missing (LR-10), and merging goes on meanwhile, a segment
+//     that arrives being shown (the main Claude session's decision C5 of
+//     2026-12-14, finding merges-frozen-while-rebuild-waits), and no cache
+//     is written over the generation that failed, though the policy,
+//     lowered through Options.cachePol, would write after each merge; once
+//     the file is back, the refresh whose listing finds it still waits, and
+//     the refresh after it rebuilds, the placeholder first, the rebuilt view
+//     showing every folder, and writes the cache;
+//   - a seen segment that the tree does not hold, which the rebuild at a
+//     reopen could not read, its file gone, holds no rebuild back: after a
+//     failed read of the history file, the next refresh rebuilds, though
+//     the sentinel finds it missing (decision C5, LR-10's wait narrowed to
+//     the rows the tree holds);
+//   - an Open whose catch-up, merging a seen segment that the cache does not
+//     hold, a second copy of a merged record, fails to read the history file
+//     the cache names, through the seam Options.histFault, rebuilds the tree
+//     into a new generation and removes the old one, which it closed first
+//     (finding windows-removes-held-generation-at-open of the check of the
+//     design of sub-steps 9 and 10), and Status.LastStateWriteFailure gives
+//     the failure, of class StateReadFailed (M2R-55).
+//
+// Rules: F-211, F-023.
+// Break it by: let the Builder skip an unreadable seen segment and list it
+// in the key (the first case fails); or rebuild while a seen segment the
+// tree holds is missing (the second case fails); or stop every merge while
+// a rebuild waits (the second case fails at the arrival); or write the
+// cache while the current generation of the history file has failed
+// (cacheDue; the second case fails); or wait while any seen segment is
+// missing, held by the tree or not (the third case fails); or keep at Open
+// the tree of a generation of the history file that failed (rebuildAtOpen;
+// the fourth case fails).
+func TestRebuildWithSeenSegmentGone(t *testing.T) {
+	shows := func(w *Vault, tags ...byte) []byte {
+		var got []byte
+		for _, tag := range tags {
+			if _, ok := w.Snapshot().Node(format.NodeID{tag, 1}); ok {
+				got = append(got, tag)
+			}
+		}
+		return got
+	}
+	remove := func(t *testing.T, cv *cacheVault, name string) []byte {
+		t.Helper()
+		b := readFile(t, cv.f.Root(), "log/"+name)
+		if err := os.Remove(filepath.Join(cv.f.Root(), "log", filepath.FromSlash(name))); err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	t.Run("at an Open with no usable cache", func(t *testing.T) {
+		cv := newCacheVault(t, "rebuild gone at Open")
+		o, _ := testOptions(t, "rebuild gone at Open")
+		names := cv.plant(t, 3, 0)
+		if err := mustOpen(t, cv.f, cv.u, o).Close(); err != nil {
+			t.Fatal(err)
+		}
+		gone := wire.ObjectIDOf(readFile(t, cv.f.Root(), "log/"+names[1]))
+		b := remove(t, cv, names[1])
+		o = forceRebuild(o)
+		v := mustOpen(t, cv.f, cv.u, o)
+		if got := shows(v, 1, 2, 3); !slices.Equal(got, []byte{1, 3}) {
+			t.Errorf("the rebuild with segment 2's file gone shows the folders of segments %v, want 1 and 3", got)
+		}
+		if err := v.Close(); err != nil {
+			t.Fatal(err)
+		}
+		key, ok := cacheKeyOf(t, o.StateRoot, cv.tv.ID)
+		if !ok || len(key.Segments) != 2 || slices.Contains(key.Segments, gone) {
+			t.Errorf("the cache the session wrote loads: %v, listing %d segments, the gone one: %v; want the 2 merged and not the gone one", ok, len(key.Segments), slices.Contains(key.Segments, gone))
+		}
+		plantFile(t, cv.f.Root(), "log/"+names[1], b)
+		v = mustOpen(t, cv.f, cv.u, o)
+		defer v.Close()
+		if got := shows(v, 1, 2, 3); len(got) != 3 {
+			t.Errorf("once segment 2's file is back, the Open with the cache shows the folders of segments %v, want all 3", got)
+		}
+	})
+
+	// session opens a vault folder of three merged segments made to rebuild
+	// the tree, so its history file holds every row, with the seam
+	// Options.histFault; the file of the segment of index gone is removed
+	// before that Open when atOpen is set, and otherwise after it, a full
+	// listing then finding it gone.
+	type session struct {
+		cv     *cacheVault
+		names  []string
+		v      *Vault
+		clock  *fakeClock
+		faults *histFaults
+		rv     *rebuildViews
+		gone   []byte
+		dir    func() *faultDir
+	}
+	open := func(t *testing.T, name string, gone int, atOpen bool) *session {
+		t.Helper()
+		ss := &session{cv: newCacheVault(t, name), faults: &histFaults{}, rv: &rebuildViews{}}
+		o, clock := testOptions(t, name)
+		ss.clock = clock
+		o.histFault = ss.faults.fault
+		// The cache would be written after each refresh that merges a
+		// segment, so that the write a rebuild waits for can be seen.
+		o.cachePol = &cachePolicy{afterRefresh: 1, atClose: 1}
+		o, ss.dir = withFaultDir(o)
+		ss.names = ss.cv.plant(t, 3, 0)
+		if err := mustOpen(t, ss.cv.f, ss.cv.u, o).Close(); err != nil {
+			t.Fatal(err)
+		}
+		if atOpen {
+			ss.gone = remove(t, ss.cv, ss.names[gone])
+		}
+		o = ss.rv.watch(forceRebuild(o))
+		ss.v = mustOpen(t, ss.cv.f, ss.cv.u, o)
+		ss.rv.v = ss.v
+		t.Cleanup(func() { ss.v.Close() })
+		if !atOpen {
+			ss.gone = remove(t, ss.cv, ss.names[gone])
+			ss.clock.Advance(o.Limits.FullListing)
+			mustRefresh(t, ss.v)
+		}
+		if !ss.v.Snapshot().ReportOnly() {
+			t.Fatal("setup: the view is not report-only, with a seen segment's file gone")
+		}
+		return ss
+	}
+	// step refreshes the session a minute on and returns how many
+	// placeholders the refresh published.
+	step := func(t *testing.T, ss *session) int {
+		t.Helper()
+		ss.rv.take()
+		ss.clock.Advance(time.Minute)
+		mustRefresh(t, ss.v)
+		views, _ := ss.rv.take()
+		return placeholders(views)
+	}
+
+	t.Run("in a session, a segment the tree holds missing", func(t *testing.T) {
+		ss := open(t, "rebuild waits", 1, false)
+		tree0 := ss.v.Snapshot().Snapshot
+		ss.faults.failRead(t, ss.v.Snapshot(), format.NodeID{1, 1}, oneHead(t, ss.v.Snapshot(), format.NodeID{1, 1}))
+		writes := func() int { return countDirCalls(ss.dir().Calls(), "SaveCache") }
+		before := writes()
+		if n := step(t, ss); n != 0 || ss.v.Snapshot().Snapshot != tree0 {
+			t.Errorf("while a segment the tree holds is missing, the refresh after the failed read published %d placeholders, the tree kept: %v; want none, and the tree kept (LR-10)", n, ss.v.Snapshot().Snapshot == tree0)
+		}
+		if got := shows(ss.v, 1, 2, 3); len(got) != 3 {
+			t.Errorf("while the rebuild waits, the view shows the folders of segments %v, want all 3", got)
+		}
+		ss.cv.plant(t, 1, 0)
+		if n := step(t, ss); n != 0 || len(shows(ss.v, ss.cv.tag)) != 1 {
+			t.Errorf("while the rebuild waits, the refresh after a segment arrived published %d placeholders and shows its folder: %v; want none, and the folder shown (decision C5)", n, len(shows(ss.v, ss.cv.tag)) == 1)
+		}
+		if n := writes() - before; n != 0 {
+			t.Errorf("while the rebuild waits, the refreshes wrote the cache %d times, want none: its generation of the history file failed", n)
+		}
+		plantFile(t, ss.cv.f.Root(), "log/"+ss.names[1], ss.gone)
+		setModTime(t, ss.cv.f.Root(), "log/"+wire.ObjectIDOf(ss.gone).Shard(), fakeEpoch.Add(time.Hour))
+		if n := step(t, ss); n != 0 {
+			t.Errorf("the refresh whose listing finds the file back published %d placeholders; want none, its rebuild coming before its listing", n)
+		}
+		if n := step(t, ss); n != 1 {
+			t.Errorf("the refresh after the file was found back published %d placeholders, want 1: the rebuild", n)
+		}
+		if got := shows(ss.v, 1, 2, 3, ss.cv.tag); len(got) != 4 || ss.v.Snapshot().Rebuilding() {
+			t.Errorf("after the rebuild, the view shows the folders of segments %v, Rebuilding %v; want all 4, not Rebuilding", got, ss.v.Snapshot().Rebuilding())
+		}
+		if n := writes() - before; n != 1 {
+			t.Errorf("the refreshes up to the rebuild wrote the cache %d times, want 1: the write the rebuild forces", n)
+		}
+	})
+
+	t.Run("in a session, a segment the tree does not hold missing", func(t *testing.T) {
+		ss := open(t, "rebuild unheld", 1, true)
+		if got := shows(ss.v, 1, 2, 3); !slices.Equal(got, []byte{1, 3}) {
+			t.Fatalf("setup: the rebuild with segment 2's file gone shows the folders of segments %v, want 1 and 3", got)
+		}
+		ss.faults.failRead(t, ss.v.Snapshot(), format.NodeID{1, 1}, oneHead(t, ss.v.Snapshot(), format.NodeID{1, 1}))
+		if n := step(t, ss); n != 1 {
+			t.Errorf("with a seen segment missing that the tree does not hold, the refresh after the failed read published %d placeholders, want 1: the rebuild, which loses nothing of it", n)
+		}
+	})
+
+	t.Run("an Open whose catch-up fails to read the history file", func(t *testing.T) {
+		cv := newCacheVault(t, "catch-up fails")
+		o, _ := testOptions(t, "catch-up fails")
+		faults := &histFaults{}
+		o.histFault = faults.fault
+		b1 := cv.tv.segmentOf(cv.k1, 1, 1, [32]byte{}, folderPut(5, 1, 1))
+		plantFile(t, cv.f.Root(), "log/"+segName(b1), b1)
+		if err := mustOpen(t, cv.f, cv.u, o).Close(); err != nil {
+			t.Fatal(err)
+		}
+		o = forceRebuild(o)
+		if err := mustOpen(t, cv.f, cv.u, o).Close(); err != nil {
+			t.Fatal(err)
+		}
+		key, ok := cacheKeyOf(t, o.StateRoot, cv.tv.ID)
+		if !ok || key.StoreLen == 0 {
+			t.Fatalf("setup: the cache loads: %v, naming a history file of %d bytes; want the rebuild's", ok, key.StoreLen)
+		}
+		// A second segment holds the same record, which the next session
+		// merges and writes no cache of.
+		b2 := cv.tv.segmentOf(cv.k1, 2, 1, [32]byte{}, folderPut(5, 1, 1))
+		plantFile(t, cv.f.Root(), "log/"+segName(b2), b2)
+		if err := mustOpen(t, cv.f, cv.u, o).Close(); err != nil {
+			t.Fatal(err)
+		}
+		if k, ok := cacheKeyOf(t, o.StateRoot, cv.tv.ID); !ok || k.StoreGen != key.StoreGen || len(k.Segments) != 1 {
+			t.Fatalf("setup: the cache loads: %v, listing %d segments; want the one of the rebuild's session", ok, len(k.Segments))
+		}
+		old := fmt.Sprintf("%s-%x", historyFile, key.StoreGen)
+		gen := key.StoreGen
+		faults.gen.Store(&gen)
+		faults.on.Store(true)
+		v := mustOpen(t, cv.f, cv.u, o)
+		faults.on.Store(false)
+		defer v.Close()
+		gens := historyGens(t, o.StateRoot, cv.tv.ID)
+		if len(gens) != 1 || gens[0] == old {
+			t.Errorf("after the Open whose catch-up failed, the state folder holds the history files %q; want a new generation alone, not %s", gens, old)
+		}
+		if f := v.Status().LastStateWriteFailure; f == nil || f.Class != StateReadFailed {
+			t.Errorf("Status.LastStateWriteFailure is %+v, want a failed read", f)
+		}
+		if _, ok := v.Snapshot().Node(format.NodeID{5, 1}); !ok {
+			t.Error("the Open whose catch-up failed does not show the folder both segments put")
+		}
+	})
+}

@@ -709,9 +709,8 @@ func (l *lister) judge() {
 // it published a view.
 func (v *Vault) showVerdict(atOpen bool) (published bool, err error) {
 	err = v.sent.save(v.ss.dir, v.seen)
-	if s := v.snap.Load(); !atOpen && s != nil && s.reportOnly != v.viewReportOnly() {
-		v.publishView(s.Snapshot)
-		published = true
+	if !atOpen {
+		published = v.republish()
 	}
 	v.sfacts.Store(&sentFacts{segs: v.sent.segs, more: v.sent.more, reportOnly: v.sent.reportOnly})
 	v.provisional.Store(v.sent.provisional)

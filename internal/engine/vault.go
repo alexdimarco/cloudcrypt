@@ -48,8 +48,9 @@ type Options struct {
 	Limits Limits
 
 	// budget, openDir, countPass, published, caps, tagBudget, batchBytes,
-	// countBatch, countFolders, lateLiving, sentCaps, shares, unicode and
-	// cachePol are seams for the engine's own tests, unexported so that no
+	// countBatch, countFolders, lateLiving, sentCaps, shares, unicode,
+	// cachePol and histFault are seams for the engine's own tests,
+	// unexported so that no
 	// caller sets them (the slice 4 plan's 2.1 and 2.2). budget lowers the budgets of key files of
 	// the plan's section 5, so a test reaches them with a few files; nil gives
 	// defaultKeyBudget, the plan's numbers. openDir opens this device's
@@ -117,6 +118,11 @@ type Options struct {
 	// defaultCachePolicy, the plan's numbers.
 	unicode  string
 	cachePol *cachePolicy
+	// histFault, when set, is asked before each read and append of the
+	// history file, with its generation (sessionStore), and an error it
+	// gives fails the call, so a test makes a failure of the history file
+	// that asks for a rebuild (the plan's 2.4 and 3.3).
+	histFault func(gen [16]byte, write bool) error
 }
 
 // unicodeTables returns what the cache key records of the Unicode tables
@@ -299,8 +305,11 @@ type Vault struct {
 	tree    *tree.Snapshot
 	hist    *sessionStore
 	// cache is what the session keeps for the write policy of the tree's
-	// cache (cache.go; the plan's 2.3 and 3.4).
-	cache cacheState
+	// cache (cache.go; the plan's 2.3 and 3.4). oldHists are the
+	// generations of the history file that a rebuild in the session left,
+	// open until Close for the views held over them (the plan's 2.4).
+	cache    cacheState
+	oldHists []*sessionStore
 	// staleLogs counts the old generations of the history file that Open
 	// could not remove (layout 4); it is set before Open returns.
 	staleLogs int
@@ -437,9 +446,14 @@ func (v *Vault) Close() error {
 		v.noteFailure(cerr)
 	}
 	// A view held past Close answers what it holds in memory, and its
-	// history reads fail (layout 4).
-	herr := v.hist.close()
-	return errors.Join(cerr, herr, v.ss.dir.Close())
+	// history reads fail (layout 4), over every generation the session
+	// opened.
+	errs := []error{cerr, v.hist.close()}
+	for _, h := range v.oldHists {
+		errs = append(errs, h.close())
+	}
+	errs = append(errs, v.ss.dir.Close())
+	return errors.Join(errs...)
 }
 
 // runKeys runs a key-file pass over the rows of keys/ the session last read
@@ -484,10 +498,7 @@ func (v *Vault) runKeys(ctx context.Context, now time.Time, copies [][]byte, pin
 // It reports whether it published a view.
 func (v *Vault) publishKeys(res *passResult) (published bool) {
 	v.otherVault = res.facts.otherVault
-	if s := v.snap.Load(); s != nil && s.reportOnly != v.viewReportOnly() {
-		v.publishView(s.Snapshot)
-		published = true
-	}
+	published = v.republish()
 	v.anchors = res.anchors
 	f := res.facts
 	f.stateDamaged, f.stateNewer = len(v.ss.damaged) > 0, len(v.ss.newer) > 0
@@ -546,11 +557,37 @@ func (v *Vault) viewReportOnly() bool {
 // publishView publishes the view of the tree t, report-only as
 // viewReportOnly says now.
 func (v *Vault) publishView(t *tree.Snapshot) {
-	s := &Snapshot{Snapshot: t, reportOnly: v.viewReportOnly()}
+	v.publish(&Snapshot{Snapshot: t, reportOnly: v.viewReportOnly()})
+}
+
+// publishPlaceholder publishes the placeholder of a rebuild during the
+// session (layout LR-13; the plan's 3.4, "Unpublish first"): an empty tree
+// over a store that holds no block, Rebuilding and report-only, whose
+// Entry waits, so that the views of the old tree go once M3 lets go of
+// them, and only the Builder is alive.
+func (v *Vault) publishPlaceholder() {
+	v.publish(&Snapshot{Snapshot: tree.Empty(placeholderStore{}), reportOnly: true, rebuilding: true})
+}
+
+// publish makes s the session's view, given to the tests' seam when set.
+func (v *Vault) publish(s *Snapshot) {
 	v.snap.Store(s)
 	if v.o.published != nil {
 		v.o.published(s)
 	}
+}
+
+// republish publishes the view again when its report-only differs from
+// what viewReportOnly says now, and reports whether it did; the placeholder
+// of a rebuild is not published again, since it stays report-only until
+// the rebuilt view replaces it.
+func (v *Vault) republish() bool {
+	s := v.snap.Load()
+	if s == nil || s.rebuilding || s.reportOnly == v.viewReportOnly() {
+		return false
+	}
+	v.publishView(s.Snapshot)
+	return true
 }
 
 // stateDir is what the engine calls of the state folder of one vault (the

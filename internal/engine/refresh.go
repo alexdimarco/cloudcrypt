@@ -105,11 +105,27 @@ import (
 // every segment it shows. So a failed save of a batch stops the refresh
 // before that batch's view but after the views of the batches before it; a
 // failed save of timers once the listing ends comes after every batch's
-// view; and a failed read or write of the history file by a merge or a
-// spill comes after published steps, each of which state already
-// remembers (the note beside design 5.3 step 9;
-// finding failed-refresh-publishes-partial-views-undocumented of the second
-// fix round of the review of slice 4's part B1).
+// view (the note beside design 5.3 step 9; finding
+// failed-refresh-publishes-partial-views-undocumented of the second fix
+// round of the review of slice 4's part B1). A failed read or write of the
+// history file by a merge or a spill stops that merge alone, after
+// published steps each of which state already remembers, and is recorded,
+// the refresh going on (Vault.merge); the merge of the release set once
+// the listing ends stops the refresh (releaseRoots).
+//
+// A failure of the history file, by a merge, a spill or a query of any view
+// over its current generation, asks for a rebuild of the tree (rebuildDue;
+// layout L-5), which the next refresh makes after its key-file pass and
+// before its listing (rebuildInSession; the plan's 3.4, "When" and
+// "Unpublish first"): while a seen segment whose records the tree holds is
+// missing or not delivered, as the sentinel last found it, the rebuild
+// waits, the refresh keeping the views it has and merging as before (layout
+// LR-10, narrowed to the rows the tree holds by the main Claude session's
+// decision C5 of 2026-12-14); otherwise it publishes a placeholder,
+// Rebuilding and report-only, rebuilds into a new generation of the history
+// file, and publishes the rebuilt view, the listing that follows merging
+// what the rebuild could not read at its correct name. A rebuild that fails
+// leaves the placeholder, and the refresh gives its error.
 //
 // A refresh that ends without error, and that Close did not end, then
 // writes the tree's cache when its write policy says so, the last of its
@@ -138,6 +154,13 @@ func (v *Vault) Refresh(ctx context.Context) (changed bool, err error) {
 	}
 	if !aside[store.KindKey] {
 		if changed, err = v.refreshKeys(ctx, now); err != nil {
+			return changed, err
+		}
+	}
+	if v.rebuildDue() {
+		rebuilt, err := v.rebuildInSession(ctx, true)
+		changed = changed || rebuilt
+		if err != nil {
 			return changed, err
 		}
 	}
@@ -372,10 +395,13 @@ const stepRecords = 16
 // An error of the tree (tree.ErrStore, or tree.ErrEntry, which a decoded
 // record cannot give) stops the merge; what it published stays published,
 // and its segments not merged stay unmerged, marked stopped. A
-// tree.ErrStore is a failed read of the history file, by a merge, or a
-// failed write, by a spill (M2R-55). The rebuild that tree.ErrStore asks for
-// (layout L-5) comes with sub-step 9 of the plan. It reports whether it
-// published a view.
+// tree.ErrStore, a failed read of the history file by a merge or a failed
+// write by a spill (M2R-55), stops this merge alone: it is recorded as
+// Status.LastStateWriteFailure and merge gives no error for it, so a
+// listing goes on, its later merges trying on the tree they have, and the
+// next refresh rebuilds the tree, or Open at once, which the failure asks
+// for (layout L-5; rebuildDue; the plan's 3.3 and 3.4, "When"). It reports
+// whether it published a view.
 func (v *Vault) merge(ctx context.Context, pend map[wire.ObjectID]*pendingSeg, atOpen bool) (published bool, err error) {
 	if len(pend) == 0 {
 		return false, nil
@@ -390,6 +416,14 @@ func (v *Vault) merge(ctx context.Context, pend map[wire.ObjectID]*pendingSeg, a
 			if r := v.seen.row(p.id); r != nil && r.unmerged() && !unread[p.id] {
 				v.stopped[p.id] = p.rel
 			}
+		}
+		if errors.Is(err, tree.ErrStore) {
+			// A failure of the history file stops this merge alone: it is
+			// recorded, and the next refresh rebuilds the tree
+			// (rebuildDue), the listing going on meanwhile (the plan's
+			// 3.3 and 3.4, "When").
+			v.noteFailure(err)
+			err = nil
 		}
 	}()
 
@@ -543,9 +577,5 @@ func (v *Vault) noteStateBad(atOpen bool) bool {
 	if atOpen {
 		return false
 	}
-	if s := v.snap.Load(); s != nil && s.reportOnly != v.viewReportOnly() {
-		v.publishView(s.Snapshot)
-		return true
-	}
-	return false
+	return v.republish()
 }
