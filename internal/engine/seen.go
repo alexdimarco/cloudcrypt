@@ -867,32 +867,65 @@ func (f *tagFold) apply(t *state.SeenTags, budget int) (*state.SeenTags, int) {
 
 // lowerGoneTops brings down, in memory, each tag of seen/tags whose highest
 // merged row, by the object id its SHA-256 begins with (F-012), is a gone
-// row (lowerTags), and reports whether it changed seen/tags.
+// row, or a row the seen set no longer holds (lowerTags), and each tag of
+// it none of whose rows the seen set holds (unmergeTags), and reports
+// whether it changed seen/tags. Step 7 of accepting the folder drops the
+// rows of a damaged seen/xx file that it does not restore, so a crash
+// before its seen/tags leaves a top row the seen set no longer holds, or a
+// tag whose every row it dropped, which no later acceptance brings down
+// (finding step7-seen-tags-crash-window of the step 7 check; the main
+// Claude session's decision J23 of 2026-12-15). It runs only while every
+// durable file loaded whole (repairSeenTags), so a tag of no row is not
+// one whose rows sit in a damaged seen/xx file.
 func (v *Vault) lowerGoneTops() (bool, error) {
 	lower := map[uint32]bool{}
+	none := map[[16]byte]bool{}
 	for _, t := range v.ss.seenTags.Tags {
 		if t.HighestSeq == 0 {
 			continue
 		}
 		i, ok := v.seen.tagAt[t.Tag]
-		r := v.seen.row(wire.ObjectID(t.HighestHash[:wire.ObjectIDSize]))
-		// Step 7 of accepting drops the rows of a damaged seen/xx file that
-		// it does not restore, so a crash before its seen/tags leaves a top
-		// row the seen set no longer holds (finding
-		// step7-seen-tags-crash-window of the step 7 check; decision J23).
-		if ok && (r == nil || r.flags&rowGone != 0) {
+		if !ok {
+			none[t.Tag] = true
+			continue
+		}
+		if r := v.seen.row(wire.ObjectID(t.HighestHash[:wire.ObjectIDSize])); r == nil || r.flags&rowGone != 0 {
 			lower[i] = true
 		}
 	}
-	if len(lower) == 0 {
+	if len(lower) == 0 && len(none) == 0 {
 		return false, nil
 	}
-	tags, err := v.lowerTags(v.ss.seenTags, lower)
-	if err != nil {
-		return false, err
+	tags := v.ss.seenTags
+	if len(lower) > 0 {
+		var err error
+		if tags, err = v.lowerTags(tags, lower); err != nil {
+			return false, err
+		}
 	}
-	v.ss.seenTags = tags
+	v.ss.seenTags = unmergeTags(tags, none)
 	return true, nil
+}
+
+// unmergeTags returns t with no merged number for each tag of none, as
+// lowerTags leaves a tag none of whose rows is kept: an entry left with no
+// named number leaves the file, HighestNamed is kept, and the order of t is
+// kept.
+func unmergeTags(t *state.SeenTags, none map[[16]byte]bool) *state.SeenTags {
+	if len(none) == 0 {
+		return t
+	}
+	out := &state.SeenTags{Tags: make([]state.SeenTag, 0, len(t.Tags))}
+	for _, e := range t.Tags {
+		if none[e.Tag] {
+			e.HighestSeq, e.HighestHash = 0, [32]byte{}
+			if e.HighestNamed == 0 {
+				continue
+			}
+		}
+		out.Tags = append(out.Tags, e)
+	}
+	return out
 }
 
 // withheldTag is what the session keeps of a device tag withholding found

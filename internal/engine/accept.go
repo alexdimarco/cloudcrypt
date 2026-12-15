@@ -31,11 +31,12 @@ package engine
 // the dependency on sub-step 9's rebuild, which leaves a row it cannot read
 // unmerged, is stated and checked (J20); step 1 tries this device's
 // recorded key files first, and a file that would Lock is not set aside
-// when the session's bound key of its key id authenticates it (J21). Not
-// here yet: decisions J2 and J22; J11's two cases of 11.4; of J23, the
-// crash-order test and the own versions of own segments with gone rows
-// listed again when accepted is damaged; and the dated notes the decisions
-// ask for.
+// when the session's bound key of its key id authenticates it (J21); of
+// J23, Open's repair lowers a tag none of whose rows is kept, with a
+// crash-order test of step 7, and the own versions of own segments with
+// gone rows are listed again when accepted is damaged (decision S7). Not
+// here yet: decisions J2 and J22; J11's two cases of 11.4; and the dated
+// notes the decisions ask for.
 
 import (
 	"bytes"
@@ -1645,7 +1646,9 @@ func (v *Vault) acceptedList(ctx context.Context, dropped []wire.ObjectID, now t
 	// (presentNow), own ones first (findings damaged-own-shard-loses-own-
 	// versions and, for seen/xx, design 7.7's table). Its tag and sequence
 	// number died with its row or line, so an Unknown entry carries none
-	// [judgement].
+	// [judgement]. An own one whose row an earlier acceptance dropped is
+	// listed again when accepted loaded damaged (relist), with its row's
+	// tag and sequence number.
 	for _, own := range []bool{true, false} {
 		for i := range cands {
 			c := &cands[i]
@@ -1653,7 +1656,17 @@ func (v *Vault) acceptedList(ctx context.Context, dropped []wire.ObjectID, now t
 			// file (clearShard), so it is judged as a candidate too (finding
 			// step7-row-dropped-named-nowhere of the step 7 check; decision
 			// J23).
-			if c.own != own || c.lined || (v.seen.row(c.id) != nil && !dmg.seen[c.id[0]]) || holds(dropped, c.id) {
+			if c.own != own || c.lined || holds(dropped, c.id) {
+				continue
+			}
+			r := v.seen.row(c.id)
+			if r != nil && !dmg.seen[c.id[0]] {
+				// accepted lost the list that named an own segment's
+				// versions an earlier acceptance dropped: listed again
+				// (relist).
+				if relist(r, c.own, dmg) {
+					addFacts(c.id, true, v.seen.tag(r), r.seq)
+				}
 				continue
 			}
 			here, err := v.presentNow(ctx, c.id, copies, now, true)
@@ -1708,13 +1721,14 @@ type ownSeg struct {
 // correct name when the listing keeps no record of it, as for a segment
 // admitted while S4-7 holds (step7 prototype, finding
 // own-present-under-s4-7-judged-gone). One whose seen row an earlier
-// acceptance dropped was listed then, and is not listed again. An own shard
-// the plan noted damaged is skipped, its lines lost, its own versions
-// listed from their facts files (acceptedList); while the manifest is
-// damaged the own shards present are read (ownNames). Each candidate of
-// cands that a line read records is marked lined. A shard that loads
-// damaged or newer now, which the plan did not list, stops the acceptance
-// before any write (foundDamaged).
+// acceptance dropped was listed then, and is not listed again, but when
+// accepted loaded damaged, which lost that list (relist; decision S7 of
+// J23). An own shard the plan noted damaged is skipped, its lines lost,
+// its own versions listed from their facts files (acceptedList); while the
+// manifest is damaged the own shards present are read (ownNames). Each
+// candidate of cands that a line read records is marked lined. A shard
+// that loads damaged or newer now, which the plan did not list, stops the
+// acceptance before any write (foundDamaged).
 func (v *Vault) ownGone(ctx context.Context, dropped []wire.ObjectID, now time.Time, dmg *stateDamage, cands []factsCand, copies map[wire.ObjectID]string) ([]ownSeg, error) {
 	names, err := v.ownNames()
 	if err != nil {
@@ -1741,12 +1755,13 @@ func (v *Vault) ownGone(ctx context.Context, dropped []wire.ObjectID, now time.T
 			}
 			r := v.seen.row(id)
 			switch {
-			case r != nil && holds(dropped, id):
+			case r != nil && holds(dropped, id), r != nil && relist(r, true, dmg):
 				out = append(out, ownSeg{id: id, tag: tag, seq: l.Seq})
 				continue
 			case r != nil:
 				// Present by the sentinel's verdict, or dropped by an
-				// earlier acceptance, which listed it.
+				// earlier acceptance, which listed it in an accepted list
+				// that loaded whole.
 				continue
 			}
 			here, err := v.presentNow(ctx, id, copies, now, false)
@@ -1766,6 +1781,22 @@ func (v *Vault) ownGone(ctx context.Context, dropped []wire.ObjectID, now time.T
 	}
 	slices.SortFunc(out, func(a, b ownSeg) int { return bytes.Compare(a.id[:], b.id[:]) })
 	return out, nil
+}
+
+// relist reports whether the versions of the segment of the seen row r,
+// this device's own when own is set, are listed again by this acceptance
+// although an earlier one dropped the row (decision S7 of the main Claude
+// session's decision J23 of 2026-12-15): when accepted loaded damaged, the
+// entries it held that the caller had not confirmed are lost (the slice 4
+// plan's 4.8 step 5), so the own versions of every own segment whose row
+// is gone are listed again, from their facts files, within the list's
+// budget, so that no own version that left the view is named nowhere. It is
+// a superset: a version the caller confirmed before is listed again
+// [the main Claude session's choice]. Other devices' versions of gone rows
+// are not: their rows were dropped and listed once, and they are lost with
+// accepted, as the plan says.
+func relist(r *seenRow, own bool, dmg *stateDamage) bool {
+	return own && dmg.accepted && r.flags&rowGone != 0
 }
 
 // ownPrev returns the previous-segment hash of this device's own segment of

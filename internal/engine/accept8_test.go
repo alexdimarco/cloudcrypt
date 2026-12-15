@@ -12,13 +12,17 @@ package engine
 
 import (
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
+	"github.com/alexdimarco/cloudcrypt/internal/state"
 	"github.com/alexdimarco/cloudcrypt/internal/wire"
 )
 
@@ -317,4 +321,305 @@ func TestAcceptKeepsKeyFileSessionKeyOpens(t *testing.T) {
 		t.Fatalf("Open with the owner's new password: %v", err)
 	}
 	v.Close()
+}
+
+// TestAcceptRelistsOwnVersionsWhenAcceptedLost checks decision S7 of the
+// main Claude session's decision J23 of 2026-12-15: when accepted is
+// damaged in both copies, the entries not yet confirmed are lost (the slice
+// 4 plan's 4.8 step 5), and the own versions of this device's own segments
+// whose seen rows are gone are listed again, within the list's budget, so a
+// version of this device's own that left the view is not named nowhere: an
+// own segment of tag 9, published by this device and never in the folder,
+// is listed at a first acceptance, which saves a gone entry for it; accepted
+// is then damaged, and the next acceptance, which rebuilds accepted, lists
+// its version again, as an own version, and PendingAccepted gives it. The
+// listing is a superset: a version the caller confirmed before comes back
+// [the main Claude session's choice]. F-129 is the closest rule (decision
+// Q7).
+//
+// Rules: F-129.
+// Break it by: in ownGone, pass over an own line whose seen row is gone
+// whatever accepted's state, as the port did.
+func TestAcceptRelistsOwnVersionsWhenAcceptedLost(t *testing.T) {
+	a := newAcceptFixture(t, "accept relists own versions when accepted is lost")
+	a.v.Close()
+	own := a.ownSegment(1, [32]byte{}, 1)
+	plantOwn(t, a, 2, own)
+	a.open()
+	if r := a.acceptOK(a.plan()); !listsVersion(r, own.version) {
+		t.Fatalf("the first acceptance lists %+v, without the own version, so this case does not hold", r.Versions)
+	}
+	if !seenGone(a.v, wire.ObjectIDOf(own.b)) {
+		t.Fatal("the first acceptance saved no gone entry of the own segment, so this case does not hold")
+	}
+	a.v.Close()
+	spoilState(t, a.o.StateRoot, a.tv.ID, "accepted")
+	a.open()
+	p := a.plan()
+	if !listsDamaged(p, "accepted", false) {
+		t.Fatalf("the plan lists %+v as damaged, want accepted", p.Damaged)
+	}
+	r := a.acceptOK(p)
+	if !listsVersion(r, own.version) || !r.Versions[0].Own {
+		t.Errorf("with accepted damaged, AcceptResult lists %+v; want the own version of the own segment whose row is gone, listed again as own", r.Versions)
+	}
+	if pend, err := a.v.PendingAccepted(); err != nil || !listsVersion(pend, own.version) {
+		t.Errorf("PendingAccepted gives %+v (%v), want the own version listed again", pend.Versions, err)
+	}
+	a.settled("after accepting")
+}
+
+// crashCase is a vault state for TestAcceptCrashOrderOfStep7, made by
+// setup, and what an acceptance of it must leave whatever write fails.
+type crashCase struct {
+	name  string
+	setup func(t *testing.T, a *acceptFixture) crashWant
+}
+
+// crashWant is what TestAcceptCrashOrderOfStep7 checks once a crash and
+// the acceptances after it are over: each version pending or listed by an
+// acceptance, each node in the view, and seen/tags' highest merged
+// sequence number of each tag as the run with no crash leaves it, 0 for a
+// tag it does not hold as merged.
+type crashWant struct {
+	versions [][32]byte
+	view     []format.NodeID
+	tags     map[byte]uint64
+}
+
+// segmentOutside returns a segment of tag, sequence 1, putting the folder
+// node {tag, 1}, whose object id's first byte, its seen/xx shard, is none of
+// those of others, the tag counting up from tag until one is: the cases
+// spoil the seen/xx files of others, and the segment's must stay whole.
+func segmentOutside(t *testing.T, a *acceptFixture, tag byte, others ...[]byte) ([]byte, byte) {
+	t.Helper()
+	for ; tag < 250; tag++ {
+		b := a.tv.segmentOf(a.k1, tag, 1, [32]byte{}, folderPut(tag, 1, int64(tag)))
+		id := wire.ObjectIDOf(b)
+		if !slices.ContainsFunc(others, func(o []byte) bool { return wire.ObjectIDOf(o)[0] == id[0] }) {
+			return b, tag
+		}
+	}
+	t.Fatal("no tag gives a segment outside the other segments' shards")
+	return nil, 0
+}
+
+// crashCases are the vault states of the step 7 check's crash probe, each
+// with durable files damaged in both copies that step 7 rebuilds.
+func crashCases() []crashCase {
+	return []crashCase{
+		{"seen/xx, an older own shard and refused", func(t *testing.T, a *acceptFixture) crashWant {
+			sa := a.tv.segmentOf(a.k1, 2, 1, [32]byte{}, folderPut(2, 1, 1))
+			sb := a.tv.segmentOf(a.k1, 2, 2, sha256.Sum256(sa), folderPut(2, 2, 2))
+			sc, tc := segmentOutside(t, a, 3, sa, sb)
+			for _, b := range [][]byte{sa, sb, sc} {
+				plantFile(t, a.f.Root(), "log/"+segName(b), b)
+			}
+			mustRefresh(t, a.v)
+			vb, vc := versionOf(t, a, sb), versionOf(t, a, sc)
+			a.v.Close()
+			early := a.ownSegment(1, [32]byte{}, 1)
+			late := a.ownSegment(257, sha256.Sum256(early.b), 2)
+			plantOwn(t, a, 258, early, late)
+			d, err := state.Open(a.o.StateRoot, a.tv.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := d.SaveRefused(&state.Refused{}); err != nil {
+				t.Fatal(err)
+			}
+			if err := d.SaveAccepted(&state.Accepted{Versions: []state.AcceptedVersion{{Version: [32]byte{5}}}}); err != nil {
+				t.Fatal(err)
+			}
+			d.Close()
+			for _, b := range [][]byte{sb, sc} {
+				if err := os.Remove(filepath.Join(a.f.Root(), "log", filepath.FromSlash(segName(b)))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			spoilState(t, a.o.StateRoot, a.tv.ID, seenShardOf(sa))
+			spoilState(t, a.o.StateRoot, a.tv.ID, seenShardOf(sb))
+			spoilState(t, a.o.StateRoot, a.tv.ID, ownShardOf([16]byte{9}, 0))
+			spoilState(t, a.o.StateRoot, a.tv.ID, "refused")
+			return crashWant{versions: [][32]byte{early.version, late.version, vb, vc, {5}}, view: []format.NodeID{{2, 1}}, tags: map[byte]uint64{2: 1, tc: 0}}
+		}},
+		{"the manifest, an older own shard and seen/tags", func(t *testing.T, a *acceptFixture) crashWant {
+			sa := a.tv.segmentOf(a.k1, 2, 1, [32]byte{}, folderPut(2, 1, 1))
+			sb := a.tv.segmentOf(a.k1, 2, 2, sha256.Sum256(sa), folderPut(2, 2, 2))
+			for _, b := range [][]byte{sa, sb} {
+				plantFile(t, a.f.Root(), "log/"+segName(b), b)
+			}
+			mustRefresh(t, a.v)
+			vb := versionOf(t, a, sb)
+			a.v.Close()
+			early := a.ownSegment(1, [32]byte{}, 1)
+			late := a.ownSegment(257, sha256.Sum256(early.b), 2)
+			plantOwn(t, a, 258, early, late)
+			if err := os.Remove(filepath.Join(a.f.Root(), "log", filepath.FromSlash(segName(sb)))); err != nil {
+				t.Fatal(err)
+			}
+			spoilState(t, a.o.StateRoot, a.tv.ID, ownShardOf([16]byte{9}, 0))
+			spoilState(t, a.o.StateRoot, a.tv.ID, "manifest")
+			spoilState(t, a.o.StateRoot, a.tv.ID, "seen/tags")
+			return crashWant{versions: [][32]byte{early.version, late.version, vb}, view: []format.NodeID{{2, 1}}, tags: map[byte]uint64{2: 1}}
+		}},
+		{"seen/xx alone, a tag's top row and a tag's only row dropped", func(t *testing.T, a *acceptFixture) crashWant {
+			sa := a.tv.segmentOf(a.k1, 2, 1, [32]byte{}, folderPut(2, 1, 1))
+			sb := a.tv.segmentOf(a.k1, 2, 2, sha256.Sum256(sa), folderPut(2, 2, 2))
+			// sd, of a tag of its own, shares sb's damaged shard when a tag
+			// gives one; else its own shard is damaged too.
+			sd, td := sameShard(t, a, sb, sa)
+			for _, b := range [][]byte{sa, sb, sd} {
+				plantFile(t, a.f.Root(), "log/"+segName(b), b)
+			}
+			mustRefresh(t, a.v)
+			vb, vd := versionOf(t, a, sb), versionOf(t, a, sd)
+			a.v.Close()
+			for _, b := range [][]byte{sb, sd} {
+				if err := os.Remove(filepath.Join(a.f.Root(), "log", filepath.FromSlash(segName(b)))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			spoilState(t, a.o.StateRoot, a.tv.ID, seenShardOf(sb))
+			spoilState(t, a.o.StateRoot, a.tv.ID, seenShardOf(sd))
+			return crashWant{versions: [][32]byte{vb, vd}, view: []format.NodeID{{2, 1}}, tags: map[byte]uint64{2: 1, td: 0}}
+		}},
+	}
+}
+
+// sameShard returns a segment of a tag of its own, sequence 1, whose object
+// id's first byte is that of in's, and outside the shard of out, the tag
+// counting up from 3, with its tag.
+func sameShard(t *testing.T, a *acceptFixture, in, out []byte) ([]byte, byte) {
+	t.Helper()
+	want, avoid := wire.ObjectIDOf(in)[0], wire.ObjectIDOf(out)[0]
+	for tag := byte(3); tag < 250; tag++ {
+		b := a.tv.segmentOf(a.k1, tag, 1, [32]byte{}, folderPut(tag, 1, int64(tag)))
+		if id := wire.ObjectIDOf(b); id[0] == want && id[0] != avoid {
+			return b, tag
+		}
+	}
+	t.Fatal("no tag gives a segment in the shard wanted")
+	return nil, 0
+}
+
+// writeCalls returns the write calls of calls, a faultDir's, in order.
+func writeCalls(calls []string) []string {
+	var out []string
+	for _, c := range calls {
+		switch {
+		case strings.HasPrefix(c, "Save"), c == "RebuildManifest", c == "RemoveFacts", c == "CreateLog", c == "OpenLog", c == "RemoveLogs":
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// TestAcceptCrashOrderOfStep7 checks the crash order of step 7 of accepting
+// the folder (the slice 4 plan's 3.5 and 4.8 step 7; finding
+// step7-seen-tags-crash-window of the step 7 check, the main Claude
+// session's decision J23 of 2026-12-15, from the check's probe): for each
+// case, durable files damaged in both copies, an acceptance with no crash
+// counts and names its writes; then, for each write in turn, an acceptance
+// whose state folder fails that write (what was written before it staying,
+// as after a crash) gives the failure, the vault is opened again, and the
+// folder is accepted until no file is damaged and no segment counts as
+// missing. After a refresh and a reopen, no stop of local state is listed,
+// the view is not report-only, the plan lists nothing; each version the
+// case dropped is pending or was listed by an acceptance; the kept node is
+// in the view; and seen/tags holds each tag at the highest merged sequence
+// number the run with no crash left: Open's repair lowers a tag whose top
+// row is gone from the seen set, and a tag none of whose rows is kept, as
+// step 7 would have.
+//
+// F-108 (seen/tags, which withholding reads) is the rule a crash broke; no
+// rule covers local state's own files (the plan's decision Q15).
+//
+// Rules: F-108.
+// Break it by: in lowerGoneTops, lower only a tag whose top row is a gone
+// row of the seen set, as before the step 7 check (the cases that drop a
+// tag's top row, or its only row, are red at a crash before seen/tags is
+// written).
+func TestAcceptCrashOrderOfStep7(t *testing.T) {
+	for _, cc := range crashCases() {
+		t.Run(cc.name, func(t *testing.T) {
+			// A run with no crash, to count and name the writes.
+			a := newAcceptFixture(t, "accept crash order "+cc.name)
+			want := cc.setup(t, a)
+			fd := a.faultOpen()
+			p := a.plan()
+			before := len(fd.Calls())
+			a.acceptOK(p)
+			writes := writeCalls(fd.Calls()[before:])
+			if len(writes) == 0 {
+				t.Fatal("the acceptance with no crash made no write, so this case does not hold")
+			}
+			for tag, seq := range want.tags {
+				if tg, ok := seenTagOf(t, a.o.StateRoot, a.tv.ID, [16]byte{tag}); ok && tg.HighestSeq != seq || !ok && seq != 0 {
+					t.Fatalf("with no crash, seen/tags holds tag %d at %d (%v), want %d, so this case does not hold", tag, tg.HighestSeq, ok, seq)
+				}
+			}
+			for i := 1; i <= len(writes); i++ {
+				t.Run(fmt.Sprintf("%d %s", i, writes[i-1]), func(t *testing.T) {
+					a := newAcceptFixture(t, "accept crash order "+cc.name)
+					want := cc.setup(t, a)
+					fd := a.faultOpen()
+					p := a.plan()
+					fd.failNthWrite(i)
+					_, err := a.v.AcceptFolder(t.Context(), a.pw(a.p1), p)
+					if !errors.Is(err, errInjected) {
+						t.Fatalf("a crash at write %d: AcceptFolder gives %v, want the failed write", i, err)
+					}
+					a.v.Close()
+					a.o.openDir = nil
+					a.open()
+					var listed [][32]byte
+					for round := 0; ; round++ {
+						p := a.plan()
+						if len(p.Damaged) == 0 && len(p.Missing) == 0 && !hasStop(a.v.Status(), StopStateDamaged) {
+							break
+						}
+						if round == 3 {
+							t.Fatalf("after the crash, 3 acceptances leave the plan listing damaged %+v and %d missing", p.Damaged, len(p.Missing))
+						}
+						r, err := a.v.AcceptFolder(t.Context(), a.pw(a.p1), p)
+						if err != nil {
+							t.Fatalf("after the crash, acceptance %d: %v", round+1, err)
+						}
+						for _, x := range r.Versions {
+							listed = append(listed, [32]byte(x.Version))
+						}
+					}
+					mustRefresh(t, a.v)
+					notStopped(t, "after the crash and the acceptances", a.v)
+					a.v.Close()
+					a.open()
+					notStopped(t, "after a reopen", a.v)
+					if p := a.plan(); len(p.Damaged) > 0 || len(p.Missing) > 0 {
+						t.Errorf("after a reopen, the plan lists damaged %+v and %d missing", p.Damaged, len(p.Missing))
+					}
+					pend, err := a.v.PendingAccepted()
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, ver := range want.versions {
+						if !listsVersion(pend, ver) && !slices.Contains(listed, ver) {
+							t.Errorf("version %x is neither pending nor listed after the crash", ver[:2])
+						}
+					}
+					for _, n := range want.view {
+						if !inView(a.v, n) {
+							t.Errorf("node %v is not in the view", n)
+						}
+					}
+					for tag, seq := range want.tags {
+						tg, ok := seenTagOf(t, a.o.StateRoot, a.tv.ID, [16]byte{tag})
+						if ok && tg.HighestSeq != seq || !ok && seq != 0 {
+							t.Errorf("seen/tags holds tag %d at %d (%v), the run with no crash at %d", tag, tg.HighestSeq, ok, seq)
+						}
+					}
+				})
+			}
+		})
+	}
 }
