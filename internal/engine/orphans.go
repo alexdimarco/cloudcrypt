@@ -94,6 +94,16 @@ import (
 // rebuild during the session it is the rebuilt tree, the old one let go
 // before the Builder ran (decision G19); and either is held for that run
 // only while timers holds a spell (listSession.startFrom; decision G20).
+// So a new root does not get its hour in two cases, both display only,
+// F-210 bringing it home with no record: one held back with the time now
+// when the session ends before timers is next saved, as by a crash, which
+// takes the spell's time at the next Open (decision G21; Vault.settled);
+// and, after a rebuild during the session, one in a row the old tree held
+// back, its merge stopped by a failure of the history file (decision G4)
+// or held at overlayHold (decision G25), which the rebuilt tree reports, so
+// that when it takes room in the share while the spell is due it keeps the
+// spell's time and shows under Recovered at once (decision G30 of
+// 2026-12-15, finding g19-rebuilt-tree-releases-held-new-root).
 // The spell ends once no root is past the share. Status counts the roots past the share in
 // Overflow.Timers, and in OrphansReleasedUnread those that a full listing
 // released while a folder could not be read.

@@ -806,8 +806,17 @@ func (v *Vault) removeOldHistory() {
 // clock-holds-old-tree-through-rebuild of the reviews of the slice 4 plan's
 // sub-steps 8 to 10). The orphan clock's first run after the rebuild then
 // takes the rebuilt tree as the one it last read (listSession.startFrom;
-// decision G2) [judgement, the reviews': it holds the old tree's seen
-// segments' records, but those it could not read].
+// decision G2). That tree holds the old tree's seen segments' records, but
+// those it could not read, and also those of the rows the old tree held
+// back, whose merge a failure of the history file stopped (decision G4) or
+// that were held at overlayHold (decision G25), which it reads: so a new
+// orphan root in such a row counts as reported, and if it takes room in
+// the share while the spell is due it keeps the spell's time and shows
+// under Recovered at once, with no hour of its own; this is display only,
+// F-210 bringing it home with no record (the main Claude session's
+// decision G30 of 2026-12-15, finding g19-rebuilt-tree-releases-held-new-root
+// of the review of sub-steps 8 to 10, round 3, which this sentence answers:
+// it said the rebuilt tree held the old tree's records alone).
 func (v *Vault) rebuild(ctx context.Context) error {
 	v.list.forgetTree()
 	b := tree.NewBuilder(v.hist)
