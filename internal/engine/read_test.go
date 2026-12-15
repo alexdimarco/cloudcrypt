@@ -701,12 +701,18 @@ func nothingMissing(t *testing.T, when string, v *Vault) {
 //   - S1's correct name then holding the first half of S1, as a copy still
 //     arriving, and S2's a file past the segment cap: an Open's session
 //     reads all four from the copies, the files at the correct names not
-//     hashing to their ids (F-018, F-007).
+//     hashing to their ids (F-018, F-007);
+//   - S1's correct name then holding a folder, and then a link to a
+//     folder: neither is a file there (F-017), so an Open's session reads
+//     all four from the copies, as when the name holds nothing, and nothing
+//     is counted missing (the main Claude session's decision G22 of
+//     2026-12-15, finding notregular-at-name-blocks-copy-read of the review
+//     of sub-step 10's round 2).
 //
 // Packs under other names stay the slice 4 plan's question Q23's residual
 // (TestMissingPackReportedAfter24h).
 //
-// Rules: F-019, F-021, F-176.
+// Rules: F-019, F-021, F-176, F-017.
 // Break it by: read a segment's inline table at its correct name only
 // (every read after the rename fails); or count no copy under another name
 // in the check of the segments of location-0x03 entries (S1 and S2 are
@@ -715,8 +721,11 @@ func nothingMissing(t *testing.T, when string, v *Vault) {
 // renamed segment); or check no shard of those segments again once the
 // listing of log/ ends (the Open that takes the cache, the first to list the
 // renamed files, counts S2, in the folder listed after its own, missing);
-// or read a copy only when the correct name holds no file (the last step
-// fails).
+// or read a copy only when the correct name holds no file (the step of the
+// copy still arriving fails); or take a folder or a link at a segment's
+// correct name for a file that cannot be read now, which sends Read to no
+// copy (segmentBytes: the steps of the folder and the link fail, F1 and G1
+// unread).
 func TestReadCopiesUnderOtherNames(t *testing.T) {
 	x := newCopiesFixture(t, "read copies")
 	o, clock := testOptions(t, "read copies")
@@ -761,8 +770,32 @@ func TestReadCopiesUnderOtherNames(t *testing.T) {
 	plantFile(t, x.root, "log/"+segName(x.s2), make([]byte, format.SegmentMaxSize+1))
 	clock.Advance(time.Minute)
 	v = mustOpen(t, x.f, x.lv.u, o)
-	defer v.Close()
 	x.reads(t, "the correct names holding a copy still arriving and a file past the cap", v)
+	if err := v.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	at := "log/" + segName(x.s1)
+	removeFile(t, x.root, at)
+	for _, c := range []struct {
+		name  string
+		plant func()
+	}{
+		{"S1's correct name holding a folder", func() { plantFolder(t, x.root, at) }},
+		{"S1's correct name holding a link to a folder", func() {
+			removeFile(t, x.root, at)
+			plantLink(t, filepath.Join(x.root, filepath.FromSlash(at)), t.TempDir())
+		}},
+	} {
+		c.plant()
+		clock.Advance(time.Minute)
+		v = mustOpen(t, x.f, x.lv.u, o)
+		x.reads(t, c.name, v)
+		nothingMissing(t, c.name, v)
+		if err := v.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 // readsWith fails t unless Read of the head of node in v's view gives an
@@ -797,7 +830,15 @@ func readsWith(t *testing.T, when string, v *Vault, node format.NodeID, class wi
 //     unknown must-understand item (F-036), counted in
 //     Status.NeedsNewer.NewerFormat with StopNewerFormat; and one of another
 //     format minor (F-028), counted in Status.NewerFiles; none counted in
-//     Status.Waiting.DataMissing.
+//     Status.Waiting.DataMissing;
+//   - S2, whose chunk G2 names by a location-0x03 entry, never reaching the
+//     device, a file one byte past the segment cap at its correct name
+//     instead: the file is never S2 (F-007), so at the Open after a restart,
+//     whose tree names S2 as the listing begins, G2 waits and
+//     Status.Waiting.DataMissing counts S2, which Status.MissingData lists
+//     24 hours on with G2's version (the main Claude session's decision G23
+//     of 2026-12-15, finding past-cap-file-hides-unmerged-0x03-segment of
+//     the review of sub-step 10's round 2).
 //
 // A segment at its correct name that does not hash to it is counted in
 // Status.Waiting.NotDelivered from the listing that reads it (F-188), as
@@ -808,14 +849,16 @@ func readsWith(t *testing.T, when string, v *Vault, node format.NodeID, class wi
 // counts (the main Claude session's note (c) of 2026-12-15), one that no
 // key held opens, and a held segment under a retired key.
 //
-// Rules: F-023, F-187, F-036, F-028.
+// Rules: F-023, F-187, F-036, F-028, F-007.
 // Break it by: give no segment of a location-0x03 entry a first-seen time
-// when the listing checks its shard (the first two cases count nothing
+// when the listing checks its shard (the first two cases and the last count
+// nothing missing); or count a segment of a location-0x03 entry found at its
+// correct name at any length (lister.handle: the last case counts nothing
 // missing); or list no seen segment in Status.ReportOnly (the first case);
 // or count no file past S4-11's budget in Status.Overflow.Segments (the
 // second case); or let the sentinel count no copy past that budget (the
-// second case's view turns report-only); or count no segment under a key
-// not held in Status.Waiting.ForKey, or no held segment in
+// second case's view turns report-only); or count no segment under a key not
+// held in Status.Waiting.ForKey, or no held segment in
 // Status.NeedsNewer.NewerFormat, or no segment of another minor in
 // Status.NewerFiles (the third case).
 func TestReadWaitShowsInStatus(t *testing.T) {
@@ -888,6 +931,29 @@ func TestReadWaitShowsInStatus(t *testing.T) {
 		if st.Waiting.ForKey.Count != 1 || st.NeedsNewer.NewerFormat != 1 || !hasStop(st, StopNewerFormat) || st.NewerFiles != 1 || st.Waiting.DataMissing.Count != 0 {
 			t.Errorf("Status counts %d waiting for a key, %d held with stops %+v, %d newer files and %d data missing; want 1, 1 with StopNewerFormat, 1 and 0",
 				st.Waiting.ForKey.Count, st.NeedsNewer.NewerFormat, st.Stops, st.NewerFiles, st.Waiting.DataMissing.Count)
+		}
+	})
+	t.Run("a file past the cap at the name of a 0x03 segment never merged", func(t *testing.T) {
+		x := newCopiesFixture(t, "read wait past the cap")
+		o, clock := testOptions(t, "read wait past the cap")
+		plantFile(t, x.root, "log/"+segName(x.s2), make([]byte, format.SegmentMaxSize+1))
+		mustOpen(t, x.f, x.lv.u, o).Close()
+		clock.Advance(time.Minute)
+		v := mustOpen(t, x.f, x.lv.u, o)
+		defer v.Close()
+		t0 := clock.Now()
+		if _, ok := v.Snapshot().Node(x.f2); ok {
+			t.Fatal("setup: the view shows F2, though S2 never reached the device")
+		}
+		readsWith(t, "S2 never merged, its name past the cap", v, x.g2, wire.Waiting)
+		if st := v.Status(); st.Waiting.DataMissing.Count != 1 || !st.Waiting.DataMissing.Oldest.Equal(t0) {
+			t.Errorf("S2 never merged, its name past the cap: Status counts %+v data missing; want S2, first seen at %v", st.Waiting.DataMissing, t0)
+		}
+		clock.Advance(o.Limits.Grace)
+		mustRefresh(t, v)
+		if st := v.Status(); len(st.MissingData) != 1 || st.MissingData[0].Object != x.id2 ||
+			!slices.Equal(st.MissingData[0].Versions, []tree.VersionRef{{Node: x.g2, Version: oneHead(t, v.Snapshot(), x.g2)}}) {
+			t.Errorf("S2 never merged, its name past the cap, 24 hours on: Status lists %+v missing; want S2 with G2's version", st.MissingData)
 		}
 	})
 }

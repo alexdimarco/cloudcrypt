@@ -57,8 +57,10 @@ import (
 // The plan's sub-step 10 adds two things. The segments that location-0x03
 // entries of kept heads name (F-176) are checked the same way, as their
 // shard folders of log/ are listed (lister.checkSegs): present when the
-// listing finds one at its correct name (F-014), of any length, the tree
-// giving a segment no end its length must reach [judgement], or holds an
+// listing finds one at its correct name (F-014), of any length within the
+// segment cap, the tree giving a segment no end its length must reach
+// [judgement], a file listed past the cap being no segment (F-007; the main
+// Claude session's decision G23 of 2026-12-15), or holds an
 // identification of a copy of it under another name in a folder it can
 // list now, which Read reads too (lister.copied; F-019, F-021; the main
 // Claude session's decision G12 of 2026-12-15, by which packs under other
@@ -469,8 +471,12 @@ func (l *lister) startSegs() {
 }
 
 // segAt marks the segment id found, when the listing of log/ checks it: a
-// file at its correct name in its shard folder (F-014), whatever its length
-// (startSegs).
+// file at its correct name in its shard folder (F-014), of any length
+// within the segment cap, as lister.handle lists it (startSegs): a file
+// past the cap is never the segment (F-007; the main Claude session's
+// decision G23 of 2026-12-15, finding
+// past-cap-file-hides-unmerged-0x03-segment of the review of sub-step 10's
+// round 2, which narrows the read builder's judgement "at any length").
 func (l *lister) segAt(id wire.ObjectID) {
 	if l.segFound == nil {
 		return

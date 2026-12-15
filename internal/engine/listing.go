@@ -2257,7 +2257,10 @@ func (l *lister) handle(it store.Item) error {
 	rel := "log/" + it.Name
 	sig := sigOf(it)
 	id, fits := segmentNamed(rel)
-	if fits {
+	if fits && it.Size <= format.SegmentMaxSize {
+		// A file listed past the segment cap is never the segment (F-007),
+		// so it finds no segment of a location-0x03 entry (segAt; the main
+		// Claude session's decision G23 of 2026-12-15).
 		l.segAt(id)
 	}
 	cur := l.ls.epoch

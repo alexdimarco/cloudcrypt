@@ -838,12 +838,17 @@ func (v *Vault) inlineTable(ctx context.Context, id wire.ObjectID) (*format.Segm
 // it that the listing identified (copyIndex), whose bytes must hash to id
 // too (F-019: a misnamed file is used exactly as if it were correctly
 // named; F-021: a reader uses any one of several files with the same object
-// id; the main Claude session's decision G12 of 2026-12-15). Otherwise it
-// gives what the correct name gave: missing, it waits (F-023); a file there
-// that does not hash to id, or that cannot be read now, is not delivered
-// (F-018; design 5.4, "Read errors"), and a file there that cannot be read
-// now sends Read to no copy [the decision's words: "missing or does not
-// hash to its id"].
+// id; the main Claude session's decision G12 of 2026-12-15). A folder or a
+// link at the correct name is no file there (F-017: a reader considers
+// regular files only), as the listing, the sentinel and the presence check
+// of location-0x03 entries have it, so it sends Read to the copy as a
+// missing file does (store.ErrNotRegular; decision G22, finding
+// notregular-at-name-blocks-copy-read of the review of sub-step 10's round
+// 2). Otherwise it gives what the correct name gave: missing, it waits
+// (F-023); a file there that does not hash to id, or that cannot be read
+// now, is not delivered (F-018; design 5.4, "Read errors"), and a file
+// there that cannot be read now sends Read to no copy [the decision's
+// words: "missing or does not hash to its id"].
 func (v *Vault) segmentBytes(ctx context.Context, id wire.ObjectID) ([]byte, error) {
 	b, err := readSegment(ctx, v.s, trimLog(format.SegmentPath(id)), format.SegmentMaxSize)
 	switch {
@@ -851,7 +856,7 @@ func (v *Vault) segmentBytes(ctx context.Context, id wire.ObjectID) ([]byte, err
 		return b, nil
 	case err == nil:
 		err = notDelivered(errSegmentNotItsName)
-	case errors.Is(err, fs.ErrNotExist):
+	case errors.Is(err, fs.ErrNotExist), errors.Is(err, store.ErrNotRegular):
 		err = waiting(errWaitingForData)
 	case ctx.Err() != nil:
 		return nil, ctx.Err()
