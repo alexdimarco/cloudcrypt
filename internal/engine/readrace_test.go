@@ -42,9 +42,9 @@ import (
 // copy of the keys itself is no rule's.
 //
 // Rules: F-094, F-045.
-// Break it by, under the race detector: in readRing.with, read the copy
-// without its read lock; or, in readRing.wipe, wipe the copy without its
-// write lock.
+// Break it by: in readRing.with, read the copy without its read lock; or,
+// in readRing.wipe, wipe the copy without its write lock; either fails
+// under the race detector.
 func TestReadBesideNewKeysAndClose(t *testing.T) {
 	tv := newTestVault(t, "read beside new keys")
 	k1 := tv.newKey(0)
