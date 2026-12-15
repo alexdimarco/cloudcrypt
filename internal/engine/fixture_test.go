@@ -723,6 +723,27 @@ func (d *faultDir) LoadOwnTag(tag [16]byte, n uint32) (*state.OwnShard, error) {
 	return d.inner.LoadOwnTag(tag, n)
 }
 
+func (d *faultDir) SaveOwnTag(tag [16]byte, n uint32, s *state.OwnShard) error {
+	if err := d.enter("SaveOwnTag", true); err != nil {
+		return err
+	}
+	return d.inner.SaveOwnTag(tag, n, s)
+}
+
+func (d *faultDir) SaveRefused(f *state.Refused) error {
+	if err := d.enter("SaveRefused", true); err != nil {
+		return err
+	}
+	return d.inner.SaveRefused(f)
+}
+
+func (d *faultDir) DurablePresent() ([]string, error) {
+	if err := d.enter("DurablePresent", false); err != nil {
+		return nil, err
+	}
+	return d.inner.DurablePresent()
+}
+
 func (d *faultDir) LoadRefused() (*state.Refused, error) {
 	if err := d.enter("LoadRefused", false); err != nil {
 		return nil, err

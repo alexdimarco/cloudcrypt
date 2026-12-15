@@ -387,6 +387,41 @@ func TestManifestMissingBesideOwnFilesOnly(t *testing.T) {
 	}
 }
 
+// TestDurablePresentWithoutManifest checks DurablePresent while the
+// manifest is damaged in both copies: it lists, in sorted order, the
+// durable files of which a copy is present, a file missing in both copies
+// left out and the manifest itself never listed, as RebuildManifest would
+// name them, and it writes nothing, the manifest staying damaged. Accepting
+// the folder reads it to find the own files then (PROTOTYPE of the M2 slice
+// 4 plan's 4.8 step 7, its step7 prototype).
+// Break it by: in DurablePresent, return the names the manifest lists.
+func TestDurablePresentWithoutManifest(t *testing.T) {
+	d, root := openTest(t)
+	saveAll(t, d)
+	mp := statePath(root, manifestName)
+	damage(t, mp)
+	damage(t, mp+secondSuffix)
+	removeBoth(t, root, anchorsName)
+	d = reopen(t, root)
+	got, err := d.DurablePresent()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want []string
+	for _, c := range durableCases() {
+		if c.name != anchorsName {
+			want = append(want, c.name)
+		}
+	}
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("DurablePresent beside a damaged manifest gives %q, want %q", got, want)
+	}
+	if _, err := reopen(t, root).LoadManifest(); !errors.Is(err, ErrDamaged) {
+		t.Fatalf("LoadManifest after DurablePresent: %v, want ErrDamaged", err)
+	}
+}
+
 // TestWriteOrder records the writes of a first and a second save of a
 // durable file. The first lists the file in the manifest, both copies,
 // before it writes the file, so a crash leaves no copy that the manifest

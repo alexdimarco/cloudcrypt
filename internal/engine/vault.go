@@ -681,7 +681,9 @@ type stateDir interface {
 	LoadOwnChain() (*state.OwnChain, error)
 	SaveOwnChain(c *state.OwnChain) error
 	LoadOwnTag(tag [16]byte, n uint32) (*state.OwnShard, error)
+	SaveOwnTag(tag [16]byte, n uint32, s *state.OwnShard) error
 	LoadRefused() (*state.Refused, error)
+	SaveRefused(f *state.Refused) error
 	LoadTimers() (*state.Timers, error)
 	SaveTimers(t *state.Timers) error
 	LoadSentinelShard(b byte) (*state.SentinelShard, error)
@@ -699,6 +701,7 @@ type stateDir interface {
 	RemoveLogs(name string, keep [16]byte) error
 	RemoveLog(name string, gen [16]byte) error
 	RebuildManifest() error
+	DurablePresent() ([]string, error)
 	Close() error
 }
 

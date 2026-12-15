@@ -15,10 +15,9 @@ package engine
 // accepted list within its budget with PendingAccepted and AckAccepted; and
 // the step7 prototype's two fixes of the revision, the per-row maps and
 // S4-7's session trust (the main Claude session's decisions J14 and J16 of
-// 2026-12-15). Ported onto sub-steps 8 to 10 on 2026-12-15: the other-vault
-// fact is the session's (Vault.otherVault). Not here: the other half of
-// step 7 (seen/xx, seen/tags, own, refused, accepted and the manifest
-// rebuilt), refused before any write; and sub-step 9's unpublished rebuild
+// 2026-12-15); and the rest of step 7 (accept7.go). Ported onto sub-steps
+// 8 to 10 on 2026-12-15: the other-vault fact is the session's
+// (Vault.otherVault). Not here: sub-step 9's unpublished rebuild
 // (rebuildInSession): AcceptFolder ends with rebuild and publishView.
 
 import (
@@ -299,6 +298,9 @@ func (v *Vault) buildPlan(ctx context.Context, now time.Time) (*planned, error) 
 			return nil, err
 		}
 	}
+	if err := v.loadOwnAndRefused(); err != nil {
+		return nil, err
+	}
 	present := v.presentKeySHAs()
 	wb, gone := v.writeBackItems(now, v.anchors, present, pl.copies)
 	p.WriteBack, pl.gone = wb, gone
@@ -550,8 +552,17 @@ func (v *Vault) writeBackItems(now time.Time, a *state.Anchors, present map[[sha
 // Limits.Grace since its first-missing time. planNow's full listing has
 // just judged them. A row still within its grace is kept, so its segment
 // merges if it arrives whole (the accept-whole design's open item 8).
+// The list, 16 bytes a row, is counted first and allocated once, so it
+// never holds twice that while it grows (step7 prototype; finding
+// per-row-maps-break-q3).
 func (v *Vault) countingRows() []wire.ObjectID {
-	var out []wire.ObjectID
+	n := 0
+	v.seen.each(func(r *seenRow) {
+		if r.flags&(rowCounts|rowGone) == rowCounts {
+			n++
+		}
+	})
+	out := make([]wire.ObjectID, 0, n)
 	v.seen.each(func(r *seenRow) {
 		if r.flags&(rowCounts|rowGone) == rowCounts {
 			out = append(out, r.id)
@@ -695,17 +706,19 @@ func (v *Vault) noteLoad(name string, err error) error {
 }
 
 // keyStateFiles are the durable files the key half of step 7 rebuilds
-// (keyStateRebuild); PROTOTYPE: the rest of step 7 is not prototyped.
+// (keyStateRebuild); the rest of step 7 rebuilds the others
+// (rebuildRest, resetSeen, acceptedList).
 var keyStateFiles = []string{"anchors", "keyfiles"}
 
 // stateRefusal refuses an acceptance before step 1 when this device's state
 // holds what accepting cannot rebuild: a durable file of a newer schema,
-// which only a newer build reads (design 6.1; the accept-whole design's open
-// item 3), with an error wrapping state.ErrNewer; and, in this PROTOTYPE, a
-// damaged durable file other than anchors and keyfiles, whose rebuild is
-// the other half of step 7.
+// which only a newer build reads and this build never writes (design 6.1;
+// the accept-whole design's open item 3), with an error wrapping
+// state.ErrNewer; and a damaged file step 7 has no row for, which none is
+// expected to be. Every damaged durable file of the plan's 4.8 step 7 is
+// rebuilt (step7 prototype).
 func (v *Vault) stateRefusal() error {
-	var newer, other []string
+	var newer []string
 	for _, n := range v.ss.newer {
 		if n != "timers" && !strings.HasPrefix(n, "sentinel/") {
 			newer = append(newer, n)
@@ -714,13 +727,8 @@ func (v *Vault) stateRefusal() error {
 	if len(newer) > 0 {
 		return fmt.Errorf("engine: accepting the folder: %s of this device's state needs a newer CloudCrypt: %w", strings.Join(newer, ", "), state.ErrNewer)
 	}
-	for _, n := range v.ss.damaged {
-		if !slices.Contains(keyStateFiles, n) {
-			other = append(other, n)
-		}
-	}
-	if len(other) > 0 {
-		return fmt.Errorf("engine: PROTOTYPE: rebuilding %s is the other half of step 7, not prototyped", strings.Join(other, ", "))
+	if d := v.damageOf(); len(d.unknown) > 0 {
+		return fmt.Errorf("engine: accepting the folder cannot rebuild %s of this device's state: %w", strings.Join(d.unknown, ", "), state.ErrDamaged)
 	}
 	return nil
 }
@@ -736,8 +744,10 @@ func (v *Vault) stateRefusal() error {
 // the current keys' newest key files (ErrWriteBack, nothing else changed),
 // and state is saved in the order of the plan's 3.5: when anchors or
 // keyfiles must be rebuilt (S4-7), the key half of step 7 rebuilds both
-// before anything else is saved (keyStateRebuild). PROTOTYPE: the rest of
-// step 7 refuses.
+// before anything else is saved (keyStateRebuild); the rest of step 7
+// rebuilds the other durable files that loaded damaged: accepted with step
+// 5's list, seen/xx and seen/tags with step 6's reset (resetSeen), then
+// own, refused and the manifest (rebuildRest).
 func (v *Vault) AcceptFolder(ctx context.Context, u Unlocker, p AcceptPlan) (res AcceptResult, err error) {
 	if err := u.check(); err != nil {
 		return AcceptResult{}, err
@@ -787,6 +797,17 @@ func (v *Vault) AcceptFolder(ctx context.Context, u Unlocker, p AcceptPlan) (res
 	defer func() { ap.ring.wipe(); ap.key.Wipe() }()
 	pass := ap.res
 	rebuild := v.ss.durableBad
+	// What step 7 rebuilds beyond its key half, and the facts files it reads
+	// again for it (step7 prototype).
+	dmg := v.damageOf()
+	if err := v.notePresent(dmg); err != nil {
+		return AcceptResult{}, err
+	}
+	cands, err := v.factsCands(dmg)
+	if err != nil {
+		return AcceptResult{}, err
+	}
+	copies := v.copyNames()
 	// Steps 3 and 4, computed from the pass, then checked.
 	a := cloneAnchors(pass.anchors)
 	if ap.seeded {
@@ -803,7 +824,7 @@ func (v *Vault) AcceptFolder(ctx context.Context, u Unlocker, p AcceptPlan) (res
 		}
 	}
 	// Step 5's list, computed before anything is written.
-	acc, err := v.acceptedList(live, pl.dropped, now)
+	acc, err := v.acceptedList(live, pl.dropped, now, dmg, cands, copies)
 	if err != nil {
 		return AcceptResult{}, err
 	}
@@ -848,19 +869,24 @@ func (v *Vault) AcceptFolder(ctx context.Context, u Unlocker, p AcceptPlan) (res
 	// while they are used (its 2.5), not through the tree's rebuild.
 	pl.copies = nil
 	// accepted, two copies, before the seen set changes; written only when
-	// this acceptance adds to it [judgement: no empty durable file].
-	if acc.added {
+	// this acceptance adds to it [judgement: no empty durable file], or when
+	// it loaded damaged, which step 7 rebuilds from this acceptance's
+	// entries alone (the plan's 4.8 steps 5 and 7).
+	if acc.added || dmg.accepted {
 		if err := v.ss.dir.SaveAccepted(&acc.Accepted); err != nil {
 			return AcceptResult{}, failed(fmt.Errorf("engine: saving accepted: %w", err), false)
 		}
 	}
-	// Step 6: the seen reset, then seen/tags.
-	if err := v.resetSeen(pl.dropped, acc.own); err != nil {
+	// Step 6: the seen reset, with the damaged seen/xx files and seen/tags of
+	// step 7, then seen/tags.
+	if err := v.resetSeen(live, pl.dropped, acc.own, dmg, cands, copies); err != nil {
 		return AcceptResult{}, err
 	}
+	cands = nil
+	// The rest of step 7: own, refused, then the manifest; S4-7 ends.
 	if rebuild {
-		if err := v.ss.dir.RebuildManifest(); err != nil {
-			return AcceptResult{}, failed(fmt.Errorf("engine: rebuilding the manifest: %w", err), false)
+		if err := v.rebuildRest(dmg); err != nil {
+			return AcceptResult{}, err
 		}
 	}
 	// The result is made once, and the list in state's form dropped, before
@@ -872,8 +898,9 @@ func (v *Vault) AcceptFolder(ctx context.Context, u Unlocker, p AcceptPlan) (res
 	if _, err := v.refreshKeys(live, now); err != nil {
 		return AcceptResult{}, err
 	}
-	// The tree is rebuilt from the rows kept. PROTOTYPE: sub-step 9
-	// unpublishes first (LR-13) and writes the cache.
+	// The tree is rebuilt from the rows kept, the rows step 7 restored
+	// among them. PROTOTYPE: sub-step 9 unpublishes first (LR-13) and writes
+	// the cache.
 	if err := v.rebuild(live); err != nil {
 		return AcceptResult{}, err
 	}
@@ -1275,10 +1302,19 @@ func (o *Options) acceptBudget() acceptedBudget {
 	return acceptedBudget{versions: 1 << 15, unknown: 1 << 13}
 }
 
-func (v *Vault) acceptedList(ctx context.Context, dropped []wire.ObjectID, now time.Time) (*newAccepted, error) {
-	pending, err := v.ss.dir.LoadAccepted()
-	if err != nil {
-		return nil, failed(fmt.Errorf("engine: loading accepted: %w", err), true)
+func (v *Vault) acceptedList(ctx context.Context, dropped []wire.ObjectID, now time.Time, dmg *stateDamage, cands []factsCand, copies map[wire.ObjectID]string) (*newAccepted, error) {
+	// accepted damaged in both copies is rebuilt from this acceptance's
+	// entries alone; the entries not yet confirmed are lost, which the plan
+	// said by listing it (the plan's 4.8 step 5).
+	var pending *state.Accepted
+	if !dmg.accepted {
+		var err error
+		if pending, err = v.ss.dir.LoadAccepted(); err != nil {
+			if errors.Is(err, state.ErrDamaged) || errors.Is(err, state.ErrNewer) {
+				return nil, v.foundDamaged("accepted", err)
+			}
+			return nil, failed(fmt.Errorf("engine: loading accepted: %w", err), true)
+		}
 	}
 	res := &newAccepted{}
 	out := &res.Accepted
@@ -1334,11 +1370,7 @@ func (v *Vault) acceptedList(ctx context.Context, dropped []wire.ObjectID, now t
 			res.incomplete = true
 		}
 	}
-	gone := map[wire.ObjectID]bool{}
-	for _, id := range dropped {
-		gone[id] = true
-	}
-	ownGone, err := v.ownGone(ctx, gone, now)
+	ownGone, err := v.ownGone(ctx, dropped, now, dmg, cands, copies)
 	if err != nil {
 		return nil, err
 	}
@@ -1346,6 +1378,34 @@ func (v *Vault) acceptedList(ctx context.Context, dropped []wire.ObjectID, now t
 		addFacts(o.id, true, o.tag, o.seq)
 		if o.entry != nil {
 			res.own = append(res.own, *o.entry)
+		}
+	}
+	// The facts files of what step 7 rebuilds (step7 prototype): a segment of
+	// a damaged seen/xx file's range, or, while own is damaged, an own
+	// segment, that no seen row holds and no whole own line records, is
+	// listed from its facts file when it is neither delivered nor arriving
+	// (presentNow), own ones first (findings damaged-own-shard-loses-own-
+	// versions and, for seen/xx, design 7.7's table). Its tag and sequence
+	// number died with its row or line, so an Unknown entry carries none
+	// [judgement].
+	for _, own := range []bool{true, false} {
+		for i := range cands {
+			c := &cands[i]
+			// A row of a damaged seen/xx file leaves the session with the
+			// file (clearShard), so it is judged as a candidate too (finding
+			// step7-row-dropped-named-nowhere of the step 7 check; decision
+			// J23).
+			if c.own != own || c.lined || (v.seen.row(c.id) != nil && !dmg.seen[c.id[0]]) || holds(dropped, c.id) {
+				continue
+			}
+			here, err := v.presentNow(ctx, c.id, copies, now, true)
+			if err != nil {
+				return nil, err
+			}
+			if !here {
+				c.absent = true
+				addFacts(c.id, c.own, [16]byte{}, 0)
+			}
 		}
 	}
 	// Tag and sequence number from the row in memory (step7 prototype;
@@ -1382,75 +1442,68 @@ type ownSeg struct {
 }
 
 // ownGone returns this device's published own segments that are not in
-// the folder, every own file the manifest names read (the plan's 4.8;
+// the folder, every own shard the manifest names read (the plan's 4.8;
 // question Q9), each once (finding own-versions-relisted-after-ack): one
-// whose seen row this acceptance drops; and one no seen row holds that the
-// listing of step 0 does not hold as F-222 judges a seen segment (finding
-// own-version-behind-bytes-at-its-name), neither delivered at its correct
-// name (a file the listing keeps by object id) nor identified under another
-// name (a copy), nor listed at its correct name while it arrives within
-// Limits.Grace of its first-seen time (F-018, F-188). One whose seen row an
-// earlier acceptance dropped was listed then, and is not listed again.
-func (v *Vault) ownGone(ctx context.Context, dropped map[wire.ObjectID]bool, now time.Time) ([]ownSeg, error) {
-	names, err := v.ss.dir.LoadManifest()
+// whose seen row this acceptance drops; and one no seen row holds that
+// does not count as present as F-222 judges a seen segment (presentNow;
+// finding own-version-behind-bytes-at-its-name), its file read again at its
+// correct name when the listing keeps no record of it, as for a segment
+// admitted while S4-7 holds (step7 prototype, finding
+// own-present-under-s4-7-judged-gone). One whose seen row an earlier
+// acceptance dropped was listed then, and is not listed again. An own shard
+// the plan noted damaged is skipped, its lines lost, its own versions
+// listed from their facts files (acceptedList); while the manifest is
+// damaged the own shards present are read (ownNames). Each candidate of
+// cands that a line read records is marked lined. A shard that loads
+// damaged or newer now, which the plan did not list, stops the acceptance
+// before any write (foundDamaged).
+func (v *Vault) ownGone(ctx context.Context, dropped []wire.ObjectID, now time.Time, dmg *stateDamage, cands []factsCand, copies map[wire.ObjectID]string) ([]ownSeg, error) {
+	names, err := v.ownNames()
 	if err != nil {
-		return nil, failed(fmt.Errorf("engine: loading the manifest: %w", err), true)
-	}
-	copies := map[wire.ObjectID]bool{}
-	for _, m := range v.list.misnamed {
-		copies[m.id] = true
-	}
-	present := func(id wire.ObjectID) bool {
-		if m := v.list.named[id[0]]; m != nil && m[id] != nil {
-			return true
-		}
-		if copies[id] {
-			return true
-		}
-		a := v.list.arriving[format.SegmentPath(id)]
-		return a != nil && now.Sub(time.Unix(0, a.firstSeen)) < v.o.Limits.Grace
+		return nil, err
 	}
 	var out []ownSeg
 	for _, n := range names {
-		rest, ok := strings.CutPrefix(n, "own/")
-		if !ok || rest == "chain" {
-			continue
-		}
-		tagHex, num, ok := strings.Cut(rest, "-")
-		tb, herr := hex.DecodeString(tagHex)
-		if !ok || herr != nil || len(tb) != 16 {
-			continue
-		}
-		var tag [16]byte
-		copy(tag[:], tb)
-		var k uint32
-		if _, err := fmt.Sscan(num, &k); err != nil {
+		tag, k, ok := parseOwnShardName(n)
+		if !ok || slices.Contains(dmg.ownShards, n) {
 			continue
 		}
 		sh, err := v.ss.dir.LoadOwnTag(tag, k)
 		if err != nil {
+			if errors.Is(err, state.ErrDamaged) || errors.Is(err, state.ErrNewer) {
+				return nil, v.foundDamaged(n, err)
+			}
 			return nil, failed(fmt.Errorf("engine: loading %s: %w", n, err), true)
 		}
 		for _, l := range sh.Lines {
+			id := wire.ObjectID(l.ObjectID())
+			markLined(cands, id)
 			if l.State != state.OwnPublished {
 				continue
 			}
-			id := wire.ObjectID(l.ObjectID())
 			r := v.seen.row(id)
 			switch {
-			case r != nil && dropped[id]:
+			case r != nil && holds(dropped, id):
 				out = append(out, ownSeg{id: id, tag: tag, seq: l.Seq})
+				continue
 			case r != nil:
 				// Present by the sentinel's verdict, or dropped by an
 				// earlier acceptance, which listed it.
-			case !present(id):
-				prev, err := v.ownPrev(tag, l.Seq)
-				if err != nil {
-					return nil, err
-				}
-				e := &state.SeenEntry{SHA256: l.SHA256, Name: format.SegmentPath(id), Tag: tag, Seq: l.Seq, Prev: prev, KeyID: l.KeyID, Gone: true}
-				out = append(out, ownSeg{id: id, tag: tag, seq: l.Seq, entry: e})
+				continue
 			}
+			here, err := v.presentNow(ctx, id, copies, now, false)
+			if err != nil {
+				return nil, err
+			}
+			if here {
+				continue
+			}
+			prev, err := v.ownPrev(tag, l.Seq, dmg)
+			if err != nil {
+				return nil, err
+			}
+			e := &state.SeenEntry{SHA256: l.SHA256, Name: format.SegmentPath(id), Tag: tag, Seq: l.Seq, Prev: prev, KeyID: l.KeyID, Gone: true}
+			out = append(out, ownSeg{id: id, tag: tag, seq: l.Seq, entry: e})
 		}
 	}
 	slices.SortFunc(out, func(a, b ownSeg) int { return bytes.Compare(a.id[:], b.id[:]) })
@@ -1459,18 +1512,22 @@ func (v *Vault) ownGone(ctx context.Context, dropped map[wire.ObjectID]bool, now
 
 // ownPrev returns the previous-segment hash of this device's own segment of
 // tag at sequence number seq (F-104): the SHA-256 its own line of seq-1
-// records, or zero for sequence number 1 and for a line no own file holds
-// [judgement: a walk then stops there, as at a segment never seen].
-func (v *Vault) ownPrev(tag [16]byte, seq uint64) ([32]byte, error) {
+// records, or zero for sequence number 1 and for a line no own file holds,
+// a damaged own shard's included [judgement: a walk then stops there, as at
+// a segment never seen].
+func (v *Vault) ownPrev(tag [16]byte, seq uint64, dmg *stateDamage) ([32]byte, error) {
 	if seq <= 1 {
 		return [32]byte{}, nil
 	}
 	n, ok := state.OwnShardOf(seq - 1)
-	if !ok {
+	if !ok || slices.Contains(dmg.ownShards, ownShardName(tag, n)) {
 		return [32]byte{}, nil
 	}
 	sh, err := v.ss.dir.LoadOwnTag(tag, n)
 	if err != nil {
+		if errors.Is(err, state.ErrDamaged) || errors.Is(err, state.ErrNewer) {
+			return [32]byte{}, v.foundDamaged(ownShardName(tag, n), err)
+		}
 		return [32]byte{}, failed(fmt.Errorf("engine: loading an own shard: %w", err), true)
 	}
 	for _, l := range sh.Lines {
@@ -1485,46 +1542,93 @@ func (v *Vault) ownPrev(tag [16]byte, seq uint64) ([32]byte, error) {
 // chain fields (M2R-8), in its seen/xx file, then in memory; then seen/tags
 // is brought to the rows kept: each tag's highest merged sequence number,
 // and its SHA-256, over the rows not gone, the highest named kept
-// [judgement].
-func (v *Vault) resetSeen(dropped []wire.ObjectID, own []state.SeenEntry) error {
-	if len(dropped) == 0 && len(own) == 0 {
+// [judgement]. With it, the seen half of step 7 (step7 prototype; design
+// 7.7's table): each damaged seen/xx file is written again, never loaded,
+// holding the rows restoreShard restores and the own gone entries of its
+// range, the session's rows of its shard dropped first (clearShard); and
+// when seen/tags or a seen/xx file was damaged, seen/tags is rebuilt from
+// the rows kept (rebuiltTags) rather than lowered. The seen/xx files go one
+// at a time, each held only while it is changed. A whole seen/xx file that
+// loads damaged or newer now stops the acceptance (foundDamaged), what was
+// saved before staying, as after a crash.
+func (v *Vault) resetSeen(ctx context.Context, dropped []wire.ObjectID, own []state.SeenEntry, dmg *stateDamage, cands []factsCand, copies map[wire.ObjectID]string) error {
+	if len(dropped) == 0 && len(own) == 0 && !dmg.anySeen && !dmg.tags {
 		return nil
 	}
-	byShard := map[byte]map[[16]byte]bool{}
+	// The seen/xx files to write: those of the dropped rows, whose ids are
+	// in ascending order, so each file's are a run of dropped (runOf), those
+	// of the own gone entries, and the damaged ones; no set of every dropped
+	// row is held (step7 prototype; finding per-row-maps-break-q3).
+	var touched [256]bool
 	for _, id := range dropped {
-		if byShard[id[0]] == nil {
-			byShard[id[0]] = map[[16]byte]bool{}
-		}
-		byShard[id[0]][id] = true
+		touched[id[0]] = true
 	}
 	ownBy := map[byte][]state.SeenEntry{}
 	for _, e := range own {
 		id := e.ObjectID()
 		ownBy[id[0]] = append(ownBy[id[0]], e)
-		if byShard[id[0]] == nil {
-			byShard[id[0]] = map[[16]byte]bool{}
+		touched[id[0]] = true
+	}
+	for b := range dmg.seen {
+		touched[b] = touched[b] || dmg.seen[b]
+	}
+	// lower holds, by the seen set's number, the tags of the rows dropped,
+	// taken before a damaged shard's rows leave the session.
+	lower := map[uint32]bool{}
+	for _, id := range dropped {
+		if r := v.seen.row(id); r != nil {
+			lower[r.tag] = true
 		}
 	}
-	for _, b := range slices.Sorted(mapsKeys(byShard)) {
-		sh, err := v.ss.dir.LoadSeenShard(b)
-		if err != nil {
-			return failed(fmt.Errorf("engine: loading seen/%02x: %w", b, err), true)
+	var fold tagFold
+	for i := range touched {
+		if !touched[i] {
+			continue
 		}
-		out := &state.SeenShard{Entries: slices.Clone(sh.Entries)}
+		b := byte(i)
+		name := fmt.Sprintf("seen/%02x", b)
+		var out *state.SeenShard
+		var restored []state.SeenEntry
+		if dmg.seen[b] {
+			v.clearShard(b)
+			var err error
+			if restored, err = v.restoreShard(ctx, b, cands, copies, &fold, dropped); err != nil {
+				return err
+			}
+			out = &state.SeenShard{Entries: slices.Clone(restored)}
+		} else {
+			sh, err := v.ss.dir.LoadSeenShard(b)
+			if err != nil {
+				if errors.Is(err, state.ErrDamaged) || errors.Is(err, state.ErrNewer) {
+					return v.foundDamaged(name, err)
+				}
+				return failed(fmt.Errorf("engine: loading %s: %w", name, err), true)
+			}
+			out = &state.SeenShard{Entries: slices.Clone(sh.Entries)}
+			run := runOf(dropped, b)
+			for i := range out.Entries {
+				if holds(run, out.Entries[i].ObjectID()) {
+					out.Entries[i].Gone = true
+				}
+			}
+		}
 		held := map[[16]byte]bool{}
 		for i := range out.Entries {
 			held[out.Entries[i].ObjectID()] = true
-			if byShard[b][out.Entries[i].ObjectID()] {
-				out.Entries[i].Gone = true
-			}
 		}
 		for _, e := range ownBy[b] {
 			if !held[e.ObjectID()] {
 				out.Entries = append(out.Entries, e)
 			}
 		}
-		if err := v.ss.dir.SaveSeenShard(b, out); err != nil {
-			return failed(fmt.Errorf("engine: saving seen/%02x: %w", b, err), false)
+		if !dmg.seen[b] || len(out.Entries) > 0 || dmg.present == nil || dmg.present[name] {
+			if err := v.ss.dir.SaveSeenShard(b, out); err != nil {
+				return failed(fmt.Errorf("engine: saving %s: %w", name, err), false)
+			}
+		}
+		for i := range restored {
+			v.seen.add(&restored[i], rowUnmerged)
+			v.list.dropNamed(wire.ObjectID(restored[i].ObjectID()))
 		}
 	}
 	for _, id := range dropped {
@@ -1535,18 +1639,28 @@ func (v *Vault) resetSeen(dropped []wire.ObjectID, own []state.SeenEntry) error 
 	for i := range own {
 		v.seen.add(&own[i], 0)
 	}
-	// seen/tags: the tags of the rows dropped come down to the rows kept
-	// (lowerTags); every other tag is left as it is (finding
+	// seen/tags: rebuilt from the rows kept when it or a seen/xx file was
+	// damaged; else the tags of the rows dropped come down to the rows kept
+	// (lowerTags), every other tag left as it is (finding
 	// seen-tags-lowering-not-crash-safe).
-	lower := map[uint32]bool{}
-	for _, id := range dropped {
-		if r := v.seen.row(id); r != nil {
-			lower[r.tag] = true
+	var tags *state.SeenTags
+	if dmg.tags || dmg.anySeen {
+		old := v.ss.seenTags
+		if dmg.tags {
+			old = &state.SeenTags{}
 		}
-	}
-	tags, err := v.lowerTags(v.ss.seenTags, lower)
-	if err != nil {
-		return err
+		t, dropped, err := v.rebuiltTags(old, &fold)
+		if err != nil {
+			return err
+		}
+		tags = t
+		v.tagsDropped.Add(int64(dropped))
+	} else {
+		t, err := v.lowerTags(v.ss.seenTags, lower)
+		if err != nil {
+			return err
+		}
+		tags = t
 	}
 	if err := v.ss.dir.SaveSeenTags(tags); err != nil {
 		return failed(fmt.Errorf("engine: saving seen/tags: %w", err), false)
@@ -1599,6 +1713,22 @@ func (v *Vault) lowerTags(t *state.SeenTags, lower map[uint32]bool) (*state.Seen
 		out.Tags = append(out.Tags, e)
 	}
 	return out, nil
+}
+
+// holds reports whether ids, in ascending order, holds id.
+func holds(ids []wire.ObjectID, id wire.ObjectID) bool {
+	_, ok := slices.BinarySearchFunc(ids, id, func(a, b wire.ObjectID) int { return bytes.Compare(a[:], b[:]) })
+	return ok
+}
+
+// runOf returns the ids of ids, in ascending order, that begin with b.
+func runOf(ids []wire.ObjectID, b byte) []wire.ObjectID {
+	i, _ := slices.BinarySearchFunc(ids, b, func(a wire.ObjectID, b byte) int { return int(a[0]) - int(b) })
+	j := i
+	for j < len(ids) && ids[j][0] == b {
+		j++
+	}
+	return ids[i:j]
 }
 
 func mapsKeys[K comparable, V any](m map[K]V) func(func(K) bool) {

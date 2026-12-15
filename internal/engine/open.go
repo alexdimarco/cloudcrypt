@@ -1374,7 +1374,7 @@ func loadState(d stateDir) (*sessionState, error) {
 	if chain != nil && chain.NextSeq > 1 {
 		if n, ok := state.OwnShardOf(chain.NextSeq - 1); ok {
 			_, err := d.LoadOwnTag(chain.Tag, n)
-			if err := note("an own shard", true, err); err != nil {
+			if err := note(ownShardName(chain.Tag, n), true, err); err != nil {
 				return nil, err
 			}
 		}

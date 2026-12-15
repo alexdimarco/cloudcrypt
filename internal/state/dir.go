@@ -646,6 +646,21 @@ func (d *Dir) LoadManifest() ([]string, error) {
 	return names, nil
 }
 
+// DurablePresent lists the durable files of which a copy is present now,
+// the manifest left out, in sorted order: the names RebuildManifest would
+// write, whatever the manifest says (6.1, M2R-25). Accepting the folder reads
+// it to find the own files while the manifest is damaged and cannot name
+// them (design 7.7; PROTOTYPE of the M2 slice 4 plan's 4.8 step 7). It writes
+// nothing.
+func (d *Dir) DurablePresent() ([]string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err := d.usable(false); err != nil {
+		return nil, err
+	}
+	return d.durablePresent()
+}
+
 // RebuildManifest writes a manifest that names, as written, every durable
 // file of which a copy is present now, and ends a damaged manifest. Accepting
 // the folder calls it after it has rebuilt the damaged durable files (7.7):

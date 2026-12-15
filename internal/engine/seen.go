@@ -876,7 +876,11 @@ func (v *Vault) lowerGoneTops() (bool, error) {
 		}
 		i, ok := v.seen.tagAt[t.Tag]
 		r := v.seen.row(wire.ObjectID(t.HighestHash[:wire.ObjectIDSize]))
-		if ok && r != nil && r.flags&rowGone != 0 {
+		// Step 7 of accepting drops the rows of a damaged seen/xx file that
+		// it does not restore, so a crash before its seen/tags leaves a top
+		// row the seen set no longer holds (finding
+		// step7-seen-tags-crash-window of the step 7 check; decision J23).
+		if ok && (r == nil || r.flags&rowGone != 0) {
 			lower[i] = true
 		}
 	}
