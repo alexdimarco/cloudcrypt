@@ -938,3 +938,73 @@ func TestReadInlineNotDelivered(t *testing.T) {
 		}
 	}
 }
+
+// TestMatchContentEmptyNeedsNoKey checks MatchContent of an empty chunk
+// list (design 5.1; finding matchcontent-waits-for-folder-and-delete of the
+// review of the slice 4 plan's sub-step 10 and the main Claude session's
+// decision G15 of 2026-12-15): Content gives a folder's version and a
+// delete the zero key id and an empty chunk list (decision C4 of
+// 2026-12-14), and an empty file its key id and an empty chunk list
+// (F-135). MatchContent of each answers whether the reader is empty,
+// whatever the key id: an empty reader matches and a reader of one byte
+// does not, and so for an empty list under a key id the session does not
+// hold, which needs no key, where such a key id makes a list that holds
+// chunks wait (F-187).
+//
+// Rules: F-135, F-187.
+// Break it by: look the key id up before the chunk list (the folder's and
+// the delete's empty lists wait for the zero key id, and the empty list
+// under a key id not held waits).
+func TestMatchContentEmptyNeedsNoKey(t *testing.T) {
+	lv := newListingVault(t, "match content empty")
+	o, clock := testOptions(t, "match content empty")
+	f := newVaultFolder(t)
+	putKeyFile(t, f, 0, lv.kf0)
+	file, empty, folder := format.NodeID{0x69, 1}, format.NodeID{0x69, 2}, format.NodeID{0x69, 3}
+	data := []byte("a file, then deleted")
+	ic, ref := inlineOf(t, lv.k1, data)
+	s1 := lv.tv.inlineSegmentOf(lv.k1, 0x69, 1, [32]byte{}, []format.InlineChunk{ic},
+		folderPut(0x69, 3, 1), filePut(file, "a file", 1, []format.ChunkRef{ref}), filePut(empty, "an empty file", 1, nil))
+	plantFile(t, f.Root(), "log/"+segName(s1), s1)
+	v := mustOpen(t, f, lv.u, o)
+	defer v.Close()
+	put := oneHead(t, v.Snapshot(), file)
+	del := format.Record{Kind: format.KindDelete, NodeID: file, Written: 2, Base: []format.VersionID{put}}
+	s2 := lv.tv.segmentOf(lv.k1, 0x69, 2, sha256.Sum256(s1), del)
+	plantFile(t, f.Root(), "log/"+segName(s2), s2)
+	clock.Advance(time.Minute)
+	mustRefresh(t, v)
+	heads, err := v.Snapshot().Heads(file)
+	if err != nil || len(heads) != 1 || heads[0].Kind != format.KindDelete {
+		t.Fatalf("the file's heads after the delete: %+v, %v; want the delete alone", heads, err)
+	}
+	for _, c := range []struct {
+		name string
+		n    format.NodeID
+		ver  format.VersionID
+		key  [16]byte
+	}{
+		{"a folder", folder, oneHead(t, v.Snapshot(), folder), [16]byte{}},
+		{"a delete", file, heads[0].ID, [16]byte{}},
+		{"an empty file", empty, oneHead(t, v.Snapshot(), empty), lv.k1.ID},
+	} {
+		k, chunks, err := v.Content(t.Context(), c.n, c.ver)
+		if err != nil || k != c.key || chunks == nil || len(chunks) != 0 {
+			t.Errorf("Content of %s gives the key id %x and %d chunks (nil %v), %v; want %x and an empty list", c.name, k, len(chunks), chunks == nil, err, c.key)
+			continue
+		}
+		if ok, err := v.MatchContent(t.Context(), k, chunks, bytes.NewReader(nil)); !ok || err != nil {
+			t.Errorf("MatchContent of %s and an empty reader gives %v, %v; want a match", c.name, ok, err)
+		}
+		if ok, err := v.MatchContent(t.Context(), k, chunks, bytes.NewReader([]byte{0})); ok || err != nil {
+			t.Errorf("MatchContent of %s and a reader of one byte gives %v, %v; want no match", c.name, ok, err)
+		}
+	}
+	notHeld := [16]byte{0xee}
+	if ok, err := v.MatchContent(t.Context(), notHeld, []format.ChunkRef{}, bytes.NewReader(nil)); !ok || err != nil {
+		t.Errorf("MatchContent of an empty list under a key id not held and an empty reader gives %v, %v; want a match", ok, err)
+	}
+	if _, err := v.MatchContent(t.Context(), notHeld, []format.ChunkRef{ref}, bytes.NewReader(data)); wire.ClassOf(err) != wire.Waiting {
+		t.Errorf("MatchContent of a list that holds a chunk under a key id not held gives %v; want an error of class waiting (F-187)", err)
+	}
+}

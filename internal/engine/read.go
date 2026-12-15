@@ -1034,9 +1034,15 @@ func (t *inlineTables) keep(id wire.ObjectID, seg *format.Segment) *format.Segme
 // plain length, so a short read, a piece that does not match, or a byte
 // left over is a mismatch, not an error; a plain length that no chunk can
 // have (0, or above 16 MiB, F-092) cannot match. No key held for keyID
-// waits (F-187). It stops when ctx ends, gives ErrClosed from the moment
-// Close begins, and never takes the gate (design 4.2). A candidate key
-// under which the pieces match is not made proven (the main Claude
+// waits (F-187), but for an empty chunk list, a folder's, a delete's or an
+// empty file's (F-135), which needs no key: it matches exactly when r is
+// empty, whatever keyID is, so what Content gives of any version, a
+// folder's or a delete's zero key id included, can be given to it (finding
+// matchcontent-waits-for-folder-and-delete of the review of the slice 4
+// plan's sub-step 10 and the main Claude session's decision G15 of
+// 2026-12-15). It stops when ctx ends, gives ErrClosed from the
+// moment Close begins, and never takes the gate (design 4.2). A candidate
+// key under which the pieces match is not made proven (the main Claude
 // session's decision C1 of 2026-12-14).
 func (v *Vault) MatchContent(ctx context.Context, keyID [16]byte, chunks []format.ChunkRef, r io.Reader) (bool, error) {
 	if v.shut.Load() {
@@ -1047,21 +1053,23 @@ func (v *Vault) MatchContent(ctx context.Context, keyID [16]byte, chunks []forma
 	}
 	var idKeys []seal.Key
 	defer func() { wipeKeys(idKeys) }()
-	err := v.withKeys(keyID, func(keys []seal.Key) error {
-		for i := range keys {
-			k, err := seal.ChunkIDKey(&keys[i])
-			if err != nil {
-				return err
+	if len(chunks) > 0 {
+		err := v.withKeys(keyID, func(keys []seal.Key) error {
+			for i := range keys {
+				k, err := seal.ChunkIDKey(&keys[i])
+				if err != nil {
+					return err
+				}
+				idKeys = append(idKeys, k)
 			}
-			idKeys = append(idKeys, k)
+			return nil
+		})
+		switch {
+		case err != nil:
+			return false, err
+		case len(idKeys) == 0:
+			return false, waiting(errWaitingForKey)
 		}
-		return nil
-	})
-	switch {
-	case err != nil:
-		return false, err
-	case len(idKeys) == 0:
-		return false, waiting(errWaitingForKey)
 	}
 	var most uint32
 	for _, c := range chunks {
