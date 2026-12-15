@@ -274,8 +274,12 @@ func (x *packFix) kept(when string, want map[int]time.Time) {
 //     a restart while the shard folder of log/ that holds the segment naming
 //     them cannot be read keeps their times, though the tree then holds no
 //     version that names them (finding
-//     pack-time-dropped-at-open-without-its-segment); and both clear once
-//     they are back whole;
+//     pack-time-dropped-at-open-without-its-segment), that restart's Open
+//     made to rebuild the tree, the cache written under other Unicode tables
+//     (forceRebuild; the main Claude session's decision C7 of 2026-12-14),
+//     since an Open that takes the cache keeps the segment's versions and
+//     this case's Break-it-by part would not turn it red; and both clear
+//     once they are back whole;
 //   - a pack whose shard folder of packs/ cannot be listed gets a first-seen
 //     time too, and is reported 24 hours on, until the folder can be listed;
 //   - a pack under another name in its shard folder, as a sync client's
@@ -331,16 +335,17 @@ func missingPackDroppedAndShort(t *testing.T) {
 	x.at(x.o.Limits.FullListing)
 	x.missing("at the next full listing, pack 1 cut short", map[int]time.Time{0: t1, 1: t2})
 	// A restart while the shard folder of log/ that holds the segment
-	// naming the packs cannot be read: the rebuild cannot read the
-	// segment, so the tree holds no version that names them, and they keep
-	// their times; once the folder is read again, a minute on, the segment
-	// merges and the packs are missing as before.
+	// naming the packs cannot be read, its Open made to rebuild the tree
+	// (forceRebuild): the rebuild cannot read the segment, so the tree
+	// holds no version that names them, and they keep their times; once
+	// the folder is read again, a minute on, the segment merges and the
+	// packs are missing as before.
 	x.v.Close()
 	x.mu.Lock()
 	x.logClosed = true
 	x.mu.Unlock()
 	x.clock.Set(fakeEpoch.Add(12 * time.Hour))
-	x.v = mustOpen(t, x.s, x.lv.u, x.o)
+	x.v = mustOpen(t, x.s, x.lv.u, forceRebuild(x.o))
 	x.kept("at an Open that cannot read the segment naming the packs", map[int]time.Time{0: t1, 1: t2})
 	x.mu.Lock()
 	x.logClosed = false
