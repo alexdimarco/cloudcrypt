@@ -13,6 +13,7 @@ package engine
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -1076,4 +1077,207 @@ func TestRebuildLetsGoOfOldTree(t *testing.T) {
 		x.at(69 * time.Minute)
 		x.released("69 minutes on, at a whole full listing an hour after the spell began", orphanC2)
 	})
+}
+
+// TestRebuildEndedByContextTriesAgain checks a rebuild during a session
+// that the refresh's context ends, as a caller's deadline or cancellation
+// does (the slice 4 plan's 3.4, "When" and "Unpublish first"; the main
+// Claude session's decision G26 of 2026-12-15, finding
+// g6-cancelled-rebuild-waits-full-listing of the review of sub-step 9's
+// round 2): after a failed read of the history file, the refresh whose
+// context ends as its placeholder is published gives the context's error,
+// the placeholder staying the view; the next refresh, a minute later with a
+// live context, rebuilds at once, its view showing the folder, where a
+// rebuild that a failure of the history file ended waits
+// Limits.FullListing (TestFailedRebuildLetsGo).
+//
+// Rules: F-211.
+// Break it by: back off after any error that ends a rebuild, the context's
+// end included, as before decision G26 (Vault.dropRebuild: the refresh a
+// minute later rebuilds nothing, the placeholder staying the view).
+func TestRebuildEndedByContextTriesAgain(t *testing.T) {
+	cv := newCacheVault(t, "rebuild ended by context")
+	o, clock := testOptions(t, "rebuild ended by context")
+	faults, rv := &histFaults{}, &rebuildViews{}
+	o.histFault = faults.fault
+	cv.plant(t, 2, 0)
+	if err := mustOpen(t, cv.f, cv.u, o).Close(); err != nil {
+		t.Fatal(err)
+	}
+	v := mustOpen(t, cv.f, cv.u, rv.watch(forceRebuild(o)))
+	rv.v = v
+	defer v.Close()
+	node := format.NodeID{1, 1}
+	faults.failRead(t, v.Snapshot(), node, oneHead(t, v.Snapshot(), node))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	rv.during = cancel
+	clock.Advance(time.Minute)
+	if _, err := v.Refresh(ctx); !errors.Is(err, context.Canceled) || !v.Snapshot().Rebuilding() {
+		t.Fatalf("the refresh whose context ended as its placeholder was published gave %v, the view the placeholder %v; want the context's end and the placeholder", err, v.Snapshot().Rebuilding())
+	}
+	rv.during = nil
+	clock.Advance(time.Minute)
+	mustRefresh(t, v)
+	if _, ok := v.Snapshot().Node(node); !ok || v.Snapshot().Rebuilding() || v.Snapshot().ReportOnly() {
+		t.Errorf("a minute later, the refresh with a live context leaves the view showing folder 1: %v, the placeholder: %v, report-only: %v; want the rebuilt view, showing it", ok, v.Snapshot().Rebuilding(), v.Snapshot().ReportOnly())
+	}
+}
+
+// TestCloseWithRebuildDueDropsCache checks a session that closes while the
+// rebuild that a failure of the history file asked for is due, before a
+// refresh made it (the slice 4 plan's 3.4, "At Open"; the main Claude
+// session's decision G24 of 2026-12-15, finding
+// g7-no-rebuild-without-refresh of the review of sub-step 9's round 2): a
+// folder's segment is merged into a cache over a history file that holds
+// its version, and a delete of it then merged by a session that writes no
+// cache; with every read of that history file failing, an Open whose
+// catch-up meets the failure publishes the cache's tree, the folder live,
+// the delete held back (decision G7), and closes with no refresh; the next
+// Open finds no cache it would take, rebuilds, and shows the folder
+// deleted, the generation that failed gone from the state folder.
+//
+// Rules: F-211.
+// Break it by: keep the generations of the history file when a session
+// closes with a rebuild due (Vault.Close: the next Open takes the cache
+// and meets the failure again, the folder live).
+func TestCloseWithRebuildDueDropsCache(t *testing.T) {
+	cv := newCacheVault(t, "close with rebuild due")
+	o, _ := testOptions(t, "close with rebuild due")
+	faults := &histFaults{}
+	o.histFault = faults.fault
+	folder := format.NodeID{5, 1}
+	b1 := cv.tv.segmentOf(cv.k1, 1, 1, [32]byte{}, folderPut(5, 1, 1))
+	plantFile(t, cv.f.Root(), "log/"+segName(b1), b1)
+	if err := mustOpen(t, cv.f, cv.u, o).Close(); err != nil {
+		t.Fatal(err)
+	}
+	o = forceRebuild(o)
+	v := mustOpen(t, cv.f, cv.u, o)
+	head := oneHead(t, v.Snapshot(), folder)
+	if err := v.Close(); err != nil {
+		t.Fatal(err)
+	}
+	key, ok := cacheKeyOf(t, o.StateRoot, cv.tv.ID)
+	if !ok || key.StoreLen == 0 {
+		t.Fatalf("setup: the cache loads: %v, naming a history file of %d bytes; want the rebuild's", ok, key.StoreLen)
+	}
+	del := cv.tv.segmentOf(cv.k1, 2, 1, [32]byte{}, format.Record{Kind: format.KindDelete, NodeID: folder, Written: 5, Base: []format.VersionID{head}})
+	plantFile(t, cv.f.Root(), "log/"+segName(del), del)
+	if err := mustOpen(t, cv.f, cv.u, o).Close(); err != nil {
+		t.Fatal(err)
+	}
+	if k, ok := cacheKeyOf(t, o.StateRoot, cv.tv.ID); !ok || len(k.Segments) != 1 || k.StoreGen != key.StoreGen {
+		t.Fatalf("setup: the cache loads: %v, listing %d segments; want the folder's alone, over the same generation", ok, len(k.Segments))
+	}
+	gen := key.StoreGen
+	faults.gen.Store(&gen)
+	faults.on.Store(true)
+	v = mustOpen(t, cv.f, cv.u, o)
+	n, _ := v.Snapshot().Node(folder)
+	if f := v.Status().LastStateWriteFailure; n.State != tree.StateLive || f == nil || f.Class != StateReadFailed {
+		t.Fatalf("setup: the Open whose catch-up met the failure shows the folder in state %v, and Status.LastStateWriteFailure is %+v; want it live, the delete held back, and a failed read", n.State, f)
+	}
+	if err := v.Close(); err != nil {
+		t.Fatal(err)
+	}
+	v = mustOpen(t, cv.f, cv.u, o)
+	defer v.Close()
+	n, _ = v.Snapshot().Node(folder)
+	old := fmt.Sprintf("%s-%x", historyFile, key.StoreGen)
+	if gens := historyGens(t, o.StateRoot, cv.tv.ID); n.State != tree.StateDeleted || slices.Contains(gens, old) {
+		t.Errorf("the next Open shows the folder in state %v, the state folder holding the history files %q; want it deleted, and the generation that failed, %s, gone", n.State, gens, old)
+	}
+}
+
+// TestFailedSpillHoldsOverlay checks the bound of the tree's overlay while
+// spills to the history file fail (the slice 4 plan's 3.3, "Spill" and
+// "Errors"; the main Claude session's decision G25 of 2026-12-15, findings
+// g4-failed-spill-overlay-unbounded and overlay-unbounded-while-spills-fail
+// of the reviews of sub-step 9's round 2). A session opened made to
+// rebuild the tree (forceRebuild), whose rebuild then waits under LR-10, a
+// merged segment's file removed, every append to the history file failing
+// through the seam Options.histFault, as on a full disk, over a store with
+// no store.ShardTimer, so that one batch holds each refresh's arrivals:
+//   - a refresh merges arrivals of 40 segments of 1,000 folders: the
+//     overlay passes tree.OverlayCap, whose spill fails, and grows to the
+//     layout's 4 MiB (overlayHold) and one step past it at most; the
+//     arrivals merged before that are shown, the rest held, marked stopped,
+//     and Status.LastStateWriteFailure gives a failed write;
+//   - the next refresh, with 4 more such arrivals, shows none of them, the
+//     overlay as it was, every arrival not shown marked stopped;
+//   - once the disk has room, the next refresh, the rebuild still waiting,
+//     spills the overlay and merges every arrival held.
+//
+// Rules: F-211.
+// Break it by: let a merge go on past overlayHold while spills fail, as
+// before decision G25 (Vault.merge: the first refresh shows every arrival,
+// its overlay past the bound).
+func TestFailedSpillHoldsOverlay(t *testing.T) {
+	const records = 1000
+	cv := newCacheVault(t, "failed spill holds overlay")
+	o, clock := testOptions(t, "failed spill holds overlay")
+	disk := &diskFull{}
+	o.histFault = disk.fault
+	names := cv.plant(t, 3, 0)
+	if err := mustOpen(t, cv.f, cv.u, o).Close(); err != nil {
+		t.Fatal(err)
+	}
+	v := mustOpen(t, newRecordingStore(cv.f), cv.u, forceRebuild(o))
+	defer v.Close()
+	removeFile(t, cv.f.Root(), "log/"+names[1])
+	clock.Advance(o.Limits.FullListing)
+	mustRefresh(t, v)
+	if !v.heldMissing() {
+		t.Fatal("setup: after the full listing that finds a merged segment's file gone, no rebuild would wait; want LR-10's wait")
+	}
+	disk.full.Store(true)
+	tag := byte(0x20)
+	var planted []byte
+	arrive := func(n int) {
+		for range n {
+			b := cv.tv.segmentOf(cv.k1, tag, 1, [32]byte{}, manyFolders(tag, records)...)
+			plantFile(t, cv.f.Root(), "log/"+segName(b), b)
+			planted = append(planted, tag)
+			tag++
+		}
+	}
+	shown := func() int {
+		n, last := 0, records-1
+		for _, tg := range planted {
+			if _, ok := v.Snapshot().Node(format.NodeID{tg, byte(last >> 8), byte(last)}); ok {
+				n++
+			}
+		}
+		return n
+	}
+	arrive(40)
+	clock.Advance(time.Minute)
+	mustRefresh(t, v)
+	n1, ov1 := shown(), v.Snapshot().OverlayBytes()
+	t.Logf("the first refresh: %d of %d arrivals shown, the overlay %d bytes, %d segments stopped", n1, len(planted), ov1, len(v.stopped))
+	// One step of 1,000 folders adds about 116 KiB to the overlay
+	// [judgement: TestFailedSpillGoesOn's 11 such segments made 1,187,620
+	// bytes].
+	if n1 == 0 || n1 == len(planted) || ov1 < overlayHold || ov1 >= overlayHold+256<<10 || len(v.stopped) != len(planted)-n1 {
+		t.Errorf("the first refresh shows %d of the %d arrivals, its overlay %d bytes, %d segments stopped; want some held, the overlay from %d bytes to one step past, and those held stopped",
+			n1, len(planted), ov1, len(v.stopped), overlayHold)
+	}
+	if f := v.Status().LastStateWriteFailure; f == nil || f.Class != StateWriteFailed {
+		t.Errorf("Status.LastStateWriteFailure is %+v, want a failed write", f)
+	}
+	arrive(4)
+	clock.Advance(time.Minute)
+	mustRefresh(t, v)
+	if n, ov := shown(), v.Snapshot().OverlayBytes(); n != n1 || ov != ov1 || len(v.stopped) != len(planted)-n1 {
+		t.Errorf("the next refresh, with 4 more arrivals, shows %d of the %d, its overlay %d bytes, %d segments stopped; want %d, %d bytes and %d",
+			n, len(planted), ov, len(v.stopped), n1, ov1, len(planted)-n1)
+	}
+	disk.full.Store(false)
+	clock.Advance(time.Minute)
+	mustRefresh(t, v)
+	if n, ov := shown(), v.Snapshot().OverlayBytes(); n != len(planted) || ov >= tree.OverlayCap || len(v.stopped) != 0 || v.Snapshot().Rebuilding() {
+		t.Errorf("once the disk has room, the refresh shows %d of the %d arrivals, its overlay %d bytes, %d segments stopped, the view the placeholder %v; want all, below tree.OverlayCap, none, and no rebuild while LR-10's wait holds",
+			n, len(planted), ov, len(v.stopped), v.Snapshot().Rebuilding())
+	}
 }

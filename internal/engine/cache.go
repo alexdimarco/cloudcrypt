@@ -437,9 +437,12 @@ func (v *Vault) openHistory(ctx context.Context, key *tree.CacheKey) (*state.Log
 // holds back only the segments whose merge meets it, marked stopped for
 // Open's listing to merge once it ends (Vault.merge; the main Claude
 // session's decision G4 of 2026-12-15), so merge gives no error for it;
-// one that the merge of the release state alone, or its spill, meets is
+// one that the spill after the merge of the release state alone meets is
 // returned, wrapping tree.ErrStore, and treeAtOpen records it, keeping the
-// tree as far as it is caught up (decision G7).
+// tree as far as it is caught up (decision G7); one that the merge of the
+// release state alone meets is returned wrapping errReleaseUnmerged too,
+// the tree then holding the cache's release state, and treeAtOpen rebuilds
+// (decision G27).
 func (v *Vault) catchUp(ctx context.Context, release [32]byte) error {
 	pend := map[wire.ObjectID]*pendingSeg{}
 	v.seen.each(func(r *seenRow) {
@@ -456,7 +459,7 @@ func (v *Vault) catchUp(ctx context.Context, release [32]byte) error {
 	}
 	next, _, err := tree.Merge(v.tree, v.list.release.input(nil))
 	if err != nil {
-		return historyFailure(fmt.Errorf("engine: merging the release set into the cache's tree: %w", err), true)
+		return fmt.Errorf("%w: %w", errReleaseUnmerged, historyFailure(fmt.Errorf("engine: merging the release set into the cache's tree: %w", err), true))
 	}
 	v.tree = next
 	if next.OverlayBytes() >= tree.OverlayCap {
@@ -481,9 +484,16 @@ func (v *Vault) catchUp(ctx context.Context, release [32]byte) error {
 // first refresh, where LR-10's wait applies, while a segment the tree holds
 // is missing or not delivered (rebuildInSession; the main Claude session's
 // decision G7 of 2026-12-15, finding open-rebuild-skips-lr10-wait of the
-// review of sub-step 9). Its generation is the session's, kept open. Then
-// every generation of the history file but the session's is removed
-// (removeOldHistory).
+// review of sub-step 9). Its generation is the session's, kept open. But
+// when the catch-up's merge of the session's release state alone fails,
+// the tree holds the cache's release state, which may release a root the
+// orphan clock now holds back, as after the clock went back, and no view
+// Open publishes may (decision G1): the failure is recorded and Open
+// rebuilds the tree now, into a new generation (rebuildAtOpen; the main
+// Claude session's decision G27 of 2026-12-15, finding
+// g7-catchup-release-failure-publishes-cache-release of the review of
+// sub-step 9's round 2). Then every generation of the history file but
+// the session's is removed (removeOldHistory).
 func (v *Vault) treeAtOpen(ctx context.Context) error {
 	loaded, release, err := v.loadCache(ctx)
 	switch {
@@ -493,7 +503,11 @@ func (v *Vault) treeAtOpen(ctx context.Context) error {
 		err = v.rebuild(ctx)
 	default:
 		err = v.catchUp(ctx, release)
-		if errors.Is(err, tree.ErrStore) {
+		switch {
+		case errors.Is(err, errReleaseUnmerged):
+			v.noteFailure(err)
+			err = v.rebuildAtOpen(ctx)
+		case errors.Is(err, tree.ErrStore):
 			v.noteFailure(err)
 			err = nil
 		}
@@ -509,9 +523,10 @@ func (v *Vault) treeAtOpen(ctx context.Context) error {
 // at Open, when the settling of the release state of the one view Open
 // publishes fails to read the history file, a failure the catch-up or Open's
 // listing may have met before it (Open; the main Claude session's decision
-// G7 of 2026-12-15): no view may show a root released that the orphan clock
-// holds back (decision G1), so Open rebuilds rather than publish that tree
-// [judgement]. The generation that failed is closed first, nothing having
+// G7 of 2026-12-15), or when the catch-up's merge of the session's release
+// state alone fails (treeAtOpen; decision G27): no view may show a root
+// released that the orphan clock holds back (decision G1), so Open rebuilds
+// rather than publish that tree [judgement]. The generation that failed is closed first, nothing having
 // been published from it, Open publishing once at its end, so that the next
 // Open's removal of the old generations removes it, which on Windows it
 // could not while it was open (finding windows-removes-held-generation-at-open
@@ -583,15 +598,19 @@ func (v *Vault) heldMissing() bool {
 // its error; its generation, over which no view was published, is closed
 // at once and its file removed, or left for the next Open's removal when
 // it cannot be removed now (dropRebuild), so that oldHists holds only the
-// generations views were published over. The next try comes at the first
-// refresh once Limits.FullListing has passed since the failure, with no
-// wait [judgement: each try reads every seen segment again until it
-// fails], the placeholder staying the view meanwhile, and the refreshes
-// before it make no try (the main Claude session's decision G6 of
-// 2026-12-15, finding failed-rebuild-generations-held-open of the review of
-// sub-step 9). A time of the failure ahead of now, after the clock went
-// back, is set to now first (design 6.4). It reports whether it published
-// a view.
+// generations views were published over. After a failure of the history
+// file, as a full disk gives, the next try comes at the first refresh once
+// Limits.FullListing has passed since the failure, with no wait
+// [judgement: each try reads every seen segment again until it fails], the
+// placeholder staying the view meanwhile, and the refreshes before it make
+// no try (the main Claude session's decision G6 of 2026-12-15, finding
+// failed-rebuild-generations-held-open of the review of sub-step 9); after
+// the end of the refresh's context, or any other error, the next refresh
+// tries again at once (decision G26 of 2026-12-15, finding
+// g6-cancelled-rebuild-waits-full-listing of the review of sub-step 9's
+// round 2). A time of the failure ahead of now, after the clock went back,
+// is set to now first (design 6.4). It reports whether it published a
+// view.
 func (v *Vault) rebuildInSession(ctx context.Context, now time.Time, wait bool) (published bool, err error) {
 	switch {
 	case v.tree == nil:
@@ -613,12 +632,12 @@ func (v *Vault) rebuildInSession(ctx context.Context, now time.Time, wait bool) 
 		v.tree = nil
 	}
 	if err := v.rebuild(ctx); err != nil {
-		v.dropRebuild(now)
+		v.dropRebuild(now, err)
 		return published, err
 	}
 	t, err := v.settled(v.tree, now)
 	if err != nil {
-		v.dropRebuild(now)
+		v.dropRebuild(now, err)
 		return published, err
 	}
 	v.tree, v.rebuildFailed = t, time.Time{}
@@ -632,16 +651,19 @@ func (v *Vault) rebuildInSession(ctx context.Context, now time.Time, wait bool) 
 }
 
 // dropRebuild lets go of a rebuild during the session that failed at now
-// (rebuildInSession): no view was published over the generation of the
-// history file it made, if it made one, so its store is closed at once and
-// its file removed; a file that cannot be removed now, as one another
-// process holds open on Windows, is left for the next Open, whose removal
-// of the old generations takes it (removeOldHistory). The session then has
-// no tree and a store over no file yet, and the listing session holds
-// nothing of the tree the rebuild made, which a settling that failed had
-// the orphan clock read (listSession.forgetTree; decision G19); the next
-// try waits Limits.FullListing from now (decision G6).
-func (v *Vault) dropRebuild(now time.Time) {
+// with err (rebuildInSession): no view was published over the generation
+// of the history file it made, if it made one, so its store is closed at
+// once and its file removed; a file that cannot be removed now, as one
+// another process holds open on Windows, is left for the next Open, whose
+// removal of the old generations takes it (removeOldHistory). The session
+// then has no tree and a store over no file yet, and the listing session
+// holds nothing of the tree the rebuild made, which a settling that failed
+// had the orphan clock read (listSession.forgetTree; decision G19). The
+// next try waits Limits.FullListing from now only when err is a failure of
+// the history file (tree.ErrStore, a stateFailure), which may last, as a
+// full disk does (decision G6); after the end of the refresh's context, or
+// any other error, it comes at the next refresh (decision G26).
+func (v *Vault) dropRebuild(now time.Time, err error) {
 	failed := v.hist
 	failed.close()
 	if gen, ok := failed.made(); ok {
@@ -649,7 +671,11 @@ func (v *Vault) dropRebuild(now time.Time) {
 		_ = v.ss.dir.RemoveLog(historyFile, gen)
 	}
 	v.hist = v.newSessionStore()
-	v.tree, v.rebuildFailed = nil, now
+	v.tree, v.rebuildFailed = nil, time.Time{}
+	var sf *stateFailure
+	if errors.Is(err, tree.ErrStore) || errors.As(err, &sf) {
+		v.rebuildFailed = now
+	}
 	v.list.forgetTree()
 }
 
@@ -679,6 +705,11 @@ func (placeholderStore) Scan(func(r tree.Ref, block []byte) error) error { retur
 // errRebuilding: the view is the placeholder of a rebuild, which holds
 // nothing; the rebuilt view comes next (LR-13).
 var errRebuilding = errors.New("engine: the tree is being rebuilt; take the next view")
+
+// errReleaseUnmerged: Open's catch-up could not merge the session's release
+// state into the cache's tree, which then holds the cache's (catchUp;
+// decision G27).
+var errReleaseUnmerged = errors.New("engine: the orphan clock's release state could not be merged into the cache's tree")
 
 // removeOldHistory removes, at Open only, every generation of the history
 // file but the session's, the one the cache named or the rebuild made, or

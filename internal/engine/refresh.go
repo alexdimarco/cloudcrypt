@@ -127,10 +127,12 @@ import (
 // file, and publishes the rebuilt view, the listing that follows, which is
 // full, merging what the rebuild could not read at its correct name. A
 // rebuild that fails leaves the placeholder, and the refresh gives its
-// error; the next try comes at a refresh once Limits.FullListing has
-// passed since, and a refresh before it lists and merges nothing, the
-// placeholder staying the view (rebuildInSession; the main Claude
-// session's decision G6 of 2026-12-15).
+// error; after a failure of the history file the next try comes at a
+// refresh once Limits.FullListing has passed since, and a refresh before it
+// lists and merges nothing, the placeholder staying the view
+// (rebuildInSession; the main Claude session's decision G6 of 2026-12-15),
+// and after the end of the refresh's context, or any other error, the next
+// refresh tries again (decision G26).
 //
 // A refresh that ends without error, and that Close did not end, then
 // writes the tree's cache when its write policy says so, the last of its
@@ -169,8 +171,9 @@ func (v *Vault) Refresh(ctx context.Context) (changed bool, err error) {
 			return changed, err
 		}
 		if v.tree == nil {
-			// A rebuild that failed waits out its time (decision G6): the
-			// placeholder stays the view, and nothing is listed or merged.
+			// A rebuild that a failure of the history file ended waits out
+			// its time (decisions G6 and G26): the placeholder stays the
+			// view, and nothing is listed or merged.
 			return changed, nil
 		}
 	}
@@ -362,6 +365,20 @@ func (v *Vault) saveFresh(pend map[wire.ObjectID]*pendingSeg, ups map[wire.Objec
 // for a step of one segment that holds more (layout L-12 and LR-2).
 const stepRecords = 16
 
+// overlayHold is the most of the tree's overlay that a merge lets it reach
+// while spills to the history file fail: the layout's 4 MiB (its 2.2), four
+// times tree.OverlayCap, at which the engine spills (the main Claude
+// session's decision G25 of 2026-12-15, findings
+// g4-failed-spill-overlay-unbounded and overlay-unbounded-while-spills-fail
+// of the reviews of sub-step 9's round 2). Past it, a merge holds the rest
+// of its segments as stopped until a spill succeeds or the rebuild comes
+// (Vault.merge).
+const overlayHold = 4 << 20
+
+// errOverlayHeld ends a merge whose overlay reached overlayHold while
+// spills fail; merge gives no error for it (decision G25).
+var errOverlayHeld = errors.New("engine: the tree's overlay is held at its bound while spills fail")
+
 // merge merges the segments of pend, whose rows saveFresh saved in the seen
 // set, in steps (the slice 4 plan's 3.3; layout L-12 and LR-2). pend holds a
 // batch of the listing: the segments it admitted since its last batch, and
@@ -424,7 +441,13 @@ const stepRecords = 16
 // it. A spill that fails to write the history file leaves the steps merged
 // and published, the overlay past tree.OverlayCap, and the merge goes on
 // without spilling again [judgement: the next merge, or the rebuild, tries
-// again; each try encodes the whole overlay]. The failure asks for a
+// again; each try encodes the whole overlay], until the overlay reaches
+// overlayHold, the layout's 4 MiB: the rest of the merge's segments are
+// then held, marked stopped, as a failing step's were before decision G4,
+// and each later merge first tries one spill of an overlay past the cap,
+// holding all its segments while it fails and the overlay is past that
+// bound, so the overlay grows by one step past it at most, until a spill
+// succeeds or the rebuild comes (decision G25). The failure asks for a
 // rebuild of the tree at the next refresh, also when Open met it (layout
 // L-5; rebuildDue; the plan's 3.3 and 3.4, "When"; decision G7). It
 // reports whether it published a view.
@@ -435,7 +458,9 @@ func (v *Vault) merge(ctx context.Context, pend map[wire.ObjectID]*pendingSeg, n
 	all := slices.SortedFunc(maps.Values(pend), func(a, b *pendingSeg) int { return bytes.Compare(a.id[:], b.id[:]) })
 	unread := map[wire.ObjectID]bool{}
 	// An error ends the merge, a failure of the history file never doing so
-	// (flush): the segments not merged stay unmerged, marked stopped.
+	// (flush): the segments not merged stay unmerged, marked stopped. The
+	// overlay's bound while spills fail ends it so too, with no error
+	// (errOverlayHeld; decision G25).
 	defer func() {
 		if err == nil {
 			return
@@ -444,6 +469,9 @@ func (v *Vault) merge(ctx context.Context, pend map[wire.ObjectID]*pendingSeg, n
 			if r := v.seen.row(p.id); r != nil && r.unmerged() && !unread[p.id] {
 				v.stopped[p.id] = p.rel
 			}
+		}
+		if errors.Is(err, errOverlayHeld) {
+			err = nil
 		}
 	}()
 
@@ -487,9 +515,46 @@ func (v *Vault) merge(ctx context.Context, pend map[wire.ObjectID]*pendingSeg, n
 		v.noteFailure(err)
 		v.stopped[p.id] = p.rel
 	}
+	// spill spills cur's overlay once it has reached tree.OverlayCap, and
+	// publishes the spilled tree but at Open; a spill that fails to write
+	// the history file is recorded, and the merge tries no other
+	// (spillFailed).
+	spill := func() error {
+		if cur.OverlayBytes() < tree.OverlayCap || spillFailed {
+			return nil
+		}
+		sp, err := cur.Spill()
+		if err != nil {
+			err = historyFailure(fmt.Errorf("engine: spilling the tree to the history file: %w", err), false)
+			if !errors.Is(err, tree.ErrStore) {
+				return err
+			}
+			v.noteFailure(err)
+			spillFailed = true
+			return nil
+		}
+		cur = sp
+		v.tree = cur
+		v.cache.spilled = true
+		if !atOpen {
+			v.publishView(cur)
+			published = true
+		}
+		return nil
+	}
 	flush := func() error {
 		if len(segs) == 0 {
 			return nil
+		}
+		// An overlay past tree.OverlayCap that an earlier merge left, its
+		// spill having failed, is spilled first; while spills fail, the
+		// overlay grows no further once it reaches overlayHold, the rest of
+		// the merge held as stopped (decision G25).
+		if err := spill(); err != nil {
+			return err
+		}
+		if spillFailed && cur.OverlayBytes() >= overlayHold {
+			return errOverlayHeld
 		}
 		err := apply(segs, step)
 		switch {
@@ -517,26 +582,7 @@ func (v *Vault) merge(ctx context.Context, pend map[wire.ObjectID]*pendingSeg, n
 			return err
 		}
 		step, segs, ends = nil, nil, nil
-		if cur.OverlayBytes() >= tree.OverlayCap && !spillFailed {
-			sp, err := cur.Spill()
-			if err != nil {
-				err = historyFailure(fmt.Errorf("engine: spilling the tree to the history file: %w", err), false)
-				if !errors.Is(err, tree.ErrStore) {
-					return err
-				}
-				v.noteFailure(err)
-				spillFailed = true
-				return nil
-			}
-			cur = sp
-			v.tree = cur
-			v.cache.spilled = true
-			if !atOpen {
-				v.publishView(cur)
-				published = true
-			}
-		}
-		return nil
+		return spill()
 	}
 	for _, p := range all {
 		if err := v.ended(ctx); err != nil {
