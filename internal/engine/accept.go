@@ -38,7 +38,10 @@ package engine
 // dropped segment that comes back merges again (J2; listing.go, seen.go).
 // Decision J22, which builds no code, and the notes the decisions ask for
 // are dated notes beside the plan, the format specification and the M2
-// design. Not here yet: J11's two cases of 11.4.
+// design. Not here yet: J11's two cases of 11.4. The fixes after the
+// build's reviews (the main Claude session's decisions J34 to J40 of
+// 2026-12-15): step 6 lets go of the tree before the seen reset, and the
+// closing key-file pass follows the rebuild (J34).
 
 import (
 	"bytes"
@@ -869,14 +872,18 @@ func (v *Vault) stateRefusal() error {
 // before anything else is saved (keyStateRebuild); the rest of step 7
 // rebuilds the other durable files that loaded damaged: accepted with step
 // 5's list, seen/xx and seen/tags with step 6's reset (resetSeen), then
-// own, refused and the manifest (rebuildRest). The sentinel's verdict is
-// then judged again over the rows kept (rejudge; the main Claude session's
-// decision J18 of 2026-12-15), so no view published after it is
-// report-only for a dropped row. Last, step 6's rebuild of the tree from
-// the rows kept publishes a placeholder first and lets go of the old tree
-// before its Builder runs (rebuildInSession, with no wait; layout LR-13;
-// decision J31); a rebuild that fails gives its error, what was saved
-// staying, and the placeholder stays the view until a refresh rebuilds.
+// own, refused and the manifest (rebuildRest). Step 6 begins by publishing
+// a placeholder and letting go of the tree from before the acceptance
+// (unpublishTree; layout LR-13), so an error from then on leaves the
+// placeholder and no tree, the rebuild due at the next refresh with no wait
+// (the main Claude session's decision J34 of 2026-12-15). The sentinel's
+// verdict is then judged again over the rows kept (rejudge; decision J18),
+// so no view published after it is report-only for a dropped row. Then
+// step 6's rebuild of the tree from the rows kept (rebuildInSession, with
+// no wait; decision J31); a rebuild that fails gives its error, what was
+// saved staying, and the placeholder stays the view until a refresh
+// rebuilds. Last, the session's own key-file pass on the anchors accepted
+// (refreshKeys), after the rebuild (decision J34).
 func (v *Vault) AcceptFolder(ctx context.Context, u Unlocker, p AcceptPlan) (res AcceptResult, err error) {
 	if err := u.check(); err != nil {
 		return AcceptResult{}, err
@@ -1013,8 +1020,18 @@ func (v *Vault) AcceptFolder(ctx context.Context, u Unlocker, p AcceptPlan) (res
 			return AcceptResult{}, failed(fmt.Errorf("engine: saving accepted: %w", err), false)
 		}
 	}
-	// Step 6: the seen reset, with the damaged seen/xx files and seen/tags of
-	// step 7, then seen/tags.
+	// Step 6 lets go of the tree first (the plan's 3.4, "Unpublish first",
+	// and 4.8 step 6; layout LR-13): the placeholder is published, and the
+	// session holds no tree from before the acceptance, which holds the
+	// records of the rows the seen reset drops, so an error from here on
+	// leaves the placeholder, no cache is written over that tree, and the
+	// next refresh rebuilds at once (unpublishTree; the main Claude
+	// session's decision J34 of 2026-12-15, findings
+	// failed-accept-keeps-dropped-tree and
+	// accept-error-after-seen-reset-keeps-dropped-versions).
+	v.unpublishTree()
+	// The seen reset, with the damaged seen/xx files and seen/tags of step
+	// 7, then seen/tags.
 	if err := v.resetSeen(live, pl.dropped, acc.own, dmg, cands, copies); err != nil {
 		return AcceptResult{}, err
 	}
@@ -1034,21 +1051,16 @@ func (v *Vault) AcceptFolder(ctx context.Context, u Unlocker, p AcceptPlan) (res
 	// the tree is rebuilt (finding accept-memory-past-q3).
 	result := resultOf(&acc.Accepted)
 	acc = nil
-	// The session's own key-file pass, on the anchors accepted, gives the
-	// facts Status reports (Locked, an older vault, the set-aside list).
-	if _, err := v.refreshKeys(live, now); err != nil {
-		return AcceptResult{}, err
-	}
 	// The tree is rebuilt from the rows kept, the rows step 7 restored
 	// among them, as a rebuild during the session is, with no wait
 	// (rebuildInSession; the plan's 3.4, "Unpublish first", and 4.8 step 6;
 	// the main Claude session's decision J31 of 2026-12-15): the
-	// placeholder is published first, Rebuilding and report-only, and the
-	// session lets go of the old tree before the Builder runs (Vault.rebuild;
-	// decision G19), so the old and the new tree are never held together
-	// (layout LR-13); the rebuild goes into a new generation of the history
-	// file, the old one staying open for the views still held; the rows it
-	// cannot read stay unmerged, since Vault.rebuild marks each row
+	// placeholder, Rebuilding and report-only, was published as step 6
+	// began, and the session let go of the old tree then (unpublishTree;
+	// decisions G19 and J34), so the old and the new tree are never held
+	// together (layout LR-13); the rebuild goes into a new generation of the
+	// history file, the old one staying open for the views still held; the
+	// rows it cannot read stay unmerged, since Vault.rebuild marks each row
 	// unmerged before it reads it, a dependency of this step on sub-step
 	// 9's rebuild (decision J20), their shard folders listed again, and the
 	// next listing is full (decision G5), so a later refresh merges them;
@@ -1060,6 +1072,14 @@ func (v *Vault) AcceptFolder(ctx context.Context, u Unlocker, p AcceptPlan) (res
 	// context or another error, and once Limits.FullListing has passed
 	// after a failure of the history file (decisions G6 and G26).
 	if _, err := v.rebuildInSession(live, now, false); err != nil {
+		return AcceptResult{}, err
+	}
+	// The session's own key-file pass, on the anchors accepted, gives the
+	// facts Status reports (Locked, an older vault, the set-aside list). It
+	// comes after the rebuild, so a pass that fails, as when keys/ cannot be
+	// listed now, leaves the rebuilt tree, and the next refresh's pass gives
+	// those facts (decision J34).
+	if _, err := v.refreshKeys(live, now); err != nil {
 		return AcceptResult{}, err
 	}
 	return result, nil
@@ -1929,7 +1949,7 @@ func (v *Vault) resetSeen(ctx context.Context, dropped []wire.ObjectID, own []st
 		}
 	}
 	for i := range own {
-		v.seen.add(&own[i], 0)
+		v.seen.add(&own[i], rowUnmerged)
 	}
 	// seen/tags: rebuilt from the rows kept when it or a seen/xx file was
 	// damaged; else the tags of the rows dropped come down to the rows kept

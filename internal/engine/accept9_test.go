@@ -1,0 +1,307 @@
+// Copyright 2026 DiMarco Technology Solutions Inc
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+package engine
+
+// Tests of the accept fixes after sub-step 11's build (the main Claude
+// session's decisions J34 to J40 of 2026-12-15).
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/alexdimarco/cloudcrypt/internal/format"
+	"github.com/alexdimarco/cloudcrypt/internal/store"
+	"github.com/alexdimarco/cloudcrypt/internal/wire"
+)
+
+// viewSeen is what a test notes of one view the session published: whether
+// it is report-only and the placeholder of a rebuild, and whether it shows
+// the node it watches.
+type viewSeen struct {
+	reportOnly, rebuilding, shows bool
+}
+
+// viewLog notes, through the seam Options.published, each view the session
+// publishes and whether it shows node, in phases a test names (mark).
+type viewLog struct {
+	node  format.NodeID
+	mu    sync.Mutex
+	phase string
+	seen  map[string][]viewSeen
+}
+
+func newViewLog(node format.NodeID) *viewLog {
+	return &viewLog{node: node, seen: map[string][]viewSeen{}}
+}
+
+// note is the seam: it notes s in the current phase.
+func (l *viewLog) note(s *Snapshot) {
+	_, shows := s.Node(l.node)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.seen[l.phase] = append(l.seen[l.phase], viewSeen{reportOnly: s.ReportOnly(), rebuilding: s.Rebuilding(), shows: shows})
+}
+
+// mark starts the phase name.
+func (l *viewLog) mark(name string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.phase = name
+}
+
+// views returns what was noted in the phase name.
+func (l *viewLog) views(name string) []viewSeen {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.seen[name])
+}
+
+// TestAcceptFailureAfterSeenReset checks that an acceptance that fails from
+// step 6 on leaves no tree from before it as the session's tree (findings
+// failed-accept-keeps-dropped-tree of the review of sub-step 11's landing
+// and accept-error-after-seen-reset-keeps-dropped-versions of the review of
+// its gaps; the main Claude session's decision J34 of 2026-12-15): folders
+// 2-1 and 3-1 each have a segment, merged, and the one of 2-1 leaves the
+// folder, so the acceptance drops it, listing its version and marking its
+// row gone in its seen/xx file and in memory; then the acceptance fails
+// after that seen reset, in four ways:
+//   - its save of seen/tags fails, as on a full disk;
+//   - with refused damaged in both copies (S4-7), its save of refused, a
+//     write of the rest of step 7 (rebuildRest), fails;
+//   - its closing key-file pass cannot list keys/, a passing store error:
+//     that pass comes after the tree's rebuild, so the view right after the
+//     failure is the rebuilt one, showing 3-1;
+//   - the caller's context ends as seen/tags is saved, before the closing
+//     key-file pass.
+//
+// And a fifth case, where the acceptance succeeds. In each case no view the
+// session publishes during the acceptance that is not report-only shows
+// 2-1, and AcceptFolder gives the failure, what it saved staying (2-1's
+// version pending). The session then goes on, with no view after the
+// failure showing 2-1: the next refresh, a minute later, rebuilds the tree
+// from the rows kept with no wait, the view showing 3-1 and, but while S4-7
+// holds, which merges nothing new, folder 4-1's new segment; the cache that
+// Close writes names no gone row; and after a reopen the view shows the
+// same. F-211 is the rule the tree rebuilt from the rows kept keeps; F-226,
+// accepting the folder, stays in ci/rules-later.txt until slice 6, so F-211
+// is the closest rule (decision Q7).
+//
+// Rules: F-211.
+// Break it by: in AcceptFolder, keep the tree from before the acceptance as
+// the session's tree through steps 6 and 7 (drop the unpublishTree before
+// the seen reset: the cases of seen/tags and of refused show 2-1 after the
+// failure); or run the closing key-file pass before the tree's rebuild, as
+// before decision J34 (the case of keys/ leaves the placeholder, not the
+// rebuilt view, right after the failure).
+func TestAcceptFailureAfterSeenReset(t *testing.T) {
+	type failure struct {
+		name string
+		// s47 damages refused, so S4-7 holds.
+		s47 bool
+		// dir fails a call of this device's state once armed, or cancels.
+		dir func(call string, cancel context.CancelFunc) error
+		// keys fails a call of the vault folder once armed.
+		keys bool
+		// rebuilt: right after the failure, the view is the rebuilt one.
+		rebuilt bool
+		ok      bool
+	}
+	cases := []failure{
+		{name: "seen/tags cannot be saved", dir: func(call string, _ context.CancelFunc) error {
+			if call == "SaveSeenTags" {
+				return fmt.Errorf("%w: the disk is full", errInjected)
+			}
+			return nil
+		}},
+		{name: "refused cannot be saved under S4-7", s47: true, dir: func(call string, _ context.CancelFunc) error {
+			if call == "SaveRefused" {
+				return fmt.Errorf("%w: the disk is full", errInjected)
+			}
+			return nil
+		}},
+		{name: "keys/ cannot be listed by the closing pass", keys: true, rebuilt: true},
+		{name: "the context ends before the closing pass", dir: func(call string, cancel context.CancelFunc) error {
+			if call == "SaveSeenTags" {
+				cancel()
+			}
+			return nil
+		}},
+		{name: "the acceptance succeeds", ok: true, rebuilt: true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			a := newAcceptFixture(t, "accept failure after the seen reset")
+			s2 := a.tv.segmentOf(a.k1, 2, 1, [32]byte{}, folderPut(2, 1, 1))
+			s3 := a.tv.segmentOf(a.k1, 3, 1, [32]byte{}, folderPut(3, 1, 1))
+			plantFile(t, a.f.Root(), "log/"+segName(s2), s2)
+			plantFile(t, a.f.Root(), "log/"+segName(s3), s3)
+			mustRefresh(t, a.v)
+			ver := versionOf(t, a, s2)
+			a.v.Close()
+			if c.s47 {
+				spoilState(t, a.o.StateRoot, a.tv.ID, "refused")
+			}
+			log := newViewLog(format.NodeID{2, 1})
+			a.o.published = log.note
+			a.o.cachePol = &cachePolicy{afterRefresh: 1, atClose: 0, within: time.Hour}
+			fd := a.faultOpen()
+			if err := os.Remove(filepath.Join(a.f.Root(), "log", filepath.FromSlash(segName(s2)))); err != nil {
+				t.Fatal(err)
+			}
+			p := a.plan()
+			if len(p.Missing) != 1 || p.Missing[0].ObjectID != wire.ObjectIDOf(s2) || c.s47 != listsDamaged(p, "refused", false) {
+				t.Fatalf("setup: the plan drops %+v and lists damaged %+v; want the segment of 2-1, and refused when S4-7 holds", p.Missing, p.Damaged)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var mu sync.Mutex
+			saved, armed := false, false
+			fd.failCalls(func(call string) error {
+				mu.Lock()
+				defer mu.Unlock()
+				switch {
+				case call == "SaveAccepted":
+					saved = true
+				case saved && call == "SaveSeenTags":
+					armed = true
+				}
+				if saved && c.dir != nil {
+					return c.dir(call, cancel)
+				}
+				return nil
+			})
+			a.s.failCalls(func(sc storeCall) error {
+				mu.Lock()
+				defer mu.Unlock()
+				if c.keys && armed && sc.Kind == store.KindKey && (sc.Method == "List" || sc.Method == "ListEach") {
+					return fmt.Errorf("%w: keys/ cannot be listed now", errInjected)
+				}
+				return nil
+			})
+			log.mark("during")
+			_, err := a.v.AcceptFolder(ctx, a.pw(a.p1), p)
+			log.mark("after")
+			fd.failCalls(nil)
+			a.s.failCalls(nil)
+			switch {
+			case c.ok && err != nil:
+				t.Fatalf("AcceptFolder: %v", err)
+			case !c.ok && err == nil:
+				t.Fatal("AcceptFolder gives no error, so this case does not hold")
+			case !c.ok && !errors.Is(err, errInjected) && !errors.Is(err, context.Canceled):
+				t.Fatalf("AcceptFolder gives %v, want the injected failure or the context's end", err)
+			}
+			for _, s := range log.views("during") {
+				if s.shows && !s.reportOnly {
+					t.Error("during the acceptance, a view that is not report-only shows 2-1, which the acceptance dropped")
+				}
+			}
+			if pend, perr := a.v.PendingAccepted(); perr != nil || !listsVersion(pend, ver) || !seenGone(a.v, wire.ObjectIDOf(s2)) {
+				t.Errorf("after the acceptance: pending %+v (%v), 2-1's row gone %v; want 2-1's version pending and its row gone", pend.Versions, perr, seenGone(a.v, wire.ObjectIDOf(s2)))
+			}
+			view := func(when string, rebuilt, s41 bool) {
+				t.Helper()
+				s := a.v.Snapshot()
+				switch {
+				case inView(a.v, format.NodeID{2, 1}):
+					t.Errorf("%s, the view shows 2-1, whose version the acceptance dropped and listed", when)
+				case rebuilt && (s.Rebuilding() || !inView(a.v, format.NodeID{3, 1})):
+					t.Errorf("%s, the view is the placeholder %v and shows 3-1 %v; want the tree rebuilt from the rows kept", when, s.Rebuilding(), inView(a.v, format.NodeID{3, 1}))
+				case !rebuilt && !s.Rebuilding():
+					t.Errorf("%s, the view is not the placeholder; want the tree from before the acceptance let go", when)
+				case s41 && !inView(a.v, format.NodeID{4, 1}):
+					t.Errorf("%s, the view does not show folder 4-1, whose segment arrived after the acceptance", when)
+				}
+			}
+			view("right after the acceptance", c.rebuilt, false)
+			s4 := a.tv.segmentOf(a.k1, 4, 1, [32]byte{}, folderPut(4, 1, 1))
+			plantFile(t, a.f.Root(), "log/"+segName(s4), s4)
+			a.clock.Advance(time.Minute)
+			mustRefresh(t, a.v)
+			view("at the next refresh, a minute later", true, !c.s47)
+			a.v.Close()
+			key, ok := cacheKeyOf(t, a.o.StateRoot, a.tv.ID)
+			if !ok || slices.Contains(key.Segments, wire.ObjectIDOf(s2)) || !slices.Contains(key.Segments, wire.ObjectIDOf(s3)) {
+				t.Errorf("the cache Close writes loads %v, its key naming %d segments, 2-1's among them %v, 3-1's %v; want it written, naming 3-1's and not 2-1's", ok, len(key.Segments), slices.Contains(key.Segments, wire.ObjectIDOf(s2)), slices.Contains(key.Segments, wire.ObjectIDOf(s3)))
+			}
+			a.o.openDir = nil
+			a.open()
+			view("after a reopen", true, !c.s47)
+			for _, s := range log.views("after") {
+				if s.shows {
+					t.Error("after the acceptance, the session published a view that shows 2-1")
+				}
+			}
+		})
+	}
+}
+
+// TestCacheKeyNamesGoneRowTreeHolds checks the defence in depth of the main
+// Claude session's decision J34 of 2026-12-15 (heldSegments): folders 2-1
+// and 3-1 each have a segment, merged; then, as an acceptance that kept its
+// tree through the seen reset would leave it, 2-1's segment leaves the
+// folder and its row is marked gone, in its seen/xx file and in memory,
+// while the tree still holds its records, and the cache is written. Its key
+// names 2-1's segment, which the tree holds, so the next Open refuses the
+// cache, a key naming a gone row (loadCache), rebuilds from the rows kept,
+// and shows 3-1 and not 2-1.
+//
+// Rules: F-211.
+// Break it by: in heldSegments, leave out a gone row, as before decision
+// J34 (list the rows merged and not gone).
+func TestCacheKeyNamesGoneRowTreeHolds(t *testing.T) {
+	a := newAcceptFixture(t, "cache key names a gone row the tree holds")
+	s2 := a.tv.segmentOf(a.k1, 2, 1, [32]byte{}, folderPut(2, 1, 1))
+	s3 := a.tv.segmentOf(a.k1, 3, 1, [32]byte{}, folderPut(3, 1, 1))
+	plantFile(t, a.f.Root(), "log/"+segName(s2), s2)
+	plantFile(t, a.f.Root(), "log/"+segName(s3), s3)
+	mustRefresh(t, a.v)
+	if err := os.Remove(filepath.Join(a.f.Root(), "log", filepath.FromSlash(segName(s2)))); err != nil {
+		t.Fatal(err)
+	}
+	id := wire.ObjectIDOf(s2)
+	a.v.gate.Lock()
+	err := func() error {
+		sh, err := a.v.ss.dir.LoadSeenShard(id[0])
+		if err != nil {
+			return err
+		}
+		for i := range sh.Entries {
+			if sh.Entries[i].ObjectID() == id {
+				sh.Entries[i].Gone = true
+			}
+		}
+		if err := a.v.ss.dir.SaveSeenShard(id[0], sh); err != nil {
+			return err
+		}
+		a.v.seen.row(id).flags |= rowGone
+		return a.v.writeCache(a.clock.Now())
+	}()
+	a.v.gate.Unlock()
+	if err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+	if !inView(a.v, format.NodeID{2, 1}) {
+		t.Fatal("setup: the tree does not hold 2-1, so this case does not hold")
+	}
+	a.v.Close()
+	key, ok := cacheKeyOf(t, a.o.StateRoot, a.tv.ID)
+	if !ok || !slices.Contains(key.Segments, id) {
+		t.Errorf("the cache loads %v, its key naming 2-1's segment %v; want the segment the tree holds named, gone or not", ok, slices.Contains(key.Segments, id))
+	}
+	a.open()
+	if inView(a.v, format.NodeID{2, 1}) || !inView(a.v, format.NodeID{3, 1}) {
+		t.Errorf("after a reopen, the view shows 2-1 %v and 3-1 %v; want 3-1, and not 2-1, whose row is gone", inView(a.v, format.NodeID{2, 1}), inView(a.v, format.NodeID{3, 1}))
+	}
+}

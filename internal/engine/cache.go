@@ -174,16 +174,22 @@ func inputsOf(k *tree.CacheKey) keyInputs {
 
 // heldSegments returns the segments the tree holds in full, in ascending
 // byte order, which the cache key lists (layout LR-2): the rows of the seen
-// set that are merged and not gone, and, while S4-7 holds, the segments the
-// loaded cache held that the seen set as loaded lacks (cacheState.only). A
-// step of a merge ends at a segment boundary and clears the rows of its
-// segments only once the tree holds them (Vault.merge), so the list never
-// names a segment the tree holds in part. It is built for each write, about
-// 16 bytes a segment [arithmetic].
+// set that are merged, and, while S4-7 holds, the segments the loaded cache
+// held that the seen set as loaded lacks (cacheState.only). A step of a
+// merge ends at a segment boundary and clears the rows of its segments only
+// once the tree holds them (Vault.merge), so the list never names a segment
+// the tree holds in part. A gone row (M2R-8) is merged only while a tree
+// from before the seen reset of an acceptance stands, which holds its
+// records: no rebuild merges one (Vault.rebuild), and accepting the folder
+// lets go of the tree before it marks a row gone (AcceptFolder), so no cache
+// is written then (cacheDue). Should one be, its key names that gone row,
+// and Open refuses it (loadCache) [judgement: defence in depth, the main
+// Claude session's decision J34 of 2026-12-15]. It is built for each write,
+// about 16 bytes a segment [arithmetic].
 func (v *Vault) heldSegments() []wire.ObjectID {
 	var ids []wire.ObjectID
 	v.seen.each(func(r *seenRow) {
-		if r.flags&(rowUnmerged|rowGone) == 0 {
+		if r.flags&rowUnmerged == 0 {
 			ids = append(ids, r.id)
 		}
 	})
@@ -623,13 +629,8 @@ func (v *Vault) rebuildInSession(ctx context.Context, now time.Time, wait bool) 
 	case wait && v.heldMissing():
 		return false, nil
 	default:
-		// The views were published over the current generation, which
-		// stays open for those still held.
-		v.publishPlaceholder()
+		v.unpublishTree()
 		published = true
-		v.oldHists = append(v.oldHists, v.hist)
-		v.hist = v.newSessionStore()
-		v.tree = nil
 	}
 	if err := v.rebuild(ctx); err != nil {
 		v.dropRebuild(now, err)
@@ -648,6 +649,26 @@ func (v *Vault) rebuildInSession(ctx context.Context, now time.Time, wait bool) 
 	})
 	v.publishView(v.tree)
 	return true, nil
+}
+
+// unpublishTree lets go of the session's tree before it is rebuilt (the
+// plan's 3.4, "Unpublish first"; layout LR-13): it publishes the
+// placeholder; keeps the current generation of the history file open for
+// the views published over it that are still held (oldHists), giving the
+// session a store over no file yet; and holds no tree, nor does the listing
+// session (listSession.forgetTree; decision G19). So no cache is written
+// until a rebuild makes a tree (cacheDue), and a refresh rebuilds at once
+// (rebuildDue; rebuildInSession, with no time of a failed rebuild to wait
+// from). A rebuild during the session calls it as it begins, and accepting
+// the folder as its step 6 begins, so that an error of step 6 or 7 leaves
+// no tree from before the acceptance (AcceptFolder; the main Claude
+// session's decision J34 of 2026-12-15).
+func (v *Vault) unpublishTree() {
+	v.publishPlaceholder()
+	v.oldHists = append(v.oldHists, v.hist)
+	v.hist = v.newSessionStore()
+	v.tree, v.rebuildFailed = nil, time.Time{}
+	v.list.forgetTree()
 }
 
 // dropRebuild lets go of a rebuild during the session that failed at now
@@ -778,10 +799,15 @@ func (v *Vault) rebuild(ctx context.Context) error {
 	b := tree.NewBuilder(v.hist)
 	var err error
 	v.seen.each(func(r *seenRow) {
-		if err != nil || r.flags&rowGone != 0 {
+		if err != nil {
 			return
 		}
+		// The tree it builds holds no row's records until it has read them,
+		// and never a gone row's (heldSegments).
 		r.flags |= rowUnmerged
+		if r.flags&rowGone != 0 {
+			return
+		}
 		if err = ctx.Err(); err != nil {
 			return
 		}
