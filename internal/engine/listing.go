@@ -297,20 +297,25 @@ type listSession struct {
 	// lastWhole is the time of the last whole full listing, what
 	// timers.LastFullListing keeps, and lastTried that of the last full
 	// listing that tried every shard folder, which the session alone keeps
-	// (countListing). release is the release set the tree holds, which
-	// every tree.Input and the rebuild's tree.Builder.Finish are given, and
-	// releaseNext, when not nil, the one the clock's last run decided, until
-	// the tree takes it (Vault.releaseRoots). orphanTree is the tree the
-	// clock last read, and orphansDue and orphansWhole how many roots its
-	// last run found due for release, and released by a whole full
-	// listing. A change of orphans, of lastWhole after the clock went back,
-	// or of those two counts sets listsDirty too.
+	// (countListing). release is the release state the tree holds, its set
+	// and its mode (releaseState; the main Claude session's decision G1 of
+	// 2026-12-15), which every tree.Input and the rebuild's tree.Builder are
+	// given, its map shared with the tree, and releaseNext, when not nil,
+	// the one the clock's last run decided, until the tree takes it
+	// (Vault.releaseRoots, Vault.settled). orphanTree is the tree the clock
+	// last read, and orphanStart, until the clock's first run, the tree
+	// Open's listing started from, which that run takes as the one it last
+	// read (decision G2); orphansDue and orphansWhole are how many roots its
+	// last run found due for release, and released by a whole full listing.
+	// A change of orphans, of lastWhole after the clock went back, or of
+	// those two counts sets listsDirty too.
 	orphans                  map[tree.Root]int64
 	orphanOver               int
 	orphanSpell              int64
 	lastWhole, lastTried     int64
-	release, releaseNext     map[tree.Root]bool
-	orphanTree               *tree.Snapshot
+	release                  releaseState
+	releaseNext              *releaseState
+	orphanTree, orphanStart  *tree.Snapshot
 	orphansDue, orphansWhole int
 }
 
@@ -2131,7 +2136,7 @@ func (l *lister) mergeBatch() error {
 	if len(pend) == 0 {
 		return nil
 	}
-	published, err := l.v.merge(l.ctx, pend, l.atOpen)
+	published, err := l.v.merge(l.ctx, pend, l.now, l.atOpen)
 	l.published = l.published || published
 	return err
 }

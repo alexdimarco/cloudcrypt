@@ -135,15 +135,17 @@ func hashIDs(label string, ids [][16]byte) [32]byte {
 }
 
 // hashRelease returns the SHA-256 of the engine's encoding of the release
-// set the tree holds (listSession.release; orphans.go), the cache key's
-// Release: as hashIDs encodes a set, with the label "release set" and each
-// root as its node and the parent id that holds it back, 32 bytes, in
-// ascending byte order. A different release set forces neither a rebuild
-// nor a write: an Open merges the current set into the cache's tree (the
-// M2 design's 6.2; the plan's 3.4).
-func hashRelease(rel map[tree.Root]bool) [32]byte {
-	roots := make([][32]byte, 0, len(rel))
-	for rt, on := range rel {
+// state the tree holds (listSession.release; orphans.go), the cache key's
+// Release: as hashIDs encodes a set, with the label "release set", or
+// "release set, every orphan root but these" in that mode (the main Claude
+// session's decision G1 of 2026-12-15), and each root of the set as its
+// node and the parent id that holds it back, 32 bytes, in ascending byte
+// order. A different release state forces neither a rebuild nor a write:
+// an Open merges the current state into the cache's tree (the M2 design's
+// 6.2; the plan's 3.4).
+func hashRelease(rel releaseState) [32]byte {
+	roots := make([][32]byte, 0, len(rel.roots))
+	for rt, on := range rel.roots {
 		if on {
 			var b [32]byte
 			copy(b[:16], rt.Node[:])
@@ -152,8 +154,12 @@ func hashRelease(rel map[tree.Root]bool) [32]byte {
 		}
 	}
 	slices.SortFunc(roots, func(a, b [32]byte) int { return bytes.Compare(a[:], b[:]) })
+	label := "release set"
+	if rel.allBut {
+		label = "release set, every orphan root but these"
+	}
 	h := sha256.New()
-	h.Write([]byte("cloudcrypt engine cache key: release set\x00"))
+	h.Write([]byte("cloudcrypt engine cache key: " + label + "\x00"))
 	h.Write(binary.BigEndian.AppendUint64(nil, uint64(len(roots))))
 	for _, rt := range roots {
 		h.Write(rt[:])
@@ -281,7 +287,7 @@ func (v *Vault) writeCache(now time.Time) error {
 // loadCache takes the tree from the cache at Open (the plan's 3.1 step 7
 // and 3.4, "At Open"; layout section 7; the M2 design's 6.2), and reports
 // whether it did, with the cache key's Release, the SHA-256 of the release
-// set its tree holds: the cache decodes within cacheMax over the session's
+// state its tree holds: the cache decodes within cacheMax over the session's
 // history store, bound to no file yet, since tree.Decode reads no block
 // (the plan's 2.4, "Late binding"); its key's inputs are the session's
 // (inputs), the code version having been checked by Decode; every segment
@@ -297,7 +303,7 @@ func (v *Vault) writeCache(now time.Time) error {
 // segment the key lists that the seen set as loaded lacks, its shard file
 // damaged or newer, is kept in the tree and in later keys (cacheState.only),
 // with no catch-up and no rebuild for it (the plan's 2.5). A different
-// release set forces no rebuild: catchUp merges the session's into the
+// release state forces no rebuild: catchUp merges the session's into the
 // tree. Only the context's end is an error.
 func (v *Vault) loadCache(ctx context.Context) (loaded bool, release [32]byte, err error) {
 	var t *tree.Snapshot
@@ -404,10 +410,10 @@ func (v *Vault) openHistory(ctx context.Context, key *tree.CacheKey) (*state.Log
 // in steps of at most stepRecords records, publishing none (Vault.merge).
 // A row that cannot be read now stays unmerged, and Open's listing, which
 // is full, reads its file under any name and merges it once it is delivered
-// (LR-10). When nothing merged and the release set of the orphan clock
+// (LR-10). When nothing merged and the release state of the orphan clock
 // (listSession.release, which startOrphans set) differs from the one the
-// cache's tree holds, whose SHA-256 is release, that set is merged alone,
-// a merge's release set being a whole set (the M2 design's 6.2 and 3.2).
+// cache's tree holds, whose SHA-256 is release, that state is merged alone,
+// a merge's release state being whole (the M2 design's 6.2 and 3.2).
 // A failure of the history file is returned as merge gives it, wrapping
 // tree.ErrStore.
 func (v *Vault) catchUp(ctx context.Context, release [32]byte) error {
@@ -418,13 +424,13 @@ func (v *Vault) catchUp(ctx context.Context, release [32]byte) error {
 		}
 	})
 	before := v.cache.merged
-	if _, err := v.merge(ctx, pend, true); err != nil {
+	if _, err := v.merge(ctx, pend, v.o.Clock.Now(), true); err != nil {
 		return err
 	}
 	if v.cache.merged != before || hashRelease(v.list.release) == release {
 		return nil
 	}
-	next, _, err := tree.Merge(v.tree, tree.Input{Release: v.list.release})
+	next, _, err := tree.Merge(v.tree, v.list.release.input(nil))
 	if err != nil {
 		return historyFailure(fmt.Errorf("engine: merging the release set into the cache's tree: %w", err), true)
 	}
@@ -537,10 +543,12 @@ func (v *Vault) heldMissing() bool {
 // publishes the rebuilt view, which forces the next write of the cache
 // (LR-10). The rows it could not read stay unmerged, and their shard
 // folders are listed by the same refresh, which merges a row found
-// delivered under any name. A rebuild that fails leaves the placeholder and
-// no tree, and the next refresh rebuilds with no wait. It reports whether
-// it published a view.
-func (v *Vault) rebuildInSession(ctx context.Context, wait bool) (published bool, err error) {
+// delivered under any name. The rebuilt tree's release state is settled
+// at now, the refresh's time, before it is published (Vault.settled; the
+// main Claude session's decision G1 of 2026-12-15). A rebuild that fails,
+// or whose settling fails, leaves the placeholder and no tree, and the next
+// refresh rebuilds with no wait. It reports whether it published a view.
+func (v *Vault) rebuildInSession(ctx context.Context, now time.Time, wait bool) (published bool, err error) {
 	if wait && v.tree != nil && v.heldMissing() {
 		return false, nil
 	}
@@ -552,6 +560,12 @@ func (v *Vault) rebuildInSession(ctx context.Context, wait bool) (published bool
 		v.tree = nil
 		return true, err
 	}
+	t, err := v.settled(v.tree, now)
+	if err != nil {
+		v.tree = nil
+		return true, err
+	}
+	v.tree = t
 	v.seen.each(func(r *seenRow) {
 		if r.unmerged() {
 			v.list.recheck[shardNames[r.id[0]]] = true
@@ -610,9 +624,9 @@ func (v *Vault) removeOldHistory() {
 // at its correct name, here and in the listing, and a copy of it under
 // another name once, in the listing. Rows that accepting the folder
 // dropped (M2R-8) are not merged. Then Finish derives every node once, with
-// the refused-version map, empty until slice 6, and the release set of the
-// orphan clock (orphans.go), the roots that the last whole full listing
-// released (listSession.startOrphans). While S4-7 holds the tree is built
+// the refused-version map, empty until slice 6, and the release state of
+// the orphan clock (orphans.go), the one the last whole full listing gave
+// (listSession.startOrphans). While S4-7 holds the tree is built
 // so too, from the seen set as loaded (the plan's 2.5), and holds no
 // segment the seen set lacks. The rebuild forces the next write of the
 // cache (cacheDue; LR-10). Only the context's end and a failure of the
@@ -646,7 +660,7 @@ func (v *Vault) rebuild(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	t, err := b.Finish(nil, v.list.release)
+	t, err := v.list.release.finish(b)
 	if err != nil {
 		return historyFailure(fmt.Errorf("engine: rebuilding the tree: %w", err), false)
 	}

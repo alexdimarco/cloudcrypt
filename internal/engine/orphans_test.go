@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -22,23 +23,29 @@ import (
 )
 
 // The device tags of the orphan clock's test: O writes the folders whose
-// parents have no version, R the record of one of those parents, and U a
-// segment that has nothing to do with them.
+// parents have no version, R the record of one of those parents, U a
+// segment that has nothing to do with them, and N the segment of the case
+// of a new root that takes room in the share, which puts P1 and N.
 const (
 	tagO byte = 0x0d
 	tagR byte = 0x0e
 	tagU byte = 0x0f
+	tagN byte = 0x10
 )
 
 // The fixture's orphan roots, C1 and C2, and the folders P1 and P2 that
-// hold them back, each node {tagO, n} by its last byte n.
+// hold them back, each node {tagO, n} by its last byte n; and N, under the
+// folder P3, which has no version either, the root that only the case of a
+// new root that takes room in the share plants, whose node id is less than
+// C2's.
 const (
 	orphanC1, orphanP1 byte = 1, 0x11
 	orphanC2, orphanP2 byte = 2, 0x12
+	orphanN, orphanP3  byte = 0, 0x13
 )
 
 // orphanParents gives the parent of each of the fixture's orphan roots.
-var orphanParents = map[byte]byte{orphanC1: orphanP1, orphanC2: orphanP2}
+var orphanParents = map[byte]byte{orphanC1: orphanP1, orphanC2: orphanP2, orphanN: orphanP3}
 
 // orphanPut returns a put of a folder node of its own, {tag, n}, under the
 // folder {tag, parent}, written at 1 (F-128).
@@ -304,14 +311,35 @@ func (x *orphanFix) wroteNothing() {
 //     same rules, and after a restart; once P1's segment brings C1 home, C2
 //     takes C1's room with the spell's time, stays under Recovered, and the
 //     spell ends;
+//   - a new orphan root that takes room in the share while the spell of
+//     roots past it is due (the main Claude session's decisions G1 and G2
+//     of 2026-12-15), the share lowered to one: 69 minutes on, C1 and C2,
+//     past the share, show under Recovered; then one segment brings P1, so
+//     C1 goes home and frees its room, and N, under the folder P3 that has
+//     no version, whose node id is less than C2's, so N takes that room:
+//     since the tree the clock last read did not report it, it takes the
+//     time now and waits its hour, and no view the refresh publishes shows
+//     it released, C2 staying past the share, under Recovered; at a whole
+//     full listing 59 minutes after N's first sight it waits, and at the
+//     next, ten minutes later, it shows under Recovered;
+//   - roots past the share, the share lowered to one, whose room frees
+//     while the device is off: P1's segment arrives before an Open, whose
+//     listing brings C1 home; the clock's first run of the session takes
+//     the tree that listing started from as the one it last read (decision
+//     G2 [judgement]), which reported C2, so C2 takes C1's room with the
+//     spell's time, stays under Recovered, and the spell ends;
 //   - many roots, 20,000 folders under 1,000 folders that have no version,
 //     the share lowered to 16 (decision F2 on finding
 //     orphan-tick-cost-scales-with-all-roots): a run of the clock at a full
 //     listing that changes nothing allocates under 64 KiB, and a first run
 //     of a new session over the same tree under 1 MiB, far less than one
 //     list of every root (runtime.MemStats.TotalAlloc, which does not
-//     depend on the machine's load); two hours on, a whole full listing
-//     releases every root, those past the share with the rest;
+//     depend on the machine's load); two hours on, the run of the clock
+//     that releases every root allocates under 64 KiB, its release state
+//     "every orphan root but these" naming at most the share (decision G1),
+//     and a whole full listing releases every root, those past the share
+//     with the rest, the session's release state then naming at most the
+//     share;
 //   - a folder stood in for, keys/, log/ and packs/ in turn (the plan's 3.2
 //     step 0): no listing during which it is counts, so both roots wait 70
 //     minutes on and 24 hours on, at full listings, whole or not; once the
@@ -355,13 +383,26 @@ func (x *orphanFix) wroteNothing() {
 // waits once it took C1's room); or keep no spell past the share across a
 // restart (the share case: C2 waits after the restart); or list every
 // orphan root at each run of the clock (the many roots' case: each run
-// allocates over 6 MB).
+// allocates over 6 MB); or give a root that takes room while a spell lasts
+// the spell's time though the tree the clock last read did not report it
+// as a root (the new root's case: N shows under Recovered 70 minutes on);
+// or publish a merge's step without settling its release state (the new
+// root's case: a view the refresh publishes 70 minutes on shows N
+// released); or take no tree as the one the clock last read at a session's
+// first run (the case of room at Open: C2 waits after the restart); or
+// release the roots past the share in the mode "only these", naming each,
+// as the clock did before decision G1 (the many roots' case: the run that
+// releases allocates over 64 KiB); or leave the mode out of the cache key's
+// Release (the share case: both roots wait after the restart, the cache's
+// tree taken as it is).
 func TestOrphanReleasedAfterHourAndFullListing(t *testing.T) {
 	t.Run("an hour and a full listing, then the parent", orphanHourAndFullListing)
 	t.Run("a shard folder of log/ that cannot be listed", func(t *testing.T) { orphanFolderNotReady(t, false) })
 	t.Run("a shard folder past the budget of folders that cannot be listed", func(t *testing.T) { orphanFolderNotReady(t, true) })
 	t.Run("a shard folder of packs/ that cannot be listed", orphanPacksNotReady)
 	t.Run("roots past the share", orphanPastShare)
+	t.Run("a new root that takes room in the share during a spell", orphanNewRootTakesRoom)
+	t.Run("roots past the share, room in the share at Open", orphanRoomAtOpen)
 	t.Run("many roots, the clock within its share", orphanClockWithinShare)
 	for _, c := range []struct {
 		name string
@@ -543,13 +584,104 @@ func orphanPastShare(t *testing.T) {
 	x.wroteNothing()
 }
 
+// orphanNewRootTakesRoom is the case of a new orphan root that takes room
+// in the share while the spell of roots past it is due (decisions G1 and
+// G2): the share lowered to one, C1 keeps its time and C2, past the share,
+// the spell's; one segment then brings P1, so C1 goes home, and N, whose
+// node id is less than C2's, so N takes C1's room. The tree the clock last
+// read did not report N, so N takes the time now and waits its hour, in
+// every view the refresh publishes, the view of the merge's step among
+// them, which the session settles before it publishes it.
+func orphanNewRootTakesRoom(t *testing.T) {
+	var mu sync.Mutex
+	var views []*Snapshot
+	x := newOrphanFix(t, "orphans new root takes room", func(o *Options) {
+		o.shares = lowShares(o, func(sh *timerShares) { sh.orphanRoots = 1 })
+		o.published = func(s *Snapshot) {
+			mu.Lock()
+			defer mu.Unlock()
+			views = append(views, s)
+		}
+	})
+	t0 := fakeEpoch
+	x.at(69 * time.Minute)
+	x.released("69 minutes on", orphanC1, orphanC2)
+	x.over("69 minutes on", 1, t0)
+	seg := x.lv.tv.segmentOf(x.lv.k1, tagN, 1, [32]byte{}, folderPut(tagO, orphanP1, 1), orphanPut(tagO, orphanN, orphanP3))
+	plantFile(t, x.root, "log/"+segName(seg), seg)
+	mu.Lock()
+	views = nil
+	mu.Unlock()
+	x.at(70 * time.Minute)
+	mu.Lock()
+	during := slices.Clone(views)
+	mu.Unlock()
+	if len(during) == 0 {
+		t.Fatal("70 minutes on, the refresh published no view; want the view of its merge's step at least")
+	}
+	for i, s := range during {
+		if view, ok := s.Node(format.NodeID{tagO, orphanN}); ok && (view.Shown || !view.Waiting) {
+			t.Errorf("70 minutes on, view %d of the %d the refresh published shows N shown %v, in Recovered %v, waiting %v; want it waiting in each", i+1, len(during), view.Shown, view.InRecovered, view.Waiting)
+		}
+	}
+	x.home("70 minutes on, P1 arrived", orphanC1)
+	x.waits("70 minutes on, N in C1's room", orphanN)
+	x.released("70 minutes on, C2 still past the share", orphanC2)
+	x.holds("70 minutes on", t0.Add(69*time.Minute), map[byte]time.Time{orphanN: t0.Add(70 * time.Minute)})
+	x.over("70 minutes on", 1, t0)
+	x.at(129 * time.Minute)
+	x.waits("129 minutes on, at a whole full listing 59 minutes after N's first sight", orphanN)
+	x.released("129 minutes on", orphanC2)
+	x.at(139 * time.Minute)
+	x.released("139 minutes on, at the next whole full listing", orphanN, orphanC2)
+	x.wroteNothing()
+}
+
+// orphanRoomAtOpen is the case of roots past the share, the share lowered
+// to one, whose room frees while the device is off: P1's segment arrives
+// before the next Open, whose listing brings C1 home. The clock's first run
+// of the session takes the tree that listing started from, the cache's,
+// as the one it last read (decision G2 [judgement]), which reported C2, so
+// C2 takes C1's room with the spell's time and stays under Recovered.
+func orphanRoomAtOpen(t *testing.T) {
+	x := newOrphanFix(t, "orphans room at Open", func(o *Options) {
+		o.shares = lowShares(o, func(sh *timerShares) { sh.orphanRoots = 1 })
+	})
+	t0 := fakeEpoch
+	x.at(69 * time.Minute)
+	x.released("69 minutes on", orphanC1, orphanC2)
+	x.v.Close()
+	plantFile(t, x.root, "log/"+segName(x.parent), x.parent)
+	x.clock.Set(t0.Add(75 * time.Minute))
+	x.v = mustOpen(t, x.s, x.lv.u, x.o)
+	x.home("after a restart at which P1's segment arrived", orphanC1)
+	x.released("after a restart at which P1's segment arrived, C2 in C1's room", orphanC2)
+	x.holds("after the restart", t0.Add(75*time.Minute), map[byte]time.Time{orphanC2: t0})
+	x.over("after the restart", 0, time.Time{})
+	x.wroteNothing()
+}
+
+// clockRelease returns the mode of the release state that the orphan
+// clock's last run decided (listSession.releaseNext), and how many roots
+// its set names, or false and -1 when the run decided none; and the same of
+// the state the session's tree holds (listSession.release).
+func clockRelease(ls *listSession) (nextAllBut bool, nextNamed int, allBut bool, named int) {
+	nextNamed = -1
+	if ls.releaseNext != nil {
+		nextAllBut, nextNamed = ls.releaseNext.allBut, len(ls.releaseNext.roots)
+	}
+	return nextAllBut, nextNamed, ls.release.allBut, len(ls.release.roots)
+}
+
 // orphanClockWithinShare is the case of many roots: 20,000 folders under
 // 1,000 folders that have no version, the share lowered to 16. The clock's
 // memory stays within the share, measured by the bytes it allocates
 // (runtime.MemStats.TotalAlloc), which do not depend on the machine's load:
 // a run at a full listing that changes nothing, and a first run of a new
 // session over the same tree, each allocate far less than one list of
-// every root; and two hours on, a whole full listing releases every root.
+// every root; and two hours on, the run that releases every root, its
+// release state naming at most the share (decision G1), and a whole full
+// listing releases every root.
 func orphanClockWithinShare(t *testing.T) {
 	const roots, parents, share = 20_000, 1_000, 16
 	lv := newListingVault(t, "orphans many")
@@ -587,8 +719,17 @@ func orphanClockWithinShare(t *testing.T) {
 	if steady > 64<<10 || first > 1<<20 || len(ls.orphans) != share || ls.orphanOver != roots-share {
 		t.Errorf("a run that changes nothing allocated %d bytes, a first run %d, timing %d roots with %d past the share; want under 64 KiB and 1 MiB, %d and %d", steady, first, len(ls.orphans), ls.orphanOver, share, roots-share)
 	}
+	releasing := allocated(&lister{v: v, ls: v.list, now: fakeEpoch.Add(2 * time.Hour)})
+	nextAllBut, nextNamed, _, _ := clockRelease(v.list)
+	t.Logf("two hours on, the run that releases every root allocated %d bytes; its release state: every orphan root but these %v, naming %d", releasing, nextAllBut, nextNamed)
+	if releasing > 64<<10 || !nextAllBut || nextNamed < 0 || nextNamed > share {
+		t.Errorf("two hours on, the run that releases every root allocated %d bytes, its release state every orphan root but these %v, naming %d; want under 64 KiB, true, at most the share of %d", releasing, nextAllBut, nextNamed, share)
+	}
 	clock.Set(fakeEpoch.Add(2 * time.Hour))
 	mustRefresh(t, v)
+	if _, _, allBut, named := clockRelease(v.list); !allBut || named > share {
+		t.Errorf("two hours on, the session's release state is every orphan root but these %v, naming %d; want true, at most the share of %d", allBut, named, share)
+	}
 	for _, i := range []int{0, roots / 2, roots - 1} {
 		if view, ok := v.Snapshot().Node(node(1, i)); !ok || !view.InRecovered || view.Waiting {
 			t.Errorf("two hours on, at a whole full listing, root %d shows in Recovered %v, waiting %v (%v); want it released", i, view.InRecovered, view.Waiting, ok)

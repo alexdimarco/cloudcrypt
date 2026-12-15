@@ -158,7 +158,7 @@ func (v *Vault) Refresh(ctx context.Context) (changed bool, err error) {
 		}
 	}
 	if v.rebuildDue() {
-		rebuilt, err := v.rebuildInSession(ctx, true)
+		rebuilt, err := v.rebuildInSession(ctx, now, true)
 		changed = changed || rebuilt
 		if err != nil {
 			return changed, err
@@ -307,7 +307,7 @@ func (v *Vault) refreshFolder(ctx context.Context, now time.Time, atOpen bool, a
 		}
 	}
 	clear(v.stopped)
-	merged, err := v.merge(ctx, pend, atOpen)
+	merged, err := v.merge(ctx, pend, now, atOpen)
 	return published || merged, err
 }
 
@@ -373,8 +373,12 @@ const stepRecords = 16
 //     a published step ends only at a segment boundary and every view holds
 //     each segment's records all or none (LR-2; F-116): a segment of more
 //     records, as an import, is a step of its own (LR-2's residual). Each
-//     step is given the whole release set the tree holds, so the orphan
-//     roots it names stay released (tree.Input; orphans.go). A
+//     step is given the whole release state the tree holds, so the orphan
+//     roots it releases stay released (tree.Input; orphans.go); and, before
+//     it is published, its release state is settled at now, the listing's
+//     time, so that no view shows released a new root that the orphan
+//     clock holds back (Vault.settled; the main Claude session's decision
+//     G1 of 2026-12-15). A
 //     segment that cannot be read or opened now stays in the seen set,
 //     unmerged, and its shard folder of log/ is listed at the next refresh
 //     (listSession.recheck), so that the listing classes its file again
@@ -402,7 +406,7 @@ const stepRecords = 16
 // next refresh rebuilds the tree, or Open at once, which the failure asks
 // for (layout L-5; rebuildDue; the plan's 3.3 and 3.4, "When"). It reports
 // whether it published a view.
-func (v *Vault) merge(ctx context.Context, pend map[wire.ObjectID]*pendingSeg, atOpen bool) (published bool, err error) {
+func (v *Vault) merge(ctx context.Context, pend map[wire.ObjectID]*pendingSeg, now time.Time, atOpen bool) (published bool, err error) {
 	if len(pend) == 0 {
 		return false, nil
 	}
@@ -435,9 +439,14 @@ func (v *Vault) merge(ctx context.Context, pend map[wire.ObjectID]*pendingSeg, a
 			return nil
 		}
 		if len(step) > 0 {
-			next, _, err := tree.Merge(cur, tree.Input{Add: step, Release: v.list.release})
+			next, _, err := tree.Merge(cur, v.list.release.input(step))
 			if err != nil {
 				return historyFailure(fmt.Errorf("engine: merging segments: %w", err), true)
+			}
+			if !atOpen {
+				if next, err = v.settled(next, now); err != nil {
+					return err
+				}
 			}
 			cur = next
 		}

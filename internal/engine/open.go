@@ -1122,6 +1122,10 @@ func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha
 		v.abandon()
 		return nil, err
 	}
+	// The orphan clock's first run takes the tree Open's listing starts
+	// from as the one it last read (orphans.go; the main Claude session's
+	// decision G2 of 2026-12-15).
+	v.list.orphanStart = v.tree
 	if err := v.cleanFacts(op.ctx); err != nil {
 		v.abandon()
 		return nil, err
@@ -1142,6 +1146,16 @@ func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha
 			return nil, err
 		}
 	}
+	// The one view Open publishes has its release state settled: a rebuild
+	// at Open, or a merge after the listing's end of the rows a stopped
+	// merge left, can bring a root that the orphan clock holds back
+	// (Vault.settled; the main Claude session's decision G1 of 2026-12-15).
+	t, err := v.settled(v.tree, op.now)
+	if err != nil {
+		v.abandon()
+		return nil, err
+	}
+	v.tree = t
 	v.publishView(v.tree)
 	v.publishKeys(res)
 	return v, nil

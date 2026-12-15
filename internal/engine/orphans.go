@@ -62,18 +62,18 @@ import (
 // time of the last whole full listing is then set back to now (design 6.4),
 // and the root waits again until a whole full listing runs an hour after its
 // first sight (finding clock-back-unreleases of the review of part 8). The
-// release set is a whole set, given to every tree.Input and to the rebuild's
-// tree.Builder.Finish (design 3.2), so every view a refresh publishes keeps
-// the roots released; the clock runs once each listing ends, and its release
-// is merged, and published, only once timers holds what it rests on (design
-// 6.3), so a restart keeps it: at Open the rebuild takes the roots that the
-// last whole full listing released, and Open's own listing, which is full
-// and tries every shard folder, the others.
+// release state is whole, given to every tree.Input and to the rebuild's
+// tree.Builder (design 3.2), so every view a refresh publishes keeps the
+// roots released; the clock runs once each listing ends, and its release is
+// merged, and published, only once timers holds what it rests on (design
+// 6.3), so a restart keeps it: at Open the rebuild takes the state that the
+// last whole full listing gave, and Open's own listing, which is full and
+// tries every shard folder, the rest.
 //
 // The roots that keep a time of their own are at most S4-10's share of the
 // kind (timerShares.orphanRoots), and the clock holds memory for them alone:
 // it asks the tree whether each is still a root (tree.Snapshot.IsOrphanRoot)
-// and counts the others, and pages through them in bounded pages
+// and counts the others, and finds the least of them in one bounded page
 // (tree.Snapshot.OrphanRootsAfter), never holding a list of every root. A
 // root past the share keeps no time of its own: the roots past it share one
 // first-seen time, when the current spell of roots past the share began
@@ -81,15 +81,59 @@ import (
 // so none waits for ever however many roots a writer with no key makes by
 // removing the segments that hold their parents (the main Claude session's
 // decision of 2026-12-14 on finding orphan-share-filled-by-writer-without-key);
-// a root that takes a time of its own while a spell lasts takes the spell's
-// time, so a root released with the others stays released, and a root first
-// seen during a spell may be released less than Limits.OrphanHold after its
-// own first sight [judgement]. The spell ends once no root is past the
-// share. Status counts the roots past the share in Overflow.Timers, and in
-// OrphansReleasedUnread those that a full listing released while a folder
-// could not be read. The release set names every root released, past the
-// share too, as the tree needs it; building it, when it changes, is the one
-// step whose memory is as large as the roots it releases.
+// so, while that spell is due, a root past the share is released at the
+// listing that first sees it (finding spell-releases-new-roots-at-once). A
+// root that takes room in the share while a spell lasts keeps the spell's
+// time only if the tree the clock last read already reported it as a root,
+// so that a root released with the others stays released; otherwise it
+// takes the time now, so that a new root that fits gets its hour (the main
+// Claude session's decision G2 of 2026-12-15). At a session's first run the
+// tree the clock last read is the one Open's listing started from, the
+// cache's or the rebuilt one [judgement: a root that the device's seen
+// segments held before the restart is not new]. The spell ends once no
+// root is past the share. Status counts the roots past the share in
+// Overflow.Timers, and in OrphansReleasedUnread those that a full listing
+// released while a folder could not be read.
+//
+// The release state names at most the share, whatever the number of roots
+// (the main Claude session's decision G1 of 2026-12-15, on findings
+// f1-release-set-names-every-root and release-set-peak-past-q3-margin):
+// while the spell is due it is "every orphan root but these"
+// (tree.Input.ReleaseAllBut), naming the roots that keep a time and are not
+// due yet; otherwise "only these", naming those that are due. Its map is
+// made new at each change and never changed, so the session and the tree
+// share one copy. In the first mode a merge's step releases at once a new
+// root that the clock may hold back, one that takes room in the share, so
+// the state is settled before each view of a step is published: the clock
+// runs on the step's tree, counting no listing, and its state is merged
+// first (Vault.settled).
+
+// releaseState is a release state of the orphan clock (decision G1): the
+// roots of the set and its mode, as tree.Input's Release and ReleaseAllBut
+// and tree.Builder's Finish or FinishAllBut take them. Its map is never
+// changed once made: the session and the tree share it. Its zero value
+// releases no root.
+type releaseState struct {
+	allBut bool
+	roots  map[tree.Root]bool
+}
+
+// releases reports whether the state releases orphan root rt.
+func (r releaseState) releases(rt tree.Root) bool { return r.roots[rt] != r.allBut }
+
+// input returns the merge's input of the records add with the state.
+func (r releaseState) input(add []tree.Entry) tree.Input {
+	return tree.Input{Add: add, Release: r.roots, ReleaseAllBut: r.allBut}
+}
+
+// finish ends b with the state, refusing no version (slice 6 fills the
+// refused-version map).
+func (r releaseState) finish(b *tree.Builder) (*tree.Snapshot, error) {
+	if r.allBut {
+		return b.FinishAllBut(nil, r.roots)
+	}
+	return b.Finish(nil, r.roots)
+}
 
 // orphanDue reports whether the orphan root first seen at first is due for
 // release, and whether a whole full listing released it (whole), with hold
@@ -101,24 +145,38 @@ func (ls *listSession) orphanDue(first int64, hold, grace time.Duration) (due, w
 	return whole || ls.lastTried >= first+int64(max(grace, hold)), whole
 }
 
-// startOrphans sets, at Open, before the rebuild, the release set that the
-// rebuild and the merges of Open's listing are given: the roots of
-// timers.OrphanRoots, as newListSession loaded them, that the last whole
-// full listing released (timers.LastFullListing), a time ahead of now being
-// set to now first, as after the clock went back (design 6.4). The roots
-// that a full listing released because it tried every folder, and the roots
-// past the share, which only the tree names, are released again once Open's
-// listing ends, before Open publishes its one view: the listing is full and
-// tries every shard folder, none being not ready yet in the session.
+// releaseOf returns the release state the clock's times give (decision G1):
+// with allBut, while the spell of roots past the share is due, every orphan
+// root but those that keep a time and are not due; otherwise only those
+// that keep a time and are due. Its map is new, and at most the share.
+func (ls *listSession) releaseOf(allBut bool, lim Limits) releaseState {
+	roots := map[tree.Root]bool{}
+	for rt, first := range ls.orphans {
+		if due, _ := ls.orphanDue(first, lim.OrphanHold, lim.Grace); due != allBut {
+			roots[rt] = true
+		}
+	}
+	return releaseState{allBut: allBut, roots: roots}
+}
+
+// startOrphans sets, at Open, before the rebuild, the release state that
+// the rebuild and the merges of Open's listing are given: the one the times
+// of timers give as newListSession loaded them, by the last whole full
+// listing (timers.LastFullListing), a time ahead of now being set to now
+// first, as after the clock went back (design 6.4); so the roots past the
+// share are released at once when their spell is due (decision G1). The
+// roots that a full listing released because it tried every folder are
+// released again once Open's listing ends, before Open publishes its one
+// view: the listing is full and tries every shard folder, none being not
+// ready yet in the session.
 func (ls *listSession) startOrphans(now time.Time, lim Limits) {
 	ls.lastWhole = min(ls.lastWhole, max(now.UnixNano(), 1))
 	ls.orphanSpell = min(ls.orphanSpell, max(now.UnixNano(), 1))
-	ls.release = map[tree.Root]bool{}
-	for rt, first := range ls.orphans {
-		if due, _ := ls.orphanDue(first, lim.OrphanHold, lim.Grace); due {
-			ls.release[rt] = true
-		}
+	spellDue := false
+	if ls.orphanSpell != 0 {
+		spellDue, _ = ls.orphanDue(ls.orphanSpell, lim.OrphanHold, lim.Grace)
 	}
+	ls.release = ls.releaseOf(spellDue, lim)
 }
 
 // countListing notes, once a listing of log/ and packs/ ended, what it was
@@ -139,28 +197,32 @@ func (l *lister) countListing(counted bool) {
 }
 
 // tickOrphans runs the orphan clock once a listing of log/ and packs/
-// ended (listFolder), on the tree it merged into, when that tree is not the
-// one the clock last read or the listing counted (countListing), within
-// S4-10's share of the kind and with memory for that share alone: each
-// orphan root that keeps a time keeps it while the tree reports it
+// ended (listFolder), on the tree it merged into (tickOrphansOn).
+func (l *lister) tickOrphans(counted bool) { l.tickOrphansOn(l.v.tree, counted) }
+
+// tickOrphansOn runs the orphan clock on tree t, when t is not the one the
+// clock last read or the listing counted (countListing), within S4-10's
+// share of the kind and with memory for that share alone: each orphan root
+// that keeps a time keeps it while the tree reports it
 // (tree.Snapshot.IsOrphanRoot), a time ahead of now being set to now, as
-// after the clock went back (design 6.4), and loses it once the tree reports
-// it no more, as when its parent arrived; the tree counts the other roots
-// (tree.Snapshot.OrphanRootsAfter), and while the share has room the least
-// of them, in the order of node id and then parent id, take the time now,
-// or the spell's time while a spell of roots past the share lasts. The
-// roots still past the share are counted (orphanOver) and share the spell's
-// time, which begins now when the first goes past the share
-// (timers.OrphanOverflowSince) and ends once none is. The release set that
-// the times give (orphanDue) waits in releaseNext, when it differs from the
-// tree's, until timers is saved (Vault.releaseRoots); the clock finds
-// whether it differs without building it, and builds it only then, with
-// every root past the share when their spell's time is due (releaseOver).
-// Timers is saved again (listsDirty) once a root, a time, the spell, or what
-// a root is released by changed, so a restart finds the last whole full
-// listing that released one.
-func (l *lister) tickOrphans(counted bool) {
-	ls, t := l.ls, l.v.tree
+// after the clock went back (design 6.4), and loses it once the tree
+// reports it no more, as when its parent arrived; the tree counts the other
+// roots (tree.Snapshot.OrphanRootsAfter), and while the share has room the
+// least of them, in the order of node id and then parent id, take a time
+// of their own: the time now, or, while a spell of roots past the share
+// lasts, the spell's time for a root that the tree the clock last read
+// already reported (decision G2). The roots still past the share are
+// counted (orphanOver) and share the spell's time, which begins now when the
+// first goes past the share (timers.OrphanOverflowSince) and ends once none
+// is. The release state that the times give (releaseOf) waits in
+// releaseNext, when it differs from the tree's, until timers is saved
+// (Vault.releaseRoots), or until a step is settled (Vault.settled); the
+// clock finds whether it differs without building it. Timers is saved again
+// (listsDirty) once a root, a time, the spell, or what a root is released
+// by changed, so a restart finds the last whole full listing that released
+// one.
+func (l *lister) tickOrphansOn(t *tree.Snapshot, counted bool) {
+	ls := l.ls
 	now := max(l.now.UnixNano(), 1)
 	back := ls.lastWhole > now || ls.orphanSpell > now
 	if back {
@@ -171,7 +233,11 @@ func (l *lister) tickOrphans(counted bool) {
 	if t == nil || t == ls.orphanTree && !counted && !back {
 		return
 	}
-	ls.orphanTree = t
+	last := ls.orphanTree
+	if last == nil {
+		last = ls.orphanStart
+	}
+	ls.orphanTree, ls.orphanStart = t, nil
 	for rt, first := range ls.orphans {
 		switch {
 		case !t.IsOrphanRoot(rt):
@@ -190,9 +256,12 @@ func (l *lister) tickOrphans(counted bool) {
 		// The least roots that keep no time are among the least room
 		// roots past those that keep one.
 		page, _ := t.OrphanRootsAfter(nil, room+len(ls.orphans))
-		first := cmp.Or(ls.orphanSpell, now)
 		for _, rt := range page {
 			if _, ok := ls.orphans[rt]; !ok && room > 0 {
+				first := now
+				if ls.orphanSpell != 0 && last != nil && last.IsOrphanRoot(rt) {
+					first = ls.orphanSpell
+				}
 				ls.orphans[rt] = first
 				room--
 				over--
@@ -214,23 +283,20 @@ func (l *lister) tickOrphans(counted bool) {
 	if over > 0 {
 		overDue, overWhole = ls.orphanDue(ls.orphanSpell, lim.OrphanHold, lim.Grace)
 	}
-	due, whole, differ := 0, 0, false
+	// The state differs from the tree's when its mode does, or when a root
+	// that keeps a time is named by one set and not the other; the next
+	// set names only roots that keep a time, so one of the tree's that
+	// keeps none, or no more, shows as a set of another size.
+	due, whole, named := 0, 0, 0
+	differ := overDue != ls.release.allBut
 	for rt, first := range ls.orphans {
 		d, w := ls.orphanDue(first, lim.OrphanHold, lim.Grace)
 		due, whole = due+b2i(d), whole+b2i(w)
-		differ = differ || d != ls.release[rt]
+		in := d != overDue
+		named += b2i(in)
+		differ = differ || in != ls.release.roots[rt]
 	}
-	// The release set holds the roots past the share that it should when
-	// it holds over roots that keep no time, each still a root, and they are
-	// due; none when they are not.
-	untimed := 0
-	for rt := range ls.release {
-		if _, ok := ls.orphans[rt]; !ok {
-			untimed++
-			differ = differ || !overDue || !t.IsOrphanRoot(rt)
-		}
-	}
-	differ = differ || overDue && untimed != over
+	differ = differ || named != len(ls.release.roots)
 	if overDue {
 		due += over
 	}
@@ -243,34 +309,8 @@ func (l *lister) tickOrphans(counted bool) {
 	}
 	ls.releaseNext = nil
 	if differ {
-		next := make(map[tree.Root]bool, due)
-		for rt, first := range ls.orphans {
-			if d, _ := ls.orphanDue(first, lim.OrphanHold, lim.Grace); d {
-				next[rt] = true
-			}
-		}
-		if overDue {
-			ls.releaseOver(t, next, max(share, 1024))
-		}
-		ls.releaseNext = next
-	}
-}
-
-// releaseOver adds to next every root of t that keeps no time, the roots
-// past S4-10's share, paging through t's roots page roots at a time.
-func (ls *listSession) releaseOver(t *tree.Snapshot, next map[tree.Root]bool, page int) {
-	var after *tree.Root
-	for {
-		roots, _ := t.OrphanRootsAfter(after, page)
-		for _, rt := range roots {
-			if _, ok := ls.orphans[rt]; !ok {
-				next[rt] = true
-			}
-		}
-		if len(roots) < page {
-			return
-		}
-		after = &roots[len(roots)-1]
+		next := ls.releaseOf(overDue, lim)
+		ls.releaseNext = &next
 	}
 }
 
@@ -307,48 +347,45 @@ func (ls *listSession) loadOrphans(t *state.Timers) {
 	ls.lastWhole, ls.orphanSpell = t.LastFullListing, t.OrphanOverflowSince
 }
 
-// releasedUnread counts the roots of the tree's release set that no whole
-// full listing released, a full listing that tried every shard folder
-// having released them while some could not be read
-// (Status.OrphansReleasedUnread): each that keeps a time by that time, and
-// each past the share by the time of their spell.
+// releasedUnread counts the roots that the tree's release state releases
+// and that no whole full listing released, a full listing that tried every
+// shard folder having released them while some could not be read
+// (Status.OrphansReleasedUnread): each that keeps a time by that time, and,
+// in the mode "every orphan root but these", the roots past the share by
+// the time of their spell.
 func (ls *listSession) releasedUnread(lim Limits) int {
-	overWhole := true
-	if ls.orphanSpell != 0 {
-		_, overWhole = ls.orphanDue(ls.orphanSpell, lim.OrphanHold, lim.Grace)
-	}
 	n := 0
-	for rt := range ls.release {
-		first, ok := ls.orphans[rt]
-		switch {
-		case !ok:
-			n += b2i(!overWhole)
-		default:
-			_, whole := ls.orphanDue(first, lim.OrphanHold, lim.Grace)
-			n += b2i(!whole)
+	for rt, first := range ls.orphans {
+		if _, whole := ls.orphanDue(first, lim.OrphanHold, lim.Grace); !whole && ls.release.releases(rt) {
+			n++
+		}
+	}
+	if ls.release.allBut && ls.orphanSpell != 0 {
+		if _, whole := ls.orphanDue(ls.orphanSpell, lim.OrphanHold, lim.Grace); !whole {
+			n += ls.orphanOver
 		}
 	}
 	return n
 }
 
-// releaseRoots merges the release set that the orphan clock's last run
+// releaseRoots merges the release state that the orphan clock's last run
 // decided (listSession.releaseNext) into the session's tree, once timers
 // holds what it rests on (saveListing; design 6.3), and publishes the view,
 // but at Open, which publishes once at its end; the tree spills its overlay
 // once it reaches tree.OverlayCap, as a merge's step does (Vault.merge). A
 // failed read or write of the history file stops the refresh, the tree
-// keeping its release set until the next listing's end tries again
+// keeping its release state until the next listing's end tries again
 // (historyFailure). It reports whether it published a view.
 func (v *Vault) releaseRoots(atOpen bool) (published bool, err error) {
 	ls := v.list
 	if ls.releaseNext == nil || v.tree == nil {
 		return false, nil
 	}
-	next, _, err := tree.Merge(v.tree, tree.Input{Release: ls.releaseNext})
+	next, _, err := tree.Merge(v.tree, ls.releaseNext.input(nil))
 	if err != nil {
 		return false, historyFailure(fmt.Errorf("engine: releasing orphan roots: %w", err), true)
 	}
-	ls.release, ls.releaseNext = ls.releaseNext, nil
+	ls.release, ls.releaseNext = *ls.releaseNext, nil
 	v.tree, ls.orphanTree = next, next
 	if !atOpen {
 		v.publishView(next)
@@ -367,4 +404,35 @@ func (v *Vault) releaseRoots(atOpen bool) (published bool, err error) {
 		}
 	}
 	return published, nil
+}
+
+// settled returns tree t, which a merge's step or a rebuild during the
+// session made, with the release state settled before a view of it is
+// published (decision G1): while the session's state releases every orphan
+// root but those it names, the step released at once each new root, which
+// the clock holds back when it takes room in the share (decision G2), so
+// the clock runs on t, counting no listing (tickOrphansOn), and the state
+// it decides, when it differs, is merged into t. The clock then holds roots
+// back, or changes what no view shows, the roots of a spell that ended all
+// keeping a time, and releases none that t holds back, so the merge rests on
+// nothing timers lacks: a root it holds back that a restart forgets is held
+// again, from a later first-seen time [judgement]. In the mode "only these"
+// a new root waits for the clock, so t is settled already. A failed read or
+// write of the history file returns its error, t not to be published.
+func (v *Vault) settled(t *tree.Snapshot, now time.Time) (*tree.Snapshot, error) {
+	ls := v.list
+	if !ls.release.allBut || t == nil {
+		return t, nil
+	}
+	(&lister{v: v, ls: ls, now: now}).tickOrphansOn(t, false)
+	if ls.releaseNext == nil {
+		return t, nil
+	}
+	next, _, err := tree.Merge(t, ls.releaseNext.input(nil))
+	if err != nil {
+		return nil, historyFailure(fmt.Errorf("engine: settling the release of orphan roots: %w", err), true)
+	}
+	ls.release, ls.releaseNext = *ls.releaseNext, nil
+	ls.orphanTree = next
+	return next, nil
 }
