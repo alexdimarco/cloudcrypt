@@ -180,6 +180,14 @@ type WaitingFacts struct {
 	// across restarts (the slice 4 plan's sub-step 10); those past S4-10's
 	// share of timers.WaitingForKey are counted in Overflow.Timers instead.
 	// A segment that merges once an Unlock brings its key counts no more.
+	// A seen segment whose records the tree does not hold and that no key
+	// held opens, as a rebuild in a session given only an older key leaves
+	// one, is counted neither here nor anywhere else: only two keys of a
+	// vault reach it, as after a key replacement (M7), so it waits
+	// unreported until then (finding forkey-skips-seen-segments-without-key
+	// of the review of the slice 4 plan's sub-step 10, and the main Claude
+	// session's note (c) of 2026-12-15, filed with the plan's question
+	// Q32 (b)).
 	ForKey WaitCount
 	// RetiredKey: segments that open under a key the device holds that is
 	// not current, a retired one, and that are not in the seen set, so not
