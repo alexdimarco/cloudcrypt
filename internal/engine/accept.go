@@ -17,8 +17,13 @@ package engine
 // S4-7's session trust (the main Claude session's decisions J14 and J16 of
 // 2026-12-15); and the rest of step 7 (accept7.go). Ported onto sub-steps
 // 8 to 10 on 2026-12-15: the other-vault fact is the session's
-// (Vault.otherVault). Not here: sub-step 9's unpublished rebuild
-// (rebuildInSession): AcceptFolder ends with rebuild and publishView.
+// (Vault.otherVault); planNow rebuilds before it lists when a failure of
+// the history file asks for it, as a refresh does, and waits while that
+// rebuild waits; stateRefusal lets sub-step 9's cache and history file of
+// a newer schema pass, as timers; and the swap of rings publishes the copy
+// that Read uses again (sub-step 10). Not here: sub-step 9's unpublished
+// rebuild (rebuildInSession): AcceptFolder ends with rebuild and
+// publishView.
 
 import (
 	"bytes"
@@ -168,6 +173,13 @@ type AcceptedSegment struct {
 // and the text are the main Claude session's to confirm].
 var ErrUncheckable = errors.New("engine: this device cannot check the key against its own records of the vault's keys")
 
+// errPlanAwaitsRebuild: a rebuild of the tree during the session failed on
+// the history file, and the next try waits until Limits.FullListing has
+// passed since (rebuildInSession; the main Claude session's decision G6 of
+// 2026-12-15), so no tree stands for the plan's listing to merge into
+// (planNow), given as an error of class wire.Waiting.
+var errPlanAwaitsRebuild = errors.New("engine: accepting the folder waits for the tree's rebuild after a failure of this device's state; try again later")
+
 // maxSetAside is Rule E's budget of set-aside entries (the plan's 5.4).
 var maxSetAside = 16384
 
@@ -245,6 +257,22 @@ func (v *Vault) planNow(ctx context.Context) (*planned, error) {
 	v.list.fullNext = true
 	if _, err := v.refreshKeys(ctx, now); err != nil {
 		return nil, err
+	}
+	// A failure of the history file asks for a rebuild, which a refresh
+	// makes before it lists (Refresh, rebuildDue): a rebuild during the
+	// session that failed left no tree, which no merge can take (ported
+	// onto sub-step 9; the main Claude session's decision J32 of
+	// 2026-12-15). As at a refresh, a rebuild that a failure of the history
+	// file ended waits out its time, no tree standing meanwhile (decisions
+	// G6 and G26); a refresh then lists nothing, and the plan, which needs
+	// its listing, waits too.
+	if v.rebuildDue() {
+		if _, err := v.rebuildInSession(ctx, now, true); err != nil {
+			return nil, err
+		}
+		if v.tree == nil {
+			return nil, waiting(errPlanAwaitsRebuild)
+		}
 	}
 	if _, err := v.refreshFolder(ctx, now, false, nil); err != nil {
 		return nil, err
@@ -720,7 +748,10 @@ var keyStateFiles = []string{"anchors", "keyfiles"}
 func (v *Vault) stateRefusal() error {
 	var newer []string
 	for _, n := range v.ss.newer {
-		if n != "timers" && !strings.HasPrefix(n, "sentinel/") {
+		// The rebuildable files: timers, sentinel/xx, and sub-step 9's cache
+		// and history file, which a session never writes while they are of
+		// a newer schema (loadCache, openHistory; ported onto sub-step 9).
+		if n != "timers" && !strings.HasPrefix(n, "sentinel/") && n != cacheFile && n != historyFile {
 			newer = append(newer, n)
 		}
 	}
@@ -854,6 +885,13 @@ func (v *Vault) AcceptFolder(ctx context.Context, u Unlocker, p AcceptPlan) (res
 		// swap comes before the rebuild's saves, so the key session that
 		// goes on is the one told what keyfiles holds.
 		v.keys, v.ring, ap.ring = ap.ks, ap.ring, v.ring
+		// The copy of the ring that Read and MatchContent use (readRing) is
+		// taken again from the ring that goes on, and the old ring's copy
+		// wiped, at the swap: keyRing.order numbers each ring's keys from
+		// 1, so the two rings can share a fingerprint, and publishReadRing
+		// would then keep the old ring's copy (ported onto sub-step 10).
+		v.rorder = nil
+		v.publishReadRing()
 		if err := v.keyStateRebuild(live, a, pl.copies); err != nil {
 			return AcceptResult{}, err
 		}
