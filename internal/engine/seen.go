@@ -865,6 +865,9 @@ func (f *tagFold) apply(t *state.SeenTags, budget int) (*state.SeenTags, int) {
 type withheldTag struct {
 	seq   uint64
 	first int64
+	// epoch is the run of withhold that last found the tag withheld
+	// (listSession.withheldEpoch).
+	epoch uint64
 }
 
 // withhold is withholding (F-233; design 5.6; the slice 4 plan's 3.2 step
@@ -886,11 +889,20 @@ type withheldTag struct {
 // S4-10's share of the kind (timerShares.withheld), while it stays
 // withheld, whatever higher sequence number the seen lists name meanwhile,
 // across restarts (timers.Withheld); one past the share keeps no time and is
-// counted in Status.Overflow.Timers. A tag no longer withheld, or no longer
-// in seen/tags, whose budget dropped it (the plan's 5.7), loses its time.
-// Status counts the tags withheld and reports them after Limits.Grace
+// counted in Status.Overflow.Timers, the least tags by their bytes taking
+// the room that frees. A tag no longer withheld, or no longer in seen/tags,
+// whose budget dropped it (the plan's 5.7), loses its time. Status counts
+// the tags withheld and reports them after Limits.Grace
 // (Status.Waiting.Withheld). It never makes a view report-only: this device
 // never saw those segments (design 6.6, C7; M2-D33).
+//
+// It holds no map or list of every tag withheld: each run marks the tags
+// the session keeps with its epoch, counts the others, and gathers only the
+// least of them that the share has room for, so a run that finds nothing
+// new allocates nothing for the tags, and the facts' list of their times is
+// built again only once they changed (listSession.withheldTimes; finding
+// withheld-share-allocs-every-refresh of the reviews of the plan's sub-step
+// 8, parts 6 and 7).
 func (l *lister) withhold() {
 	ls := l.ls
 	reach := map[[16]byte]uint64{}
@@ -908,39 +920,88 @@ func (l *lister) withhold() {
 		note(m.chain)
 	}
 	now := max(l.now.UnixNano(), 1)
-	withheld := map[[16]byte]uint64{}
+	withheld := func(e *state.SeenTag) bool {
+		return e.HighestNamed > e.HighestSeq && reach[e.Tag] < e.HighestNamed
+	}
+	var tags []state.SeenTag
 	if t := l.ss.seenTags; t != nil {
-		for _, e := range t.Tags {
-			if e.HighestNamed > e.HighestSeq && reach[e.Tag] < e.HighestNamed {
-				withheld[e.Tag] = e.HighestNamed
-			}
+		tags = t.Tags
+	}
+	ls.withheldEpoch++
+	fresh := 0
+	for i := range tags {
+		e := &tags[i]
+		if !withheld(e) {
+			continue
+		}
+		w := ls.withheld[e.Tag]
+		if w == nil {
+			fresh++
+			continue
+		}
+		w.epoch = ls.withheldEpoch
+		if w.seq != e.HighestNamed || w.first > now {
+			// A time ahead of now, after the clock went back, is set to now
+			// (design 6.4).
+			w.seq, w.first = e.HighestNamed, min(w.first, now)
+			ls.withheldChanged()
 		}
 	}
 	for tag, w := range ls.withheld {
-		named, ok := withheld[tag]
-		switch {
-		case !ok:
+		if w.epoch != ls.withheldEpoch {
 			delete(ls.withheld, tag)
-		case w.seq != named || w.first > now:
-			// A time ahead of now, after the clock went back, is set to now
-			// (design 6.4).
-			w.seq, w.first = named, min(w.first, now)
-		default:
-			continue
+			ls.withheldChanged()
 		}
-		ls.listsDirty = true
 	}
 	share := l.v.o.timerShares().withheld
-	ls.withheldOver = 0
-	for _, tag := range slices.SortedFunc(maps.Keys(withheld), func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) }) {
-		if ls.withheld[tag] != nil {
-			continue
-		}
-		if len(ls.withheld) >= share {
-			ls.withheldOver++
-			continue
-		}
-		ls.withheld[tag] = &withheldTag{seq: withheld[tag], first: now}
-		ls.listsDirty = true
+	room := min(fresh, max(share-len(ls.withheld), 0))
+	ls.withheldOver = fresh - room
+	if room == 0 {
+		return
 	}
+	// The least room tags by their bytes among those new to the session,
+	// in a heap whose greatest is on top.
+	h := make([]state.SeenTag, 0, room)
+	less := func(a, b *state.SeenTag) bool { return bytes.Compare(a.Tag[:], b.Tag[:]) < 0 }
+	for i := range tags {
+		e := &tags[i]
+		if !withheld(e) || ls.withheld[e.Tag] != nil {
+			continue
+		}
+		switch {
+		case len(h) < room:
+			h = append(h, *e)
+			for j := len(h) - 1; j > 0 && less(&h[(j-1)/2], &h[j]); j = (j - 1) / 2 {
+				h[(j-1)/2], h[j] = h[j], h[(j-1)/2]
+			}
+		case less(e, &h[0]):
+			h[0] = *e
+			for j := 0; ; {
+				c := 2*j + 1
+				if c >= len(h) {
+					break
+				}
+				if c+1 < len(h) && less(&h[c], &h[c+1]) {
+					c++
+				}
+				if !less(&h[j], &h[c]) {
+					break
+				}
+				h[j], h[c] = h[c], h[j]
+				j = c
+			}
+		}
+	}
+	for i := range h {
+		ls.withheld[h[i].Tag] = &withheldTag{seq: h[i].HighestNamed, first: now, epoch: ls.withheldEpoch}
+	}
+	ls.withheldChanged()
+}
+
+// withheldChanged notes that the tags withholding found withheld, or their
+// times, changed: timers takes them at its next save (listsDirty), and the
+// facts build their list of first-seen times again (withheldTimes).
+func (ls *listSession) withheldChanged() {
+	ls.listsDirty = true
+	ls.withheldTimes = nil
 }

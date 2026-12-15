@@ -8,11 +8,13 @@ package engine
 
 import (
 	"crypto/sha256"
+	"runtime"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
+	"github.com/alexdimarco/cloudcrypt/internal/state"
 	"github.com/alexdimarco/cloudcrypt/internal/store"
 )
 
@@ -79,10 +81,10 @@ func (x *withFix) at(d time.Duration) {
 	mustRefresh(x.t, x.v)
 }
 
-// withheld fails unless Status counts n withheld tags, past bound of which
-// are past the grace, the oldest first seen at oldest when n > 0, and unless
-// the view is not report-only (F-233: warn-only) and timers keeps n
-// first-seen times of withheld tags, the oldest at oldest.
+// withheld fails unless Status counts n withheld tags, past of them past
+// the grace, the oldest first seen at oldest when n > 0, and unless the
+// view is not report-only (F-233: warn-only) and timers keeps n first-seen
+// times of withheld tags, the oldest at oldest.
 func (x *withFix) withheld(when string, n, past int, oldest time.Time) {
 	x.t.Helper()
 	w := x.v.Status().Waiting.Withheld
@@ -127,7 +129,15 @@ func (x *withFix) shows(when string, seq byte, want bool) {
 //   - B's 13 waiting for its key does not count: sealed under a key this
 //     device does not hold, its tag cannot be read, so B is withheld, and so
 //     it is once this device reads it: no unreadable segment of log/ counts
-//     for a tag it might be of.
+//     for a tag it might be of;
+//   - many tags, 20,000 that seen lists only name, each withheld (finding
+//     withheld-share-allocs-every-refresh): with S4-10's share of the kind
+//     at its default each keeps a time, and with the share lowered to 100
+//     the 100 least by their bytes keep one, the rest counted past it;
+//     either way the next refresh, which finds nothing new, allocates under
+//     4 KiB for withholding and the listing's facts together
+//     (runtime.MemStats.TotalAlloc, which does not depend on the machine's
+//     load).
 //
 // The rules it cites are the rules it checks besides withholding itself:
 // F-233 stays in ci/rules-later.txt until slice 6, which builds its hold and
@@ -138,18 +148,73 @@ func (x *withFix) shows(when string, seq byte, want bool) {
 //
 // Rules: F-108, F-036.
 // Break it by: make a withheld tag turn the view report-only (every step
-// at which a tag is withheld fails); or keep no chain fields in the rows of
-// held and retired segments (the held and retired cases fail); or count a
-// segment waiting for its key as one that may reach any tag (the key case
-// fails); or give a withheld tag the time of each listing that finds it so
-// (the steps at 24 hours and after the restart fail); or keep a tag
-// withheld once a delivered segment reaches it (the merged step and the
-// retired case fail).
+// of the first four cases at which a tag is withheld fails); or keep no
+// chain fields in the rows of held and retired segments (the held and
+// retired cases fail); or count a segment waiting for its key as one that
+// may reach any tag (the key case fails); or give a withheld tag the time
+// of each listing that finds it so (the first case's steps from a minute
+// before 24 hours to the Open after the restart, the key case's at 24
+// hours, and the many tags' case at the default share, whose next refresh
+// allocates over 4 KiB, fail); or keep a tag withheld once a delivered
+// segment reaches it (the merged step and the retired case fail); or build
+// the facts' list of first-seen times at every refresh, or a map of every
+// tag withheld at every run (the many tags' case: the next refresh
+// allocates over 4 KiB); or let the greatest tags take the room of the
+// share (the many tags' case with a share of 100 keeps others than the
+// least).
 func TestWithholdingWarnOnly(t *testing.T) {
 	t.Run("warned after 24 hours, never report-only", withholdingWarned)
 	t.Run("B's 13 held under F-036 counts as delivered", withholdingHeld)
 	t.Run("B's 13 waiting under a retired key counts as delivered", withholdingRetired)
 	t.Run("B's 13 waiting for its key does not count", withholdingNoKey)
+	t.Run("many tags, a refresh that finds nothing new", withholdingCost)
+}
+
+// withholdingCost is the case of many tags withheld (finding
+// withheld-share-allocs-every-refresh of the reviews of the plan's sub-step
+// 8, parts 6 and 7): seen/tags holds 20,000 tags that seen lists only name,
+// each withheld. With S4-10's share of the kind at its default, each keeps
+// a time; with the share lowered to 100, the 100 least tags by their bytes
+// keep one and the others are counted past it. Either way the next refresh,
+// which finds nothing new, allocates under 4 KiB for withholding and the
+// listing's facts together (runtime.MemStats.TotalAlloc, which does not
+// depend on the machine's load), where a list of every tag would take 20,000
+// entries.
+func withholdingCost(t *testing.T) {
+	const n = 20_000
+	tags := &state.SeenTags{Tags: make([]state.SeenTag, n)}
+	for i := range n {
+		tags.Tags[i] = state.SeenTag{Tag: [16]byte{0x77, byte(i >> 8), byte(i)}, HighestNamed: 5}
+	}
+	for _, share := range []int{0, 100} {
+		o, _ := testOptions(t, "withholding cost")
+		if share > 0 {
+			o.shares = lowShares(&o, func(sh *timerShares) { sh.withheld = share })
+		}
+		ls := newListSession(&state.Timers{}, o.tableCaps().segBytes, o.timerShares(), shareUse{})
+		l := &lister{v: &Vault{o: o}, ls: ls, ss: &sessionState{seenTags: tags}, now: fakeEpoch}
+		l.withhold()
+		ls.facts(nil)
+		var m0, m1 runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&m0)
+		l.now = fakeEpoch.Add(time.Minute)
+		l.withhold()
+		f := ls.facts(nil)
+		runtime.ReadMemStats(&m1)
+		kept := min(n, o.timerShares().withheld)
+		least := true
+		for tag := range ls.withheld {
+			least = least && int(tag[1])<<8|int(tag[2]) < kept
+		}
+		t.Logf("a share of %d: %d tags keep a time, %d past the share; the next refresh allocated %d bytes", o.timerShares().withheld, len(ls.withheld), ls.withheldOver, m1.TotalAlloc-m0.TotalAlloc)
+		if len(ls.withheld) != kept || ls.withheldOver != n-kept || len(f.withheld) != kept || !least {
+			t.Errorf("a share of %d: %d tags keep a time, the least %v, %d past the share, %d times in the facts; want %d, the least, %d and %d", o.timerShares().withheld, len(ls.withheld), least, ls.withheldOver, len(f.withheld), kept, n-kept, kept)
+		}
+		if got := m1.TotalAlloc - m0.TotalAlloc; got > 4<<10 {
+			t.Errorf("a share of %d: a refresh that finds nothing new allocated %d bytes for withholding and the facts; want under 4 KiB", o.timerShares().withheld, got)
+		}
+	}
 }
 
 func withholdingWarned(t *testing.T) {

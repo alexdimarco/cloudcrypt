@@ -248,9 +248,15 @@ type listSession struct {
 	// timers took them (Vault.saveTimers).
 	withheld     map[[16]byte]*withheldTag
 	withheldOver int
-	missing      map[wire.ObjectID]int64
-	missingOver  [256]int
-	listsDirty   bool
+	// withheldEpoch counts the runs of withholding, and withheldTimes holds
+	// the first-seen times of the tags of withheld for the facts, built
+	// again once they changed (nil), and shared by the facts of the
+	// listings in between, which never change it.
+	withheldEpoch uint64
+	withheldTimes []time.Time
+	missing       map[wire.ObjectID]int64
+	missingOver   [256]int
+	listsDirty    bool
 	// The orphan clock (orphans.go): orphans holds the first-seen time of
 	// each orphan root the tree reported, by its node and the parent id
 	// that holds it back, within S4-10's share of the kind, what
@@ -916,9 +922,13 @@ func (ls *listSession) facts(current map[[16]byte]bool) *listFacts {
 	f.newerFiles += ls.overFar.newer
 	f.held += ls.overFar.held
 	f.overTimers += ls.overFar.timers + ls.withheldOver + ls.orphanOver
-	for _, w := range ls.withheld {
-		f.withheld = append(f.withheld, time.Unix(0, w.first))
+	if ls.withheldTimes == nil && len(ls.withheld) > 0 {
+		ls.withheldTimes = make([]time.Time, 0, len(ls.withheld))
+		for _, w := range ls.withheld {
+			ls.withheldTimes = append(ls.withheldTimes, time.Unix(0, w.first))
+		}
 	}
+	f.withheld = ls.withheldTimes
 	f.dataMissing = ls.missingFirsts()
 	for _, n := range ls.missingOver {
 		f.overTimers += n
