@@ -43,7 +43,9 @@ package engine
 // 2026-12-15): step 6 lets go of the tree before the seen reset, and the
 // closing key-file pass follows the rebuild (J34); a kept row whose
 // versions the view showed and that the rebuild cannot read keeps the view
-// report-only until it is read again or dropped (J35; rowHidden).
+// report-only until it is read again or dropped (J35; rowHidden); a
+// candidate step 5 kept that step 6 cannot restore is listed, accepted
+// saved again before its seen/xx file (J36; listLost).
 
 import (
 	"bytes"
@@ -1038,7 +1040,7 @@ func (v *Vault) AcceptFolder(ctx context.Context, u Unlocker, p AcceptPlan) (res
 	held := v.markHeld()
 	// The seen reset, with the damaged seen/xx files and seen/tags of step
 	// 7, then seen/tags.
-	if err := v.resetSeen(live, pl.dropped, acc.own, dmg, cands, copies); err != nil {
+	if err := v.resetSeen(live, pl.dropped, acc, dmg, cands, copies); err != nil {
 		return AcceptResult{}, err
 	}
 	cands = nil
@@ -1621,61 +1623,13 @@ func (v *Vault) acceptedList(ctx context.Context, dropped []wire.ObjectID, now t
 		}
 	}
 	res := &newAccepted{}
-	out := &res.Accepted
-	seenV := map[[32]byte]bool{}
-	seenS := map[[16]byte]bool{}
 	if pending != nil {
-		out.Versions = slices.Clone(pending.Versions)
-		out.Unknown = slices.Clone(pending.Unknown)
-		out.Incomplete = pending.Incomplete
-		for _, x := range out.Versions {
-			seenV[x.Version] = true
-		}
-		for _, s := range out.Unknown {
-			seenS[s.ObjectID] = true
-		}
+		res.Versions = slices.Clone(pending.Versions)
+		res.Unknown = slices.Clone(pending.Unknown)
+		res.Incomplete = pending.Incomplete
 	}
-	budget := v.o.acceptBudget()
-	// addFacts lists a segment's versions whole from its facts file, within
-	// the versions budget, or else the segment in Unknown, within that
-	// budget, or else marks the list Incomplete, a mark the list keeps until
-	// the caller confirms all of it (decision J17); a missing or damaged
-	// facts file puts the segment in Unknown (M2R-9's residual). The id sets
-	// are bounded by the budget [judgement: about 2 MiB at 2^15 versions].
-	addFacts := func(id wire.ObjectID, own bool, tag [16]byte, seq uint64) {
-		fs, err := v.ss.dir.LoadFacts(id)
-		if err == nil && fs != nil {
-			fresh := 0
-			for _, r := range fs.Records {
-				if !seenV[r.Version] {
-					fresh++
-				}
-			}
-			if fresh == 0 {
-				return
-			}
-			if len(out.Versions)+fresh <= budget.versions {
-				for _, r := range fs.Records {
-					if seenV[r.Version] {
-						continue
-					}
-					seenV[r.Version] = true
-					res.added = true
-					out.Versions = append(out.Versions, state.AcceptedVersion{Version: r.Version, Node: r.Node, Kind: r.Kind, Own: own || fs.Own})
-				}
-				return
-			}
-		}
-		switch {
-		case seenS[id]:
-		case len(out.Unknown) < budget.unknown:
-			seenS[id] = true
-			res.added = true
-			out.Unknown = append(out.Unknown, state.AcceptedSegment{ObjectID: id, Tag: tag, Seq: seq})
-		case !out.Incomplete:
-			out.Incomplete, res.added = true, true
-		}
-	}
+	ad := v.newAdder(res)
+	addFacts := ad.add
 	ownGone, err := v.ownGone(ctx, dropped, now, dmg, cands, copies)
 	if err != nil {
 		return nil, err
@@ -1736,7 +1690,14 @@ func (v *Vault) acceptedList(ctx context.Context, dropped []wire.ObjectID, now t
 		}
 		addFacts(id, false, tag, seq)
 	}
-	slices.SortStableFunc(out.Versions, func(a, b state.AcceptedVersion) int {
+	res.ownFirst()
+	return res, nil
+}
+
+// ownFirst sorts the versions of the list own versions first, keeping the
+// order within each (the plan's 4.8 step 5; M2-D47).
+func (res *newAccepted) ownFirst() {
+	slices.SortStableFunc(res.Versions, func(a, b state.AcceptedVersion) int {
 		switch {
 		case a.Own == b.Own:
 			return 0
@@ -1745,7 +1706,73 @@ func (v *Vault) acceptedList(ctx context.Context, dropped []wire.ObjectID, now t
 		}
 		return 1
 	})
-	return res, nil
+}
+
+// acceptedAdder adds segments to an accepted list (add), with the id sets
+// of what the list holds, bounded by its budget [judgement: about 2 MiB at
+// 2^15 versions].
+type acceptedAdder struct {
+	v      *Vault
+	res    *newAccepted
+	budget acceptedBudget
+	seenV  map[[32]byte]bool
+	seenS  map[[16]byte]bool
+}
+
+// newAdder returns an adder to res, its id sets taken from what res holds.
+func (v *Vault) newAdder(res *newAccepted) *acceptedAdder {
+	ad := &acceptedAdder{v: v, res: res, budget: v.o.acceptBudget(), seenV: map[[32]byte]bool{}, seenS: map[[16]byte]bool{}}
+	for _, x := range res.Versions {
+		ad.seenV[x.Version] = true
+	}
+	for _, x := range res.Unknown {
+		ad.seenS[x.ObjectID] = true
+	}
+	return ad
+}
+
+// add lists the versions of the segment of object id id whole from its
+// facts file, within the versions budget, own ones marked so when own is
+// set or the facts file says so, or else the segment in Unknown with tag
+// and seq, within that budget, or else marks the list Incomplete, a mark
+// the list keeps until the caller confirms all of it (decision J17); a
+// missing or damaged facts file puts the segment in Unknown (M2R-9's
+// residual). What the list holds already is not added again; res.added
+// says whether anything was.
+func (ad *acceptedAdder) add(id wire.ObjectID, own bool, tag [16]byte, seq uint64) {
+	out, res := &ad.res.Accepted, ad.res
+	fs, err := ad.v.ss.dir.LoadFacts(id)
+	if err == nil && fs != nil {
+		fresh := 0
+		for _, r := range fs.Records {
+			if !ad.seenV[r.Version] {
+				fresh++
+			}
+		}
+		if fresh == 0 {
+			return
+		}
+		if len(out.Versions)+fresh <= ad.budget.versions {
+			for _, r := range fs.Records {
+				if ad.seenV[r.Version] {
+					continue
+				}
+				ad.seenV[r.Version] = true
+				res.added = true
+				out.Versions = append(out.Versions, state.AcceptedVersion{Version: r.Version, Node: r.Node, Kind: r.Kind, Own: own || fs.Own})
+			}
+			return
+		}
+	}
+	switch {
+	case ad.seenS[id]:
+	case len(out.Unknown) < ad.budget.unknown:
+		ad.seenS[id] = true
+		res.added = true
+		out.Unknown = append(out.Unknown, state.AcceptedSegment{ObjectID: id, Tag: tag, Seq: seq})
+	case !out.Incomplete:
+		out.Incomplete, res.added = true, true
+	}
 }
 
 type ownSeg struct {
@@ -1883,11 +1910,15 @@ func (v *Vault) ownPrev(tag [16]byte, seq uint64, dmg *stateDamage) ([32]byte, e
 // holding the rows restoreShard restores and the own gone entries of its
 // range, the session's rows of its shard dropped first (clearShard); and
 // when seen/tags or a seen/xx file was damaged, seen/tags is rebuilt from
-// the rows kept (rebuiltTags) rather than lowered. The seen/xx files go one
-// at a time, each held only while it is changed. A whole seen/xx file that
-// loads damaged or newer now stops the acceptance (foundDamaged), what was
-// saved before staying, as after a crash.
-func (v *Vault) resetSeen(ctx context.Context, dropped []wire.ObjectID, own []state.SeenEntry, dmg *stateDamage, cands []factsCand, copies map[wire.ObjectID]string) error {
+// the rows kept (rebuiltTags) rather than lowered. A candidate that step 5
+// found present, so did not list, and that restoreShard cannot restore is
+// listed in acc, which is saved again before its seen/xx file is written
+// (listLost; the main Claude session's decision J36 of 2026-12-15). The
+// seen/xx files go one at a time, each held only while it is changed. A
+// whole seen/xx file that loads damaged or newer now stops the acceptance
+// (foundDamaged), what was saved before staying, as after a crash.
+func (v *Vault) resetSeen(ctx context.Context, dropped []wire.ObjectID, acc *newAccepted, dmg *stateDamage, cands []factsCand, copies map[wire.ObjectID]string) error {
+	own := acc.own
 	if len(dropped) == 0 && len(own) == 0 && !dmg.anySeen && !dmg.tags {
 		return nil
 	}
@@ -1917,6 +1948,8 @@ func (v *Vault) resetSeen(ctx context.Context, dropped []wire.ObjectID, own []st
 		}
 	}
 	var fold tagFold
+	// ad adds to acc what step 6 cannot restore, made once it is needed.
+	var ad *acceptedAdder
 	for i := range touched {
 		if !touched[i] {
 			continue
@@ -1932,9 +1965,18 @@ func (v *Vault) resetSeen(ctx context.Context, dropped []wire.ObjectID, own []st
 		if dmg.seen[b] {
 			prior = v.heldIn(b)
 			v.clearShard(b)
+			var lost []factsCand
 			var err error
-			if restored, err = v.restoreShard(ctx, b, cands, copies, &fold, dropped); err != nil {
+			if restored, lost, err = v.restoreShard(ctx, b, cands, copies, &fold, dropped); err != nil {
 				return err
+			}
+			if len(lost) > 0 {
+				if ad == nil {
+					ad = v.newAdder(acc)
+				}
+				if err := v.listLost(ad, lost); err != nil {
+					return err
+				}
 			}
 			out = &state.SeenShard{Entries: slices.Clone(restored)}
 		} else {
@@ -2011,6 +2053,36 @@ func (v *Vault) resetSeen(ctx context.Context, dropped []wire.ObjectID, own []st
 		return failed(fmt.Errorf("engine: saving seen/tags: %w", err), false)
 	}
 	v.ss.seenTags = tags
+	return nil
+}
+
+// listLost lists in the accepted list of ad, from their facts files, as
+// step 5 lists a candidate it finds neither delivered nor arriving, the
+// candidates of a damaged seen/xx file that step 5 found present, and so
+// did not list, and that step 6 could not restore (restoreShard), as when a
+// writer removed one between the two reads; and saves the list again, two
+// copies, before that seen/xx file is written, so that their versions are
+// named somewhere whatever comes after (finding
+// step7-present-at-step5-gone-at-step6 of the review of sub-step 11's
+// landing; the main Claude session's decision J36 of 2026-12-15, its option
+// 1). A failed save stops the acceptance before the file is written, which
+// stays damaged, S4-7 holding, so the next acceptance judges the segment
+// again. Nothing is saved when the list holds them all already.
+func (v *Vault) listLost(ad *acceptedAdder, lost []factsCand) error {
+	was := ad.res.added
+	ad.res.added = false
+	for _, c := range lost {
+		ad.add(c.id, c.own, [16]byte{}, 0)
+	}
+	added := ad.res.added
+	ad.res.added = was || added
+	if !added {
+		return nil
+	}
+	ad.res.ownFirst()
+	if err := v.ss.dir.SaveAccepted(&ad.res.Accepted); err != nil {
+		return failed(fmt.Errorf("engine: saving accepted: %w", err), false)
+	}
 	return nil
 }
 

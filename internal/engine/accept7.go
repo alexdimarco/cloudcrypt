@@ -346,10 +346,13 @@ func (v *Vault) clearShard(b byte) {
 // lists of those segments name is folded into fold, for seen/tags. A
 // segment that cannot be read or opened now gets no row, and is classed by
 // the next listing as any segment the seen set does not hold [judgement:
-// its row was lost with the file]. Each segment is read once, held only
-// while its row is made. Only the context's end is an error.
-func (v *Vault) restoreShard(ctx context.Context, b byte, cands []factsCand, copies map[wire.ObjectID]string, fold *tagFold, dropped []wire.ObjectID) ([]state.SeenEntry, error) {
-	var out []state.SeenEntry
+// its row was lost with the file]; it is returned in lost, unless this
+// acceptance drops it, which step 5 listed, so that step 6 lists it before
+// it writes the file (resetSeen; finding step7-present-at-step5-gone-at-step6
+// of the review of sub-step 11's landing, the main Claude session's
+// decision J36 of 2026-12-15). Each segment is read once, held only while
+// its row is made. Only the context's end is an error.
+func (v *Vault) restoreShard(ctx context.Context, b byte, cands []factsCand, copies map[wire.ObjectID]string, fold *tagFold, dropped []wire.ObjectID) (out []state.SeenEntry, lost []factsCand, err error) {
 	for i := range cands {
 		c := &cands[i]
 		if c.id[0] != b || c.absent {
@@ -357,17 +360,19 @@ func (v *Vault) restoreShard(ctx context.Context, b byte, cands []factsCand, cop
 		}
 		seg, err := v.deliveredBytes(ctx, c.id, copies)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		if seg == nil {
-			continue
+		var opened *format.Segment
+		class := segRefused
+		if seg != nil {
+			if h, _, herr := format.ParseSegment(seg); herr == nil {
+				opened, class = openSegment(v.ring, h.KeyID, seg)
+			}
 		}
-		h, _, herr := format.ParseSegment(seg)
-		if herr != nil {
-			continue
-		}
-		opened, class := openSegment(v.ring, h.KeyID, seg)
 		if class != segAdmitted {
+			if !holds(dropped, c.id) {
+				lost = append(lost, *c)
+			}
 			continue
 		}
 		e := seenEntryOf(seg, c.id, opened, 0)
@@ -383,7 +388,7 @@ func (v *Vault) restoreShard(ctx context.Context, b byte, cands []factsCand, cop
 		out = append(out, e)
 		fold.add(c.id, &e, opened.Seen)
 	}
-	return out, nil
+	return out, lost, nil
 }
 
 // rebuiltTags returns seen/tags rebuilt from the rows the seen set keeps

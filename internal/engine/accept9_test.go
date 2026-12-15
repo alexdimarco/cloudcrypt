@@ -11,6 +11,7 @@ package engine
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
@@ -427,3 +428,111 @@ func TestAcceptKeptUnreadRowStaysReportOnly(t *testing.T) {
 		})
 	}
 }
+
+// TestAcceptListsCandidateStep6CannotRestore checks that a segment of a
+// damaged seen/xx file's range that step 5 of accepting the folder found
+// present, and so did not list, and that step 6 then cannot restore, is
+// listed, accepted being saved again with its entry before that seen/xx
+// file is written (finding step7-present-at-step5-gone-at-step6 of the
+// review of sub-step 11's landing; the main Claude session's decision J36
+// of 2026-12-15, its option 1; from the review's probe): segments sa and sb
+// of one chain are merged, then both their seen/xx files are damaged in
+// both copies, so S4-7 holds and the plan drops nothing; during the
+// acceptance, after step 5 and before step 6 (as the key half of step 7
+// saves anchors), a writer removes sb's file. The acceptance lists sb's
+// version, PendingAccepted gives it, after a reopen too, and past the grace
+// the plan drops nothing and the version is still pending. When the write
+// of a seen/xx file that follows that save of accepted fails, as a crash
+// there, sb's version is pending after a reopen all the same. F-129 (the
+// version ids listed) is the closest rule; F-226, accepting the folder,
+// stays in ci/rules-later.txt until slice 6 (decision Q7).
+//
+// Rules: F-129.
+// Break it by: in resetSeen, write a damaged seen/xx file again without
+// listing the candidates restoreShard could not restore, as before
+// decision J36 (sb's version is named nowhere, and no save of accepted
+// comes before a seen/xx file's write).
+func TestAcceptListsCandidateStep6CannotRestore(t *testing.T) {
+	for _, crash := range []bool{false, true} {
+		name := "no crash"
+		if crash {
+			name = "a crash at the seen/xx write after accepted"
+		}
+		t.Run(name, func(t *testing.T) {
+			a := newAcceptFixture(t, "accept lists a candidate step 6 cannot restore")
+			sa := a.tv.segmentOf(a.k1, 2, 1, [32]byte{}, folderPut(2, 1, 1))
+			sb := a.tv.segmentOf(a.k1, 2, 2, sha256Of(sa), folderPut(2, 2, 2))
+			for _, b := range [][]byte{sa, sb} {
+				plantFile(t, a.f.Root(), "log/"+segName(b), b)
+			}
+			mustRefresh(t, a.v)
+			vb := versionOf(t, a, sb)
+			a.v.Close()
+			spoilState(t, a.o.StateRoot, a.tv.ID, seenShardOf(sa))
+			spoilState(t, a.o.StateRoot, a.tv.ID, seenShardOf(sb))
+			fd := a.faultOpen()
+			p := a.plan()
+			if len(p.Missing) != 0 || !listsDamaged(p, seenShardOf(sb), false) {
+				t.Fatalf("setup: the plan drops %+v and lists damaged %+v; want nothing dropped and sb's seen/xx damaged", p.Missing, p.Damaged)
+			}
+			var mu sync.Mutex
+			removed, saved, failedWrite := false, false, false
+			fd.failCalls(func(call string) error {
+				mu.Lock()
+				defer mu.Unlock()
+				switch {
+				case call == "SaveAnchors" && !removed:
+					removed = true
+					if err := os.Remove(filepath.Join(a.f.Root(), "log", filepath.FromSlash(segName(sb)))); err != nil {
+						t.Error(err)
+					}
+				case call == "SaveAccepted":
+					saved = true
+				case crash && saved && !failedWrite && call == "SaveSeenShard":
+					failedWrite = true
+					return fmt.Errorf("%w: a crash at the seen/xx write", errInjected)
+				}
+				return nil
+			})
+			r, err := a.v.AcceptFolder(t.Context(), a.pw(a.p1), p)
+			fd.failCalls(nil)
+			if !removed {
+				t.Fatal("sb's file was not removed between step 5 and step 6, so this case does not hold")
+			}
+			switch {
+			case crash && !failedWrite:
+				t.Fatalf("no save of accepted came before a seen/xx file's write (AcceptFolder gives %v)", err)
+			case crash && !errors.Is(err, errInjected):
+				t.Fatalf("AcceptFolder with the crash gives %v, want the failed write", err)
+			case !crash && err != nil:
+				t.Fatalf("AcceptFolder: %v", err)
+			case !crash && !listsVersion(r, vb):
+				t.Errorf("the acceptance lists %+v, without sb's version, which step 5 kept and step 6 could not restore", r.Versions)
+			}
+			pending := func(when string) {
+				t.Helper()
+				if pend, err := a.v.PendingAccepted(); err != nil || !listsVersion(pend, vb) {
+					t.Errorf("%s: PendingAccepted gives %+v (%v), without sb's version", when, pend.Versions, err)
+				}
+			}
+			pending("after the acceptance")
+			a.v.Close()
+			a.o.openDir = nil
+			a.open()
+			pending("after a reopen")
+			if crash {
+				a.acceptOK(a.plan())
+			}
+			a.clock.Advance(a.o.Limits.Grace + time.Hour)
+			mustRefresh(t, a.v)
+			if p := a.plan(); len(p.Missing) != 0 || len(p.Damaged) != 0 {
+				t.Errorf("past the grace, the plan drops %d and lists damaged %+v; want nothing", len(p.Missing), p.Damaged)
+			}
+			pending("past the grace")
+		})
+	}
+}
+
+// sha256Of returns the SHA-256 of b, a segment's previous-segment hash for
+// the next one of its chain.
+func sha256Of(b []byte) [32]byte { return sha256.Sum256(b) }
