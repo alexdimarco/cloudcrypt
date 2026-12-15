@@ -433,8 +433,13 @@ func (v *Vault) openHistory(ctx context.Context, key *tree.CacheKey) (*state.Log
 // (listSession.release, which startOrphans set) differs from the one the
 // cache's tree holds, whose SHA-256 is release, that state is merged alone,
 // a merge's release state being whole (the M2 design's 6.2 and 3.2).
-// A failure of the history file is returned as merge gives it, wrapping
-// tree.ErrStore.
+// A failure of the history file that the merge meets is recorded, and
+// holds back only the segments whose merge meets it, marked stopped for
+// Open's listing to merge once it ends (Vault.merge; the main Claude
+// session's decision G4 of 2026-12-15), so merge gives no error for it;
+// one that the merge of the release state alone, or its spill, meets is
+// returned, wrapping tree.ErrStore, and treeAtOpen records it, keeping the
+// tree as far as it is caught up (decision G7).
 func (v *Vault) catchUp(ctx context.Context, release [32]byte) error {
 	pend := map[wire.ObjectID]*pendingSeg{}
 	v.seen.each(func(r *seenRow) {
