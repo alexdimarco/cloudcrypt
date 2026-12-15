@@ -950,3 +950,144 @@ func TestNewerCacheStopsWrites(t *testing.T) {
 		}
 	})
 }
+
+// TestCacheUnderDamagedSeenState checks an Open under S4-7 that takes the
+// tree's cache and writes one (the slice 4 plan's 2.5, and 3.4, "At Open",
+// item (4) of its note of 2026-12-14; the main Claude session's decision
+// G11 of 2026-12-15, finding untested-failure-paths of the review of the
+// plan's sub-step 9): a session merges segments A and B, in shard folders
+// of their own, and its Close writes the cache, the policy lowered through
+// Options.cachePol to write at every Close; then both copies of A's seen/xx
+// file are damaged. The next Open takes the cache, whose key lists A, which
+// the seen set as loaded lacks: StopStateDamaged holds, and the view shows
+// A and B. The cache that session's Close writes still lists A
+// (cacheState.only) and B, and the Open after it shows A too. F-211 is
+// cited weakly, as by the plan's other tests of the cache.
+//
+// Rules: F-211.
+// Break it by: leave the segments of cacheState.only out of the key that
+// writeCache writes (heldSegments: the second session's cache lacks A).
+func TestCacheUnderDamagedSeenState(t *testing.T) {
+	cv := newCacheVault(t, "cache under S4-7")
+	o, _ := testOptions(t, "cache under S4-7")
+	o.cachePol = &cachePolicy{afterRefresh: 1, atClose: 0, within: time.Hour}
+	names := cv.plant(t, 2, 0)
+	a, b := readFile(t, cv.f.Root(), "log/"+names[0]), readFile(t, cv.f.Root(), "log/"+names[1])
+	ida, idb := wire.ObjectIDOf(a), wire.ObjectIDOf(b)
+	if ida.Shard() == idb.Shard() {
+		t.Fatal("setup: A and B share a shard folder")
+	}
+	if err := mustOpen(t, cv.f, cv.u, o).Close(); err != nil {
+		t.Fatal(err)
+	}
+	damageShard(t, o.StateRoot, cv.tv.ID, ida.Shard())
+	shows := func(v *Vault, tag byte) bool { _, ok := v.Snapshot().Node(format.NodeID{tag, 1}); return ok }
+	v := mustOpen(t, cv.f, cv.u, o)
+	if !hasStop(v.Status(), StopStateDamaged) || !shows(v, 1) || !shows(v, 2) {
+		t.Errorf("the Open under S4-7 with the cache: Status.Stops %+v, shows A %v and B %v; want StopStateDamaged, both", v.Status().Stops, shows(v, 1), shows(v, 2))
+	}
+	if err := v.Close(); err != nil {
+		t.Fatal(err)
+	}
+	key, ok := cacheKeyOf(t, o.StateRoot, cv.tv.ID)
+	if !ok || !slices.Contains(key.Segments, ida) || !slices.Contains(key.Segments, idb) {
+		t.Errorf("the cache the session under S4-7 wrote loads: %v, listing A: %v and B: %v; want both", ok, slices.Contains(key.Segments, ida), slices.Contains(key.Segments, idb))
+	}
+	v = mustOpen(t, cv.f, cv.u, o)
+	defer v.Close()
+	if !shows(v, 1) {
+		t.Error("the Open after it does not show A")
+	}
+}
+
+// TestUnreadableCacheRebuilds checks an Open whose cache cannot be read now
+// (the slice 4 plan's 3.4, "At Open", item (1) of its note of 2026-12-14;
+// the main Claude session's decision G11 of 2026-12-15): the cache is
+// rebuildable, so Open rebuilds the tree from the seen set, the view
+// showing every folder, with no stop and not report-only, and the
+// session's Close writes the cache, which the next Open takes. The state
+// folder's LoadCache fails through a faultDir. F-211 is cited weakly, as
+// by the plan's other tests of the cache.
+//
+// Rules: F-211.
+// Break it by: in loadCache, take a cache that cannot be read as one of a
+// newer schema (StopStateNewer holds).
+func TestUnreadableCacheRebuilds(t *testing.T) {
+	cv := newCacheVault(t, "unreadable cache")
+	o, _ := testOptions(t, "unreadable cache")
+	cv.plant(t, 2, 0)
+	if err := mustOpen(t, cv.f, cv.u, o).Close(); err != nil {
+		t.Fatal(err)
+	}
+	// The state folder of the next Open fails every LoadCache.
+	var dir *faultDir
+	fo := o
+	fo.openDir = func(root string, vault [16]byte) (stateDir, error) {
+		d, err := state.Open(root, vault)
+		if err != nil {
+			return nil, err
+		}
+		dir = newFaultDir(d)
+		dir.failCalls(func(call string) error {
+			if call == "LoadCache" {
+				return errInjected
+			}
+			return nil
+		})
+		return dir, nil
+	}
+	v := mustOpen(t, cv.f, cv.u, fo)
+	_, one := v.Snapshot().Node(format.NodeID{1, 1})
+	_, two := v.Snapshot().Node(format.NodeID{2, 1})
+	if st := v.Status(); len(st.Stops) != 0 || v.Snapshot().ReportOnly() || !one || !two {
+		t.Errorf("the Open whose cache cannot be read: Status.Stops %+v, report-only %v, shows the two folders %v and %v; want no stop, not report-only, both", st.Stops, v.Snapshot().ReportOnly(), one, two)
+	}
+	if err := v.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if n := countDirCalls(dir.Calls(), "SaveCache"); n != 1 || countDirCalls(dir.Calls(), "LoadCache") != 1 {
+		t.Errorf("the session wrote the cache %d times, its Open tried to load it %d times; want 1, the write its rebuild forces, and 1", n, countDirCalls(dir.Calls(), "LoadCache"))
+	}
+}
+
+// TestCacheWritePolicyClockBack checks the write policy of the tree's
+// cache when the clock goes back (the slice 4 plan's 3.4, "The write
+// policy", item (1) of its note of 2026-12-14; design 6.4; the main Claude
+// session's decision G11 of 2026-12-15): the policy, lowered through
+// Options.cachePol to one segment after a refresh, keeps its hour. After a
+// write, the clock goes back two hours: the time of that write, now ahead
+// of now, is set to now, so a refresh that merges a segment then writes
+// nothing, and one that merges a segment an hour later writes the cache,
+// not three hours after the clock went back. F-211 is cited weakly, as by
+// the plan's other tests of the cache.
+//
+// Rules: F-211.
+// Break it by: leave the time of the last write as it is when it is ahead
+// of now (cacheDue: the refresh an hour on writes nothing).
+func TestCacheWritePolicyClockBack(t *testing.T) {
+	cv := newCacheVault(t, "cache clock back")
+	o, clock := testOptions(t, "cache clock back")
+	o.cachePol = &cachePolicy{afterRefresh: 1, atClose: 100, within: time.Hour}
+	o, dir := withFaultDir(o)
+	cv.plant(t, 1, 0)
+	v := mustOpen(t, cv.f, cv.u, o)
+	defer v.Close()
+	saves := func() int { return countDirCalls(dir().Calls(), "SaveCache") }
+	clock.Advance(time.Minute)
+	mustRefresh(t, v)
+	if n := saves(); n != 1 {
+		t.Fatalf("setup: the first refresh wrote the cache %d times, want 1: the write the rebuild at Open forces", n)
+	}
+	clock.Set(clock.Now().Add(-2 * time.Hour))
+	cv.plant(t, 1, 0)
+	mustRefresh(t, v)
+	if n := saves(); n != 1 {
+		t.Errorf("after the clock went back, a refresh that merged a segment wrote the cache %d more times, want none: the hour runs from now", n-1)
+	}
+	clock.Advance(time.Hour)
+	cv.plant(t, 1, 0)
+	mustRefresh(t, v)
+	if n := saves(); n != 2 {
+		t.Errorf("an hour after the clock went back, a refresh that merged a segment wrote the cache %d more times, want 1", n-1)
+	}
+}
