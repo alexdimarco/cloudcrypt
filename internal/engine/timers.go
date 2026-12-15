@@ -48,18 +48,19 @@ import (
 //     a key-file pass finds it again. A file of log/ past the share keeps no
 //     entry at all (lister.passOver) and marks only the one seen row it could
 //     hold, so junk elsewhere never holds back a deletion's report;
-//   - the other kinds, which slice 4 does not fill yet (the plan's sub-steps
-//     8 to 10 and slice 6 do), each keep the oldest first-seen times within a
-//     share of their own (timerShares.fit), so no save of timers passes
-//     state's caps whatever fills them, what goes being counted too;
-//   - timers.Withheld, DataMissing and OrphanRoots, which withholding, the
-//     presence of packs and the orphan clock fill (lister.withhold,
-//     lister.checkPacks, lister.tickOrphans; the plan's sub-step 8, parts 6
-//     to 8), keep to their shares as those checks add a tag, a pack or a
-//     root, one past the share keeping no time and counted; fit cuts them
-//     as timers loads too, the oldest kept, and a tag, pack or root that cut
-//     drops is counted once its check finds it again, not as dropped
-//     (fitTimers);
+//   - the other kinds, which slice 4 does not fill (slice 6 does), each keep
+//     the oldest first-seen times within a share of their own
+//     (timerShares.fit), so no save of timers passes state's caps whatever
+//     fills them, what goes being counted too;
+//   - timers.Withheld, DataMissing, WaitingForKey and OrphanRoots, which
+//     withholding, the presence of packs, the listing of log/ and the orphan
+//     clock fill (lister.withhold, lister.checkPacks, lister.waitForKeys,
+//     lister.tickOrphans; the plan's sub-step 8, parts 6 to 8, and its
+//     sub-step 10), keep to their shares as those checks add a tag, a pack,
+//     a segment or a root, one past the share keeping no time and counted;
+//     fit cuts them as timers loads too, the oldest kept, and a tag, pack,
+//     segment or root that cut drops is counted once its check finds it
+//     again, not as dropped (fitTimers);
 //   - the identifications of misnamed files of log/ (timers.Misnamed), which
 //     spare a copy its reading after a restart (design 5.4), are kept in the
 //     session within S4-11's budget of rows (caps.go), and in timers only
@@ -194,10 +195,10 @@ func listedUse(t *state.Timers) shareUse {
 }
 
 // fit returns t with each list of the kinds that slice 4 does not fill,
-// and of timers.Withheld, DataMissing and OrphanRoots, within its share,
-// the oldest first-seen times kept, in their order, and how many entries it
-// dropped; t itself when every list is within its share, which costs no
-// allocation.
+// and of timers.Withheld, DataMissing, WaitingForKey and OrphanRoots,
+// within its share, the oldest first-seen times kept, in their order, and
+// how many entries it dropped; t itself when every list is within its
+// share, which costs no allocation.
 func (sh timerShares) fit(t *state.Timers) (*state.Timers, int) {
 	if len(t.WaitingForKey) <= sh.waitingForKey && len(t.DataMissing) <= sh.dataMissing &&
 		len(t.Withheld) <= sh.withheld && len(t.OrphanRoots) <= sh.orphanRoots &&

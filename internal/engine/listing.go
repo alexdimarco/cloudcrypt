@@ -258,6 +258,20 @@ type listSession struct {
 	missing       map[wire.ObjectID]int64
 	missingOver   [256]int
 	listsDirty    bool
+	// waitKey holds, by object id, each segment waiting for a key: of class
+	// segNoKey or segRetired in a row of named or misnamed, with the key id
+	// its header names and the first-seen time of its waiting, what
+	// timers.WaitingForKey keeps across restarts, within S4-10's share of
+	// that kind (lister.waitForKeys; the slice 4 plan's sub-step 10); a
+	// change of it sets listsDirty. waitOver counts the segments the last
+	// listing found waiting past the share, which keep no time. logListed
+	// marks each shard of log/ whose shard folder a listing of this session
+	// listed whole or found gone, after which an entry of waitKey that no
+	// row of this session gave, as timers held it, goes once no row of the
+	// shard gives it.
+	waitKey   map[wire.ObjectID]*keyWait
+	waitOver  int
+	logListed [256]bool
 	// The orphan clock (orphans.go): orphans holds the first-seen time of
 	// each orphan root the tree reported, by its node and the parent id
 	// that holds it back, within S4-10's share of the kind, what
@@ -413,6 +427,7 @@ func newListSession(t *state.Timers, capBytes int, sh timerShares, keyUse shareU
 		farFailed:  map[string]bool{},
 		withheld:   map[[16]byte]*withheldTag{},
 		missing:    map[wire.ObjectID]int64{},
+		waitKey:    map[wire.ObjectID]*keyWait{},
 	}
 	// The tags found withheld, and the packs found missing or short, keep
 	// their first-seen times across a restart, as timers loaded them within
@@ -422,6 +437,10 @@ func newListSession(t *state.Timers, capBytes int, sh timerShares, keyUse shareU
 	}
 	for _, m := range t.DataMissing {
 		ls.missing[m.ObjectID] = m.FirstSeen
+	}
+	// So do the segments waiting for a key (lister.waitForKeys).
+	for _, w := range t.WaitingForKey {
+		ls.waitKey[w.ObjectID] = &keyWait{key: w.KeyID, first: w.FirstSeen}
 	}
 	// So do the orphan roots, and the last whole full listing (orphans.go).
 	ls.loadOrphans(t)
@@ -533,6 +552,12 @@ type listFacts struct {
 	// short for Limits.Grace that Status lists (Status.MissingData).
 	withheld, dataMissing []time.Time
 	missingData           []MissingDataFact
+	// forKey and retiredKey hold the first-seen times of the segments
+	// waiting for a key the device does not hold (F-187;
+	// Status.Waiting.ForKey) and of those waiting under a retired key (S4-2;
+	// Status.Waiting.RetiredKey), as the last listing found them
+	// (lister.waitForKeys).
+	forKey, retiredKey []time.Time
 }
 
 // listFolder lists log/ and packs/ and identifies the files of log/ that
@@ -631,6 +656,7 @@ func (v *Vault) listFolder(ctx context.Context, now time.Time, atOpen bool, asid
 			}
 			l.judge()
 			l.withhold()
+			l.waitForKeys()
 			shown, err := l.v.showVerdict(l.atOpen)
 			l.published = l.published || shown
 			if err != nil {
@@ -830,7 +856,8 @@ func (ls *listSession) dueShards(now time.Time) map[string]bool {
 // each in name order after the entries of other folders, which are kept as
 // t holds them; and, once they changed (listsDirty), the tags withholding
 // found withheld, in byte order of tag, the packs found missing or short,
-// in byte order of object id, and the orphan clock's times, the orphan
+// and the segments waiting for a key, in byte order of object id, and the
+// orphan clock's times, the orphan
 // roots in byte order of node and parent id, the last whole full listing
 // and the start of the spell of roots past the share (orphans.go). It returns t itself, and false, when the entries
 // of log/ and packs/, and those lists, are those t holds.
@@ -874,6 +901,7 @@ func (ls *listSession) timers(t *state.Timers, sh timerShares) (*state.Timers, b
 			out.Withheld = append(out.Withheld, state.WithheldTag{Tag: tag, Seq: w.seq, FirstSeen: w.first})
 		}
 		out.DataMissing = ls.missingTimers()
+		out.WaitingForKey = ls.waitTimers()
 		out.OrphanRoots = ls.orphanTimers()
 		out.LastFullListing, out.OrphanOverflowSince = ls.lastWhole, ls.orphanSpell
 	}
@@ -943,6 +971,14 @@ func (ls *listSession) facts(current map[[16]byte]bool) *listFacts {
 	for _, n := range ls.missingOver {
 		f.overTimers += n
 	}
+	for _, w := range ls.waitKey {
+		if w.retired {
+			f.retiredKey = append(f.retiredKey, time.Unix(0, w.first))
+		} else {
+			f.forKey = append(f.forKey, time.Unix(0, w.first))
+		}
+	}
+	f.overTimers += ls.waitOver
 	for _, n := range ls.farFolders {
 		f.overFolders += n
 	}
@@ -1284,6 +1320,13 @@ func (l *lister) list(kind store.Kind) error {
 		if l.full {
 			ls.farFailed, ls.farFailedPrefix = fl.farFailed, fl.farFailedPrefix
 		}
+		// A shard folder of log/ that has gone holds no segment waiting for
+		// a key (lister.waitForKeys).
+		for b, shard := range shardNames {
+			if !fl.there(shard) {
+				ls.logListed[b] = true
+			}
+		}
 		for b := range l.set.shards {
 			if fl.prefixed[b] && len(l.set.shards[b].rows) > 0 && !fl.there(shardNames[b]) {
 				l.foldShard(byte(b), false, true)
@@ -1364,6 +1407,7 @@ func (l *lister) listOne(fl *folderListing, shard string, far bool) error {
 			}
 			if isShardName(shard) {
 				l.foldShard(shardByte(shard), failed == nil, false)
+				l.ls.logListed[shardByte(shard)] = l.ls.logListed[shardByte(shard)] || failed == nil && !far
 			}
 		}
 	})
@@ -1401,6 +1445,9 @@ func (l *lister) listWhole(kind store.Kind) error {
 			l.allWhole = true
 			for b := range l.set.shards {
 				l.foldShard(byte(b), true, false)
+			}
+			for b := range l.ls.logListed {
+				l.ls.logListed[b] = true
 			}
 		}
 	}); err != nil {
@@ -2628,4 +2675,102 @@ func readSegment(ctx context.Context, s store.Store, name string, max int) ([]by
 	}
 	defer rc.Close()
 	return wire.ReadCapped(rc, max)
+}
+
+// keyWait is a segment waiting for a key (listSession.waitKey): the key id
+// its header names, the first-seen time of its waiting, in nanoseconds
+// since the Unix epoch, whether it waits under a retired key (segRetired)
+// rather than for a key the device does not hold (segNoKey), and whether a
+// row of this session gave it, rather than timers alone.
+type keyWait struct {
+	key     [16]byte
+	first   int64
+	retired bool
+	row     bool
+}
+
+// waitForKeys keeps the first-seen times of the segments waiting for a key
+// as the listing of log/ leaves its rows (the slice 4 plan's sub-step 10,
+// its part 10.5; design 5.5 steps 2 and 5, S4-2): each object id that a row
+// of named or misnamed classes segNoKey, under a key id the device does not
+// hold (F-187), or segRetired, opened under a key held that is not current
+// (S4-2), keeps the time it has, or takes the listing's time now while
+// S4-10's share of timers.WaitingForKey has room, ascending object ids
+// first, those past it counted (waitOver) and keeping no time; a segment
+// that merged, as after an Unlock brought its key, or whose rows have gone,
+// as its file left the folder, or that waits no more, loses its time. A
+// time that timers held as the session began, which no row of this session
+// gave yet, is kept until a listing has listed the shard folder of its
+// object id whole or found it gone, so a restart while that folder cannot
+// be listed keeps it; it waits under a retired key while the device holds a
+// key of its key id. A time ahead of now, after the clock went back, is set
+// to now (design 6.4). Status.Waiting.ForKey and RetiredKey count them
+// (listSession.facts).
+func (l *lister) waitForKeys() {
+	ls := l.ls
+	type waits struct {
+		key     [16]byte
+		retired bool
+	}
+	rows := map[wire.ObjectID]waits{}
+	note := func(id wire.ObjectID, c segClass, key [16]byte) {
+		if c == segNoKey || c == segRetired {
+			rows[id] = waits{key: key, retired: c == segRetired}
+		}
+	}
+	for b := range ls.named {
+		for id, n := range ls.named[b] {
+			note(id, n.class, n.key)
+		}
+	}
+	for _, m := range ls.misnamed {
+		note(m.id, m.class, m.key)
+	}
+	now := max(l.now.UnixNano(), 1)
+	for id, w := range ls.waitKey {
+		r, ok := rows[id]
+		switch {
+		case ok:
+			if w.key != r.key || w.retired != r.retired || !w.row {
+				w.key, w.retired, w.row = r.key, r.retired, true
+				ls.listsDirty = true
+			}
+		case w.row || ls.logListed[id[0]] || l.set.row(id) != nil:
+			delete(ls.waitKey, id)
+			ls.listsDirty = true
+			continue
+		default:
+			w.retired = len(l.ring.keys[w.key]) > 0
+		}
+		if w.first > now {
+			w.first = now
+			ls.listsDirty = true
+		}
+	}
+	share := l.v.o.timerShares().waitingForKey
+	over := 0
+	for _, id := range slices.SortedFunc(maps.Keys(rows), func(a, b wire.ObjectID) int { return bytes.Compare(a[:], b[:]) }) {
+		if _, ok := ls.waitKey[id]; ok {
+			continue
+		}
+		if len(ls.waitKey) >= share {
+			over++
+			continue
+		}
+		r := rows[id]
+		ls.waitKey[id] = &keyWait{key: r.key, first: now, retired: r.retired, row: true}
+		ls.listsDirty = true
+	}
+	ls.waitOver = over
+}
+
+// waitTimers returns the segments waiting for a key as timers keeps them,
+// in ascending order of object id.
+func (ls *listSession) waitTimers() []state.WaitingSegment {
+	out := make([]state.WaitingSegment, 0, len(ls.waitKey))
+	for _, id := range slices.SortedFunc(maps.Keys(ls.waitKey), func(a, b wire.ObjectID) int { return bytes.Compare(a[:], b[:]) }) {
+		w := ls.waitKey[id]
+		out = append(out, state.WaitingSegment{ObjectID: id, KeyID: w.key, FirstSeen: w.first})
+	}
+	return out
 }

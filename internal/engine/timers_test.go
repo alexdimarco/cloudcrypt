@@ -127,7 +127,13 @@ func wantTimersShare(t *testing.T, x *sentFix, when string, count, over, keys, l
 //     folders that have no version (F-207): the clock keeps the two oldest,
 //     each released at Open, an hour and Open's whole full listing having
 //     passed since its first sight, and finds the third again past the
-//     share, which keeps no time and waits, and which Status counts once;
+//     share, which keeps no time and waits, and which Status counts once.
+//     The listing of log/ judges WaitingForKey at Open too (the plan's
+//     sub-step 10, part 10.5), so its entries are three segments in log/
+//     under a key the device does not hold (F-187), not junk, which the
+//     listing rightly drops: it keeps the two oldest, Status counting them
+//     waiting for a key, and finds the third again past the share, which
+//     Status counts once;
 //   - shard folders that cannot be listed while the share, lowered to 2,
 //     is full: the fixture's shard folder keeps its first-seen time, a
 //     protected clock, which F-188's count in Status reads, past the grace
@@ -164,6 +170,8 @@ func wantTimersShare(t *testing.T, x *sentFix, when string, count, over, keys, l
 // pack that the share dropped at Open both as dropped and as found past
 // the share (the other kinds' case counts 8); or count an orphan root that
 // the share dropped at Open both so (the other kinds' case counts 7); or
+// count a segment waiting for a key that the share dropped at Open both so
+// (the other kinds' case counts 7); or
 // run the orphan clock at refreshes only, not at Open (the other kinds'
 // case: the two oldest roots wait, and Status counts 5); or give a shard
 // folder of a shard name a first-seen time only within the share (the
@@ -293,6 +301,17 @@ func TestTimersKeepSentinelClocks(t *testing.T) {
 		}
 		seg := segmentSeen(x.lv.tv, x.lv.k1, 0xf0, 1, [32]byte{}, withheld, recs...)
 		plantFile(t, x.root, "log/"+segName(seg), seg)
+		// Three segments under K9, a key this device does not hold, each of
+		// a tag of its own, which the listing classes waiting for their key
+		// (F-187), in ascending order of object id, as timers keeps them.
+		k9 := x.lv.tv.newKey(0)
+		var waits []wire.ObjectID
+		for i := range 3 {
+			b := x.lv.tv.segmentOf(k9, byte(0xe1+i), 1, [32]byte{}, folderPut(byte(0xe1+i), 1, 1))
+			plantFile(t, x.root, "log/"+segName(b), b)
+			waits = append(waits, wire.ObjectIDOf(b))
+		}
+		slices.SortFunc(waits, func(a, b wire.ObjectID) int { return bytes.Compare(a[:], b[:]) })
 		x.v.Close()
 		d, err := state.Open(x.o.StateRoot, x.lv.tv.ID)
 		if err != nil {
@@ -307,7 +326,7 @@ func TestTimersKeepSentinelClocks(t *testing.T) {
 		for i := range 3 {
 			at := fakeEpoch.Add(time.Duration(3-i) * time.Hour).UnixNano()
 			id := junkID(fmt.Sprint("other kinds ", i))
-			tm.WaitingForKey = append(tm.WaitingForKey, state.WaitingSegment{ObjectID: id, FirstSeen: at})
+			tm.WaitingForKey = append(tm.WaitingForKey, state.WaitingSegment{ObjectID: waits[i], KeyID: k9.ID, FirstSeen: at})
 			tm.DataMissing = append(tm.DataMissing, state.MissingObject{ObjectID: packs[i], FirstSeen: at})
 			tm.Withheld = append(tm.Withheld, state.WithheldTag{Tag: withheld[i].Tag, Seq: withheld[i].Seq, FirstSeen: at})
 			roots[i].FirstSeen = at
@@ -359,6 +378,9 @@ func TestTimersKeepSentinelClocks(t *testing.T) {
 		}
 		if n := st.Waiting.DataMissing.Count; n != 2 {
 			t.Errorf("Status counts %d packs missing; want 2, the two whose times timers keeps", n)
+		}
+		if n := st.Waiting.ForKey.Count; n != 2 {
+			t.Errorf("Status counts %d segments waiting for a key; want 2, the two whose times timers keeps", n)
 		}
 		// The orphan clock judged OrphanRoots at Open too: the two roots
 		// whose times timers keeps are released, an hour and Open's whole

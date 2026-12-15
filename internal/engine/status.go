@@ -171,10 +171,17 @@ type WaitingFacts struct {
 	// NotDelivered: files not delivered or not ready, key files included
 	// (F-018, F-188; 5.4).
 	NotDelivered WaitCount
-	// ForKey: segments under a key the device does not hold (F-187).
+	// ForKey: segments under a key id the device does not hold (F-187), as
+	// the last listing of log/ found them, each counted once by its object
+	// id, from the first-seen time of its waiting, which timers keeps
+	// across restarts (the slice 4 plan's sub-step 10); those past S4-10's
+	// share of timers.WaitingForKey are counted in Overflow.Timers instead.
+	// A segment that merges once an Unlock brings its key counts no more.
 	ForKey WaitCount
-	// RetiredKey: segments under a retired key, not merged (the slice 4
-	// plan's S4-2).
+	// RetiredKey: segments that open under a key the device holds that is
+	// not current, a retired one, and that are not in the seen set, so not
+	// merged until slice 6 judges them (the slice 4 plan's S4-2), counted as
+	// ForKey is.
 	RetiredKey WaitCount
 	// Withheld: tags whose highest sequence number that merged segments'
 	// seen lists name no delivered segment reaches (F-233), merged, held
@@ -230,16 +237,20 @@ type OverflowFacts struct {
 	// that withholding found withheld, and the packs that the presence of
 	// packs found missing or short, past the shares of their kinds, as the
 	// last check of each found them (lister.withhold, lister.checkPacks);
-	// the orphan roots past the share of their kind, as the orphan clock's
+	// the segments waiting for a key past the share of
+	// timers.WaitingForKey, as the last listing of log/ found them
+	// (lister.waitForKeys); the orphan roots past the share of their kind,
+	// as the orphan clock's
 	// last run found them, which keep no time of their own and share the
 	// time their spell past the share began, released by it (orphans.go;
 	// the main Claude session's decision of 2026-12-14 on finding
 	// orphan-share-filled-by-writer-without-key); and the
 	// entries of the other kinds of timers that this session dropped past
 	// their shares, the newest first, but for a tag of timers.Withheld, a
-	// pack of DataMissing or a root of OrphanRoots, which its check counts
-	// once it finds it withheld, missing or an orphan root again
-	// (fitTimers), so that none is counted twice.
+	// pack of DataMissing, a segment of WaitingForKey or a root of
+	// OrphanRoots, which its check counts once it finds it withheld,
+	// missing, waiting or an orphan root again (fitTimers), so that none is
+	// counted twice.
 	// A protected clock, the first-seen time of a key file at a recorded key
 	// file's name or of a shard folder of a shard name, and a seen segment's
 	// first-missing time, is never counted here.
@@ -380,6 +391,8 @@ func (v *Vault) Status() Status {
 	}
 	st.Waiting.NotDelivered = waitCount(notDelivered, v.o.Clock.Now(), v.o.Limits.Grace)
 	if lf != nil {
+		st.Waiting.ForKey = waitCount(lf.forKey, v.o.Clock.Now(), v.o.Limits.Grace)
+		st.Waiting.RetiredKey = waitCount(lf.retiredKey, v.o.Clock.Now(), v.o.Limits.Grace)
 		st.Waiting.Withheld = waitCount(lf.withheld, v.o.Clock.Now(), v.o.Limits.Grace)
 		st.Waiting.DataMissing = waitCount(lf.dataMissing, v.o.Clock.Now(), v.o.Limits.Grace)
 		for _, m := range lf.missingData {

@@ -1244,18 +1244,20 @@ func openState(o *Options, vault [16]byte) (*sessionState, error) {
 }
 
 // fitTimers returns t with each kind that slice 4 does not fill, and
-// timers.Withheld, DataMissing and OrphanRoots, within its S4-10 share
-// (timerShares.fit), counting what it dropped (timersCut), and reports
-// whether it dropped any. It counts no tag of timers.Withheld, no pack of
-// DataMissing and no root of OrphanRoots that it drops: withholding, the
-// presence of packs and the orphan clock, which fill those kinds
-// (lister.withhold, lister.checkPacks, lister.tickOrphans), find such a tag,
-// pack or root again while it stays withheld, missing or an orphan root and
-// count it past the share themselves, so that Status counts it once.
+// timers.Withheld, DataMissing, WaitingForKey and OrphanRoots, within its
+// S4-10 share (timerShares.fit), counting what it dropped (timersCut), and
+// reports whether it dropped any. It counts no tag of timers.Withheld, no
+// pack of DataMissing, no segment of WaitingForKey and no root of
+// OrphanRoots that it drops: withholding, the presence of packs, the
+// listing of log/ and the orphan clock, which fill those kinds
+// (lister.withhold, lister.checkPacks, lister.waitForKeys,
+// lister.tickOrphans), find such a tag, pack, segment or root again while it
+// stays withheld, missing, waiting or an orphan root and count it past the
+// share themselves, so that Status counts it once.
 func (ss *sessionState) fitTimers(t *state.Timers, sh timerShares) (*state.Timers, bool) {
 	out, n := sh.fit(t)
 	judged := len(t.Withheld) - len(out.Withheld) + len(t.DataMissing) - len(out.DataMissing) +
-		len(t.OrphanRoots) - len(out.OrphanRoots)
+		len(t.WaitingForKey) - len(out.WaitingForKey) + len(t.OrphanRoots) - len(out.OrphanRoots)
 	ss.timersCut.Add(int64(n - judged))
 	return out, n > 0
 }

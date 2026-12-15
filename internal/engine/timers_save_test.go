@@ -227,12 +227,11 @@ func TestTimersSaveWithinBudget(t *testing.T) {
 					break
 				}
 			}
-			// The kinds of no listing yet, and those the listing fills.
-			tm := *v.ss.timers
+			// The kinds the listing fills, WaitingForKey among them since
+			// the plan's sub-step 10 (lister.waitForKeys).
 			for i := range sh.waitingForKey {
-				tm.WaitingForKey = append(tm.WaitingForKey, state.WaitingSegment{ObjectID: junkID(fmt.Sprint("waiting ", i)), KeyID: [16]byte{7}, FirstSeen: at})
+				ls.waitKey[junkID(fmt.Sprint("waiting ", i))] = &keyWait{key: [16]byte{7}, first: at, row: true}
 			}
-			v.ss.timers = &tm
 			for i := range sh.dataMissing {
 				ls.missing[junkID(fmt.Sprint("missing pack ", i))] = at
 			}
