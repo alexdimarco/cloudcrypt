@@ -169,10 +169,12 @@ type AcceptResult struct {
 	Unknown  []AcceptedSegment
 	// Incomplete: since the caller last confirmed the whole list, an entry
 	// of an acceptance found no room within the list's budget
-	// (acceptedBudget), so segments that left the view may be named
-	// nowhere; M3 then compares the whole mirror with the view before it
-	// confirms anything [judgement: the name, and the rule, are the
-	// owner's to confirm with the budget]. The mark is kept in accepted,
+	// (acceptedBudget), or an acceptance found accepted damaged in both
+	// copies, its entries not yet confirmed lost (decision J43), so
+	// segments that left the view may be named nowhere; M3 then compares
+	// the whole mirror with the view before it confirms anything
+	// [judgement: the name, and the rule, are the owner's to confirm with
+	// the budget]. The mark is kept in accepted,
 	// after a restart and a partial AckAccepted too, and is cleared only
 	// once the caller confirms the whole list (the main Claude session's
 	// decision J17 of 2026-12-15; findings incomplete-cleared-by-ack and
@@ -1731,7 +1733,11 @@ func (o *Options) acceptBudget() acceptedBudget {
 func (v *Vault) acceptedList(ctx context.Context, dropped []wire.ObjectID, now time.Time, dmg *stateDamage, cands []factsCand, copies map[wire.ObjectID]string) (*newAccepted, error) {
 	// accepted damaged in both copies is rebuilt from this acceptance's
 	// entries alone; the entries not yet confirmed are lost, which the plan
-	// said by listing it (the plan's 4.8 step 5).
+	// said by listing it (the plan's 4.8 step 5), so the list is marked
+	// Incomplete, as when an entry finds no room: the versions they named
+	// may have left the view, and are now named nowhere (the main Claude
+	// session's decision J43 of 2026-12-15, note
+	// j17-damaged-accepted-not-marked-incomplete).
 	var pending *state.Accepted
 	if !dmg.accepted {
 		var err error
@@ -1747,6 +1753,9 @@ func (v *Vault) acceptedList(ctx context.Context, dropped []wire.ObjectID, now t
 		res.Versions = slices.Clone(pending.Versions)
 		res.Unknown = slices.Clone(pending.Unknown)
 		res.Incomplete = pending.Incomplete
+	}
+	if dmg.accepted {
+		res.Incomplete, res.added = true, true
 	}
 	ad := v.newAdder(res)
 	addFacts := ad.add

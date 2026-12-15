@@ -150,13 +150,21 @@ func TestSetAsideKeyFilesRankLast(t *testing.T) {
 // Incomplete. After AckAccepted confirms one segment of Unknown and the
 // vault is opened again, PendingAccepted still says Incomplete, and so does
 // a later acceptance that drops nothing; once the caller confirms the whole
-// list, the mark is gone, after a reopen too. F-129 is the closest rule
-// (decision Q7).
+// list, the mark is gone, after a reopen too. In the case "accepted
+// damaged" (decision J43 of 2026-12-15, note
+// j17-damaged-accepted-not-marked-incomplete), a first acceptance lists a
+// version the caller does not confirm, and accepted is then damaged in both
+// copies: the acceptance that rebuilds it, dropping a second segment, lists
+// that segment's version alone and is Incomplete, since the entry not
+// confirmed was lost with the file; PendingAccepted says Incomplete, after
+// a reopen too, until the caller confirms the whole list. F-129 is the
+// closest rule (decision Q7).
 //
 // Rules: F-129.
 // Break it by: in AckAccepted, clear the Incomplete mark at any
 // confirmation, whatever is left of the list; or, in acceptedList, start
-// the list without the mark of the list pending.
+// the list without the mark of the list pending; or, in acceptedList, leave
+// the list unmarked when accepted loaded damaged.
 func TestAcceptIncompleteIsDurable(t *testing.T) {
 	a := newAcceptFixture(t, "accept incomplete is durable")
 	a.v.Close()
@@ -212,6 +220,53 @@ func TestAcceptIncompleteIsDurable(t *testing.T) {
 	if p := pending("after the whole list is confirmed and a reopen"); p.Incomplete {
 		t.Error("once the whole list is confirmed, PendingAccepted after a reopen still says Incomplete")
 	}
+
+	t.Run("accepted damaged", func(t *testing.T) {
+		a := newAcceptFixture(t, "accept incomplete when accepted is damaged")
+		a.dropChain(1)
+		if r := a.acceptOK(a.plan()); len(r.Versions) != 1 || r.Incomplete {
+			t.Fatalf("the first acceptance lists %d versions, Incomplete %v; want 1 and false, so this case does not hold", len(r.Versions), r.Incomplete)
+		}
+		sc := a.tv.segmentOf(a.k1, 3, 1, [32]byte{}, folderPut(3, 1, 3))
+		plantFile(t, a.f.Root(), "log/"+segName(sc), sc)
+		mustRefresh(t, a.v)
+		a.v.Close()
+		removeFile(t, a.f.Root(), "log/"+segName(sc))
+		spoilState(t, a.o.StateRoot, a.tv.ID, "accepted")
+		a.open()
+		if p := a.plan(); !listsDamaged(p, "accepted", false) {
+			t.Fatalf("the plan lists %+v as damaged, want accepted, so this case does not hold", p.Damaged)
+		}
+		r := a.acceptOK(a.plan())
+		if len(r.Versions) != 1 || !listsVersion(r, versionOf(t, a, sc)) {
+			t.Fatalf("the acceptance that rebuilds the damaged accepted lists %+v, want the second segment's version alone", r.Versions)
+		}
+		if !r.Incomplete {
+			t.Error("the acceptance that rebuilds the damaged accepted is not Incomplete, though the entries the caller had not confirmed are named nowhere")
+		}
+		pending := func(when string) AcceptResult {
+			t.Helper()
+			p, err := a.v.PendingAccepted()
+			if err != nil {
+				t.Fatalf("%s: PendingAccepted: %v", when, err)
+			}
+			return p
+		}
+		if p := pending("after the acceptance"); !p.Incomplete {
+			t.Error("after the acceptance that rebuilt the damaged accepted, PendingAccepted does not say Incomplete")
+		}
+		a.v.Close()
+		a.open()
+		if p := pending("after a reopen"); len(p.Versions) != 1 || !p.Incomplete {
+			t.Errorf("after a reopen, PendingAccepted gives %d versions, Incomplete %v; want 1 and true", len(p.Versions), p.Incomplete)
+		}
+		if err := a.v.AckAccepted([]format.VersionID{r.Versions[0].Version}, nil); err != nil {
+			t.Fatalf("AckAccepted of the whole list: %v", err)
+		}
+		if p := pending("after the whole list is confirmed"); len(p.Versions)+len(p.Unknown) != 0 || p.Incomplete {
+			t.Errorf("once the whole list is confirmed, PendingAccepted gives %d versions, %d segments, Incomplete %v; want an empty list, not Incomplete", len(p.Versions), len(p.Unknown), p.Incomplete)
+		}
+	})
 }
 
 // TestAcceptRebuildRechecksUnreadRow checks the dependency of accepting the
