@@ -375,7 +375,11 @@ func listsVersion(r AcceptResult, ver [32]byte) bool {
 // hide it only for those 24 hours, after which accepting lists its version;
 // and a version listed and confirmed with AckAccepted is not listed again
 // by a later acceptance. PROTOTYPE: a case of
-// TestAcceptResultNamesOwnVersions.
+// TestAcceptResultNamesOwnVersions. F-129 (the version ids listed) is the
+// closest rule, as for that test's row, with F-018 for when a file counts
+// as delivered; F-226, accepting the folder, stays in ci/rules-later.txt
+// until slice 6, and F-222, the presence it judges, until slice 5
+// (decision Q7).
 //
 // Rules: F-129, F-018.
 // Break it by: count an own segment present while any bytes are at its
@@ -445,6 +449,9 @@ func seenTagHighest(t *testing.T, a *acceptFixture, tag [16]byte) (uint64, bool)
 // segment (F-197); and after a crash between the seen/xx files and
 // seen/tags, the next Open brings it down, as its repair of the plan's 3.5
 // brings a tag up. PROTOTYPE: a case of TestAcceptResultNamesOwnVersions.
+// F-129 is the closest rule, as for that test's row (decision Q7): F-197,
+// which the lowered tags serve, and F-226, accepting the folder, stay in
+// ci/rules-later.txt.
 //
 // Rules: F-129.
 // Break it by: let the repair at Open only raise a tag's number, as before
@@ -510,7 +517,10 @@ func TestAcceptLowersSeenTags(t *testing.T) {
 // state.ErrDamaged, so the caller knows its confirmation was not kept; and
 // a failed read of accepted by PendingAccepted is noted in
 // Status.LastStateWriteFailure (M2R-55). PROTOTYPE: a case of
-// TestAcceptResultNamesOwnVersions.
+// TestAcceptResultNamesOwnVersions. F-129 (the version ids a confirmation
+// names) is the closest rule, as for that test's row; F-226, accepting the
+// folder, stays in ci/rules-later.txt until slice 6, and no rule covers
+// this device's own state files (decision Q7).
 //
 // Rules: F-129.
 // Break it by: return nil from AckAccepted while S4-7 holds, as the
@@ -570,7 +580,9 @@ func TestAckAcceptedUnderDamagedState(t *testing.T) {
 // after a reopen. Here the budget is lowered to 3 versions and 2 segments,
 // and an acceptance drops one own segment of 2 versions and three other
 // devices' segments of 2 versions each. PROTOTYPE: a case of
-// TestAcceptResultNamesOwnVersions.
+// TestAcceptResultNamesOwnVersions. F-129 (the version ids listed) is the
+// closest rule, as for that test's row; F-226, accepting the folder, stays
+// in ci/rules-later.txt until slice 6 (decision Q7).
 //
 // Rules: F-129.
 // Break it by: list every version the dropped segments' facts files name,

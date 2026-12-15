@@ -991,6 +991,11 @@ func TestFailedSpillGoesOn(t *testing.T) {
 //     keeps the spell's time, and the spell ends; 69 minutes on, at a whole
 //     full listing, C2 shows under Recovered.
 //
+// F-211 (the tree listing the rebuilt view gives) is the closest rule for
+// the first case, a weak citation as decision Q7 allows: no rule covers
+// what the engine holds in memory while it rebuilds (layout LR-13). F-210
+// is the rule the second case checks.
+//
 // Rules: F-211, F-210.
 // Break it by: keep the tree the orphan clock last read through a rebuild
 // (listSession.forgetTree leaves orphanTree: the first case's old tree is
@@ -1089,7 +1094,10 @@ func TestRebuildLetsGoOfOldTree(t *testing.T) {
 // the placeholder staying the view; the next refresh, a minute later with a
 // live context, rebuilds at once, its view showing the folder, where a
 // rebuild that a failure of the history file ended waits
-// Limits.FullListing (TestFailedRebuildLetsGo).
+// Limits.FullListing (TestFailedRebuildLetsGo). F-211 (the tree listing the
+// rebuilt view gives) is the closest rule, a weak citation as decision Q7
+// allows: no rule covers when this device tries a rebuild of its history
+// file again.
 //
 // Rules: F-211.
 // Break it by: back off after any error that ends a rebuild, the context's
@@ -1138,7 +1146,9 @@ func TestRebuildEndedByContextTriesAgain(t *testing.T) {
 // deleted, the generation that failed gone from the state folder. Since
 // decision G31 of 2026-12-15, Close removes the generations only after a
 // failed read, as here; after failed appends alone it keeps them
-// (TestCloseAfterAppendFailuresKeepsCache).
+// (TestCloseAfterAppendFailuresKeepsCache). F-211 (the tree listing of the
+// view the next Open rebuilds) is the closest rule, a weak citation as
+// decision Q7 allows: no rule covers this device's history file and cache.
 //
 // Rules: F-211.
 // Break it by: keep the generations of the history file when a session
@@ -1294,6 +1304,10 @@ func TestCloseAfterAppendFailuresKeepsCache(t *testing.T) {
 //     overlay as it was, every arrival not shown marked stopped;
 //   - once the disk has room, the next refresh, the rebuild still waiting,
 //     spills the overlay and merges every arrival held.
+//
+// F-211 (the tree listing each view gives) is the closest rule, a weak
+// citation as decision Q7 allows: no rule covers the bound of the overlay
+// while this device's history file fails.
 //
 // Rules: F-211.
 // Break it by: let a merge go on past overlayHold while spills fail, as
