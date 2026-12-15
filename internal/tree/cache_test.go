@@ -106,6 +106,28 @@ func everythingBy(t *testing.T, s *Snapshot, entries []Entry, nodes []format.Nod
 		fmt.Fprintf(&sb, "in recovered %x %q\n", v.ID[:2], v.RenderedName)
 	}
 	fmt.Fprintf(&sb, "conflicts %+v\norphans %+v\nmax raise %d\n", s.Conflicts(), s.Orphans(), s.MaxRaiseLevel())
+	// The bounded queries of orphan roots give the roots Orphans lists, each
+	// once, in their order, a page after the first root the rest of them.
+	var roots []Root
+	for _, o := range s.Orphans() {
+		roots = append(roots, o.Root())
+	}
+	slices.SortFunc(roots, compareRoots)
+	roots = slices.Compact(roots)
+	if got, total := s.OrphanRootsAfter(nil, len(roots)+1); !slices.Equal(got, roots) || total != len(roots) {
+		t.Errorf("OrphanRootsAfter(nil, %d) = %x, %d; want the roots Orphans lists, %x", len(roots)+1, got, total, roots)
+	}
+	if len(roots) > 0 {
+		if got, _ := s.OrphanRootsAfter(&roots[0], len(roots)); !slices.Equal(got, roots[1:]) {
+			t.Errorf("OrphanRootsAfter(%x, %d) = %x; want %x", roots[0], len(roots), got, roots[1:])
+		}
+	}
+	for _, rt := range roots {
+		if !s.IsOrphanRoot(rt) {
+			t.Errorf("IsOrphanRoot(%x) = false for a root Orphans lists", rt)
+		}
+	}
+	fmt.Fprintf(&sb, "orphan roots %x\n", roots)
 	fmt.Fprintf(&sb, "losing folders %x\n", s.LosingFolders())
 	objects := []wire.ObjectID{{0xee, 0xee}}
 	for u := range s.Objects {

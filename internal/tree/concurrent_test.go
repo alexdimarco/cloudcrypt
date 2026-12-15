@@ -28,9 +28,9 @@ import (
 // runs each but Encode and OverlayBytes, and readEvery runs those two.
 var concurrentQueries = []string{
 	"Canonical", "Chunk", "Collides", "CollidesRecovered", "Conflicts", "Descends", "Encode",
-	"Group", "HeadSetDigest", "Heads", "History", "List", "ListRecovered", "LosingFolders",
-	"MaxRaiseLevel", "Node", "Objects", "Orphans", "OverlayBytes", "Present", "RecoveredName",
-	"Stat", "Using", "Version",
+	"Group", "HeadSetDigest", "Heads", "History", "IsOrphanRoot", "List", "ListRecovered",
+	"LosingFolders", "MaxRaiseLevel", "Node", "Objects", "OrphanRootsAfter", "Orphans",
+	"OverlayBytes", "Present", "RecoveredName", "Stat", "Using", "Version",
 }
 
 // querySet is what readEvery asks a snapshot about, as answers takes it: a

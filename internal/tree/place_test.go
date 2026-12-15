@@ -384,6 +384,90 @@ func TestMergeOrphans(t *testing.T) {
 	}
 }
 
+// TestOrphanRootsAfterPages checks the bounded queries of orphan roots
+// (F-207), which the engine's orphan clock reads so that its memory stays
+// within its share of first-seen times (the M2 slice 4 plan's S4-10):
+// OrphanRootsAfter gives each root once, by the name the release set gives
+// it, a node's own and its conflict copies' (condition M2R-2), the winner
+// and a copy that one parent id holds back being one root, in ascending
+// order of node id and then of that parent id whatever the order rows were
+// made in, at most n of them after a given root, with the count of every
+// root; and IsOrphanRoot answers for one root by its node alone. O waits
+// for a missing folder; q's copy waits for another, its winner shown in
+// the root and its other copy waiting with O, under O, so neither of those
+// is a root; w's winner and its copy both wait for a third. A released
+// root is still a root, and a parent's arrival ends its root.
+// Break it by: in Snapshot.rootsOf, keep a copy's root when the node's own
+// root, or another copy's, is the same (every order counts 4 roots); or
+// leave the conflict copies' roots out (q's is missing); or in
+// OrphanRootsAfter count only the roots it returns (the count of a page of
+// one is 1); or give a page the root it starts after (the pages of one give
+// the first root again and again).
+func TestOrphanRootsAfterPages(t *testing.T) {
+	O, c, q, w := nid(1), nid(2), nid(3), nid(4)
+	absent, absent2, absent3 := nid(99), nid(98), nid(97)
+	entries := []Entry{
+		folderPut("op", O, absent, "O", 1),
+		filePut("cp", c, O, "c.txt", 2, inline("c", 1)),
+		filePut("qw", q, root, "q.txt", 10, inline("qw", 1)),
+		filePut("qorphan", q, absent2, "q.txt", 1, inline("q1", 1)),
+		filePut("qin", q, O, "q.txt", 2, inline("q2", 1)),
+		filePut("w1", w, absent3, "w.txt", 5, inline("w1", 1)),
+		filePut("w2", w, absent3, "w.txt", 6, inline("w2", 1)),
+	}
+	want := []Root{{Node: O, Missing: absent}, {Node: q, Missing: absent2}, {Node: w, Missing: absent3}}
+	check := func(t *testing.T, s *Snapshot, want []Root) {
+		t.Helper()
+		var listed []Root
+		for _, o := range s.Orphans() {
+			listed = append(listed, o.Root())
+		}
+		slices.SortFunc(listed, compareRoots)
+		if listed = slices.Compact(listed); !slices.Equal(listed, want) {
+			t.Fatalf("Orphans gives the roots %x; want %x", listed, want)
+		}
+		if got, total := s.OrphanRootsAfter(nil, 0); len(got) != 0 || total != len(want) {
+			t.Errorf("OrphanRootsAfter(nil, 0) = %x, %d; want none and %d", got, total, len(want))
+		}
+		if got, total := s.OrphanRootsAfter(nil, len(want)+1); !slices.Equal(got, want) || total != len(want) {
+			t.Errorf("OrphanRootsAfter(nil, %d) = %x, %d; want %x, %d", len(want)+1, got, total, want, len(want))
+		}
+		var paged []Root
+		var after *Root
+		for range len(want) + 1 {
+			page, total := s.OrphanRootsAfter(after, 1)
+			if total != len(want) || len(page) > 1 {
+				t.Fatalf("OrphanRootsAfter(%x, 1) = %x, %d; want at most one root and %d", after, page, total, len(want))
+			}
+			if len(page) == 0 {
+				break
+			}
+			paged = append(paged, page[0])
+			after = &paged[len(paged)-1]
+		}
+		if !slices.Equal(paged, want) {
+			t.Errorf("pages of one give %x; want %x", paged, want)
+		}
+		for _, rt := range want {
+			if !s.IsOrphanRoot(rt) {
+				t.Errorf("IsOrphanRoot(%x) = false; want true", rt)
+			}
+		}
+		for _, rt := range []Root{{Node: c, Missing: absent}, {Node: q, Missing: absent}, {Node: q, Missing: root}, {Node: O, Missing: absent2}, {Node: nid(77), Missing: absent}} {
+			if s.IsOrphanRoot(rt) {
+				t.Errorf("IsOrphanRoot(%x) = true; want false", rt)
+			}
+		}
+	}
+	buildEach(t, nil, entries, func(t *testing.T, s *Snapshot) { check(t, s, want) })
+	t.Run("released", func(t *testing.T) {
+		check(t, buildReleased(t, want[:2], entries...), want)
+	})
+	t.Run("O's parent arrived", func(t *testing.T) {
+		check(t, buildReleased(t, want[:1], append(slices.Clone(entries), folderPut("pp", absent, root, "P", 5))...), want[1:])
+	})
+}
+
 // TestMergeReleasesEachRoot checks that the release set names orphan
 // roots, not nodes (finding rules/f207-release-keyed-by-node): each
 // conflict head is an orphan root of its own (condition M2R-2), which the
