@@ -1646,6 +1646,8 @@ Each slice is one pull request, reviewed on its own, with its own red and green.
 
 *(Note beside the original, 2026-12-09, by the main Claude session: the owner answered all six questions on 2026-12-09, "yes to all six" (13.2), so no slice waits for an owner answer.)*
 
+*(Note beside the original, 2026-12-14, by the main Claude session: slices 1 to 3 went up as one pull request (#2), at the owner's word "open the pull request" on 2026-12-14, after the main Claude session's report that their commits interleave on one branch, slice 3 landing between slice 2's parts. Slice 4 and the later slices go up one pull request each.)*
+
 1. **Groundwork.** The rules of 11.1 added to the specification with their `rules-later` lines and change-log entries; decision 26 in `store` (10.1); `Item.ModTime` and `ShardTimes`; the four `format` additions; `names.UnicodeTables`; `platform.WriteFileAtomicFunc`. Its tests show the store's exact-name and link refusals, the new format functions' refusals and fuzz-safety, and the streaming atomic write.
 2. **Tree.** Steps 1 to 10, void discards and the parent cases included, the queries, `Encode` and `Decode`, the property tests, `FuzzMerge` and `FuzzCacheDecode` with their planted-bug signals, the golden trees and the independent decoder's tree. Its tests prove order independence, removal, the rules F-199 to F-211, and SC-46 and SC-47. Needs slice 1.
    *(Note beside the original, 2026-12-09, by the main Claude session: delta check condition M2R-11. Slice 2's layout keeps non-head version rows in the cache file, read on demand (3.7), and its exit includes `BenchmarkMemoryAt200k` (9.5). The layout gets its own short review before slice 2's code.)*
