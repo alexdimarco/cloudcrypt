@@ -255,7 +255,9 @@ type listSession struct {
 	// each orphan root the tree reported, by its node and the parent id
 	// that holds it back, within S4-10's share of the kind, what
 	// timers.OrphanRoots keeps across restarts, and orphanOver counts the
-	// roots the clock's last run found past the share, which keep no time.
+	// roots the clock's last run found past the share, which keep no time
+	// of their own and share orphanSpell, when the spell of roots past the
+	// share began, 0 while none is, what timers.OrphanOverflowSince keeps.
 	// lastWhole is the time of the last whole full listing, what
 	// timers.LastFullListing keeps, and lastTried that of the last full
 	// listing that tried every shard folder, which the session alone keeps
@@ -269,6 +271,7 @@ type listSession struct {
 	// or of those two counts sets listsDirty too.
 	orphans                  map[tree.Root]int64
 	orphanOver               int
+	orphanSpell              int64
 	lastWhole, lastTried     int64
 	release, releaseNext     map[tree.Root]bool
 	orphanTree               *tree.Snapshot
@@ -817,8 +820,8 @@ func (ls *listSession) dueShards(now time.Time) map[string]bool {
 // t holds them; and, once they changed (listsDirty), the tags withholding
 // found withheld, in byte order of tag, the packs found missing or short,
 // in byte order of object id, and the orphan clock's times, the orphan
-// roots in byte order of node and parent id and the last whole full
-// listing (orphans.go). It returns t itself, and false, when the entries
+// roots in byte order of node and parent id, the last whole full listing
+// and the start of the spell of roots past the share (orphans.go). It returns t itself, and false, when the entries
 // of log/ and packs/, and those lists, are those t holds.
 func (ls *listSession) timers(t *state.Timers) (*state.Timers, bool) {
 	inLog := func(name string) bool { return strings.HasPrefix(name, "log/") }
@@ -856,7 +859,7 @@ func (ls *listSession) timers(t *state.Timers) (*state.Timers, bool) {
 		}
 		out.DataMissing = ls.missingTimers()
 		out.OrphanRoots = ls.orphanTimers()
-		out.LastFullListing = ls.lastWhole
+		out.LastFullListing, out.OrphanOverflowSince = ls.lastWhole, ls.orphanSpell
 	}
 	return &out, true
 }

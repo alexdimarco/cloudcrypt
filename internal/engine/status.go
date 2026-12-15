@@ -224,7 +224,10 @@ type OverflowFacts struct {
 	// packs found missing or short, past the shares of their kinds, as the
 	// last check of each found them (lister.withhold, lister.checkPacks);
 	// the orphan roots past the share of their kind, as the orphan clock's
-	// last run found them, which keep no time and wait (orphans.go); and the
+	// last run found them, which keep no time of their own and share the
+	// time their spell past the share began, released by it (orphans.go;
+	// the main Claude session's decision of 2026-12-14 on finding
+	// orphan-share-filled-by-writer-without-key); and the
 	// entries of the other kinds of timers that this session dropped past
 	// their shares, the newest first, but for a tag of timers.Withheld, a
 	// pack of DataMissing or a root of OrphanRoots, which its check counts

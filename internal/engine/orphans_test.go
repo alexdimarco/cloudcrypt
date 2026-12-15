@@ -9,21 +9,25 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
+	"github.com/alexdimarco/cloudcrypt/internal/state"
 	"github.com/alexdimarco/cloudcrypt/internal/store"
 	"github.com/alexdimarco/cloudcrypt/internal/tree"
 	"github.com/alexdimarco/cloudcrypt/internal/wire"
 )
 
 // The device tags of the orphan clock's test: O writes the folders whose
-// parents have no version, and R the record of one of those parents.
+// parents have no version, R the record of one of those parents, and U a
+// segment that has nothing to do with them.
 const (
 	tagO byte = 0x0d
 	tagR byte = 0x0e
+	tagU byte = 0x0f
 )
 
 // The fixture's orphan roots, C1 and C2, and the folders P1 and P2 that
@@ -49,27 +53,28 @@ func orphanPut(tag, n, parent byte) format.Record {
 // an orphan root (F-207), with a session of it opened at the clock's epoch;
 // parent is R's segment that puts P1 in the root, not planted yet, in a
 // shard folder of log/ that is not O's segment's. The store fails the
-// listing of the shard folders of log/ marked closed, and its layout check
-// names the folder of each kind marked aside as stood in for
-// (store.LayoutError).
+// listing of the shard folders of log/ marked closed, and of packs/ marked
+// packsClosed, and its layout check names the folder of each kind marked
+// aside as stood in for (store.LayoutError).
 type orphanFix struct {
-	t      *testing.T
-	lv     *listingVault
-	o      Options
-	clock  *fakeClock
-	root   string
-	s      *recordingFolder
-	v      *Vault
-	parent []byte
-	mu     sync.Mutex
-	closed map[string]bool // shard folders of log/
-	aside  map[store.Kind]bool
+	t           *testing.T
+	lv          *listingVault
+	o           Options
+	clock       *fakeClock
+	root        string
+	s           *recordingFolder
+	v           *Vault
+	parent      []byte
+	mu          sync.Mutex
+	closed      map[string]bool // shard folders of log/
+	packsClosed map[string]bool // shard folders of packs/
+	aside       map[store.Kind]bool
 }
 
 // newOrphanFix returns the fixture, its session opened; edit, when set, is
 // given the options before the Open.
 func newOrphanFix(t *testing.T, name string, edit func(*Options)) *orphanFix {
-	x := &orphanFix{t: t, lv: newListingVault(t, name), closed: map[string]bool{}, aside: map[store.Kind]bool{}}
+	x := &orphanFix{t: t, lv: newListingVault(t, name), closed: map[string]bool{}, packsClosed: map[string]bool{}, aside: map[store.Kind]bool{}}
 	x.o, x.clock = testOptions(t, name)
 	if edit != nil {
 		edit(&x.o)
@@ -102,6 +107,8 @@ func newOrphanFix(t *testing.T, name string, edit func(*Options)) *orphanFix {
 			}
 			return errors.Join(errs...)
 		case c.Kind == store.KindSegment && (c.Method == "List" || c.Method == "ListEach") && x.closed[c.Name]:
+			return errUnlistable
+		case c.Kind == store.KindPack && (c.Method == "List" || c.Method == "ListEach") && x.packsClosed[c.Name]:
 			return errUnlistable
 		}
 		return nil
@@ -216,6 +223,24 @@ func (x *orphanFix) holds(when string, whole time.Time, want map[byte]time.Time)
 	}
 }
 
+// over fails unless Status counts want orphan roots past S4-10's share of
+// the kind, which keep no time of their own (Status.Overflow.Timers; the
+// fixture has nothing else past a share), and timers keeps since as the
+// time their spell began (OrphanOverflowSince), zero while none is past it.
+func (x *orphanFix) over(when string, want int, since time.Time) {
+	x.t.Helper()
+	got := x.v.Status().Overflow.Timers
+	at := loadTimers(x.t, x.o.StateRoot, x.lv.tv.ID).OrphanOverflowSince
+	wantAt := int64(0)
+	if !since.IsZero() {
+		wantAt = since.UnixNano()
+	}
+	x.t.Logf("%s: Status counts %d past the shares; timers gives the spell past the share from %d", when, got, at)
+	if got != want || at != wantAt {
+		x.t.Errorf("%s: Status counts %d past the shares, and timers gives the spell past the share from %v (%d); want %d, from %v", when, got, time.Unix(0, at).UTC(), at, want, since)
+	}
+}
+
 // wroteNothing fails if the session wrote anything to the vault folder:
 // what Recovered holds is derived on every merge and never written back,
 // so a late parent brings a node home with no record (F-210).
@@ -242,9 +267,12 @@ func (x *orphanFix) wroteNothing() {
 //   - at Open both roots wait; 59 minutes on, at a full listing, they wait;
 //     an hour and 65 minutes on, at listings that are not full, they wait;
 //     69 minutes on, at the first full listing after the hour, both show
-//     under Recovered, and they stay there after a restart; P1's segment
-//     then arrives and C1 goes home under P1, its time dropped, C2 still
-//     under Recovered, and the session writes nothing to the vault folder;
+//     under Recovered; a segment of U that has nothing to do with them,
+//     merged at a listing that is not full, leaves them there, every merge's
+//     steps being given the release set; they stay there after a restart;
+//     P1's segment then arrives and C1 goes home under P1, its time
+//     dropped, C2 still under Recovered, and the session writes nothing to
+//     the vault folder;
 //   - a shard folder of log/ that cannot be listed, which holds P1's
 //     segment: no full listing is whole while it cannot be listed, so both
 //     roots wait 70 minutes on and ten minutes before 24 hours after their
@@ -260,6 +288,30 @@ func (x *orphanFix) wroteNothing() {
 //     until 24 hours on, then show under Recovered, counted; once the
 //     folder can be listed, the next full listing reads P1's segment by
 //     content (F-019), brings C1 home and, whole, ends the count;
+//   - a shard folder of packs/ that cannot be listed, which holds no pack
+//     a root needs: no full listing is whole while it cannot be listed, so
+//     both roots wait 70 minutes on and three minutes before 24 hours on, at
+//     full listings, and a minute past 24 hours on, at a listing that is not
+//     full; the next full listing, which tried every shard folder, releases
+//     both, counted, and once the folder can be listed the next full
+//     listing, whole, ends the count;
+//   - roots past S4-10's share of the kind, lowered to one: C1, the lesser
+//     by node id, keeps its own time, and C2 keeps none of its own and
+//     shares the time its spell past the share began, which timers keeps,
+//     Status counting it past the share (the main Claude session's decision
+//     of 2026-12-14 on finding orphan-share-filled-by-writer-without-key):
+//     both wait 59 minutes on and show under Recovered 69 minutes on, by the
+//     same rules, and after a restart; once P1's segment brings C1 home, C2
+//     takes C1's room with the spell's time, stays under Recovered, and the
+//     spell ends;
+//   - many roots, 20,000 folders under 1,000 folders that have no version,
+//     the share lowered to 16 (decision F2 on finding
+//     orphan-tick-cost-scales-with-all-roots): a run of the clock at a full
+//     listing that changes nothing allocates under 64 KiB, and a first run
+//     of a new session over the same tree under 1 MiB, far less than one
+//     list of every root (runtime.MemStats.TotalAlloc, which does not
+//     depend on the machine's load); two hours on, a whole full listing
+//     releases every root, those past the share with the rest;
 //   - a folder stood in for, keys/, log/ and packs/ in turn (the plan's 3.2
 //     step 0): no listing during which it is counts, so both roots wait 70
 //     minutes on and 24 hours on, at full listings, whole or not; once the
@@ -274,24 +326,43 @@ func (x *orphanFix) wroteNothing() {
 // here yet", shown as waiting and never as damage.
 //
 // Rules: F-210, F-023.
-// Break it by: release a root once an hour has passed since its first
-// sight, without waiting for a full listing after the hour (every case: the
-// first releases both roots an hour on, the others 70 minutes on); or count
-// a full listing that could not list a shard folder kept as whole (the
-// folder's case releases both 70 minutes on); or count one that could not
-// list a shard folder past the budget of folders as whole (the far folder's
-// case releases both 70 minutes on); or release no root while a folder
-// cannot be listed (both folder cases: both wait 24 hours on); or count no
-// root released while a folder could not be read (both folder cases: Status
-// counts 0 at 24 hours); or count a listing during which a folder is stood
-// in for (each stood-in case releases both 70 minutes on); or give each
-// root the time of each Open (the first case: both wait after the restart);
-// or keep the time of a root whose parent arrived (the first case and both
-// folder cases: timers keeps C1's).
+// Break it by: count every listing, full or not, as a whole full listing,
+// and run the clock at each (every case but the many roots': the first
+// releases both roots an hour on, at a listing that is not full, the
+// folder, packs/ and stood-in cases 70 minutes on, and the share case keeps
+// a listing that is not full as the last whole one); or count a full
+// listing that could not list a shard folder kept as whole (the log/ and
+// packs/ folder cases release both 70 minutes on); or count one that could
+// not list a shard folder past the budget of folders as whole (the far
+// folder's case releases both 70 minutes on); or release no root while a
+// folder cannot be listed (the three folder cases: both wait at the full
+// listing 24 hours on); or count no root released while a folder could not
+// be read (the three folder cases: Status counts 0 then); or count a
+// listing during which a folder is stood in for (each stood-in case
+// releases both 70 minutes on); or give each root the time of each Open
+// (the first case: both wait after the restart); or keep the time of a
+// root whose parent arrived (the first case and both log/ folder cases:
+// timers keeps C1's; the share case: C2 waits once C1 went home); or count
+// only the shard folders of log/ that cannot be listed against a whole
+// full listing (the packs/ case releases both 70 minutes on); or give a
+// merge's steps no release set (the first case: both wait once U's
+// segment merged); or release a root 24 hours after its first sight at any
+// listing during which no folder is stood in for (the packs/ case releases
+// both a minute past 24 hours on, at a listing that is not full); or never
+// release a root past the share (the share case: C2 waits 69 minutes on;
+// the many roots' case: roots wait two hours on); or give a root that takes
+// room while a spell past the share lasts the time now (the share case: C2
+// waits once it took C1's room); or keep no spell past the share across a
+// restart (the share case: C2 waits after the restart); or list every
+// orphan root at each run of the clock (the many roots' case: each run
+// allocates over 6 MB).
 func TestOrphanReleasedAfterHourAndFullListing(t *testing.T) {
 	t.Run("an hour and a full listing, then the parent", orphanHourAndFullListing)
 	t.Run("a shard folder of log/ that cannot be listed", func(t *testing.T) { orphanFolderNotReady(t, false) })
 	t.Run("a shard folder past the budget of folders that cannot be listed", func(t *testing.T) { orphanFolderNotReady(t, true) })
+	t.Run("a shard folder of packs/ that cannot be listed", orphanPacksNotReady)
+	t.Run("roots past the share", orphanPastShare)
+	t.Run("many roots, the clock within its share", orphanClockWithinShare)
 	for _, c := range []struct {
 		name string
 		kind store.Kind
@@ -316,6 +387,16 @@ func orphanHourAndFullListing(t *testing.T) {
 	x.released("69 minutes on, at the first full listing after the hour", orphanC1, orphanC2)
 	x.unread("69 minutes on", 0)
 	x.holds("69 minutes on", t0.Add(69*time.Minute), both)
+	// Every merge's steps are given the release set, so a segment that has
+	// nothing to do with the roots, merged at a listing that is not full,
+	// leaves them released, though the clock decides nothing new.
+	other := x.lv.tv.segmentOf(x.lv.k1, tagU, 1, [32]byte{}, folderPut(tagU, 1, 1))
+	plantFile(t, x.root, "log/"+segName(other), other)
+	x.at(69*time.Minute + 30*time.Second)
+	if _, ok := x.v.Snapshot().Node(format.NodeID{tagU, 1}); !ok {
+		t.Fatal("69 and a half minutes on, the view does not show U's folder")
+	}
+	x.released("after U's segment merged at a listing that is not full", orphanC1, orphanC2)
 	x.clock.Set(t0.Add(70 * time.Minute))
 	x.restart()
 	x.released("after a restart", orphanC1, orphanC2)
@@ -389,6 +470,133 @@ func orphanFolderNotReady(t *testing.T, far bool) {
 	x.unread("at the next full listing, whole", 0)
 	x.holds("at the next full listing, whole", t0.Add(grace+10*time.Minute), map[byte]time.Time{orphanC2: t0})
 	x.wroteNothing()
+}
+
+// orphanPacksNotReady is the case of a shard folder of packs/ that cannot
+// be listed, which holds no pack any root needs: no full listing is whole
+// while it cannot be listed, and the 24 hours run out only at a full
+// listing, not at the listing before it.
+func orphanPacksNotReady(t *testing.T) {
+	x := newOrphanFix(t, "orphans packs folder not ready", nil)
+	t0 := fakeEpoch
+	grace := x.o.Limits.Grace
+	junk := []byte("a file of packs/ that no head names")
+	folder := wire.ObjectIDOf(junk).Shard()
+	x.mu.Lock()
+	x.packsClosed[folder] = true
+	x.mu.Unlock()
+	plantFile(t, x.root, "packs/"+folder+"/"+wire.ObjectIDOf(junk).String()+".ccp", junk)
+	x.at(time.Minute)
+	if n := x.v.Status().Waiting.NotDelivered.Count; n != 1 {
+		t.Fatalf("a minute on, Status counts %d not delivered; want 1, the shard folder packs/%s/ that cannot be listed", n, folder)
+	}
+	x.at(70 * time.Minute)
+	x.waits("70 minutes on, at a full listing that could not list a shard folder of packs/", orphanC1, orphanC2)
+	x.at(grace - 3*time.Minute)
+	x.waits("three minutes before 24 hours on, at a full listing", orphanC1, orphanC2)
+	x.at(grace + time.Minute)
+	x.waits("a minute past 24 hours on, at a listing that is not full", orphanC1, orphanC2)
+	x.unread("a minute past 24 hours on", 0)
+	x.at(grace + 7*time.Minute)
+	x.released("at the next full listing, which tried every folder", orphanC1, orphanC2)
+	x.unread("at the next full listing, which tried every folder", 2)
+	x.mu.Lock()
+	x.packsClosed[folder] = false
+	x.mu.Unlock()
+	x.at(grace + 17*time.Minute)
+	x.released("the folder listed again, at the next full listing, whole", orphanC1, orphanC2)
+	x.unread("the folder listed again, at the next full listing, whole", 0)
+	x.holds("the folder listed again", t0.Add(grace+17*time.Minute), map[byte]time.Time{orphanC1: t0, orphanC2: t0})
+	x.wroteNothing()
+}
+
+// orphanPastShare is the case of roots past S4-10's share of the kind,
+// lowered to one: C1, the lesser by node id, keeps its own time, and C2,
+// past the share, keeps none of its own and shares the time its spell past
+// the share began; both are released by the same rules, so C2 never waits
+// for ever, and it stays released across a restart and once it takes C1's
+// room with the spell's time.
+func orphanPastShare(t *testing.T) {
+	x := newOrphanFix(t, "orphans past the share", func(o *Options) {
+		o.shares = lowShares(o, func(sh *timerShares) { sh.orphanRoots = 1 })
+	})
+	t0 := fakeEpoch
+	x.waits("at Open", orphanC1, orphanC2)
+	x.holds("at Open", t0, map[byte]time.Time{orphanC1: t0})
+	x.over("at Open", 1, t0)
+	x.at(59 * time.Minute)
+	x.waits("59 minutes on, at a full listing", orphanC1, orphanC2)
+	x.at(69 * time.Minute)
+	x.released("69 minutes on, at the first full listing after the hour", orphanC1, orphanC2)
+	x.unread("69 minutes on", 0)
+	x.over("69 minutes on", 1, t0)
+	x.clock.Set(t0.Add(70 * time.Minute))
+	x.restart()
+	x.released("after a restart", orphanC1, orphanC2)
+	x.over("after a restart", 1, t0)
+	plantFile(t, x.root, "log/"+segName(x.parent), x.parent)
+	x.at(71 * time.Minute)
+	x.home("P1's segment arrived", orphanC1)
+	x.released("P1's segment arrived, C2 in C1's room", orphanC2)
+	x.holds("P1's segment arrived", t0.Add(70*time.Minute), map[byte]time.Time{orphanC2: t0})
+	x.over("P1's segment arrived", 0, time.Time{})
+	x.wroteNothing()
+}
+
+// orphanClockWithinShare is the case of many roots: 20,000 folders under
+// 1,000 folders that have no version, the share lowered to 16. The clock's
+// memory stays within the share, measured by the bytes it allocates
+// (runtime.MemStats.TotalAlloc), which do not depend on the machine's load:
+// a run at a full listing that changes nothing, and a first run of a new
+// session over the same tree, each allocate far less than one list of
+// every root; and two hours on, a whole full listing releases every root.
+func orphanClockWithinShare(t *testing.T) {
+	const roots, parents, share = 20_000, 1_000, 16
+	lv := newListingVault(t, "orphans many")
+	o, clock := testOptions(t, "orphans many")
+	o.shares = lowShares(&o, func(sh *timerShares) { sh.orphanRoots = share })
+	f := newVaultFolder(t)
+	putKeyFile(t, f, 0, lv.kf0)
+	node := func(kind byte, i int) format.NodeID { return format.NodeID{tagO, kind, byte(i >> 8), byte(i)} }
+	recs := make([]format.Record, 0, roots)
+	for i := range roots {
+		r := folderPut(tagO, 0, 1)
+		r.NodeID, r.ParentID, r.Name = node(1, i), node(2, i%parents), fmt.Sprintf("folder %d", i)
+		recs = append(recs, r)
+	}
+	seg := lv.tv.segmentOf(lv.k1, tagO, 1, [32]byte{}, recs...)
+	plantFile(t, f.Root(), "log/"+segName(seg), seg)
+	v := mustOpen(t, f, lv.u, o)
+	t.Cleanup(func() { v.Close() })
+	if st := v.Status(); st.Overflow.Timers != roots-share {
+		t.Fatalf("at Open, Status counts %d past the shares; want %d, the roots past the share of %d", st.Overflow.Timers, roots-share, share)
+	}
+	allocated := func(l *lister) uint64 {
+		var m0, m1 runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&m0)
+		l.countListing(true)
+		l.tickOrphans(true)
+		runtime.ReadMemStats(&m1)
+		return m1.TotalAlloc - m0.TotalAlloc
+	}
+	steady := allocated(&lister{v: v, ls: v.list, now: fakeEpoch.Add(10 * time.Minute)})
+	ls := newListSession(&state.Timers{}, o.tableCaps().segBytes, o.timerShares(), shareUse{})
+	first := allocated(&lister{v: &Vault{o: v.o, tree: v.tree, list: ls}, ls: ls, now: fakeEpoch.Add(10 * time.Minute)})
+	t.Logf("%d roots, a share of %d: a run that changes nothing allocated %d bytes, a first run %d; %d roots timed, %d past the share", roots, share, steady, first, len(ls.orphans), ls.orphanOver)
+	if steady > 64<<10 || first > 1<<20 || len(ls.orphans) != share || ls.orphanOver != roots-share {
+		t.Errorf("a run that changes nothing allocated %d bytes, a first run %d, timing %d roots with %d past the share; want under 64 KiB and 1 MiB, %d and %d", steady, first, len(ls.orphans), ls.orphanOver, share, roots-share)
+	}
+	clock.Set(fakeEpoch.Add(2 * time.Hour))
+	mustRefresh(t, v)
+	for _, i := range []int{0, roots / 2, roots - 1} {
+		if view, ok := v.Snapshot().Node(node(1, i)); !ok || !view.InRecovered || view.Waiting {
+			t.Errorf("two hours on, at a whole full listing, root %d shows in Recovered %v, waiting %v (%v); want it released", i, view.InRecovered, view.Waiting, ok)
+		}
+	}
+	if n := v.Status().OrphansReleasedUnread; n != 0 {
+		t.Errorf("two hours on, Status counts %d roots released while a folder could not be read; want 0", n)
+	}
 }
 
 func orphanFolderStoodIn(t *testing.T, name string, kind store.Kind) {

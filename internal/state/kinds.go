@@ -660,6 +660,7 @@ func encodeTimers(t *Timers) ([]byte, error) {
 		e.raw(x.Parent[:])
 		e.i64(x.FirstSeen)
 	})
+	e.i64(t.OrphanOverflowSince)
 	writeList(e, t.UnreadableKeyFiles, maxTimers, "unreadable key files", func(e *encoder, x UnreadableKeyFile) {
 		e.raw(x.ObjectID[:])
 		e.i64(x.FirstSeen)
@@ -695,6 +696,7 @@ func decodeTimers(body []byte) (*Timers, error) {
 	t.OrphanRoots = readList(r, maxTimers, 16+16+8, "orphan roots", func(r *reader) OrphanRoot {
 		return OrphanRoot{Node: r.id16(), Parent: r.id16(), FirstSeen: r.i64()}
 	})
+	t.OrphanOverflowSince = r.i64()
 	t.UnreadableKeyFiles = readList(r, maxTimers, 16+8, "unreadable key files", func(r *reader) UnreadableKeyFile {
 		return UnreadableKeyFile{ObjectID: r.id16(), FirstSeen: r.i64()}
 	})

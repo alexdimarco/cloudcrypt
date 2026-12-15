@@ -239,15 +239,16 @@ func sampleAccepted() *Accepted {
 
 func sampleTimers() *Timers {
 	return &Timers{
-		LastFullListing:    1_700_000_200_000_000_000,
-		NotDelivered:       []NotDeliveredFile{{Name: "keys/9-00112233445566778899aabbccddeeff.cck", FirstSeen: 11}},
-		WaitingForKey:      []WaitingSegment{{ObjectID: fill16(0x51), KeyID: fill16(0x52), FirstSeen: 12}},
-		WaitingRuns:        []WaitingRun{{BlockHash: fill32(0x53), Tag: fill16(0x54), NewestSeq: 30, Count: 4, StoppedAt: 28, Missing: fill32(0x55), FirstSeen: 13}},
-		Withheld:           []WithheldTag{{Tag: fill16(0x56), Seq: 8, FirstSeen: 14}},
-		DataMissing:        []MissingObject{{ObjectID: fill16(0x57), FirstSeen: 15}},
-		OrphanRoots:        []OrphanRoot{{Node: fill16(0x58), Parent: fill16(0x59), FirstSeen: 16}},
-		UnreadableKeyFiles: []UnreadableKeyFile{{ObjectID: fill16(0x5a), FirstSeen: 17}},
-		Misnamed:           []MisnamedFile{{Name: "log/ab/copy of segment.ccj", Size: 4000, ModTime: 18, ObjectID: fill16(0x5b)}},
+		LastFullListing:     1_700_000_200_000_000_000,
+		NotDelivered:        []NotDeliveredFile{{Name: "keys/9-00112233445566778899aabbccddeeff.cck", FirstSeen: 11}},
+		WaitingForKey:       []WaitingSegment{{ObjectID: fill16(0x51), KeyID: fill16(0x52), FirstSeen: 12}},
+		WaitingRuns:         []WaitingRun{{BlockHash: fill32(0x53), Tag: fill16(0x54), NewestSeq: 30, Count: 4, StoppedAt: 28, Missing: fill32(0x55), FirstSeen: 13}},
+		Withheld:            []WithheldTag{{Tag: fill16(0x56), Seq: 8, FirstSeen: 14}},
+		DataMissing:         []MissingObject{{ObjectID: fill16(0x57), FirstSeen: 15}},
+		OrphanRoots:         []OrphanRoot{{Node: fill16(0x58), Parent: fill16(0x59), FirstSeen: 16}},
+		OrphanOverflowSince: 19,
+		UnreadableKeyFiles:  []UnreadableKeyFile{{ObjectID: fill16(0x5a), FirstSeen: 17}},
+		Misnamed:            []MisnamedFile{{Name: "log/ab/copy of segment.ccj", Size: 4000, ModTime: 18, ObjectID: fill16(0x5b)}},
 	}
 }
 

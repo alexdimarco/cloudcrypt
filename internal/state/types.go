@@ -483,6 +483,12 @@ type Timers struct {
 	DataMissing []MissingObject
 	// OrphanRoots lists orphan roots with their missing parent (5.3.1).
 	OrphanRoots []OrphanRoot
+	// OrphanOverflowSince is when the engine's current spell of orphan
+	// roots past its share of OrphanRoots began, 0 while none is past it:
+	// those roots share it as their first-seen time (the M2 slice 4 plan's
+	// S4-10, and the main Claude session's decision of 2026-12-14 on
+	// finding orphan-share-filled-by-writer-without-key).
+	OrphanOverflowSince int64
 	// UnreadableKeyFiles lists key files of the current key generation
 	// that the device cannot authenticate, which keep segments under
 	// retired keys waiting (7.3, R7-18, M2R-30).
