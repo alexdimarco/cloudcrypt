@@ -27,11 +27,12 @@ package engine
 // rank last within S4-11's cap of keys/ (J9, caps.go); the accepted list
 // keeps its Incomplete mark (J17); the sentinel's verdict is judged again
 // after the seen reset (J18); while anchors must be rebuilt, the plan's
-// write-back is computed over anchors seeded from the stored copies (J19).
-// Not here yet: decisions J2 and J20 to J22; J11's two cases of 11.4; of
-// J23, the crash-order test and the own versions of own segments with gone
-// rows listed again when accepted is damaged; and the dated notes the
-// decisions ask for.
+// write-back is computed over anchors seeded from the stored copies (J19);
+// the dependency on sub-step 9's rebuild, which leaves a row it cannot read
+// unmerged, is stated and checked (J20). Not here yet: decisions J2, J21
+// and J22; J11's two cases of 11.4; of J23, the crash-order test and the
+// own versions of own segments with gone rows listed again when accepted
+// is damaged; and the dated notes the decisions ask for.
 
 import (
 	"bytes"
@@ -986,15 +987,17 @@ func (v *Vault) AcceptFolder(ctx context.Context, u Unlocker, p AcceptPlan) (res
 	// decision G19), so the old and the new tree are never held together
 	// (layout LR-13); the rebuild goes into a new generation of the history
 	// file, the old one staying open for the views still held; the rows it
-	// cannot read stay unmerged, their shard folders listed again, and the
-	// next listing is full (decision G5); the rebuilt view's release state
-	// is settled before it is published (decision G1); and the next write
-	// of the cache is forced. A rebuild that fails gives its error, what the
-	// acceptance saved staying, and leaves the placeholder, which shows no
-	// version the acceptance dropped; the next refresh tries again, at once
-	// after the end of the context or another error, and once
-	// Limits.FullListing has passed after a failure of the history file
-	// (decisions G6 and G26).
+	// cannot read stay unmerged, since Vault.rebuild marks each row
+	// unmerged before it reads it, a dependency of this step on sub-step
+	// 9's rebuild (decision J20), their shard folders listed again, and the
+	// next listing is full (decision G5), so a later refresh merges them;
+	// the rebuilt view's release state is settled before it is published
+	// (decision G1); and the next write of the cache is forced. A rebuild
+	// that fails gives its error, what the acceptance saved staying, and
+	// leaves the placeholder, which shows no version the acceptance
+	// dropped; the next refresh tries again, at once after the end of the
+	// context or another error, and once Limits.FullListing has passed
+	// after a failure of the history file (decisions G6 and G26).
 	if _, err := v.rebuildInSession(live, now, false); err != nil {
 		return AcceptResult{}, err
 	}

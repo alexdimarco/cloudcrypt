@@ -12,10 +12,13 @@ package engine
 
 import (
 	"crypto/sha256"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/alexdimarco/cloudcrypt/internal/format"
 	"github.com/alexdimarco/cloudcrypt/internal/wire"
 )
 
@@ -143,5 +146,69 @@ func TestAcceptIncompleteIsDurable(t *testing.T) {
 	a.open()
 	if p := pending("after the whole list is confirmed and a reopen"); p.Incomplete {
 		t.Error("once the whole list is confirmed, PendingAccepted after a reopen still says Incomplete")
+	}
+}
+
+// TestAcceptRebuildRechecksUnreadRow checks the dependency of accepting the
+// folder on sub-step 9's rebuild during the session (finding
+// rebuild-skips-unreadable-kept-segment of the checks of the revision of
+// sub-steps 11 and 12; the main Claude session's decisions J20 and J31 of
+// 2026-12-15): folders 2-1 and 3-1 each have a segment, merged, and the one
+// of 2-1 leaves the folder, so the acceptance drops it; while the tree is
+// rebuilt from the rows kept, the store fails each read of 3-1's segment,
+// as a passing error does. The rebuild marks each row unmerged before it
+// reads it (Vault.rebuild), so 3-1's row stays unmerged, and the
+// acceptance still succeeds, the view showing neither folder; once reads
+// work again, the next refresh, whose listing is full, merges 3-1's segment,
+// with 2-1 still gone. F-211 is the rule the rebuild during the session
+// keeps (its tree from the rows kept).
+//
+// Rules: F-211.
+// Break it by: in Vault.rebuild, leave a row it cannot read marked merged
+// (mark rows unmerged only as Open's rebuild found them), as the prototype's
+// rebuild, written for Open, did.
+func TestAcceptRebuildRechecksUnreadRow(t *testing.T) {
+	a := newAcceptFixture(t, "accept rebuild rechecks an unread row")
+	s2 := a.tv.segmentOf(a.k1, 2, 1, [32]byte{}, folderPut(2, 1, 1))
+	s3 := a.tv.segmentOf(a.k1, 3, 1, [32]byte{}, folderPut(3, 1, 1))
+	plantFile(t, a.f.Root(), "log/"+segName(s2), s2)
+	plantFile(t, a.f.Root(), "log/"+segName(s3), s3)
+	mustRefresh(t, a.v)
+	if !inView(a.v, format.NodeID{2, 1}) || !inView(a.v, format.NodeID{3, 1}) {
+		t.Fatal("setup: the view does not show both folders")
+	}
+	if err := os.Remove(filepath.Join(a.f.Root(), "log", filepath.FromSlash(segName(s2)))); err != nil {
+		t.Fatal(err)
+	}
+	p := a.plan()
+	if len(p.Missing) != 1 || p.Missing[0].ObjectID != wire.ObjectIDOf(s2) {
+		t.Fatalf("setup: the plan drops %+v, want the segment of 2-1", p.Missing)
+	}
+	reads := 0
+	a.s.failCalls(func(c storeCall) error {
+		if (c.Method == "Get" || c.Method == "GetRange") && c.Name == segName(s3) {
+			reads++
+			return fmt.Errorf("%w: a passing read error", errInjected)
+		}
+		return nil
+	})
+	if _, err := a.v.AcceptFolder(t.Context(), a.pw(a.p1), p); err != nil {
+		t.Fatalf("AcceptFolder whose rebuild cannot read a kept segment: %v", err)
+	}
+	a.s.failCalls(nil)
+	if reads == 0 {
+		t.Fatal("the rebuild did not read 3-1's segment, so this case does not hold")
+	}
+	a.v.gate.Lock()
+	r := a.v.seen.row(wire.ObjectIDOf(s3))
+	unmerged := r != nil && r.unmerged()
+	a.v.gate.Unlock()
+	if !unmerged || inView(a.v, format.NodeID{3, 1}) || inView(a.v, format.NodeID{2, 1}) {
+		t.Errorf("right after the acceptance: 3-1's row unmerged %v, the view shows 3-1 %v and 2-1 %v; want the row unmerged and neither folder", unmerged, inView(a.v, format.NodeID{3, 1}), inView(a.v, format.NodeID{2, 1}))
+	}
+	a.clock.Advance(time.Minute)
+	mustRefresh(t, a.v)
+	if !inView(a.v, format.NodeID{3, 1}) || inView(a.v, format.NodeID{2, 1}) {
+		t.Errorf("at the next refresh, the view shows 3-1 %v and 2-1 %v; want 3-1 merged again and 2-1 still gone", inView(a.v, format.NodeID{3, 1}), inView(a.v, format.NodeID{2, 1}))
 	}
 }
