@@ -263,6 +263,12 @@ var (
 	ErrSetAsideFull = errors.New("engine: more unreadable key files than the set-aside list can hold")
 	// ErrClosed: a call after Close.
 	ErrClosed = errors.New("engine: the vault session is closed")
+	// ErrNoVersion: Content was asked for a version that the newest view
+	// does not hold as a version of that node, so M3 can tell "no such
+	// version" from "waiting" (an error of class wire.Waiting), and an
+	// empty mirror file never matches a version that is not there (the
+	// main Claude session's decision C3 of 2026-12-14).
+	ErrNoVersion = errors.New("engine: the view holds no such version of this node")
 )
 
 // Vault is one open session of a vault folder (design 5.1). Every method
@@ -277,6 +283,10 @@ type Vault struct {
 	// changed only under it.
 	gate   sync.Mutex
 	closed bool
+	// shut is set as Close begins, before it takes the gate, and read
+	// without it by Read, Content and MatchContent, which give ErrClosed
+	// once it is set (design 4.2, 5.1).
+	shut atomic.Bool
 	// ss is this device's state of the vault; keys is what the session
 	// keeps about the vault's key files between passes, and anchors the
 	// anchors it keeps, as the last key-file pass left it.
@@ -421,8 +431,10 @@ func (v *Vault) Snapshot() *Snapshot { return v.snap.Load() }
 // and joined into Close's error, so that the caller can log it, and the
 // session closes all the same, the next Open starting from the older cache
 // or rebuilding (the main Claude session's decisions C2 and C8 of
-// 2026-12-14). A second Close does nothing.
+// 2026-12-14). Read, Content and MatchContent, which never take the gate,
+// give ErrClosed from the moment Close begins. A second Close does nothing.
 func (v *Vault) Close() error {
+	v.shut.Store(true)
 	if v.end != nil {
 		v.end()
 	}

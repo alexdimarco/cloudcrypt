@@ -7,6 +7,9 @@
 package engine
 
 import (
+	"context"
+	"errors"
+
 	"github.com/alexdimarco/cloudcrypt/internal/format"
 	"github.com/alexdimarco/cloudcrypt/internal/tree"
 	"github.com/alexdimarco/cloudcrypt/internal/wire"
@@ -14,8 +17,13 @@ import (
 
 // Reading the vault (design 5.1 and 5.7; the slice 4 plan's 2.1 and 2.2):
 // what Read needs of a version (Entry), here since the slice 4 plan's
-// sub-step 9, whose placeholder's Entry waits; Read, Content and
-// MatchContent come with its sub-step 10.
+// sub-step 9, whose placeholder's Entry waits; and, from its sub-step 10,
+// Content, which gives a version's key id and chunk list from the newest
+// view. None of them takes the gate (design 4.2).
+
+// errContentWaiting: the content of a version waits, as a move's whose put
+// has not arrived (L-8; Entry.Chunks is nil).
+var errContentWaiting = errors.New("engine: the content of this version is waiting for the put it takes it from")
 
 // Entry is what Read needs of one version of a node (design 5.1, with the
 // notes of L-2, L-8 and LR-13).
@@ -88,4 +96,39 @@ func (s *Snapshot) version(n format.NodeID, v format.VersionID) (tree.VersionVie
 		}
 	}
 	return s.Version(n, v)
+}
+
+// Content returns the key id and the chunk list of version ver of node n in
+// the newest view (design 5.1; the slice 4 plan's 2.2), which M3 compares a
+// mirror file with (MatchContent): those of Snapshot.Entry, so for a
+// version that is not a head they come from the history file, also once
+// the put's segment has left the vault folder (L-8), and a delete or a
+// folder gives an empty chunk list (the main Claude session's decision C4
+// of 2026-12-14). A version the view does not hold as a version of n gives
+// ErrNoVersion (decision C3); content that waits, as a move's whose put
+// has not arrived, or the placeholder of a rebuild, an error of class
+// wire.Waiting; an error of the history file wraps tree.ErrStore, and asks
+// the next refresh for a rebuild (the plan's 2.4). It gives ErrClosed from
+// the moment Close begins, and never takes the gate (design 4.2).
+func (v *Vault) Content(ctx context.Context, n format.NodeID, ver format.VersionID) (keyID [16]byte, chunks []format.ChunkRef, err error) {
+	if v.shut.Load() {
+		return [16]byte{}, nil, ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return [16]byte{}, nil, err
+	}
+	s := v.snap.Load()
+	if s == nil {
+		return [16]byte{}, nil, ErrClosed
+	}
+	e, ok, err := s.Entry(n, ver)
+	switch {
+	case err != nil:
+		return [16]byte{}, nil, err
+	case !ok:
+		return [16]byte{}, nil, ErrNoVersion
+	case e.Chunks == nil:
+		return [16]byte{}, nil, waiting(errContentWaiting)
+	}
+	return e.KeyID, e.Chunks, nil
 }
