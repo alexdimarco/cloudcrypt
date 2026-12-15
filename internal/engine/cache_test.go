@@ -1005,13 +1005,20 @@ func TestCacheUnderDamagedSeenState(t *testing.T) {
 // the main Claude session's decision G11 of 2026-12-15): the cache is
 // rebuildable, so Open rebuilds the tree from the seen set, the view
 // showing every folder, with no stop and not report-only, and the
-// session's Close writes the cache, which the next Open takes. The state
-// folder's LoadCache fails through a faultDir. F-211 is cited weakly, as
-// by the plan's other tests of the cache.
+// session's Close writes the cache, which the next Open takes: it loads
+// the cache and opens the history file the cache names, creating none, as
+// a rebuild would, and shows both folders (a check the main Claude
+// session's decision G29 of 2026-12-15 added, after finding
+// unreadable-cache-test-doc-overclaims of the review of sub-step 9's round
+// 2). The state folder's LoadCache fails through a faultDir. F-211 is cited
+// weakly, as by the plan's other tests of the cache.
 //
 // Rules: F-211.
 // Break it by: in loadCache, take a cache that cannot be read as one of a
-// newer schema (StopStateNewer holds).
+// newer schema (StopStateNewer holds); or let a rebuild force no write of
+// the cache (Vault.rebuild leaves cacheState.forced unset: the session
+// writes no cache, and the next Open takes the older one, written before
+// any history file was, so it opens none).
 func TestUnreadableCacheRebuilds(t *testing.T) {
 	cv := newCacheVault(t, "unreadable cache")
 	o, _ := testOptions(t, "unreadable cache")
@@ -1047,6 +1054,16 @@ func TestUnreadableCacheRebuilds(t *testing.T) {
 	}
 	if n := countDirCalls(dir.Calls(), "SaveCache"); n != 1 || countDirCalls(dir.Calls(), "LoadCache") != 1 {
 		t.Errorf("the session wrote the cache %d times, its Open tried to load it %d times; want 1, the write its rebuild forces, and 1", n, countDirCalls(dir.Calls(), "LoadCache"))
+	}
+	ro, next := withFaultDir(o)
+	v = mustOpen(t, cv.f, cv.u, ro)
+	defer v.Close()
+	_, one = v.Snapshot().Node(format.NodeID{1, 1})
+	_, two = v.Snapshot().Node(format.NodeID{2, 1})
+	calls := next().Calls()
+	if countDirCalls(calls, "LoadCache") != 1 || countDirCalls(calls, "OpenLog") != 1 || countDirCalls(calls, "CreateLog") != 0 || !one || !two {
+		t.Errorf("the next Open loaded the cache %d times, opened %d history files and created %d, and shows the two folders %v and %v; want the cache taken: 1, 1 and none, and both",
+			countDirCalls(calls, "LoadCache"), countDirCalls(calls, "OpenLog"), countDirCalls(calls, "CreateLog"), one, two)
 	}
 }
 

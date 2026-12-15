@@ -1145,10 +1145,12 @@ func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha
 		}
 		v.noteFailure(err)
 	}
-	// A failure of the history file that the catch-up or the listing's
-	// merges met leaves the rebuild it asks for to the first refresh, where
-	// LR-10's wait applies (the main Claude session's decision G7 of
-	// 2026-12-15). The one view Open publishes has its release state
+	// A failure of the history file that the catch-up's steps or the
+	// listing's merges met leaves the rebuild it asks for to the first
+	// refresh, where LR-10's wait applies (the main Claude session's
+	// decision G7 of 2026-12-15); one that the catch-up's merge of the
+	// release state alone met has made treeAtOpen rebuild already
+	// (decision G27). The one view Open publishes has its release state
 	// settled: a rebuild at Open, or a merge after the listing's end of the
 	// rows a stopped merge left, can bring a root that the orphan clock
 	// holds back (Vault.settled; decision G1). A settling that fails to read

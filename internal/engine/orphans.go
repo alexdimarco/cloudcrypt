@@ -435,11 +435,19 @@ func (v *Vault) releaseRoots(atOpen bool) (published bool, err error) {
 // the clock runs on t, counting no listing (tickOrphansOn), and the state
 // it decides, when it differs, is merged into t. The clock then holds roots
 // back, or changes what no view shows, the roots of a spell that ended all
-// keeping a time, and releases none that t holds back, so the merge rests on
-// nothing timers lacks: a root it holds back that a restart forgets is held
-// again, from a later first-seen time [judgement]. In the mode "only these"
-// a new root waits for the clock, so t is settled already. A failed read or
-// write of the history file returns its error, t not to be published.
+// keeping a time, and releases none that t holds back. A root it holds back
+// with the time now, a new root that takes room in the share while the
+// spell is due, is not held again when the session ends before timers is
+// next saved, as by a crash: timers lacks its time, and the next Open's
+// first run of the clock finds it reported by the tree that Open's listing
+// starts from, so it takes the spell's time, and the root shows under
+// Recovered at that Open; this is display only, F-210 bringing it home with
+// no record (the main Claude session's decision G21 of 2026-12-15, finding
+// settle-crash-note-false of the review of sub-step 8's round 3, which this
+// sentence answers: it said such a root was held again, from a later
+// first-seen time). In the mode "only these" a new root waits for the
+// clock, so t is settled already. A failed read or write of the history
+// file returns its error, t not to be published.
 func (v *Vault) settled(t *tree.Snapshot, now time.Time) (*tree.Snapshot, error) {
 	ls := v.list
 	if !ls.release.allBut || t == nil {
