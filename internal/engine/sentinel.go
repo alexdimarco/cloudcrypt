@@ -778,9 +778,13 @@ func (vl *verdictList) done(s *sentinel) {
 // the verdict, and its shards are saved at the next save [judgement: a
 // view turned report-only acts on nothing, and one turned back rests on
 // the listing that found the segments, not on state]. It reports whether
-// it published a view.
+// it published a view. The sentinel's files are saved under one hold of
+// the bound of history queries (holdBound; the main Claude session's
+// decision J26 of 2026-12-15).
 func (v *Vault) showVerdict(atOpen bool) (published bool, err error) {
+	release := v.holdBound()
 	err = v.sent.save(v.ss.dir, v.seen)
+	release()
 	if !atOpen {
 		published = v.republish()
 	}

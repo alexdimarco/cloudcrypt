@@ -319,19 +319,33 @@ type Vault struct {
 	tree    *tree.Snapshot
 	hist    *sessionStore
 	// bound bounds the chain derivations of the history queries of every
-	// view of the session, older ones included (tree.DeriveBound; the slice
-	// 4 plan's note of 2026-12-11 beside 2.2): every tree the session
-	// builds is bound to it, the rebuilt one and the one decoded from the
-	// cache at Open, and the trees Merge and Spill make from them carry it.
-	// Its own lock, not the gate, guards it: the engine holds it (Hold)
-	// while it saves and merges a listing's batch (lister.holdBound),
-	// merges the rows a refresh stopped, catches the cache's tree up at
-	// Open, merges the release state of the orphan clock once a listing
-	// ends (releaseRoots), and rebuilds, settling the rebuilt tree included,
-	// which no derived set may stand beside under decision Q3; queries take
-	// it outside the gate. No history query may be asked while the engine
-	// holds it.
+	// view of the session, older ones included, and the batches of views
+	// History makes from them (tree.DeriveBound; the slice 4 plan's note of
+	// 2026-12-11 beside 2.2): every tree the session builds is bound to it,
+	// the rebuilt one and the one decoded from the cache at Open, and the
+	// trees Merge and Spill make from them carry it. Its own lock, not the
+	// gate, guards it: the engine holds it (holdBound) around each step of
+	// a merge, the tree.Merge of its records, the settling of its release
+	// state and its spill, and not while it reads the step's segments from
+	// the vault folder (Vault.merge); around every save made during a
+	// session, each call that can change a file of the state folder
+	// (heldDir), the saves of a listing's batch, of timers with the
+	// sentinel's files, of the keys and of the seen reset of an acceptance
+	// each under one hold, and the cache's write with its flush of the
+	// history file; around the catch-up of the cache's tree at Open; around
+	// the merge and spill of the release state of the orphan clock once a
+	// listing ends (releaseRoots); and while it rebuilds, the reads of the
+	// seen segments included, which the Builder's memory grows with, and
+	// while it settles the rebuilt tree: beside none of these may a derived
+	// set stand under decision Q3 (the main Claude session's decision J26
+	// of 2026-12-15). holds counts the engine's holds in force, so that one
+	// taken inside another nests in it; it is read and changed under the
+	// gate, or by Open before the Vault is given out. Queries take the
+	// bound outside the gate, a wait for it ending with the query's context
+	// where it has one (EntryContext, Content). No history query may be
+	// asked while the engine holds it.
 	bound *tree.DeriveBound
+	holds int
 	// cache is what the session keeps for the write policy of the tree's
 	// cache (cache.go; the plan's 2.3 and 3.4). oldHists are the
 	// generations of the history file that a rebuild in the session left,
@@ -699,8 +713,136 @@ func (v *Vault) republish() bool {
 // the largest History set at the plan's scale, 7.83 MiB for the 90,001
 // versions of the memory benchmark's autosaved file, measured by
 // allocation; to be set again from BenchmarkMemoryAt200k's history-queries
-// case].
+// case]. The check of the history-limit design measured more for that
+// file on the prototype: the bound counts its set at 7.82 MiB, a History
+// of it holds 8.04 MiB of live heap at its first version, 8.25 MiB with
+// chunk lists, and a derivation rises about 0.5 MiB above the set it ends
+// with; so the queries can hold about 8.5 MiB at a steady point, not 8
+// [measured by that check on darwin/arm64 with Go 1.26.0, finding
+// q3-arithmetic-optimistic; the main Claude session's decision J26]. The
+// batches of views History makes count in the bound too (decision J26),
+// so beside a History of that file a batch takes the rest of the limit,
+// about 0.2 MiB, and any other derivation drops the History's set, which
+// its next batch derives again.
 const deriveBoundBytes = 8 << 20
+
+// holdBound holds the bound of history queries (Vault.bound) for the
+// engine, unless a hold of the engine is in force already, in which this
+// one nests, and returns what ends it. It is called under the gate, or by
+// Open before the Vault is given out; no history query may be asked until
+// what it returns is called.
+func (v *Vault) holdBound() (release func()) {
+	if v.holds++; v.holds == 1 {
+		v.bound.Hold()
+	}
+	return func() {
+		if v.holds--; v.holds == 0 {
+			v.bound.Release()
+		}
+	}
+}
+
+// heldDir is the state folder of a session once its Vault is made
+// (opener.start): each call that can change a file of it, every save, the
+// removals, and the creation and cutting back of a log of the history
+// file, holds the bound of history queries for the engine (holdBound), so
+// that no derived set of a query stands beside a save made during the
+// session, whatever save it is (the main Claude session's decision J26 of
+// 2026-12-15). The reads pass through unheld.
+type heldDir struct {
+	stateDir
+	v *Vault
+}
+
+func (d heldDir) SaveAnchors(a *state.Anchors) error {
+	defer d.v.holdBound()()
+	return d.stateDir.SaveAnchors(a)
+}
+
+func (d heldDir) SaveKeyFiles(k *state.KeyFiles) error {
+	defer d.v.holdBound()()
+	return d.stateDir.SaveKeyFiles(k)
+}
+
+func (d heldDir) SaveSeenShard(b byte, s *state.SeenShard) error {
+	defer d.v.holdBound()()
+	return d.stateDir.SaveSeenShard(b, s)
+}
+
+func (d heldDir) SaveSeenTags(s *state.SeenTags) error {
+	defer d.v.holdBound()()
+	return d.stateDir.SaveSeenTags(s)
+}
+
+func (d heldDir) SaveOwnChain(c *state.OwnChain) error {
+	defer d.v.holdBound()()
+	return d.stateDir.SaveOwnChain(c)
+}
+
+func (d heldDir) SaveOwnTag(tag [16]byte, n uint32, s *state.OwnShard) error {
+	defer d.v.holdBound()()
+	return d.stateDir.SaveOwnTag(tag, n, s)
+}
+
+func (d heldDir) SaveRefused(f *state.Refused) error {
+	defer d.v.holdBound()()
+	return d.stateDir.SaveRefused(f)
+}
+
+func (d heldDir) SaveTimers(t *state.Timers) error {
+	defer d.v.holdBound()()
+	return d.stateDir.SaveTimers(t)
+}
+
+func (d heldDir) SaveSentinelShard(b byte, s *state.SentinelShard) error {
+	defer d.v.holdBound()()
+	return d.stateDir.SaveSentinelShard(b, s)
+}
+
+func (d heldDir) SaveAccepted(a *state.Accepted) error {
+	defer d.v.holdBound()()
+	return d.stateDir.SaveAccepted(a)
+}
+
+func (d heldDir) SaveFacts(id [16]byte, f *state.Facts) error {
+	defer d.v.holdBound()()
+	return d.stateDir.SaveFacts(id, f)
+}
+
+func (d heldDir) RemoveFacts(id [16]byte) error {
+	defer d.v.holdBound()()
+	return d.stateDir.RemoveFacts(id)
+}
+
+func (d heldDir) SaveCache(write func(io.Writer) error) error {
+	defer d.v.holdBound()()
+	return d.stateDir.SaveCache(write)
+}
+
+func (d heldDir) CreateLog(name string, gen [16]byte) (*state.Log, error) {
+	defer d.v.holdBound()()
+	return d.stateDir.CreateLog(name, gen)
+}
+
+func (d heldDir) OpenLog(name string, gen [16]byte, n int64) (*state.Log, error) {
+	defer d.v.holdBound()()
+	return d.stateDir.OpenLog(name, gen, n)
+}
+
+func (d heldDir) RemoveLogs(name string, keep [16]byte) error {
+	defer d.v.holdBound()()
+	return d.stateDir.RemoveLogs(name, keep)
+}
+
+func (d heldDir) RemoveLog(name string, gen [16]byte) error {
+	defer d.v.holdBound()()
+	return d.stateDir.RemoveLog(name, gen)
+}
+
+func (d heldDir) RebuildManifest() error {
+	defer d.v.holdBound()()
+	return d.stateDir.RebuildManifest()
+}
 
 // stateDir is what the engine calls of the state folder of one vault (the
 // slice 4 plan's 2.5): a *state.Dir, or in tests a wrapper that fails the

@@ -104,11 +104,23 @@ type Entry struct {
 // it waits: an error of class wire.Waiting (layout LR-13; Rebuilding). An
 // error of the history file wraps tree.ErrStore, and asks the next refresh
 // for a rebuild (the plan's 2.4). It never takes the gate (design 4.2).
+// Its derivation of n's chain waits for the bound of history queries as
+// long as it takes (Vault.bound); EntryContext's wait ends with its
+// context.
 func (s *Snapshot) Entry(n format.NodeID, v format.VersionID) (Entry, bool, error) {
+	return s.EntryContext(context.Background(), n, v)
+}
+
+// EntryContext is Entry, but its wait for the bound of history queries,
+// which the engine holds while it saves, merges a step and rebuilds
+// (Vault.bound), ends when ctx ends: it then gives ctx's error, wrapped,
+// never tree.ErrStore, and no entry (the main Claude session's decision
+// H1, decision J26 of 2026-12-15).
+func (s *Snapshot) EntryContext(ctx context.Context, n format.NodeID, v format.VersionID) (Entry, bool, error) {
 	if s.rebuilding {
 		return Entry{}, false, waiting(errRebuilding)
 	}
-	view, ok, err := s.version(n, v)
+	view, ok, err := s.version(ctx, n, v)
 	if err != nil || !ok {
 		return Entry{}, ok, err
 	}
@@ -129,10 +141,11 @@ func (s *Snapshot) Entry(n format.NodeID, v format.VersionID) (Entry, bool, erro
 
 // version returns what the view shows of version v of node n: from Heads
 // when n is live, for a kept head, and otherwise from Version, which
-// derives n's chain.
-func (s *Snapshot) version(n format.NodeID, v format.VersionID) (tree.VersionView, bool, error) {
+// derives n's chain, its wait for the bound of history queries ending with
+// ctx.
+func (s *Snapshot) version(ctx context.Context, n format.NodeID, v format.VersionID) (tree.VersionView, bool, error) {
 	if nv, ok := s.Node(n); ok && nv.State == tree.StateLive {
-		heads, err := s.Heads(n)
+		heads, err := s.HeadsContext(ctx, n)
 		if err != nil {
 			return tree.VersionView{}, false, err
 		}
@@ -142,7 +155,7 @@ func (s *Snapshot) version(n format.NodeID, v format.VersionID) (tree.VersionVie
 			}
 		}
 	}
-	return s.Version(n, v)
+	return s.VersionContext(ctx, n, v)
 }
 
 // Content returns the key id and the chunk list of version ver of node n in
@@ -156,7 +169,11 @@ func (s *Snapshot) version(n format.NodeID, v format.VersionID) (tree.VersionVie
 // has not arrived, or the placeholder of a rebuild, an error of class
 // wire.Waiting; an error of the history file wraps tree.ErrStore, and asks
 // the next refresh for a rebuild (the plan's 2.4). It gives ErrClosed from
-// the moment Close begins, and never takes the gate (design 4.2).
+// the moment Close begins, and never takes the gate (design 4.2). Its wait
+// for the bound of history queries, which the engine holds while it saves,
+// merges a step and rebuilds, ends when ctx ends, giving ctx's error,
+// wrapped (EntryContext; the main Claude session's decision H1, decision
+// J26 of 2026-12-15).
 func (v *Vault) Content(ctx context.Context, n format.NodeID, ver format.VersionID) (keyID [16]byte, chunks []format.ChunkRef, err error) {
 	if v.shut.Load() {
 		return [16]byte{}, nil, ErrClosed
@@ -168,7 +185,7 @@ func (v *Vault) Content(ctx context.Context, n format.NodeID, ver format.Version
 	if s == nil {
 		return [16]byte{}, nil, ErrClosed
 	}
-	e, ok, err := s.Entry(n, ver)
+	e, ok, err := s.EntryContext(ctx, n, ver)
 	switch {
 	case err != nil:
 		return [16]byte{}, nil, err

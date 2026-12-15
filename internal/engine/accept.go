@@ -1076,7 +1076,7 @@ func (v *Vault) AcceptFolder(ctx context.Context, u Unlocker, p AcceptPlan) (res
 		}
 	} else {
 		pass.anchors, pass.anchorsChanged = a, true
-		if err := v.ss.saveKeys(v.keys, pass); err != nil {
+		if err := v.saveKeys(pass); err != nil {
 			return AcceptResult{}, err
 		}
 	}

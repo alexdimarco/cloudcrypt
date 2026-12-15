@@ -278,11 +278,22 @@ func (v *Vault) refreshKeys(ctx context.Context, now time.Time) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if err := v.ss.saveKeys(v.keys, res); err != nil {
+	if err := v.saveKeys(res); err != nil {
 		res.undo()
 		return false, err
 	}
 	return v.publishKeys(res), nil
+}
+
+// saveKeys saves what a key-file pass of the session recorded
+// (sessionState.saveKeys) under one hold of the bound of history queries
+// (holdBound), keyfiles and anchors together (the main Claude session's
+// decision J26 of 2026-12-15, finding keys-pass-saves-built-not-held of
+// the check of the history-limit design: a holder of the current key can
+// make these saves large, the plan's 5.5).
+func (v *Vault) saveKeys(res *passResult) error {
+	defer v.holdBound()()
+	return v.ss.saveKeys(v.keys, res)
 }
 
 // refreshFolder lists log/ and packs/, classifies what it reads, and saves
@@ -323,8 +334,6 @@ func (v *Vault) refreshFolder(ctx context.Context, now time.Time, atOpen bool, a
 	if len(pend) == 0 {
 		return published, nil
 	}
-	v.bound.Hold()
-	defer v.bound.Release()
 	merged, err := v.merge(ctx, pend, now, atOpen)
 	return published || merged, err
 }
@@ -442,11 +451,19 @@ var errOverlayHeld = errors.New("engine: the tree's overlay is held at its bound
 //     question Q29, (b)); the listing, which checks the same between two
 //     files, stops too.
 //
-// The caller holds the bound of history queries (Vault.bound) throughout,
-// so that no derived set of a query stands beside the merge's: every step
-// is short (stepRecords), and a hold for each would drop a History's kept
-// set at each step of a large arrival, which the History would derive
-// again between steps, each step waiting for it.
+// Each step holds the bound of history queries (Vault.bound) while it
+// merges, settles, publishes and spills (flush), so that no derived set of
+// a query stands beside the merge's, and not while the merge reads the
+// step's segments again from the vault folder, which can be slow, so that
+// a query waits for the step's tree.Merge and spill, not for those reads
+// (the main Claude session's decision J26 of 2026-12-15, finding
+// hold-spans-folder-reads of the check of the history-limit design). A
+// History in progress whose set a step's hold dropped derives it again at
+// its next batch, so during a large arrival it can derive its set again
+// once for each step, about 45 to 60 ms each on the plan's largest chain
+// [recorded], which one hold for the whole batch, the prototype's, did
+// not cost; a step waits for the derivation or batch running, and those
+// queued before it, as it takes the hold.
 //
 // An error of the tree that is not a failure of the history file
 // (tree.ErrEntry, which a decoded record cannot give) stops the merge; what
@@ -571,6 +588,7 @@ func (v *Vault) merge(ctx context.Context, pend map[wire.ObjectID]*pendingSeg, n
 		if len(segs) == 0 {
 			return nil
 		}
+		defer v.holdBound()()
 		// An overlay past tree.OverlayCap that an earlier merge left, its
 		// spill having failed, is spilled first; while spills fail, the
 		// overlay grows no further once it reaches overlayHold, the rest of

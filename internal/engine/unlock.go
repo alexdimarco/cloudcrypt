@@ -286,7 +286,7 @@ func (v *Vault) Unlock(ctx context.Context, u Unlocker) (err error) {
 	if err != nil {
 		return err
 	}
-	if err := v.ss.saveKeys(v.keys, res); err != nil {
+	if err := v.saveKeys(res); err != nil {
 		res.undo()
 		return err
 	}

@@ -261,8 +261,12 @@ func (v *Vault) cacheDue(now time.Time, atClose bool) bool {
 // Status.LastStateWriteFailure, the write staying due, but stops nothing
 // (the main Claude session's decision C2 of 2026-12-14). A snapshot over
 // one of Decode's caps is refused by Encode, so no cache every Open would
-// refuse is written (the plan's note of 2026-12-11 beside 3.4).
+// refuse is written (the plan's note of 2026-12-11 beside 3.4). The whole
+// write, the flush of the history file and the encoding included, holds
+// the bound of history queries (holdBound; the main Claude session's
+// decision J26 of 2026-12-15).
 func (v *Vault) writeCache(now time.Time) error {
+	defer v.holdBound()()
 	c := &v.cache
 	err := v.hist.sync()
 	if err != nil {
@@ -450,11 +454,12 @@ func (v *Vault) openHistory(ctx context.Context, key *tree.CacheKey) (*state.Log
 // release state alone meets is returned wrapping errReleaseUnmerged too,
 // the tree then holding the cache's release state, and treeAtOpen rebuilds
 // (decision G27). The bound of history queries (Vault.bound) is held
-// throughout, as for the merge of the rows a refresh stopped
-// (refreshFolder), though no view is published yet.
+// throughout, its reads of the rows' segments included, though no view is
+// published yet, so that no query can wait on it (the porter's judgement
+// (a), which the main Claude session's round after sub-step 11's build
+// confirms; merge's own holds for each step nest in this one).
 func (v *Vault) catchUp(ctx context.Context, release [32]byte) error {
-	v.bound.Hold()
-	defer v.bound.Release()
+	defer v.holdBound()()
 	pend := map[wire.ObjectID]*pendingSeg{}
 	v.seen.each(func(r *seenRow) {
 		if r.unmerged() {
@@ -648,9 +653,9 @@ func (v *Vault) rebuildInSession(ctx context.Context, now time.Time, wait bool) 
 	}
 	// The settling merges into the rebuilt tree, under the bound of history
 	// queries as the rebuild was (Vault.bound).
-	v.bound.Hold()
+	release := v.holdBound()
 	t, err := v.settled(v.tree, now)
-	v.bound.Release()
+	release()
 	if err != nil {
 		v.dropRebuild(now, err)
 		return published, err
@@ -829,11 +834,16 @@ func (v *Vault) removeOldHistory() {
 // of the review of sub-steps 8 to 10, round 3, which this sentence answers:
 // it said the rebuilt tree held the old tree's records alone).
 //
-// The bound of history queries (Vault.bound) is held throughout, and the
-// tree built is bound to it.
+// The bound of history queries (Vault.bound) is held throughout, the reads
+// of the seen segments included, and the tree built is bound to it: the
+// Builder's memory grows with each segment it reads, and a set kept beside
+// it would stand beside its peak, so the rebuild is not a merge whose
+// reads the hold leaves out (the main Claude session's decision J26 of
+// 2026-12-15, "where the merge allows") [judgement]. At Open no view is
+// published yet; during a session the view is the placeholder, whose
+// Entry and Content derive nothing, and only queries of older views wait.
 func (v *Vault) rebuild(ctx context.Context) error {
-	v.bound.Hold()
-	defer v.bound.Release()
+	defer v.holdBound()()
 	v.list.forgetTree()
 	b := tree.NewBuilder(v.hist)
 	var err error
