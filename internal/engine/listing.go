@@ -157,8 +157,9 @@ type listSession struct {
 	farFolders map[store.Kind]int
 	// lastFull is when every shard of both kinds was last listed: at Open,
 	// then each Limits.FullListing. fullNext is set once a listing left out
-	// a folder that an entry stood in the place of (Refresh's step 0), until
-	// a full listing that leaves out none.
+	// a folder that an entry stood in the place of (Refresh's step 0), and
+	// by a rebuild of the tree (Vault.rebuild; the main Claude session's
+	// decision G5 of 2026-12-15), until a full listing that leaves out none.
 	lastFull time.Time
 	fullNext bool
 	// epoch counts the listings.
@@ -597,8 +598,12 @@ type listFacts struct {
 // steps.
 //
 // A listing is full at Open, once Limits.FullListing has passed since the
-// last full one, and when the clock has gone back behind it, so a clock
-// that went back does not put off the next full listing (design 6.4). A
+// last full one, when the clock has gone back behind it, so a clock that
+// went back does not put off the next full listing (design 6.4), and after
+// a rebuild of the tree, which reads each seen segment at its correct name
+// only, so that the listing finds the segments it could not read there,
+// under another name or in a shard folder of another name (Vault.rebuild;
+// decision G5). A
 // shard folder that is not ready is not listed in full by it: what the
 // listing knew of its files stays, none counting as gone.
 //

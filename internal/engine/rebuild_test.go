@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -596,6 +597,109 @@ func TestRebuildWithSeenSegmentGone(t *testing.T) {
 		}
 		if _, ok := v.Snapshot().Node(format.NodeID{5, 1}); !ok {
 			t.Error("the Open whose catch-up failed does not show the folder both segments put")
+		}
+	})
+}
+
+// TestListingAfterRebuildIsFull checks that the listing after a rebuild of
+// the tree is full (the main Claude session's decision G5 of 2026-12-15,
+// finding rebuild-drops-copies-until-full-listing of the review of the
+// slice 4 plan's sub-step 9): a rebuild reads each seen segment at its
+// correct name only (the plan's question Q29, (b)), so it leaves unmerged a
+// segment whose only file sits in a shard folder a sync client renamed to
+// "<xx> (1)", which a listing reads by content and uses as if correctly
+// named (F-019, F-021):
+//   - during a session, a merged segment whose shard folder was renamed, as
+//     a full listing found it, and a failed read of the history file: the
+//     next refresh rebuilds, its placeholder first, and its listing, full,
+//     lists the renamed folder and merges the segment, so the view shows
+//     its folder after that refresh, not Limits.FullListing later;
+//   - at an Open whose listing merges a new segment from the renamed folder
+//     of its only file, while the merge of a delete, which reads the
+//     history file the cache names, meets a lasting failure of it: Open
+//     rebuilds after its listing, and the first refresh's listing, full,
+//     merges the segment again, the delete merged too.
+//
+// Rules: F-019, F-021.
+// Break it by: leave the listing after a rebuild as it would be otherwise,
+// full only once Limits.FullListing has passed (Vault.rebuild, the line
+// that sets listSession.fullNext: both cases fail).
+func TestListingAfterRebuildIsFull(t *testing.T) {
+	// renamed returns the name, relative to log/, of the file of the
+	// segment b in the renamed folder of its shard.
+	renamed := func(b []byte) string { return strings.Replace(segName(b), "/", " (1)/", 1) }
+
+	t.Run("a rebuild during a session", func(t *testing.T) {
+		cv := newCacheVault(t, "full after rebuild in session")
+		o, clock := testOptions(t, "full after rebuild in session")
+		faults, rv := &histFaults{}, &rebuildViews{}
+		o.histFault = faults.fault
+		cv.plant(t, 1, 0)
+		br := cv.tv.segmentOf(cv.k1, 30, 1, [32]byte{}, folderPut(30, 1, 1))
+		plantFile(t, cv.f.Root(), "log/"+segName(br), br)
+		if err := mustOpen(t, cv.f, cv.u, o).Close(); err != nil {
+			t.Fatal(err)
+		}
+		v := mustOpen(t, cv.f, cv.u, rv.watch(forceRebuild(o)))
+		defer v.Close()
+		sh := wire.ObjectIDOf(br).Shard()
+		renameFile(t, cv.f.Root(), "log/"+sh, "log/"+sh+" (1)")
+		clock.Advance(o.Limits.FullListing)
+		mustRefresh(t, v)
+		shows := func() bool { _, ok := v.Snapshot().Node(format.NodeID{30, 1}); return ok }
+		if !shows() || v.Snapshot().ReportOnly() {
+			t.Fatalf("setup: after the full listing that finds the shard folder renamed, the view shows the segment's folder: %v, report-only %v; want shown, not report-only", shows(), v.Snapshot().ReportOnly())
+		}
+		faults.failRead(t, v.Snapshot(), format.NodeID{1, 1}, oneHead(t, v.Snapshot(), format.NodeID{1, 1}))
+		rv.take()
+		clock.Advance(time.Minute)
+		mustRefresh(t, v)
+		views, _ := rv.take()
+		if n := placeholders(views); n != 1 {
+			t.Fatalf("the refresh after the failed read published %d placeholders, want 1: the rebuild", n)
+		}
+		if r := v.seen.row(wire.ObjectIDOf(br)); !shows() || r == nil || r.unmerged() {
+			t.Errorf("after the refresh that rebuilt the tree, the view shows the folder of the segment whose shard folder was renamed: %v, its row merged %v; want both", shows(), r != nil && !r.unmerged())
+		}
+	})
+
+	t.Run("an Open whose listing meets a failure", func(t *testing.T) {
+		cv := newCacheVault(t, "full after rebuild at Open")
+		o, clock := testOptions(t, "full after rebuild at Open")
+		faults := &histFaults{}
+		o.histFault = faults.fault
+		cv.plant(t, 2, 0)
+		if err := mustOpen(t, cv.f, cv.u, o).Close(); err != nil {
+			t.Fatal(err)
+		}
+		o = forceRebuild(o)
+		v := mustOpen(t, cv.f, cv.u, o)
+		head := oneHead(t, v.Snapshot(), format.NodeID{1, 1})
+		if err := v.Close(); err != nil {
+			t.Fatal(err)
+		}
+		key, ok := cacheKeyOf(t, o.StateRoot, cv.tv.ID)
+		if !ok || key.StoreLen == 0 {
+			t.Fatalf("setup: the cache loads: %v, naming a history file of %d bytes; want the rebuild's", ok, key.StoreLen)
+		}
+		bc := cv.tv.segmentOf(cv.k1, 3, 1, [32]byte{}, folderPut(3, 1, 1))
+		plantFile(t, cv.f.Root(), "log/"+renamed(bc), bc)
+		del := cv.tv.segmentOf(cv.k1, 4, 1, [32]byte{}, format.Record{Kind: format.KindDelete, NodeID: format.NodeID{1, 1}, Written: 5, Base: []format.VersionID{head}})
+		plantFile(t, cv.f.Root(), "log/"+segName(del), del)
+		gen := key.StoreGen
+		faults.gen.Store(&gen)
+		faults.on.Store(true)
+		v = mustOpen(t, cv.f, cv.u, o)
+		defer v.Close()
+		if f := v.Status().LastStateWriteFailure; f == nil || f.Class != StateReadFailed {
+			t.Fatalf("setup: after the Open, Status.LastStateWriteFailure is %+v, want a failed read", f)
+		}
+		clock.Advance(time.Minute)
+		mustRefresh(t, v)
+		_, shown := v.Snapshot().Node(format.NodeID{3, 1})
+		deleted, _ := v.Snapshot().Node(format.NodeID{1, 1})
+		if r := v.seen.row(wire.ObjectIDOf(bc)); !shown || r == nil || r.unmerged() || deleted.State != tree.StateDeleted {
+			t.Errorf("after the first refresh, the view shows the folder of the segment in the renamed folder: %v, its row merged %v, {1,1} in state %v; want shown, merged, and {1,1} deleted", shown, r != nil && !r.unmerged(), deleted.State)
 		}
 	})
 }

@@ -542,9 +542,12 @@ func (v *Vault) heldMissing() bool {
 // go of the old views; then rebuilds into a new generation, the old one
 // staying open until Close for the views still held (the plan's 2.4); and
 // publishes the rebuilt view, which forces the next write of the cache
-// (LR-10). The rows it could not read stay unmerged, and their shard
-// folders are listed by the same refresh, which merges a row found
-// delivered under any name. The rebuilt tree's release state is settled
+// (LR-10). The rows it could not read stay unmerged, and the same
+// refresh's listing is full (Vault.rebuild; decision G5), which merges a
+// row found delivered under any name, in any shard folder it lists; their
+// shard folders are also marked to be listed, for a refresh whose listing
+// leaves a folder stood in for out and is not full. The rebuilt tree's
+// release state is settled
 // at now, the refresh's time, before it is published (Vault.settled; the
 // main Claude session's decision G1 of 2026-12-15). A rebuild that fails,
 // or whose settling fails, leaves the placeholder and no tree, and the next
@@ -608,22 +611,29 @@ func (v *Vault) removeOldHistory() {
 
 // rebuild builds the tree of the seen set's segments (the slice 4 plan's
 // 3.1 step 7 and 3.4, "Rebuild"; layout section 5 and L-9): at Open, with no
-// usable cache or after a catch-up that met a failure of the history file.
-// A tree.Builder over the session's history store, which makes a new
-// generation of the history file at its first append (sessionStore), is
-// given the records of every row of the seen set, each segment read again
-// at its correct name, which its row records (F-014; the slice 4 plan's
-// question Q29, (b)), at most its length, which the row records, and one
-// byte (loadSegment), and opened under its key, whatever that key is now
-// (S4-2): one that cannot be read or opened now, as a segment that left the
-// folder or whose file sits only under another name, is recorded as not
-// merged, stays out of the tree and the cache key, and is merged once it is
-// delivered again (layout LR-10): Open's listing, which follows and is
-// full, reads its file under any name it lists, a copy under another name
-// included, merges it if it is delivered, and otherwise gives it its
-// first-seen time and back-off, so Open reads such a segment at most twice
-// at its correct name, here and in the listing, and a copy of it under
-// another name once, in the listing. Rows that accepting the folder
+// usable cache, after a catch-up that met a failure of the history file, or
+// after Open's listing met one (rebuildAtOpen); and during a session, at a
+// refresh, before its listing (rebuildInSession). A tree.Builder over the
+// session's history store, which makes a new generation of the history
+// file at its first append (sessionStore), is given the records of every
+// row of the seen set, each segment read again at its correct name, which
+// its row records (F-014; the slice 4 plan's question Q29, (b)), at most
+// its length, which the row records, and one byte (loadSegment), and opened
+// under its key, whatever that key is now (S4-2): one that cannot be read
+// or opened now, as a segment that left the folder or whose file sits only
+// under another name or in a shard folder of another name, is recorded as
+// not merged, stays out of the tree and the cache key, and is merged once
+// it is delivered again (layout LR-10). The next listing is full, whenever
+// the rebuild comes (listSession.fullNext; the main Claude session's
+// decision G5 of 2026-12-15, finding rebuild-drops-copies-until-full-listing
+// of the review of sub-step 9): Open's own when the rebuild comes before
+// it, otherwise the next refresh's, or the same refresh's for a rebuild
+// during a session. It reads the segment's file under any name in any
+// shard folder it lists, a copy under another name or in a renamed shard
+// folder included, merges it if it is delivered, and otherwise gives it
+// its first-seen time and back-off, so Open reads such a segment at most
+// twice at its correct name, here and in the listing, and a copy of it
+// under another name once, in the listing. Rows that accepting the folder
 // dropped (M2R-8) are not merged. Then Finish derives every node once, with
 // the refused-version map, empty until slice 6, and the release state of
 // the orphan clock (orphans.go), the one the last whole full listing gave
@@ -667,7 +677,10 @@ func (v *Vault) rebuild(ctx context.Context) error {
 	}
 	v.tree = t
 	// The rebuild forces the next write of the cache, so that the next Open
-	// does not rebuild again from the old cache (LR-10).
+	// does not rebuild again from the old cache (LR-10), and makes the next
+	// listing full, which finds the segments it could not read at their
+	// correct names (decision G5).
 	v.cache.forced, v.cache.keyed, v.cache.only = true, v.inputs(), nil
+	v.list.fullNext = true
 	return nil
 }
