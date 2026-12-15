@@ -304,13 +304,32 @@ func (v *Vault) writeCache(now time.Time) error {
 // damaged or newer, is kept in the tree and in later keys (cacheState.only),
 // with no catch-up and no rebuild for it (the plan's 2.5). A different
 // release state forces no rebuild: catchUp merges the session's into the
-// tree. Only the context's end is an error.
+// tree. Only the context's end is an error. The key is checked as
+// soon as it is read, before any table is decoded, so a cache refused for
+// its key costs no decoded tree (tree.DecodeChecked; the main Claude
+// session's decision G8 of 2026-12-15), and state's check of the file's
+// SHA-256, which follows the whole body, is not made for it.
 func (v *Vault) loadCache(ctx context.Context) (loaded bool, release [32]byte, err error) {
 	var t *tree.Snapshot
 	var key tree.CacheKey
+	var only []wire.ObjectID
+	usable := func(k *tree.CacheKey) error {
+		if inputsOf(k) != v.inputs() {
+			return errCacheRefused
+		}
+		for _, id := range k.Segments {
+			switch r := v.seen.row(id); {
+			case r == nil && v.ss.durableBad:
+				only = append(only, id)
+			case r == nil, r.flags&rowGone != 0:
+				return errCacheRefused
+			}
+		}
+		return nil
+	}
 	lerr := v.ss.dir.LoadCache(func(r io.Reader) error {
 		var derr error
-		t, key, derr = tree.Decode(r, cacheMax, v.hist)
+		t, key, derr = tree.DecodeChecked(r, cacheMax, v.hist, usable)
 		return derr
 	})
 	switch {
@@ -320,18 +339,6 @@ func (v *Vault) loadCache(ctx context.Context) (loaded bool, release [32]byte, e
 		return false, release, nil
 	case lerr != nil:
 		return false, release, nil
-	}
-	if inputsOf(&key) != v.inputs() {
-		return false, release, nil
-	}
-	var only []wire.ObjectID
-	for _, id := range key.Segments {
-		switch r := v.seen.row(id); {
-		case r == nil && v.ss.durableBad:
-			only = append(only, id)
-		case r == nil, r.flags&rowGone != 0:
-			return false, release, nil
-		}
 	}
 	log, ok, err := v.openHistory(ctx, &key)
 	if err != nil || !ok {
@@ -347,6 +354,10 @@ func (v *Vault) loadCache(ctx context.Context) (loaded bool, release [32]byte, e
 	v.cache.only, v.cache.keyed = only, inputsOf(&key)
 	return true, key.Release, nil
 }
+
+// errCacheRefused: the cache's key does not fit the session, so Open
+// rebuilds the tree (loadCache).
+var errCacheRefused = errors.New("engine: the tree's cache does not fit this session")
 
 // cacheFile is the name of the cache in this device's state of a vault, as
 // Status's reasons and the plan's 2.5 name it.

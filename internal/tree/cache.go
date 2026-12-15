@@ -744,6 +744,18 @@ func (c *cacheReader) rows(count, size int, what string, add func(b []byte)) {
 // bytes, so a false count allocates nothing. It rebuilds the hash indexes
 // with this process's seed.
 func Decode(r io.Reader, max int64, st Store) (*Snapshot, CacheKey, error) {
+	return DecodeChecked(r, max, st, nil)
+}
+
+// DecodeChecked is Decode, but for check, when not nil, which is given the
+// key once it is read, of this CodeVersion, before any byte of the tables:
+// an error from check ends the decoding at once and is returned as it is,
+// so a caller refuses a cache whose key it cannot use without decoding the
+// snapshot, which allocates about as much as the cache is long (the slice
+// 4 plan's 3.4, "At Open"; the main Claude session's decision G8 of
+// 2026-12-15, finding refused-cache-decoded-whole of the review of its
+// sub-step 9).
+func DecodeChecked(r io.Reader, max int64, st Store, check func(*CacheKey) error) (*Snapshot, CacheKey, error) {
 	c := &cacheReader{r: bufio.NewReaderSize(r, 64<<10), max: max}
 	if string(c.read(len(cacheMagic), "magic")) != cacheMagic || c.u8("format") != cacheFormat {
 		c.fail("not a merged-tree cache of this format")
@@ -751,6 +763,11 @@ func Decode(r io.Reader, max int64, st Store) (*Snapshot, CacheKey, error) {
 	key := c.key()
 	if c.err == nil && key.Code != CodeVersion {
 		c.fail(fmt.Sprintf("written by tree code version %d, not %d", key.Code, CodeVersion))
+	}
+	if c.err == nil && check != nil {
+		if err := check(&key); err != nil {
+			return nil, CacheKey{}, err
+		}
 	}
 	s := &Snapshot{st: st, small: newSmallTables()}
 	nameOffs := c.tables(s)
