@@ -26,10 +26,12 @@ package engine
 // decision J31). The gaps the port left, closed since: set-aside key files
 // rank last within S4-11's cap of keys/ (J9, caps.go); the accepted list
 // keeps its Incomplete mark (J17); the sentinel's verdict is judged again
-// after the seen reset (J18). Not here yet: decisions J2 and J19 to J22;
-// J11's two cases of 11.4; of J23, the crash-order test and the own
-// versions of own segments with gone rows listed again when accepted is
-// damaged; and the dated notes the decisions ask for.
+// after the seen reset (J18); while anchors must be rebuilt, the plan's
+// write-back is computed over anchors seeded from the stored copies (J19).
+// Not here yet: decisions J2 and J20 to J22; J11's two cases of 11.4; of
+// J23, the crash-order test and the own versions of own segments with gone
+// rows listed again when accepted is damaged; and the dated notes the
+// decisions ask for.
 
 import (
 	"bytes"
@@ -344,8 +346,20 @@ func (v *Vault) buildPlan(ctx context.Context, now time.Time) (*planned, error) 
 	if err := v.loadOwnAndRefused(); err != nil {
 		return nil, err
 	}
+	// The write-back items and the entries gone are computed over the
+	// anchors step 1 starts from: while anchors must be rebuilt, those
+	// seeded from the stored copies, as step 1 seeds them (storedAnchors),
+	// not the session's, which record only what Open found in keys/, so the
+	// plan shows the write-back the acceptance makes (finding
+	// write-back-not-in-plan-anchors-lost of the checks of the revision of
+	// sub-steps 11 and 12; the main Claude session's decision J19 of
+	// 2026-12-15).
+	planAnchors := v.anchors
+	if v.ss.anchorsLost {
+		planAnchors = seededAnchors(v.vaultID, pl.copies, v.o.Floor)
+	}
 	present := v.presentKeySHAs()
-	wb, gone := v.writeBackItems(now, v.anchors, present, pl.copies)
+	wb, gone := v.writeBackItems(now, planAnchors, present, pl.copies)
 	p.WriteBack, pl.gone = wb, gone
 	for _, n := range v.ss.damaged {
 		p.Damaged = append(p.Damaged, DamagedFile{Name: n})
@@ -1029,16 +1043,26 @@ func (v *Vault) storedAnchors(copies [][]byte) (a *state.Anchors, seeded bool, e
 			return nil, false, fmt.Errorf("engine: loading anchors: %w", err)
 		}
 	}
-	a = &state.Anchors{VaultID: v.vaultID}
+	return seededAnchors(v.vaultID, copies, v.o.Floor), true, nil
+}
+
+// seededAnchors returns anchors of vault seeded from the keyfiles copies,
+// one entry each, taken from its header, a copy that does not parse or is of
+// another vault left out: what step 1 checks the unlocker against when
+// anchors must be rebuilt (storedAnchors), and what the plan computes the
+// write-back over then (buildPlan; decision J19). With no copies, it
+// records nothing.
+func seededAnchors(vault [16]byte, copies [][]byte, floor seal.Floor) *state.Anchors {
+	a := &state.Anchors{VaultID: vault}
 	for _, c := range copies {
-		kf, err := format.ParseKeyFile(c, v.o.Floor)
-		if err != nil || kf.Unverified.VaultID != v.vaultID {
+		kf, err := format.ParseKeyFile(c, floor)
+		if err != nil || kf.Unverified.VaultID != vault {
 			continue
 		}
 		h := &kf.Unverified
 		a.Entries = append(a.Entries, state.KeyFileEntry{SHA256: sha256.Sum256(c), FileGen: h.FileGen, KeyID: h.KeyID, KeyGen: h.KeyGen, MinWriter: h.MinWriter})
 	}
-	return a, true, nil
+	return a
 }
 
 // acceptUnlock is step 1, as Open runs it, never as the session holds its

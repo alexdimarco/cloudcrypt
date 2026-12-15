@@ -120,6 +120,12 @@ func notStopped(t *testing.T, when string, v *Vault) {
 //     and KeyForKeychain gives the current key, right after and after the
 //     next refresh (the swap of the main Claude session's decision J16 of
 //     2026-12-15, finding s4-7-carry-reachable-before-m7);
+//   - anchors lost, keyfiles intact, the newest key file of the current
+//     key gone from keys/ and the session opened with the older password:
+//     the plan computes its write-back over anchors seeded from the stored
+//     copies, as step 1 does, so it shows the newest key file's write-back
+//     that the acceptance with the newest password then makes (finding
+//     write-back-not-in-plan-anchors-lost; decision J19 of 2026-12-15);
 //   - anchors and keyfiles both lost: the device records nothing, so the
 //     unlocker is checked as at a first Open, and accepting rebuilds both
 //     from the key files present (design 13.1 item 7's residual);
@@ -134,7 +140,9 @@ func notStopped(t *testing.T, when string, v *Vault) {
 // Break it by: rebuild anchors from the folder's key files only, ignoring
 // the keyfiles copies (the slice 4 plan's 6.9 row); or, in AcceptFolder,
 // keep the session's own key session and ring after an acceptance where
-// S4-7 held (drop the swap: the planted key file is recorded).
+// S4-7 held (drop the swap: the planted key file is recorded); or, in
+// buildPlan, compute the write-back items over the session's anchors while
+// anchors must be rebuilt.
 func TestAcceptRebuildsKeyState(t *testing.T) {
 	t.Run("keyfiles damaged after a first session", func(t *testing.T) {
 		a := newAcceptFixture(t, "accept rebuilds keyfiles, first session")
@@ -339,6 +347,33 @@ func TestAcceptRebuildsKeyState(t *testing.T) {
 		}
 		mustRefresh(t, v)
 		check("after the next refresh")
+	})
+
+	t.Run("anchors lost, the newest key file gone", func(t *testing.T) {
+		a := newAcceptFixture(t, "accept plans the write-back over seeded anchors")
+		const changed = "the changed password"
+		fb := a.tv.keyFile(a.k1, 1, changed)
+		nb := putKeyFile(t, a.f, 1, fb)
+		mustRefresh(t, a.v)
+		a.v.Close()
+		spoilAnchors(t, a.o.StateRoot, a.tv.ID)
+		removeKeyFiles(t, a.f.Root(), nb)
+		a.v = mustOpen(t, a.s, a.pw(a.p1), a.o)
+		p := a.plan()
+		if len(p.WriteBack) != 1 || p.WriteBack[0].KeyID != a.k1.ID || p.WriteBack[0].FileGen != 1 || p.WriteBack[0].NoCopy {
+			t.Errorf("with anchors lost and the newest key file gone, the plan's write-back is %+v; want K1's key file of fileGen 1, from its stored copy (decision J19)", p.WriteBack)
+		}
+		puts := a.puts()
+		if _, err := a.v.AcceptFolder(t.Context(), a.pw(changed), p); err != nil {
+			t.Fatalf("AcceptFolder with the newest password, anchors lost: %v", err)
+		}
+		if n := a.puts() - puts; n != 1 {
+			t.Errorf("accepting made %d PutNew calls, want the one write-back", n)
+		}
+		if got := readFile(t, a.f.Root(), "keys/"+nb); !bytes.Equal(got, fb) {
+			t.Error("the newest key file is not back in keys/ at its name")
+		}
+		keyStateOK(t, "after accepting", a.o.StateRoot, a.tv.ID, a.f1, fb)
 	})
 
 	t.Run("anchors and keyfiles both lost", func(t *testing.T) {
