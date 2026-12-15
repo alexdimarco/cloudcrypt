@@ -1717,12 +1717,16 @@ type newAccepted struct {
 }
 
 // acceptBudget returns the budget of the accepted list [judgement, for the
-// owner: 2^15 versions and 2^13 segments in Unknown, so that one
-// SaveAccepted of a full list allocates about 11.5 MiB, under the 12 MiB
-// the main Claude session took as its threshold for one save (the note of
-// 2026-12-14 beside the slice 4 plan's question Q31), measured on
-// darwin/arm64 at about 307 bytes a version and 244 a segment, and the list
-// holds about 1.9 MiB (50 and 40 bytes)].
+// owner: 2^15 versions and 2^13 segments in Unknown, the owner's cap, and
+// the list holds about 1.9 MiB (50 and 40 bytes)]. One SaveAccepted of a
+// full list allocates about 12.0 MiB, 12,574,192 to 12,579,736 bytes
+// [measured: three runs on darwin/arm64, Go 1.26.0; the review of
+// sub-step 11 measured 12,579,624], only 3 to 9 KiB under the 12 MiB
+// (12,582,912 bytes) the main Claude session took as its threshold for one
+// save (the note of 2026-12-14 beside the slice 4 plan's question Q31), so
+// a field added to accepted would pass it; sub-step 12.4's benchmark pins
+// one save at the cap (the main Claude session's decision J48 of
+// 2026-12-15, note accepted-save-at-threshold).
 func (o *Options) acceptBudget() acceptedBudget {
 	if o.acceptCaps != nil {
 		return *o.acceptCaps

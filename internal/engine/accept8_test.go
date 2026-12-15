@@ -660,9 +660,10 @@ func writeCalls(calls []string) []string {
 //
 // Rules: F-108.
 // Break it by: in lowerGoneTops, lower only a tag whose top row is a gone
-// row of the seen set, as before the step 7 check (the cases that drop a
-// tag's top row, or its only row, are red at a crash before seen/tags is
-// written).
+// row of the seen set, as before the step 7 check (red in the two cases
+// whose seen/tags is not damaged, which drop a tag's top row or its only
+// row, at a crash before seen/tags is written; the case whose seen/tags is
+// damaged stays green, its seen/tags rebuilt from the rows kept).
 func TestAcceptCrashOrderOfStep7(t *testing.T) {
 	for _, cc := range crashCases() {
 		t.Run(cc.name, func(t *testing.T) {
