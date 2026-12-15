@@ -313,8 +313,14 @@ func (v *Vault) saveKeys(res *passResult) error {
 // (atOpen) it publishes none, Open publishing once at its end (the plan's
 // 3.1 step 9). The folders of
 // the kinds aside, which an entry stands in the place of (layoutStoodIn),
-// are not listed (listFolder).
+// are not listed (listFolder). As it ends, Status.Merged becomes what it
+// left (Vault.merged): true when it listed log/ and keys/, nothing of log/
+// waits (listSession.merged), and the tree holds the records of every
+// seen segment it should (seenSet.anyUnmerged); false when it failed.
 func (v *Vault) refreshFolder(ctx context.Context, now time.Time, atOpen bool, aside map[store.Kind]bool) (published bool, err error) {
+	defer func() {
+		v.merged.Store(err == nil && !aside[store.KindKey] && !aside[store.KindSegment] && v.list.merged() && !v.seen.anyUnmerged())
+	}()
 	published, err = v.listFolder(ctx, now, atOpen, aside)
 	if err != nil {
 		return published, err

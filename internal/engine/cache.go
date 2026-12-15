@@ -711,8 +711,10 @@ func (v *Vault) rebuildInSession(ctx context.Context, now time.Time, wait bool) 
 // from). A rebuild during the session calls it as it begins, and accepting
 // the folder as its step 6 begins, so that an error of step 6 or 7 leaves
 // no tree from before the acceptance (AcceptFolder; the main Claude
-// session's decision J34 of 2026-12-15).
+// session's decision J34 of 2026-12-15). Status.Merged is false from then
+// until a listing ends with nothing waiting (Vault.merged).
 func (v *Vault) unpublishTree() {
+	v.merged.Store(false)
 	v.publishPlaceholder()
 	v.oldHists = append(v.oldHists, v.hist)
 	v.hist = v.newSessionStore()

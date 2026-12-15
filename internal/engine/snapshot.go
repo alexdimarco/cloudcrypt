@@ -8,6 +8,7 @@ package engine
 
 import (
 	"errors"
+	"sync"
 
 	"github.com/alexdimarco/cloudcrypt/internal/tree"
 )
@@ -18,6 +19,22 @@ import (
 type Snapshot struct {
 	*tree.Snapshot
 	reportOnly, rebuilding bool
+	// counts guards conflicts and losingFolders, which the first call of
+	// conflictCounts counts for the view, once.
+	counts                   sync.Once
+	conflicts, losingFolders int
+}
+
+// conflictCounts returns how many file nodes of the view have conflict
+// heads and how many folder nodes a losing placement (F-205; M2R-28;
+// Status.Conflicts and LosingFolders), counted once for the view, by the
+// first call, through the tree's count, which builds no list
+// (tree.Snapshot.ConflictCounts; the main Claude session's decisions J4 and
+// J24 of 2026-12-15). It reads the view's memory alone, so Status, which
+// never takes the gate, calls it.
+func (s *Snapshot) conflictCounts() (conflicts, losingFolders int) {
+	s.counts.Do(func() { s.conflicts, s.losingFolders = s.Snapshot.ConflictCounts() })
+	return s.conflicts, s.losingFolders
 }
 
 // ReportOnly reports whether planning is report-only for this view (design

@@ -56,7 +56,12 @@ type Status struct {
 	MissingData []MissingDataFact
 	// SetAside lists the set-aside key files (7.7 step 3).
 	SetAside []SetAsideFact
-	// Conflicts counts the file nodes that have conflict heads.
+	// Conflicts counts the file nodes that have conflict heads (F-205), and
+	// the nodes whose kind waits with their winner's content, in the view
+	// the session last published: counted once for each view, when Status
+	// first reads it, through the tree's count, which builds no list
+	// (tree.Snapshot.ConflictCounts; the main Claude session's decisions J4
+	// and J24 of 2026-12-15).
 	Conflicts int
 	// OrphansReleasedUnread counts the orphan roots (F-207) that the orphan
 	// clock released without a whole full listing after their hour: 24
@@ -68,7 +73,8 @@ type Status struct {
 	// its count, as does its parent's arrival.
 	OrphansReleasedUnread int
 	// LosingFolders counts the folder nodes whose placement lost to a later
-	// move (M2R-28). It is warn-only.
+	// move (M2R-28), in the view the session last published, counted with
+	// Conflicts. It is warn-only.
 	LosingFolders int
 	// SupersededKeyFiles counts the key files present of a superseded key,
 	// which are recorded nowhere (the slice 4 plan's Rule A). It is
@@ -102,7 +108,20 @@ type Status struct {
 	// the last Open could not remove (layout 4).
 	StaleStoreFiles int
 	// Merged is true when no segment is waiting or not delivered, for
-	// lastGoodSync (5.8).
+	// lastGoodSync (5.8): when the last listing of log/, with the merges
+	// that end it, left no file of log/ not delivered or not ready, no
+	// segment waiting for its key or under a retired key, no file of log/
+	// past the caps of S4-11, which keeps no row, so that the listing cannot
+	// tell what it waits for, no shard folder of log/ that could not be
+	// listed, and no seen segment whose records the tree does not hold
+	// (seenRow.unmerged), while neither keys/ nor log/ was stood in for; and
+	// no rebuild of the tree has unpublished it since (Vault.merged; the
+	// main Claude session's decisions J4 and J24 of 2026-12-15, which
+	// confirm the meaning the design of the slice 4 plan's sub-steps 9 to 12
+	// gave it [judgement]). A listing that fails leaves it false. A seen
+	// segment that is missing while the tree holds its records (report-only),
+	// a tag withheld (F-233) and data missing (5.7) leave it true: nothing in
+	// log/ waits.
 	Merged bool
 }
 
@@ -302,6 +321,14 @@ type OverflowFacts struct {
 	// session's decision on finding shard-folder-flood-unbounded of the
 	// review of slice 4's part B1, which the owner will confirm).
 	ShardFolders int
+	// Candidates counts the unproven candidate keys that Rule E's cap of 8
+	// for one key id dropped in this session, past the cap, each wiped and
+	// out of the ring for the rest of the session (the slice 4 plan's 4.2
+	// and Rule E; keyRing.dropped), as the last key-file pass left it. A
+	// candidate is tried on the key files of its id before the cap applies,
+	// so one under which such a file authenticates is proven and never
+	// counted here.
+	Candidates int
 }
 
 // StateWriteFailure is a failure to read or write local state that stopped
@@ -392,10 +419,13 @@ func (v *Vault) Status() Status {
 	st.Overflow.KeyFiles = f.overKeyFiles
 	st.Overflow.Timers = f.overTimers + int(v.ss.timersCut.Load())
 	st.Overflow.SeenTags = int(v.tagsDropped.Load())
+	st.Overflow.Candidates = f.candidates
 	st.StaleStoreFiles = v.staleLogs
 	if s := v.snap.Load(); s != nil {
 		st.Rebuilding = s.rebuilding
+		st.Conflicts, st.LosingFolders = s.conflictCounts()
 	}
+	st.Merged = v.merged.Load()
 	if fail := v.failure.Load(); fail != nil {
 		last := *fail
 		st.LastStateWriteFailure = &last
@@ -477,6 +507,9 @@ type keyFacts struct {
 	otherVault bool
 	// setAside lists the set-aside key files (sub-step 11).
 	setAside []SetAsideFact
+	// candidates counts the candidate keys past Rule E's cap that the
+	// session's ring dropped (keyRing.dropped; Status.Overflow.Candidates).
+	candidates int
 }
 
 // minWriterAbove reports whether the key-file half of the effective

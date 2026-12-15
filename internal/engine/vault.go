@@ -384,6 +384,10 @@ type Vault struct {
 	// layout is set while the last refresh found an entry standing in the
 	// place of keys/, packs/ or log/ (StopLayout; F-198).
 	layout atomic.Bool
+	// merged is Status.Merged: set as each listing ends, with the merges
+	// that end it (refreshFolder), from what it left; cleared when it fails,
+	// and when a rebuild unpublishes the tree (unpublishTree).
+	merged atomic.Bool
 	// failure is the session's last failed access to its state that
 	// stopped a refresh or an unlock (Status.LastStateWriteFailure, M2R-55).
 	failure atomic.Pointer[StateWriteFailure]
@@ -623,6 +627,9 @@ func (v *Vault) publishKeys(res *passResult) (published bool) {
 	v.anchors = res.anchors
 	f := res.facts
 	f.stateDamaged, f.stateNewer = len(v.ss.damaged) > 0, len(v.ss.newer) > 0
+	// Status counts the candidate keys past Rule E's cap (the main Claude
+	// session's decision J24 of 2026-12-15).
+	f.candidates = v.ring.dropped
 	// Status lists the set-aside key files (sub-step 11).
 	for _, s := range res.anchors.SetAside {
 		f.setAside = append(f.setAside, SetAsideFact{KeyFile: wire.ObjectID(s.ObjectID), Date: time.Unix(0, s.Date).UTC()})

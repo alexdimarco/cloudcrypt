@@ -987,6 +987,31 @@ func (ls *listSession) timers(t *state.Timers, sh timerShares) (*state.Timers, b
 	return &out, true
 }
 
+// merged reports whether the last listing left nothing of log/ waiting
+// (Status.Merged): no file of log/ not delivered or not ready (arriving),
+// no segment waiting for its key or under a retired key (waitKey, and
+// waitOver past S4-10's share of their kind), no file past the caps of
+// S4-11 (over, overFar), which keeps no row, so that the listing cannot tell
+// what it waits for, a file not delivered past S4-10's share of unknown
+// names among them, and no shard folder of log/ that could not be listed
+// (unlisted, farFailed).
+func (ls *listSession) merged() bool {
+	if len(ls.arriving) > 0 || len(ls.waitKey) > 0 || ls.waitOver > 0 || len(ls.farFailed) > 0 || ls.overFar.files > 0 {
+		return false
+	}
+	for _, o := range ls.over {
+		if o.files > 0 {
+			return false
+		}
+	}
+	for name := range ls.unlisted {
+		if strings.HasPrefix(name, kindFolder(store.KindSegment)) {
+			return false
+		}
+	}
+	return true
+}
+
 // facts returns what Status reports of the listing, with current the keys
 // current now: the files refused by F-028 or F-030, one count per file, and
 // the segments held under F-036 under a current key, one count per object
