@@ -223,8 +223,9 @@ func setAsideOf(a *state.Anchors) map[[sha256.Size]byte]bool {
 // which decide an older vault, F-223), and those it pins; then, within the
 // cap, a key file of the vault that parses, then a file at a name that fits
 // F-015, then the rest, each by descending fileGen, the header's of a key
-// file that parses and the name's of one that does not, then by name
-// (keyHeap.below) [judgement: the plan's "correctly named ones by
+// file that parses and the name's of one that does not, then by name, and a
+// set-aside key file below them all (keyHeap.below; the main Claude
+// session's decision J9 of 2026-12-15) [judgement: the plan's "correctly named ones by
 // descending fileGen" with a key file of the vault that parses first, since
 // only such a file can be unlocked, authenticated or Lock the vault, and the
 // key files of other vaults are ignored for each of these (F-171), while a
@@ -256,7 +257,7 @@ type keyKeeper struct {
 // test authed of the key files the session authenticated.
 func newKeyKeeper(max int, rec *recordedKeys, vault [16]byte, setAside map[[sha256.Size]byte]bool, authed func([sha256.Size]byte) bool) *keyKeeper {
 	return &keyKeeper{
-		max: max, rec: rec, vault: vault, setAside: setAside, authed: authed, others: keyHeap{vault: vault},
+		max: max, rec: rec, vault: vault, setAside: setAside, authed: authed, others: keyHeap{vault: vault, setAside: setAside},
 		pinned: map[[sha256.Size]byte]bool{}, keptBy: map[[sha256.Size]byte]bool{}, keptAt: map[wire.ObjectID]bool{},
 	}
 }
@@ -405,11 +406,12 @@ func (o *keyOverflow) stick(prev keyOverflow) {
 }
 
 // keyHeap is the rows kept within the cap of a reading of keys/ of the
-// vault vault, zero when it is not known yet, as a heap whose first row
-// ranks lowest (container/heap).
+// vault vault, zero when it is not known yet, with the set-aside key files
+// setAside, as a heap whose first row ranks lowest (container/heap).
 type keyHeap struct {
-	rows  []keyRow
-	vault [16]byte
+	rows     []keyRow
+	vault    [16]byte
+	setAside map[[sha256.Size]byte]bool
 }
 
 // below reports whether a ranks below b among the rows the cap counts
@@ -426,12 +428,20 @@ func (h *keyHeap) below(a, b *keyRow) bool {
 	return a.name > b.name
 }
 
-// tier returns r's tier and fileGen for below: 2 and the header's for a key
+// tier returns r's tier and fileGen for below: -1 for a key file set aside,
+// read whole, below every other file whatever its fileGen, so that key
+// files planted at high fileGens and set aside by accepting the folder keep
+// no other file from a row, such as a later password change of a current
+// key (the main Claude session's decision J9 of 2026-12-15; a set-aside
+// file Locks nothing, F-225, so its rank decides only which files get a
+// row, never which keys the device trusts); 2 and the header's for a key
 // file of the vault that parses, or of any vault while the vault is not
 // known; 1 and the name's for a file at a name that fits F-015; and 0
 // otherwise.
 func (h *keyHeap) tier(r *keyRow) (int, uint64) {
 	switch {
+	case !r.arriving() && h.setAside[r.sha]:
+		return -1, 0
 	case r.class == keyParsed && (h.vault == [16]byte{} || r.hdr.VaultID == h.vault):
 		return 2, r.hdr.FileGen
 	case r.fits:
