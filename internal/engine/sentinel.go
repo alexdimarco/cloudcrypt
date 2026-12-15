@@ -647,8 +647,7 @@ func (l *lister) judge() {
 	s := l.v.sent
 	at := max(l.now.UnixNano(), 1)
 	grace := int64(l.v.o.Limits.Grace)
-	h := make(picks, 0, min(s.listCap, 64))
-	total := 0
+	vl := newVerdictList(s.listCap)
 	for b := range l.set.shards {
 		sh := &l.set.shards[b]
 		own := len(sh.rows) > 0 && l.ls.unlisted[logFolders[b]] != nil
@@ -672,18 +671,43 @@ func (l *lister) judge() {
 				continue
 			}
 			r.flags |= rowCounts
-			total++
-			pk := pick{first: first, ref: SegmentRef{Tag: l.set.tag(r), Seq: r.seq, ObjectID: r.id}}
-			switch {
-			case len(h) < s.listCap:
-				heap.Push(&h, pk)
-			case pk.before(h[0]):
-				h[0] = pk
-				heap.Fix(&h, 0)
-			}
+			vl.add(pick{first: first, ref: SegmentRef{Tag: l.set.tag(r), Seq: r.seq, ObjectID: r.id}})
 		}
 	}
-	slices.SortFunc(h, func(a, b pick) int {
+	vl.done(s)
+}
+
+// verdictList is a verdict's selection while it is judged (judge, and
+// rejudge after accepting the folder): the oldest picks, at most cap of
+// them, in a heap whose top is the newest, and the count of every row that
+// counts toward report-only.
+type verdictList struct {
+	h     picks
+	total int
+	cap   int
+}
+
+func newVerdictList(listCap int) *verdictList {
+	return &verdictList{h: make(picks, 0, min(listCap, 64)), cap: listCap}
+}
+
+// add counts the row of pk toward report-only, and keeps it while it is
+// among the oldest cap.
+func (vl *verdictList) add(pk pick) {
+	vl.total++
+	switch {
+	case len(vl.h) < vl.cap:
+		heap.Push(&vl.h, pk)
+	case pk.before(vl.h[0]):
+		vl.h[0] = pk
+		heap.Fix(&vl.h, 0)
+	}
+}
+
+// done makes the selection s's verdict: report-only while a row counts,
+// the oldest of them for Status, and the count of the rest.
+func (vl *verdictList) done(s *sentinel) {
+	slices.SortFunc(vl.h, func(a, b pick) int {
 		switch {
 		case a.before(b):
 			return -1
@@ -692,12 +716,12 @@ func (l *lister) judge() {
 		}
 		return 0
 	})
-	s.segs = make([]SegmentRef, len(h))
-	for i, pk := range h {
+	s.segs = make([]SegmentRef, len(vl.h))
+	for i, pk := range vl.h {
 		s.segs[i] = pk.ref
 	}
-	s.more = total - len(h)
-	s.reportOnly, s.provisional = total > 0, false
+	s.more = vl.total - len(vl.h)
+	s.reportOnly, s.provisional = vl.total > 0, false
 }
 
 // showVerdict makes the sentinel's verdict, judged once a listing of log/

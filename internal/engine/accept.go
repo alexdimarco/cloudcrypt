@@ -25,8 +25,9 @@ package engine
 // rebuild during the session does, unpublishing first (rebuildInSession;
 // decision J31). The gaps the port left, closed since: set-aside key files
 // rank last within S4-11's cap of keys/ (J9, caps.go); the accepted list
-// keeps its Incomplete mark (J17). Not here yet: decisions J2 and J18 to
-// J22; J11's two cases of 11.4; of J23, the crash-order test and the own
+// keeps its Incomplete mark (J17); the sentinel's verdict is judged again
+// after the seen reset (J18). Not here yet: decisions J2 and J19 to J22;
+// J11's two cases of 11.4; of J23, the crash-order test and the own
 // versions of own segments with gone rows listed again when accepted is
 // damaged; and the dated notes the decisions ask for.
 
@@ -792,12 +793,14 @@ func (v *Vault) stateRefusal() error {
 // before anything else is saved (keyStateRebuild); the rest of step 7
 // rebuilds the other durable files that loaded damaged: accepted with step
 // 5's list, seen/xx and seen/tags with step 6's reset (resetSeen), then
-// own, refused and the manifest (rebuildRest). Last, step 6's rebuild of
-// the tree from the rows kept publishes a placeholder first and lets go of
-// the old tree before its Builder runs (rebuildInSession, with no wait;
-// layout LR-13; the main Claude session's decision J31 of 2026-12-15); a
-// rebuild that fails gives its error, what was saved staying, and the
-// placeholder stays the view until a refresh rebuilds.
+// own, refused and the manifest (rebuildRest). The sentinel's verdict is
+// then judged again over the rows kept (rejudge; the main Claude session's
+// decision J18 of 2026-12-15), so no view published after it is
+// report-only for a dropped row. Last, step 6's rebuild of the tree from
+// the rows kept publishes a placeholder first and lets go of the old tree
+// before its Builder runs (rebuildInSession, with no wait; layout LR-13;
+// decision J31); a rebuild that fails gives its error, what was saved
+// staying, and the placeholder stays the view until a refresh rebuilds.
 func (v *Vault) AcceptFolder(ctx context.Context, u Unlocker, p AcceptPlan) (res AcceptResult, err error) {
 	if err := u.check(); err != nil {
 		return AcceptResult{}, err
@@ -946,6 +949,11 @@ func (v *Vault) AcceptFolder(ctx context.Context, u Unlocker, p AcceptPlan) (res
 			return AcceptResult{}, err
 		}
 	}
+	// The sentinel's verdict of step 0's listing is judged again over the
+	// rows kept before any view is published from them, so the views and
+	// Status no longer show report-only for the rows the acceptance dropped
+	// (rejudge; the main Claude session's decision J18 of 2026-12-15).
+	v.rejudge(now)
 	// The result is made once, and the list in state's form dropped, before
 	// the tree is rebuilt (finding accept-memory-past-q3).
 	result := resultOf(&acc.Accepted)
@@ -1738,6 +1746,48 @@ func (v *Vault) resetSeen(ctx context.Context, dropped []wire.ObjectID, own []st
 	}
 	v.ss.seenTags = tags
 	return nil
+}
+
+// rejudge judges the sentinel's verdict again over the rows the seen set
+// keeps, with no listing, once accepting the folder has dropped the rows
+// that counted (step 6, resetSeen) and step 7 has restored rows (finding
+// report-only-right-after-accept of the checks of the revision of
+// sub-steps 11 and 12; the main Claude session's decision J18 of
+// 2026-12-15): a gone row never counts and keeps no first-missing time, as
+// judge has it (M2R-8); a row the last verdict counted (rowCounts) still
+// counts, with the time it keeps, or now when its shard kept none; any
+// other row, a restored one among them, counts no more than the last
+// verdict said, the next listing, which is full after S4-7, judging it.
+// Status and every view published from now take the verdict, as after a
+// listing (showVerdict); the sentinel/xx files whose times changed are
+// saved at the next listing's save.
+func (v *Vault) rejudge(now time.Time) {
+	s := v.sent
+	if s == nil {
+		return
+	}
+	at := max(now.UnixNano(), 1)
+	vl := newVerdictList(s.listCap)
+	for b := range v.seen.shards {
+		sh := &v.seen.shards[b]
+		for i := range sh.rows {
+			r := &sh.rows[i]
+			switch {
+			case r.flags&rowGone != 0:
+				r.flags &^= rowCounts
+				s.clear(byte(b), i)
+			case r.flags&rowCounts != 0:
+				first := s.timeOf(byte(b), i)
+				if first == 0 {
+					first = at
+				}
+				vl.add(pick{first: first, ref: SegmentRef{Tag: v.seen.tag(r), Seq: r.seq, ObjectID: r.id}})
+			}
+		}
+	}
+	vl.done(s)
+	v.sfacts.Store(&sentFacts{segs: s.segs, more: s.more, reportOnly: s.reportOnly})
+	v.provisional.Store(false)
 }
 
 // lowerTags returns t with the entry of each tag of lower, by the seen set's

@@ -38,11 +38,17 @@ func seenGone(v *Vault, id wire.ObjectID) bool {
 // 8's verdict), a segment missing at once, and one whose file at its name
 // is not delivered only once 24 hours have passed since its first-missing
 // time; a row still within its grace is kept, so its segment merges if it
-// arrives whole. PROTOTYPE: a case of TestAcceptResultNamesOwnVersions.
+// arrives whole. Right after each acceptance, before any refresh, the view
+// is no longer report-only and Status lists no segment behind report-only,
+// the sentinel's verdict being judged again over the rows kept (finding
+// report-only-right-after-accept; the main Claude session's decision J18
+// of 2026-12-15). PROTOTYPE: a case of TestAcceptResultNamesOwnVersions.
 //
 // Rules: F-188, F-018.
 // Break it by: keep every row whose file is listed at its correct name,
-// delivered or not, as the accept-whole prototype's missingRows did.
+// delivered or not, as the accept-whole prototype's missingRows did; or, in
+// AcceptFolder, leave the sentinel's verdict of step 0's listing standing
+// after the seen reset (drop the call of rejudge).
 func TestAcceptDropsRowsThatCount(t *testing.T) {
 	a := newAcceptFixture(t, "accept drops the rows that count")
 	segA := a.tv.segmentOf(a.k1, 2, 1, [32]byte{}, folderPut(2, 1, 1))
@@ -64,6 +70,15 @@ func TestAcceptDropsRowsThatCount(t *testing.T) {
 		t.Errorf("within B's grace the plan counts %d segments still arriving until %v, want 1 until %v (finding plan-hides-what-comes-back)", p.StillArriving, p.StillArrivingUntil, want)
 	}
 	a.accept(a.pw(a.p1))
+	rightAfter := func(when string) {
+		t.Helper()
+		st := a.v.Status()
+		if a.v.Snapshot().ReportOnly() || hasStop(st, StopReportOnly) || len(st.ReportOnly.Segments)+st.ReportOnly.More > 0 {
+			t.Errorf("right after accepting %s: the view report-only %v, StopReportOnly %v, Status.ReportOnly lists %d segments and %d more; want none, every row that counted dropped (decision J18)",
+				when, a.v.Snapshot().ReportOnly(), hasStop(st, StopReportOnly), len(st.ReportOnly.Segments), st.ReportOnly.More)
+		}
+	}
+	rightAfter("within B's grace")
 	if !seenGone(a.v, idA) || seenGone(a.v, idB) {
 		t.Errorf("after accepting within B's grace: A gone %v, B gone %v; want A gone and B kept", seenGone(a.v, idA), seenGone(a.v, idB))
 	}
@@ -77,6 +92,7 @@ func TestAcceptDropsRowsThatCount(t *testing.T) {
 		t.Fatalf("past B's grace the plan drops %+v, want B's segment alone", p.Missing)
 	}
 	a.accept(a.pw(a.p1))
+	rightAfter("past B's grace")
 	if !seenGone(a.v, idB) {
 		t.Error("past its grace, accepting did not drop B's row")
 	}
