@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
 	"github.com/alexdimarco/cloudcrypt/internal/state"
@@ -134,29 +135,42 @@ func TestTimersKeepMisnamedShare(t *testing.T) {
 //   - the key-file pass's save (sessionState.noteKeyFiles), the share filled
 //     by key files that cannot be read now, of names of 260 and 770 bytes,
 //     keys/ holding no such file past the share, after a recorded key file
-//     left keys/, and after it came back. More such files, up to S4-11's
-//     rows of keys/, add what the pass builds of each row's name at every
-//     pass, which no share of timers bounds (the dated note of 2026-12-14
-//     beside the slice 4 plan's 5.7).
+//     left keys/, and after it came back;
+//   - the same save with keys/ holding S4-11's 4,096 rows of files that
+//     cannot be read now besides the recorded key files, the share taking
+//     the first of them, each name in keys/ 765 bytes, 255 characters of
+//     three bytes, as many UTF-16 units: the most APFS and NTFS allow in
+//     one name, so a writer with no key reaches it on macOS and Windows.
+//     The pass builds a name of keys/ only for the rows it gives a time
+//     (keyFileTimers; the main Claude session's decision G3 of 2026-12-15,
+//     finding keys-junk-save-over-12mib-reachable-on-macos).
 //
 // Rules: F-188.
 // Break it by: give the unknown names their share as built, 65,536 entries
-// and 2 MiB (the cases of names of 1,024, 260 and 770 bytes pass 12 MiB);
-// or give OrphanRoots its share as built, 65,536 (every case passes it); or
-// keep every identification of a misnamed file in timers
-// (listSession.timers: the cases of names of 1,024, 260 and 770 bytes pass
-// it).
+// and 2 MiB (the cases of names of 1,024, 260 and 770 bytes and of S4-11's
+// 4,096 rows pass 12 MiB); or give OrphanRoots its share as built, 65,536
+// (every case passes it); or keep every identification of a misnamed file
+// in timers (listSession.timers: the cases of names of 1,024, 260 and 770
+// bytes and of S4-11's 4,096 rows pass it); or, in keyFileTimers, build
+// "keys/" and the name of every row of keys/ that is not delivered or not
+// ready twice at each pass, as before decision G3 (the case of S4-11's
+// 4,096 rows passes it).
 func TestTimersSaveWithinBudget(t *testing.T) {
 	const budget = 12 << 20
 	for _, c := range []struct {
 		name    string
 		nameLen int
 		keys    bool
+		// keyRows, when set, is how many files of keys/ that cannot be read
+		// now keys/ holds besides the recorded key files, each name in
+		// keys/ nameLen bytes of three-byte characters (wideName).
+		keyRows int
 	}{
-		{"the listing's save, names of 43 bytes", 43, false},
-		{"the listing's save, names of 1,024 bytes", 1024, false},
-		{"the key-file pass's save, names of 260 bytes", 260, true},
-		{"the key-file pass's save, names of 770 bytes", 770, true},
+		{"the listing's save, names of 43 bytes", 43, false, 0},
+		{"the listing's save, names of 1,024 bytes", 1024, false, 0},
+		{"the key-file pass's save, names of 260 bytes", 260, true, 0},
+		{"the key-file pass's save, names of 770 bytes", 770, true, 0},
+		{"the key-file pass's save, keys/ holding S4-11's 4,096 rows, names of 765 bytes", 765, true, 4096},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			x := newSentFix(t, "timers save "+c.name, nil)
@@ -196,13 +210,25 @@ func TestTimersSaveWithinBudget(t *testing.T) {
 			// The unknown names: key files that cannot be read now, or files
 			// of log/ not delivered, as many as the share takes.
 			var keyUse shareUse
-			for i := 0; c.keys; i++ {
+			for i := 0; c.keys && c.keyRows == 0; i++ {
 				name := padded(fmt.Sprintf("keys/%d-", i), ".cck")
 				if !sh.fits(name, ls.use, keyUse) {
 					break
 				}
 				keyUse.add(name)
 				rows = append(rows, keyRow{name: strings.TrimPrefix(name, "keys/"), class: keyNotReady})
+			}
+			// Or keys/ holds c.keyRows such files, all first seen now, of
+			// which the share takes the first in the order of rows that fit.
+			for i := range c.keyRows {
+				name := wideName(i, c.nameLen/3)
+				if len(name) != c.nameLen || utf8.RuneCountInString(name) != c.nameLen/3 {
+					t.Fatalf("setup: a name of %d bytes, %d characters; want %d bytes of three-byte characters", len(name), utf8.RuneCountInString(name), c.nameLen)
+				}
+				if sh.fits("keys/"+name, ls.use, keyUse) {
+					keyUse.add("keys/" + name)
+				}
+				rows = append(rows, keyRow{name: name, class: keyNotReady})
 			}
 			now := fakeEpoch
 			if err := v.ss.noteKeyFiles(rows, now, rec, sh, ls.use); err != nil {
@@ -289,4 +315,10 @@ func TestTimersSaveWithinBudget(t *testing.T) {
 				})
 		})
 	}
+}
+
+// wideName returns a name of n characters of three bytes each in UTF-8, one
+// UTF-16 unit each, the first two telling i apart, for i below 4,096.
+func wideName(i, n int) string {
+	return string([]rune{0x4E00 + rune(i/64), 0x4E00 + rune(i%64)}) + strings.Repeat("\u65E5", n-2)
 }

@@ -2290,21 +2290,30 @@ func (p *keyPass) decide(res *passResult) {
 // dropped first; one past the share keeps none, and the key-file pass
 // counts it in Status.Overflow.Timers (keyPass.run), until a later pass
 // finds room. It returns what the unknown names given a time take of the
-// share, and reports whether the key files' times changed.
+// share, and reports whether the key files' times changed. It looks each
+// row up by its name in keys/, and builds an entry's name, "keys/" and the
+// row's, once, for the rows given a time alone, so that a pass over S4-11's
+// rows of keys/, files that cannot be read now with names of up to 765
+// bytes, the most APFS and NTFS allow in one name, allocates no name for a
+// row past the share (the main Claude session's decision G3 of 2026-12-15,
+// finding keys-junk-save-over-12mib-reachable-on-macos: each pass built
+// every such row's name twice before, 9.03 MiB at names of 770 bytes).
 func keyFileTimers(rows []keyRow, t *state.Timers, now time.Time, rec *recordedKeys, sh timerShares, used shareUse) (*state.Timers, shareUse, bool) {
+	// loaded holds the times t holds of files of keys/, by their names in
+	// keys/, which are part of the entries' names.
 	loaded := map[string]int64{}
 	out := *t
 	out.NotDelivered = nil
 	for _, nd := range t.NotDelivered {
-		if strings.HasPrefix(nd.Name, "keys/") {
-			loaded[nd.Name] = nd.FirstSeen
+		if rest, ok := strings.CutPrefix(nd.Name, "keys/"); ok {
+			loaded[rest] = nd.FirstSeen
 		} else {
 			out.NotDelivered = append(out.NotDelivered, nd)
 		}
 	}
 	at := now.UnixNano()
 	type candidate struct {
-		name  string
+		name  string // in keys/
 		first int64
 	}
 	kept := map[string]int64{}
@@ -2314,38 +2323,38 @@ func keyFileTimers(rows []keyRow, t *state.Timers, now time.Time, rec *recordedK
 		if !r.arriving() {
 			continue
 		}
-		name := "keys/" + r.name
-		first, ok := loaded[name]
+		first, ok := loaded[r.name]
 		if !ok || first > at {
 			first = at
 		}
 		if g, ok := rec.genOf(r.nameID); r.fits && ok && g == r.nameGen {
-			kept[name] = first
+			kept[r.name] = first
 			continue
 		}
-		unknown = append(unknown, candidate{name, first})
+		unknown = append(unknown, candidate{r.name, first})
 	}
 	slices.SortStableFunc(unknown, func(a, b candidate) int { return cmp.Compare(a.first, b.first) })
 	var use shareUse
 	for _, c := range unknown {
-		if sh.fits(c.name, used, use) {
-			use.add(c.name)
+		// The nameCost of the entry's name, "keys/" and c.name.
+		cost := nameCost(c.name) + len("keys/")
+		if sh.fitsCost(cost, used, use) {
+			use.addCost(cost)
 			kept[c.name] = c.first
 		}
 	}
 	changed := false
 	for i := range rows {
 		r := &rows[i]
-		name := "keys/" + r.name
-		first, ok := kept[name]
+		first, ok := kept[r.name]
 		if !r.arriving() || !ok {
 			continue
 		}
-		if old, had := loaded[name]; !had || old != first {
+		if old, had := loaded[r.name]; !had || old != first {
 			changed = true
 		}
-		delete(loaded, name)
-		out.NotDelivered = append(out.NotDelivered, state.NotDeliveredFile{Name: name, FirstSeen: first})
+		delete(loaded, r.name)
+		out.NotDelivered = append(out.NotDelivered, state.NotDeliveredFile{Name: "keys/" + r.name, FirstSeen: first})
 	}
 	return &out, use, changed || len(loaded) > 0
 }

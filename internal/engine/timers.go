@@ -139,9 +139,13 @@ type shareUse struct {
 }
 
 // add counts the entry of the unknown name name.
-func (u *shareUse) add(name string) {
+func (u *shareUse) add(name string) { u.addCost(nameCost(name)) }
+
+// addCost counts an entry of an unknown name that counts cost, its
+// nameCost, for a name that is not built (keyFileTimers).
+func (u *shareUse) addCost(cost int) {
 	u.n++
-	u.bytes += nameCost(name)
+	u.bytes += cost
 }
 
 // sub lets go of the entry of the unknown name name.
@@ -153,7 +157,14 @@ func (u *shareUse) sub(name string) {
 // fits reports whether one more entry of the unknown name name fits the
 // share beside what used take of it.
 func (sh timerShares) fits(name string, used ...shareUse) bool {
-	n, b := 1, nameCost(name)
+	return sh.fitsCost(nameCost(name), used...)
+}
+
+// fitsCost reports whether one more entry of an unknown name that counts
+// cost, its nameCost, fits the share beside what used take of it, for a
+// name that is not built (keyFileTimers).
+func (sh timerShares) fitsCost(cost int, used ...shareUse) bool {
+	n, b := 1, cost
 	for _, u := range used {
 		n += u.n
 		b += u.bytes
