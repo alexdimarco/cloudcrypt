@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
+	"github.com/alexdimarco/cloudcrypt/internal/state"
 	"github.com/alexdimarco/cloudcrypt/internal/store"
 	"github.com/alexdimarco/cloudcrypt/internal/tree"
 	"github.com/alexdimarco/cloudcrypt/internal/wire"
@@ -1006,5 +1007,122 @@ func TestMatchContentEmptyNeedsNoKey(t *testing.T) {
 	}
 	if _, err := v.MatchContent(t.Context(), notHeld, []format.ChunkRef{ref}, bytes.NewReader(data)); wire.ClassOf(err) != wire.Waiting {
 		t.Errorf("MatchContent of a list that holds a chunk under a key id not held gives %v; want an error of class waiting (F-187)", err)
+	}
+}
+
+// TestReadKeepsPackHeadersWithinBound checks the bound of the pack headers
+// Read keeps for the session (design 5.7: "keeps it for the session"; the
+// slice 4 plan's note of 2026-12-14 beside its 5.7, item (1); the main
+// Claude session's decision G16 of 2026-12-15): 4,096 headers kept, the
+// first then kept again, so it is the newest, and one more: the second,
+// now the oldest, is dropped, and the 4,096 others are kept
+// (maxPackHeaders), each with its own header.
+//
+// Rules: F-094.
+// Break it by: drop no header past the bound (the second stays kept).
+func TestReadKeepsPackHeadersWithinBound(t *testing.T) {
+	var p packHeaders
+	id := func(i int) wire.ObjectID { return wire.ObjectID{0x5d, byte(i >> 8), byte(i)} }
+	header := func(i int) format.ObjectHeader { return format.ObjectHeader{KeyID: [16]byte{byte(i >> 8), byte(i)}} }
+	for i := range maxPackHeaders {
+		p.put(id(i), header(i))
+	}
+	p.put(id(0), header(0))
+	p.put(id(maxPackHeaders), header(maxPackHeaders))
+	if _, ok := p.get(id(1)); ok {
+		t.Errorf("the oldest of %d headers kept is still kept once one more is; want it dropped", maxPackHeaders+1)
+	}
+	kept := 0
+	for i := range maxPackHeaders + 1 {
+		if h, ok := p.get(id(i)); ok {
+			kept++
+			if h != header(i) {
+				t.Errorf("header %d kept as %+v; want %+v", i, h, header(i))
+			}
+		}
+	}
+	if kept != maxPackHeaders {
+		t.Errorf("%d headers kept; want %d", kept, maxPackHeaders)
+	}
+}
+
+// TestReadKeepsInlineTablesWithinBound checks the bound of the inline
+// tables Read keeps (design 5.7: "at most 8 MiB"; the slice 4 plan's note
+// of 2026-12-14 beside its 5.7, item (2); the main Claude session's
+// decision G16 of 2026-12-15), with tables of one chunk of 1 MiB, the most
+// inline data F-110 allows a segment, each counting its chunk's bytes and
+// 64 more (inlineEntryCost): seven are kept within 8 MiB; the first read
+// again, so it is the most recently used, an eighth drops the least
+// recently used, the second, and keeps the others, each table handing out
+// its own bytes.
+//
+// Rules: F-110.
+// Break it by: drop no table past the bound (the second stays kept).
+func TestReadKeepsInlineTablesWithinBound(t *testing.T) {
+	var c inlineTables
+	id := func(i int) wire.ObjectID { return wire.ObjectID{0x5e, byte(i)} }
+	data := func(i int) []byte { return bytes.Repeat([]byte{byte('a' + i)}, 1<<20) }
+	seg := func(i int) *format.Segment {
+		return &format.Segment{Inline: []format.InlineChunk{{ID: format.ChunkID{byte(i)}, Data: data(i)}}}
+	}
+	for i := range 7 {
+		c.keep(id(i), seg(i))
+	}
+	if c.bytes != 7*(1<<20+inlineEntryCost) {
+		t.Fatalf("seven tables of 1 MiB count %d bytes; want %d", c.bytes, 7*(1<<20+inlineEntryCost))
+	}
+	if c.get(id(0)) == nil {
+		t.Fatal("the first table is not kept")
+	}
+	c.keep(id(7), seg(7))
+	if c.get(id(1)) != nil || c.bytes > inlineBudget {
+		t.Errorf("an eighth table of 1 MiB: the least recently used is still kept, and the tables count %d bytes; want it dropped, within %d", c.bytes, inlineBudget)
+	}
+	for _, i := range []int{0, 2, 3, 4, 5, 6, 7} {
+		tb := c.get(id(i))
+		if tb == nil || len(tb.Inline) != 1 || !bytes.Equal(tb.Inline[0].Data, data(i)) {
+			t.Errorf("table %d is not kept with its bytes", i)
+		}
+	}
+}
+
+// TestReadFoundWithinBound checks the bound of what Read finds missing
+// (the slice 4 plan's note of 2026-12-14 beside its 5.7, item (6); the
+// main Claude session's decision G16 of 2026-12-15): of 1,025 packs that
+// Read finds missing, 1,024 are handed to the next refresh (maxReadFound),
+// a pack found again keeping the larger end; and the listing session keeps
+// at most 1,024 that Read handed over (listSession.readNeeds), until a
+// listing finds each present, so a second refresh that is handed 1,024
+// others keeps none of them, each one kept having a first-seen time
+// (timers.DataMissing, whose share has room).
+//
+// Rules: F-023.
+// Break it by: keep every pack that Read finds missing (1,025 are handed
+// over); or keep every one handed over in the listing session (the second
+// refresh keeps 1,024 more).
+func TestReadFoundWithinBound(t *testing.T) {
+	o, _ := testOptions(t, "read found within bound")
+	v := &Vault{o: o}
+	id := func(i int) wire.ObjectID { return wire.ObjectID{0x5f, byte(i >> 8), byte(i)} }
+	for i := range maxReadFound + 1 {
+		v.found.add(id(i), readNeed{end: 100})
+	}
+	v.found.add(id(0), readNeed{end: 200})
+	if m := v.found.take(); len(m) != maxReadFound || m[id(0)].end != 200 {
+		t.Errorf("%d packs found missing hand over %d, the first with the end %d; want %d, and the larger end, 200", maxReadFound+1, len(m), m[id(0)].end, maxReadFound)
+	}
+	ls := newListSession(&state.Timers{}, o.tableCaps().segBytes, o.timerShares(), shareUse{})
+	l := &lister{v: v, ls: ls, now: fakeEpoch}
+	for round := range 2 {
+		for i := range maxReadFound {
+			v.found.add(id(round*maxReadFound+i), readNeed{end: 100})
+		}
+		l.takeFound()
+		if len(ls.readNeeds) != maxReadFound || len(ls.missing) != maxReadFound {
+			t.Errorf("refresh %d: the listing session keeps %d packs that Read handed over, %d with a first-seen time; want %d and %d", round+1, len(ls.readNeeds), len(ls.missing), maxReadFound, maxReadFound)
+		}
+	}
+	if _, ok := ls.readNeeds[id(maxReadFound)]; ok {
+		t.Error("the second refresh kept a pack Read handed over past the bound")
 	}
 }
