@@ -39,6 +39,7 @@ internal/engine -> internal/tree
 internal/engine -> internal/wire
 internal/engine -> internal/seal
 internal/engine -> internal/state
+internal/engine -> internal/names
 internal/store -> internal/format
 internal/store -> internal/names
 internal/store -> internal/seal

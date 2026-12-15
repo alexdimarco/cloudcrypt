@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
+	"github.com/alexdimarco/cloudcrypt/internal/names"
 	"github.com/alexdimarco/cloudcrypt/internal/seal"
 	"github.com/alexdimarco/cloudcrypt/internal/state"
 	"github.com/alexdimarco/cloudcrypt/internal/store"
@@ -47,8 +48,8 @@ type Options struct {
 	Limits Limits
 
 	// budget, openDir, countPass, published, caps, tagBudget, batchBytes,
-	// countBatch, countFolders, lateLiving, sentCaps and shares are
-	// seams for the engine's own tests, unexported so that no
+	// countBatch, countFolders, lateLiving, sentCaps, shares, unicode and
+	// cachePol are seams for the engine's own tests, unexported so that no
 	// caller sets them (the slice 4 plan's 2.1 and 2.2). budget lowers the budgets of key files of
 	// the plan's section 5, so a test reaches them with a few files; nil gives
 	// defaultKeyBudget, the plan's numbers. openDir opens this device's
@@ -106,6 +107,34 @@ type Options struct {
 	// so a test reaches them with a few files; nil gives
 	// defaultTimerShares.
 	shares *timerShares
+	// unicode, when set, is the string the session puts in the cache key's
+	// Unicode field in place of names.UnicodeTables() (the plan's 2.1,
+	// "a test-only variable", made a field of Options so that tests run in
+	// parallel), so that a test makes an Open whose cache was written under
+	// another string rebuild the tree, as a build of other Unicode tables
+	// does (the plan's 3.4). cachePol lowers the write policy of the cache
+	// (cachePolicy), so a test reaches it with a few segments; nil gives
+	// defaultCachePolicy, the plan's numbers.
+	unicode  string
+	cachePol *cachePolicy
+}
+
+// unicodeTables returns what the cache key records of the Unicode tables
+// that the tree's collision keys use (names.UnicodeTables; the plan's 3.4
+// and question Q11).
+func (o *Options) unicodeTables() string {
+	if o.unicode != "" {
+		return o.unicode
+	}
+	return names.UnicodeTables()
+}
+
+// cachePolicy returns the write policy of the cache this session keeps to.
+func (o *Options) cachePolicy() cachePolicy {
+	if o.cachePol != nil {
+		return *o.cachePol
+	}
+	return defaultCachePolicy()
 }
 
 // seenTagsBudget returns the most tags seen/tags keeps in this session.
@@ -269,6 +298,9 @@ type Vault struct {
 	stopped map[wire.ObjectID]string
 	tree    *tree.Snapshot
 	hist    *sessionStore
+	// cache is what the session keeps for the write policy of the tree's
+	// cache (cache.go; the plan's 2.3 and 3.4).
+	cache cacheState
 	// staleLogs counts the old generations of the history file that Open
 	// could not remove (layout 4); it is set before Open returns.
 	staleLogs int
@@ -374,7 +406,13 @@ func (v *Vault) Snapshot() *Snapshot { return v.snap.Load() }
 // stops at its next check of the session, its key-file pass included,
 // before its next read of a key file (keyPass.stop; the third choice beside
 // the slice 4 plan's 4.7, the owner's decision of 2026-12-13), and Close
-// then waits for that one read. A second Close does nothing.
+// then waits for that one read. Before the history file closes, Close
+// writes the tree's cache when its write policy says so (cacheDue; the
+// plan's 3.4): a failed write is recorded as Status.LastStateWriteFailure
+// and joined into Close's error, so that the caller can log it, and the
+// session closes all the same, the next Open starting from the older cache
+// or rebuilding (the main Claude session's decisions C2 and C8 of
+// 2026-12-14). A second Close does nothing.
 func (v *Vault) Close() error {
 	if v.end != nil {
 		v.end()
@@ -393,10 +431,15 @@ func (v *Vault) Close() error {
 	if v.ss == nil {
 		return nil
 	}
+	var cerr error
+	if now := v.o.Clock.Now(); v.cacheDue(now, true) {
+		cerr = v.writeCache(now)
+		v.noteFailure(cerr)
+	}
 	// A view held past Close answers what it holds in memory, and its
 	// history reads fail (layout 4).
 	herr := v.hist.close()
-	return errors.Join(herr, v.ss.dir.Close())
+	return errors.Join(cerr, herr, v.ss.dir.Close())
 }
 
 // runKeys runs a key-file pass over the rows of keys/ the session last read

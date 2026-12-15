@@ -360,6 +360,7 @@ func (v *Vault) releaseRoots(atOpen bool) (published bool, err error) {
 			return published, historyFailure(fmt.Errorf("engine: spilling the tree to the history file: %w", err), false)
 		}
 		v.tree, ls.orphanTree = sp, sp
+		v.cache.spilled = true
 		if !atOpen {
 			v.publishView(sp)
 			published = true

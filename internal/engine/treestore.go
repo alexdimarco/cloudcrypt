@@ -122,6 +122,26 @@ func (s *sessionStore) Scan(fn func(r tree.Ref, block []byte) error) error {
 // whether it made one.
 func (s *sessionStore) made() ([16]byte, bool) { return s.gen, s.ts.Load() != nil }
 
+// sync flushes the history file to the disk, when the store has one, before
+// a cache that names its length is written (layout L-11; the plan's 3.5).
+func (s *sessionStore) sync() error {
+	if ts := s.ts.Load(); ts != nil {
+		return ts.log.Sync()
+	}
+	return nil
+}
+
+// extent returns the generation and the length of the history file, which
+// a cache key names (CacheKey.StoreGen and StoreLen): the zero generation
+// and 0 when the store has none, as for a session that appended nothing
+// [judgement: the next Open then needs no history file].
+func (s *sessionStore) extent() ([16]byte, int64) {
+	if ts := s.ts.Load(); ts != nil {
+		return s.gen, ts.log.Len()
+	}
+	return [16]byte{}, 0
+}
+
 // close closes the history file, if the store made one: a view held past
 // it fails its history reads with state.ErrClosed, which the tree wraps as
 // tree.ErrStore (layout 4). A nil store closes nothing.

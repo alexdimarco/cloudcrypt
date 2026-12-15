@@ -176,11 +176,13 @@ func listing(t *testing.T, v *Vault) string {
 // seen/xx file of the shard, then seen/tags, then timers when the listing
 // changed them, as the first-seen time of a segment cut short does, and
 // only then the view of the batch's published step, which shows the
-// segments of the batches saved so far and no other; and timers once the
-// listing ends, when it changed them since. So no view is published before
-// state holds every segment it shows (design 5.3 step 9, the reason of
-// which, "so a planner never acts on a view that state does not remember",
-// holds for every published view).
+// segments of the batches saved so far and no other; timers once the
+// listing ends, when it changed them since; and last the tree's cache,
+// after the history file is flushed, which this refresh writes since the
+// Open before it rebuilt the tree (the plan's 3.4 and 3.5; LR-10). So no
+// view is published before state holds every segment it shows (design 5.3
+// step 9, the reason of which, "so a planner never acts on a view that
+// state does not remember", holds for every published view).
 //
 // The first version of this test, from the second half of sub-step 7, asked
 // every save of the refresh to come before the first view it publishes, one
@@ -189,9 +191,11 @@ func listing(t *testing.T, v *Vault) string {
 // B1, which the owner will confirm, a listing saves and merges what it
 // admits in batches as it goes (the plan's 3.2 step 2: each shard
 // "processed and dropped before the next"), so the order is asked of each
-// published view instead.
+// published view instead. Sub-step 9 added the cache's write, the last
+// save (the main Claude session's decision C7 of 2026-12-14, the owner
+// told; the plan's note of that date beside its 6.7).
 //
-// Each of those saves is then failed in turn, through the plan's wrapper of
+// Each of those saves but the cache's is then failed in turn, through the plan's wrapper of
 // the state folder (faultDir, Options.openDir), each in a session of its
 // own, as a crash there would leave state, and so are the load of keyfiles
 // and of a seen/xx file that the refresh makes, and the save of seen/tags
@@ -223,6 +227,12 @@ func listing(t *testing.T, v *Vault) string {
 // shard folder's time is kept only once the saves of its batch succeed (the
 // plan's 3.5: "Every step can be repeated, so the next refresh repairs a
 // crash between two writes").
+//
+// A failed write of the cache is made only in a session that goes on, since
+// it stops nothing (the main Claude session's decision C2 of 2026-12-14):
+// the refresh gives no error and publishes every view, Status gives the
+// time and class of the failure, and the next refresh and Close go on as
+// above, Close writing the cache.
 //
 // The two crashes of the plan's 3.5 that its repairs at Open answer are then
 // made apart, each in a session of its own: a keyfiles copy with no anchors
@@ -306,6 +316,9 @@ func TestRefreshCrashOrder(t *testing.T) {
 	if timersDue {
 		want = append(want, "SaveTimers")
 	}
+	// The cache last, after the history file is flushed (the plan's 3.5):
+	// the refresh after an Open that rebuilt the tree writes it (LR-10).
+	want = append(want, "SaveCache")
 
 	// session is one session of a vault folder holding K1's key file, s1 and
 	// s2, opened through a recordingFolder s and a faultDir, to which the
@@ -439,7 +452,8 @@ func TestRefreshCrashOrder(t *testing.T) {
 		reopen(t, ss, "with no fault")
 	})
 
-	// writes lists the saves of want, in order.
+	// writes lists the saves of want, in order; the cache's, the last, is
+	// failed apart, since its failure stops nothing.
 	writes := saves(want)
 	// failure checks a refresh whose state access fails as arm arms it, at
 	// the save of writes at place at or just before it, and then, when
@@ -506,6 +520,9 @@ func TestRefreshCrashOrder(t *testing.T) {
 			suffix = ", the session goes on"
 		}
 		for i, call := range writes {
+			if call == "SaveCache" {
+				continue
+			}
 			name := fmt.Sprintf("write %d, %s%s", i+1, call, suffix)
 			t.Run(name, func(t *testing.T) {
 				failure(t, name, StateWriteFailed, i, goesOn, func(d *faultDir) { d.failNthWrite(i + 1) })
@@ -527,6 +544,34 @@ func TestRefreshCrashOrder(t *testing.T) {
 			})
 		}
 	}
+	// A failed write of the cache, the refresh's last, stops nothing (the
+	// main Claude session's decision C2 of 2026-12-14): the refresh gives
+	// no error and publishes every view, Status gives the failure, and the
+	// session goes on, Close writing the cache.
+	cacheName := fmt.Sprintf("write %d, SaveCache, the session goes on", len(writes))
+	t.Run(cacheName, func(t *testing.T) {
+		ss := open(t, cacheName)
+		start := len(ss.dir().Calls())
+		*ss.marks = nil
+		ss.dir().failCalls(once("SaveCache", errInjected))
+		if _, err := ss.v.Refresh(t.Context()); err != nil {
+			t.Fatalf("the refresh whose write of the cache fails gives %v, want no error", err)
+		}
+		if got := events(ss, start); !slices.Equal(got, want) {
+			t.Errorf("the refresh saves and publishes %v, want %v", got, want)
+		}
+		views := ss.vs.take()
+		if len(views) != len(shown) {
+			t.Errorf("the refresh published %d views, want %d", len(views), len(shown))
+		}
+		wantViews(t, views[:min(len(views), len(shown))])
+		fail := ss.v.Status().LastStateWriteFailure
+		if want := (StateWriteFailure{Time: ss.clock.Now(), Class: StateWriteFailed}); fail == nil || !fail.Time.Equal(want.Time) || fail.Class != want.Class {
+			t.Errorf("Status.LastStateWriteFailure is %+v, want %+v", fail, want)
+		}
+		ss.dir().failCalls(nil)
+		goOn(t, ss, cacheName)
+	})
 	t.Run("packs/ cannot be listed once, the session goes on", func(t *testing.T) {
 		ss := open(t, "crash order packs")
 		ss.s.failCalls(func(c storeCall) error {

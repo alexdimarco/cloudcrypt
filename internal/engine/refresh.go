@@ -110,6 +110,15 @@ import (
 // remembers (the note beside design 5.3 step 9;
 // finding failed-refresh-publishes-partial-views-undocumented of the second
 // fix round of the review of slice 4's part B1).
+//
+// A refresh that ends without error, and that Close did not end, then
+// writes the tree's cache when its write policy says so, the last of its
+// writes, after the history file is flushed (cacheDue, writeCache; the
+// plan's 3.4 and 3.5). A failed write of the cache stops nothing and gives
+// the refresh no error: Status gives its time and class as
+// LastStateWriteFailure, and the write stays due, tried again by Close, or
+// by a refresh once the policy's hour has passed since it failed (the main
+// Claude session's decision C2 of 2026-12-14).
 func (v *Vault) Refresh(ctx context.Context) (changed bool, err error) {
 	v.gate.Lock()
 	defer v.gate.Unlock()
@@ -133,6 +142,9 @@ func (v *Vault) Refresh(ctx context.Context) (changed bool, err error) {
 		}
 	}
 	published, err := v.refreshFolder(ctx, now, false, aside)
+	if err == nil && v.ended(ctx) == nil && v.cacheDue(now, false) {
+		v.noteFailure(v.writeCache(now))
+	}
 	return changed || published, err
 }
 
@@ -400,6 +412,7 @@ func (v *Vault) merge(ctx context.Context, pend map[wire.ObjectID]*pendingSeg, a
 				r.flags &^= rowUnmerged
 			}
 		}
+		v.cache.merged += len(segs)
 		v.tree = cur
 		if len(step) > 0 && !atOpen {
 			v.publishView(cur)
@@ -413,6 +426,7 @@ func (v *Vault) merge(ctx context.Context, pend map[wire.ObjectID]*pendingSeg, a
 			}
 			cur = sp
 			v.tree = cur
+			v.cache.spilled = true
 			if !atOpen {
 				v.publishView(cur)
 				published = true
