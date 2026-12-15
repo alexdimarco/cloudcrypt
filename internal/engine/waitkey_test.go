@@ -8,6 +8,8 @@ package engine
 
 import (
 	"bytes"
+	"runtime"
+	"slices"
 	"testing"
 	"time"
 
@@ -144,4 +146,75 @@ func TestWaitingForKey(t *testing.T) {
 	st := v.Status()
 	wantKeyWait(t, "a segment under the retired K1, waiting under a retired key", st.Waiting.RetiredKey, 1, t1)
 	wantKeyWait(t, "a segment under the retired K1, waiting for a key", st.Waiting.ForKey, 0, time.Time{})
+}
+
+// TestWaitForKeysOnlyOnChange checks that the listing keeps the first-seen
+// times of the segments waiting for a key at no cost while nothing they
+// rest on changes (the slice 4 plan's sub-step 10, part 10.5; finding
+// waitkey-allocs-every-refresh of the review of sub-step 10 and the main
+// Claude session's decision G13 of 2026-12-15, "recompute only on change,
+// as Withheld does"): 6,000 rows of the listing's table of files under a
+// key the device does not hold (F-187), as a writer with no key can plant,
+// past S4-10's share of timers.WaitingForKey at its default of 4,096:
+//   - the first run gives the 4,096 least object ids a first-seen time and
+//     counts the other 1,904 past the share, and the facts list 4,096 times;
+//   - the next run, which finds nothing changed, with the facts the
+//     listing then publishes, allocates under 4 KiB
+//     (runtime.MemStats.TotalAlloc, which does not depend on the machine's
+//     load), where a map and a sorted list of every row took over a
+//     megabyte at each refresh (the review's probe);
+//   - a row that keeps a time then dropped, as its file left the folder:
+//     the next run drops its time, and the least row past the share takes
+//     its room, first seen then, the facts listing the new time.
+//
+// Rules: F-187.
+// Break it by: run waitForKeys whatever changed (the run that finds
+// nothing new allocates over 4 KiB); or build the facts' lists of
+// first-seen times at every listing (the same); or note no change when a
+// row that waits is dropped (the dropped segment keeps its time, and no row
+// past the share takes its room).
+func TestWaitForKeysOnlyOnChange(t *testing.T) {
+	const n = 6_000
+	o, _ := testOptions(t, "wait for keys only on change")
+	share := o.timerShares().waitingForKey
+	ls := newListSession(&state.Timers{}, o.tableCaps().segBytes, o.timerShares(), shareUse{})
+	key := [16]byte{0x99}
+	id := func(i int) wire.ObjectID { return wire.ObjectID{0x5c, byte(i >> 8), byte(i)} }
+	for i := range n {
+		if !ls.putNamed(id(i), &namedFile{class: segNoKey, key: key}) {
+			t.Fatalf("row %d does not fit the budget of S4-11", i)
+		}
+	}
+	l := &lister{v: &Vault{o: o}, ls: ls, ring: newKeyRing(), set: newSeenSet(), now: fakeEpoch}
+	l.waitForKeys()
+	if f := ls.facts(nil); len(ls.waitKey) != share || ls.waitOver != n-share || len(f.forKey) != share {
+		t.Fatalf("the first run keeps %d times, counts %d past the share and the facts list %d; want %d, %d and %d", len(ls.waitKey), ls.waitOver, len(f.forKey), share, n-share, share)
+	}
+	var m0, m1 runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&m0)
+	l.now = fakeEpoch.Add(time.Minute)
+	l.waitForKeys()
+	f := ls.facts(nil)
+	runtime.ReadMemStats(&m1)
+	got := m1.TotalAlloc - m0.TotalAlloc
+	t.Logf("%d rows waiting for a key, %d keeping a time: a run that finds nothing new, with the facts, allocated %d bytes", n, len(ls.waitKey), got)
+	if got > 4<<10 || len(f.forKey) != share {
+		t.Errorf("a run that finds nothing new allocated %d bytes, the facts listing %d times; want under 4 KiB and %d", got, len(f.forKey), share)
+	}
+
+	ls.dropNamed(id(0))
+	l.now = fakeEpoch.Add(2 * time.Minute)
+	l.waitForKeys()
+	f = ls.facts(nil)
+	_, dropped := ls.waitKey[id(0)]
+	var first int64
+	if w := ls.waitKey[id(share)]; w != nil {
+		first = w.first
+	}
+	newest := slices.ContainsFunc(f.forKey, func(at time.Time) bool { return at.Equal(l.now) })
+	if dropped || first != l.now.UnixNano() || ls.waitOver != n-share-1 || len(f.forKey) != share || !newest {
+		t.Errorf("a row that kept a time dropped: its time kept %v; the least row past the share first seen at %v, %d counted past the share, the facts list %d times, the new one among them %v; want false, %v, %d, %d and true",
+			dropped, time.Unix(0, first).UTC(), ls.waitOver, len(f.forKey), newest, l.now, n-share-1, share)
+	}
 }

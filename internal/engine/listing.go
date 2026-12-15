@@ -276,6 +276,20 @@ type listSession struct {
 	waitKey   map[wire.ObjectID]*keyWait
 	waitOver  int
 	logListed [256]bool
+	// waitRows is set once a row of named or misnamed that a wait for a
+	// key rests on (keyWaitRow) came, went or changed since waitForKeys
+	// last ran, and at a session's start; waitRan is the listing time of
+	// that run, waitHeld whether waitKey holds a time that timers gave and
+	// no row of this session gave yet, and waitTimes the first-seen times
+	// of waitKey that the facts give, built again once they changed (nil)
+	// and shared by the facts of the listings in between, which never
+	// change them: so a listing that changes none of these allocates
+	// nothing for them (the main Claude session's decision G13 of
+	// 2026-12-15, "as Withheld does").
+	waitRows  bool
+	waitRan   int64
+	waitHeld  bool
+	waitTimes *keyWaitTimes
 	// readNeeds holds the packs and segments that Read found missing, or
 	// short, and handed to a refresh (lister.takeFound), at most
 	// maxReadFound, each checked as those kept heads name until a listing
@@ -452,6 +466,7 @@ func newListSession(t *state.Timers, capBytes int, sh timerShares, keyUse shareU
 		withheld:   map[[16]byte]*withheldTag{},
 		missing:    map[wire.ObjectID]int64{},
 		waitKey:    map[wire.ObjectID]*keyWait{},
+		waitRows:   true,
 		readNeeds:  map[wire.ObjectID]readNeed{},
 		segMissing: map[wire.ObjectID]int64{},
 	}
@@ -524,12 +539,18 @@ func (ls *listSession) dropUnlisted(name string) {
 // object id id, or nil.
 func (ls *listSession) namedOf(id wire.ObjectID) *namedFile { return ls.named[id[0]][id] }
 
-// setNamed sets the entry of the file of log/ read under the name of id.
+// setNamed sets the entry of the file of log/ read under the name of id,
+// noting a change of what a wait for a key rests on (noteWaitRow).
 func (ls *listSession) setNamed(id wire.ObjectID, n *namedFile) {
 	if ls.named[id[0]] == nil {
 		ls.named[id[0]] = map[wire.ObjectID]*namedFile{}
 	}
+	var old keyWaitRow
+	if o := ls.named[id[0]][id]; o != nil {
+		old = waitRowOf(id, o.class, o.key)
+	}
 	ls.named[id[0]][id] = n
+	ls.noteWaitRow(old, waitRowOf(id, n.class, n.key))
 }
 
 // shardNames holds the name of the shard folder of each first byte of an
@@ -582,7 +603,8 @@ type listFacts struct {
 	// waiting for a key the device does not hold (F-187;
 	// Status.Waiting.ForKey) and of those waiting under a retired key (S4-2;
 	// Status.Waiting.RetiredKey), as the last listing found them
-	// (lister.waitForKeys).
+	// (lister.waitForKeys), shared with the facts of other listings while
+	// they do not change (listSession.waitTimes), as withheld is.
 	forKey, retiredKey []time.Time
 }
 
@@ -1011,13 +1033,18 @@ func (ls *listSession) facts(current map[[16]byte]bool) *listFacts {
 	for b := range ls.missingOver {
 		f.overTimers += ls.missingOver[b] + ls.segOver[b]
 	}
-	for _, w := range ls.waitKey {
-		if w.retired {
-			f.retiredKey = append(f.retiredKey, time.Unix(0, w.first))
-		} else {
-			f.forKey = append(f.forKey, time.Unix(0, w.first))
+	if ls.waitTimes == nil {
+		wt := &keyWaitTimes{}
+		for _, w := range ls.waitKey {
+			if w.retired {
+				wt.retiredKey = append(wt.retiredKey, time.Unix(0, w.first))
+			} else {
+				wt.forKey = append(wt.forKey, time.Unix(0, w.first))
+			}
 		}
+		ls.waitTimes = wt
 	}
+	f.forKey, f.retiredKey = ls.waitTimes.forKey, ls.waitTimes.retiredKey
 	f.overTimers += ls.waitOver
 	for _, n := range ls.farFolders {
 		f.overFolders += n
@@ -2770,8 +2797,24 @@ type keyWait struct {
 // key of its key id. A time ahead of now, after the clock went back, is set
 // to now (design 6.4). Status.Waiting.ForKey and RetiredKey count them
 // (listSession.facts).
+//
+// It runs only when what it reads may have changed: a row that a wait rests
+// on came, went or changed since its last run (waitRows, which the
+// functions that set and drop rows mark; noteWaitRow), waitKey holds a
+// time that timers gave and no row of this session gave yet (waitHeld),
+// whose fate rests on the listing's folders, the seen set and the keys
+// held, or the clock went back behind its last run; otherwise a listing
+// that finds nothing new allocates nothing for it, and the facts keep
+// their lists of first-seen times (listSession.waitTimes; finding
+// waitkey-allocs-every-refresh of the review of the plan's sub-step 10 and
+// the main Claude session's decision G13 of 2026-12-15, "as Withheld
+// does").
 func (l *lister) waitForKeys() {
 	ls := l.ls
+	now := max(l.now.UnixNano(), 1)
+	if !ls.waitRows && !ls.waitHeld && now >= ls.waitRan {
+		return
+	}
 	type waits struct {
 		key     [16]byte
 		retired bool
@@ -2790,25 +2833,27 @@ func (l *lister) waitForKeys() {
 	for _, m := range ls.misnamed {
 		note(m.id, m.class, m.key)
 	}
-	now := max(l.now.UnixNano(), 1)
 	for id, w := range ls.waitKey {
 		r, ok := rows[id]
 		switch {
 		case ok:
 			if w.key != r.key || w.retired != r.retired || !w.row {
 				w.key, w.retired, w.row = r.key, r.retired, true
-				ls.listsDirty = true
+				ls.waitChanged()
 			}
 		case w.row || ls.logListed[id[0]] || l.set.row(id) != nil:
 			delete(ls.waitKey, id)
-			ls.listsDirty = true
+			ls.waitChanged()
 			continue
 		default:
-			w.retired = len(l.ring.keys[w.key]) > 0
+			if retired := len(l.ring.keys[w.key]) > 0; retired != w.retired {
+				w.retired = retired
+				ls.waitTimes = nil
+			}
 		}
 		if w.first > now {
 			w.first = now
-			ls.listsDirty = true
+			ls.waitChanged()
 		}
 	}
 	share := l.v.o.timerShares().waitingForKey
@@ -2823,9 +2868,59 @@ func (l *lister) waitForKeys() {
 		}
 		r := rows[id]
 		ls.waitKey[id] = &keyWait{key: r.key, first: now, retired: r.retired, row: true}
-		ls.listsDirty = true
+		ls.waitChanged()
 	}
 	ls.waitOver = over
+	ls.waitRows, ls.waitRan, ls.waitHeld = false, now, false
+	for _, w := range ls.waitKey {
+		if !w.row {
+			ls.waitHeld = true
+			break
+		}
+	}
+}
+
+// waitChanged notes that waitKey changed in what timers keeps of it or in
+// what the facts give of it: timers takes it at its next save
+// (listsDirty), and the facts build their lists of first-seen times again
+// (waitTimes).
+func (ls *listSession) waitChanged() {
+	ls.listsDirty = true
+	ls.waitTimes = nil
+}
+
+// keyWaitRow is what a row of named or misnamed gives waitForKeys: its
+// object id, class and key id when a wait for a key rests on its class
+// (segNoKey, segRetired), and the zero value otherwise (waitRowOf).
+type keyWaitRow struct {
+	id  wire.ObjectID
+	key [16]byte
+	c   segClass
+}
+
+// waitRowOf returns what a row of the object id id, of class c under the
+// key id key, gives waitForKeys.
+func waitRowOf(id wire.ObjectID, c segClass, key [16]byte) keyWaitRow {
+	if c != segNoKey && c != segRetired {
+		return keyWaitRow{}
+	}
+	return keyWaitRow{id: id, key: key, c: c}
+}
+
+// noteWaitRow notes that a row of named or misnamed that gave waitForKeys
+// old gives it now, so that its next run takes the change when they differ
+// (waitRows).
+func (ls *listSession) noteWaitRow(old, now keyWaitRow) {
+	if old != now {
+		ls.waitRows = true
+	}
+}
+
+// keyWaitTimes holds the first-seen times of the segments waiting for a
+// key as the facts give them (listSession.waitTimes): those waiting for a
+// key the device does not hold, and those waiting under a retired key.
+type keyWaitTimes struct {
+	forKey, retiredKey []time.Time
 }
 
 // waitTimers returns the segments waiting for a key as timers keeps them,

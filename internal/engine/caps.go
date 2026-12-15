@@ -563,12 +563,14 @@ func (ls *listSession) putNamed(id wire.ObjectID, n *namedFile) bool {
 	return true
 }
 
-// dropNamed drops the row of the file of log/ read under the name of id.
+// dropNamed drops the row of the file of log/ read under the name of id,
+// noting a change of what a wait for a key rests on (noteWaitRow).
 func (ls *listSession) dropNamed(id wire.ObjectID) {
 	if n, ok := ls.named[id[0]][id]; ok {
 		delete(ls.named[id[0]], id)
 		ls.bytes -= namedCost(n)
 		ls.noteRow(shardNames[id[0]], -1)
+		ls.noteWaitRow(waitRowOf(id, n.class, n.key), keyWaitRow{})
 	}
 }
 
@@ -579,7 +581,8 @@ func (ls *listSession) dropNamed(id wire.ObjectID) {
 // B1): a new row then sets nothing, and one in the place of a row that
 // counts less, as one that now keeps a segment's chain fields, drops the
 // row it would replace (misnamedCost). A new name, or a new object id for
-// one, changes the index of copies that Read uses (copiesChanged).
+// one, changes the index of copies that Read uses (copiesChanged), and a
+// change of what a wait for a key rests on is noted (noteWaitRow).
 func (ls *listSession) putMisnamed(rel string, m *misnamedFile) bool {
 	old := ls.misnamed[rel]
 	cost := misnamedCost(rel, m)
@@ -596,19 +599,26 @@ func (ls *listSession) putMisnamed(rel string, m *misnamedFile) bool {
 	if old == nil || old.id != m.id {
 		ls.copiesChanged = true
 	}
+	var was keyWaitRow
+	if old != nil {
+		was = waitRowOf(old.id, old.class, old.key)
+	}
+	ls.noteWaitRow(was, waitRowOf(m.id, m.class, m.key))
 	ls.bytes += cost
 	ls.misnamed[rel] = m
 	return true
 }
 
 // dropMisnamed drops the identification of the misnamed file rel, which
-// changes the index of copies that Read uses (copiesChanged).
+// changes the index of copies that Read uses (copiesChanged), noting a
+// change of what a wait for a key rests on (noteWaitRow).
 func (ls *listSession) dropMisnamed(rel string) {
 	if m := ls.misnamed[rel]; m != nil {
 		delete(ls.misnamed, rel)
 		ls.bytes -= misnamedCost(rel, m)
 		ls.noteRow(shardOf(rel), -1)
 		ls.copiesChanged = true
+		ls.noteWaitRow(waitRowOf(m.id, m.class, m.key), keyWaitRow{})
 	}
 }
 
