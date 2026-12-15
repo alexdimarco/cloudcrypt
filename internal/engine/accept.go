@@ -112,7 +112,10 @@ type AcceptPlan struct {
 	// this device's state must be rebuilt (S4-7), they are judged against
 	// anchors as stored, with no trust of the session's, so the list may
 	// name a file that step 1's own pass then authenticates, which the
-	// acceptance keeps (readKeysForAccept; decision J40).
+	// acceptance keeps (readKeysForAccept; decision J40); but not one the
+	// session authenticated under the key step 1's binding binds to its key
+	// id, which step 1's pass authenticates too, as the owner's password
+	// change made on another device (stepAuthenticates; decision J53).
 	Unreadable     []KeyFileIssue
 	UnreadableMore int
 	// WriteBack lists, for each current key, its newest recorded key file
@@ -531,6 +534,15 @@ type keysReading struct {
 // file is a candidate, which step 3 sets aside unless step 1's own pass
 // records or authenticates it (setAsideFrom), so the plan may list a file
 // that accepting then keeps [judgement]. This narrows trust and widens none.
+// But the plan leaves out a file that step 1's pass then authenticates, as
+// setAsideFrom does (stepAuthenticates; the main Claude session's decision
+// J53 of 2026-12-15, note j40-plan-lists-owner-current-key-file): one the
+// session authenticated under the key that step 1's binding, over the
+// anchors it checks against and the stored copies, binds to its key id, as
+// the owner's password change made on another device while anchors is
+// lost, which the session opened with the new password. A file the session
+// authenticated under another key, as decision J16's planted file, is still
+// listed.
 func (v *Vault) readKeysForAccept(ctx context.Context, copies [][]byte) (*keysReading, error) {
 	stop := func() error { return v.ended(ctx) }
 	a, session := v.anchors, !v.ss.durableBad
@@ -553,6 +565,11 @@ func (v *Vault) readKeysForAccept(ctx context.Context, copies [][]byte) (*keysRe
 	var bind *keyBinding
 	if session {
 		bind = newKeyBinding(ctx, v.s, v.o.Floor, a, v.keys.rows, nil, v.sessionKeyOf, v.ss.durableBad)
+	} else {
+		// Step 1's binding, over the anchors it checks against and the stored
+		// copies, as acceptUnlock makes it, with no key of the session
+		// (decision J53).
+		bind = newKeyBinding(ctx, v.s, v.o.Floor, a, v.keys.rows, copies, nil, v.ss.durableBad)
 	}
 	rec := recordedOf(a)
 	aside := setAsideOf(a)
@@ -591,6 +608,9 @@ func (v *Vault) readKeysForAccept(ctx context.Context, copies [][]byte) (*keysRe
 				break
 			}
 			if !session {
+				if v.stepAuthenticates(&row, bind) {
+					return nil
+				}
 				break
 			}
 			if ok, err := v.sessionOpens(ctx, stop, &row, bind); err != nil || ok {
@@ -655,6 +675,41 @@ func (v *Vault) sessionOpens(ctx context.Context, stop func() error, row *keyRow
 		}
 	}
 	return false, nil
+}
+
+// stepAuthenticates reports, while S4-7 holds, whether step 1's pass of
+// accepting the folder authenticates the key file of row, a parsed key file
+// of the vault that would Lock against the anchors step 1 checks against,
+// whose password slot F-076 did not refuse: the session authenticated it,
+// as its authenticated header gives it (F-081), under the key that bind,
+// step 1's binding over those anchors and the stored copies, binds to its
+// key id, a key id those anchors record (keyBinding.opens), as
+// plannedAnchors counts a file step 1's pass records (decision J39). Step
+// 1's pass, rooted at the key the unlocker opens, which must be a current
+// key's, then authenticates the file under that same key and records it,
+// so setAsideFrom keeps it, and the plan leaves it out (the main Claude
+// session's decision J53 of 2026-12-15, note
+// j40-plan-lists-owner-current-key-file) [judgement: before M7 a vault has
+// one key, so the unlocker's key is the file's; from M7, with two current
+// keys, an unlocker that opens only the other key's files may leave such a
+// file unauthenticated, neither the plan nor step 3 setting it aside, so
+// that it may Lock after the acceptance, a case for M7's design of
+// question Q32 (b)]. A file the session
+// authenticated under another key, as one planted under a current key's id
+// with a key of the planter's that an old password opened (decision J16),
+// is not left out, nor is one while the binding is blind or a key-file pass
+// of the session ran blind. This narrows nothing step 1 trusts: the
+// binding is step 1's own, and the session's trust only names the file.
+func (v *Vault) stepAuthenticates(row *keyRow, bind *keyBinding) bool {
+	st := v.keys.files[row.sha]
+	if v.blind || st == nil || st.auth == nil || st.auth.left != leftNone || st.auth.via == nil || st.auth.via.dropped {
+		return false
+	}
+	id := st.auth.entry.KeyID
+	if _, ok := bind.recorded[id]; !ok || bind.blind() {
+		return false
+	}
+	return bind.opens(id, &st.auth.via.key)
 }
 
 // curKeyGenOf returns the current key generation that a records (F-221):
