@@ -125,6 +125,8 @@ M2 also takes two lines from M4. F-084: the engine's creation calls, which setup
 
 `engine -> names` is not needed: `format.EncodeRecord` stores names in NFC (F-132), and collision keys are the tree's. Nor is `engine -> platform`: the engine takes its clock and device label as options, and only `internal/state` writes local files. If a slice's code turns out to need one of them, that change adds the edge to `edges.txt`, and its review checks that design 5.2's order allows it.
 
+*(Note beside the original, 2026-12-14, by an agent for the main Claude session: M2's slice 4, sub-step 9, question Q11 of its plan (`docs/plan-m2-slice4.md`). The edge `internal/engine -> internal/names` is needed after all, and is added to `internal/archtest/edges.txt`: the tree's cache key records `names.ProfileID` and `names.UnicodeTables()` (6.2, M2R-53), which the engine fills when it writes the cache and compares at Open, rebuilding the tree when either differs. `internal/names` is below `internal/engine` in design 5.2's order, so the edge goes downward; nothing else of `internal/names` is used.)*
+
 The additions below `engine`, so that slice 1 can be reviewed before code:
 
 ```go
