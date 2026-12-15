@@ -48,7 +48,9 @@ package engine
 // saved again before its seen/xx file (J36; listLost); step 1's pass
 // result is dropped before step 6, so no stored copy of a key file is held
 // through the rebuild (J37); once the list is saved, AcceptFolder gives it
-// with any later error (J38).
+// with any later error (J38); while anchors must be rebuilt, the plan's
+// write-back counts the key files the session authenticated under the key
+// the copies bind, as step 2 counts them (J39; plannedAnchors).
 
 import (
 	"bytes"
@@ -368,16 +370,18 @@ func (v *Vault) buildPlan(ctx context.Context, now time.Time) (*planned, error) 
 		return nil, err
 	}
 	// The write-back items and the entries gone are computed over the
-	// anchors step 1 starts from: while anchors must be rebuilt, those
-	// seeded from the stored copies, as step 1 seeds them (storedAnchors),
+	// anchors step 2 acts on: while anchors must be rebuilt, those step 1's
+	// pass leaves, seeded from the stored copies (decision J19), with the
+	// key files of keys/ the pass records (plannedAnchors; decision J39),
 	// not the session's, which record only what Open found in keys/, so the
-	// plan shows the write-back the acceptance makes (finding
+	// plan shows the write-back the acceptance makes (findings
 	// write-back-not-in-plan-anchors-lost of the checks of the revision of
-	// sub-steps 11 and 12; the main Claude session's decision J19 of
-	// 2026-12-15).
+	// sub-steps 11 and 12 and j19-plan-shows-write-back-step2-skips of the
+	// review of sub-step 11's gaps; the main Claude session's decisions J19
+	// and J39 of 2026-12-15).
 	planAnchors := v.anchors
 	if v.ss.anchorsLost {
-		planAnchors = seededAnchors(v.vaultID, pl.copies, v.o.Floor)
+		planAnchors = v.plannedAnchors(ctx, pl.copies)
 	}
 	present := v.presentKeySHAs()
 	wb, gone := v.writeBackItems(now, planAnchors, present, pl.copies)
@@ -1180,11 +1184,54 @@ func (v *Vault) storedAnchors(copies [][]byte) (a *state.Anchors, seeded bool, e
 	return seededAnchors(v.vaultID, copies, v.o.Floor), true, nil
 }
 
+// plannedAnchors returns the anchors over which the plan computes step 2's
+// write-back and step 4's entries gone while anchors must be rebuilt: those
+// seeded from the stored copies, as step 1 seeds them (seededAnchors;
+// decision J19), with the entry of each key file of keys/ that the session
+// authenticated, as its authenticated header gives it (F-081), under the
+// key that the copies bind to its key id (keyBinding.opens), a key id the
+// copies record: such a file is one step 1's pass records, which step 2
+// then counts, so the plan's newest key file of each key is step 2's, as
+// when the owner's password change, made on another device, is only in
+// keys/ (finding j19-plan-shows-write-back-step2-skips of the review of
+// sub-step 11's gaps; the main Claude session's decision J39 of
+// 2026-12-15). A file the session authenticated under another key, as one
+// planted under a key id with a key of the planter's that an old password
+// opened (decision J16's case), is not added, the binding refusing that key,
+// nor one the session leaves recorded nowhere [judgement: step 1's pass,
+// under the binding, would record neither]. The binding parses the copies
+// only, so no key file is read.
+func (v *Vault) plannedAnchors(ctx context.Context, copies [][]byte) *state.Anchors {
+	a := seededAnchors(v.vaultID, copies, v.o.Floor)
+	bind := newKeyBinding(ctx, v.s, v.o.Floor, a, v.keys.rows, copies, nil, v.ss.durableBad)
+	have := map[[sha256.Size]byte]bool{}
+	for _, e := range a.Entries {
+		have[e.SHA256] = true
+	}
+	for i := range v.keys.rows {
+		r := &v.keys.rows[i]
+		if r.arriving() || r.class != keyParsed || have[r.sha] {
+			continue
+		}
+		st := v.keys.files[r.sha]
+		if st == nil || st.auth == nil || st.auth.left != leftNone || st.auth.via == nil || st.auth.via.dropped {
+			continue
+		}
+		id := st.auth.entry.KeyID
+		if _, ok := bind.recorded[id]; !ok || !bind.opens(id, &st.auth.via.key) {
+			continue
+		}
+		have[r.sha] = true
+		a.Entries = append(a.Entries, st.auth.entry)
+	}
+	return a
+}
+
 // seededAnchors returns anchors of vault seeded from the keyfiles copies,
 // one entry each, taken from its header, a copy that does not parse or is of
 // another vault left out: what step 1 checks the unlocker against when
-// anchors must be rebuilt (storedAnchors), and what the plan computes the
-// write-back over then (buildPlan; decision J19). With no copies, it
+// anchors must be rebuilt (storedAnchors), and what the plan's anchors start
+// from then (plannedAnchors; decisions J19 and J39). With no copies, it
 // records nothing.
 func seededAnchors(vault [16]byte, copies [][]byte, floor seal.Floor) *state.Anchors {
 	a := &state.Anchors{VaultID: vault}

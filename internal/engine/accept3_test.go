@@ -126,6 +126,20 @@ func notStopped(t *testing.T, when string, v *Vault) {
 //     copies, as step 1 does, so it shows the newest key file's write-back
 //     that the acceptance with the newest password then makes (finding
 //     write-back-not-in-plan-anchors-lost; decision J19 of 2026-12-15);
+//   - anchors lost, keyfiles holding only the copy of K1's key file of
+//     fileGen 0, which has left keys/, and the owner's password change made
+//     on another device, K1's key file of fileGen 1, in keys/: the session
+//     opened with the new password authenticated that file under the key
+//     the copies bind to K1, so the plan, as step 1's pass then records it,
+//     takes it as K1's newest key file and shows no write-back, and
+//     accepting with the new password writes none (finding
+//     j19-plan-shows-write-back-step2-skips; decision J39 of 2026-12-15);
+//   - decision J16's case with the current password's key file gone from
+//     keys/ too: the planted key file, which the session opened with the
+//     old password authenticated under the planter's key, does not count
+//     as K1's newest key file in the plan, the copies binding another key
+//     to K1, so the plan shows the write-back of K1's file of fileGen 1,
+//     which accepting with the current password makes (decision J39);
 //   - anchors and keyfiles both lost: the device records nothing, so the
 //     unlocker is checked as at a first Open, and accepting rebuilds both
 //     from the key files present (design 13.1 item 7's residual);
@@ -142,7 +156,11 @@ func notStopped(t *testing.T, when string, v *Vault) {
 // keep the session's own key session and ring after an acceptance where
 // S4-7 held (drop the swap: the planted key file is recorded); or, in
 // buildPlan, compute the write-back items over the session's anchors while
-// anchors must be rebuilt.
+// anchors must be rebuilt; or over the anchors seeded from the copies alone,
+// as before decision J39 (the plan shows the write-back of K1's file of
+// fileGen 0, which accepting does not make); or add to them every key file
+// the session authenticated, whatever the key (the planted file hides the
+// write-back of K1's file of fileGen 1).
 func TestAcceptRebuildsKeyState(t *testing.T) {
 	t.Run("keyfiles damaged after a first session", func(t *testing.T) {
 		a := newAcceptFixture(t, "accept rebuilds keyfiles, first session")
@@ -374,6 +392,69 @@ func TestAcceptRebuildsKeyState(t *testing.T) {
 			t.Error("the newest key file is not back in keys/ at its name")
 		}
 		keyStateOK(t, "after accepting", a.o.StateRoot, a.tv.ID, a.f1, fb)
+	})
+
+	t.Run("anchors lost, a newer key file only in keys/", func(t *testing.T) {
+		a := newAcceptFixture(t, "accept plans the write-back as step 2 makes it")
+		a.v.Close()
+		const changed = "the changed password"
+		putKeyFile(t, a.f, 1, a.tv.keyFile(a.k1, 1, changed))
+		removeKeyFiles(t, a.f.Root(), a.n1)
+		spoilAnchors(t, a.o.StateRoot, a.tv.ID)
+		v := mustOpen(t, a.s, a.pw(changed), a.o)
+		t.Cleanup(func() { v.Close() })
+		a.v = v
+		p := a.plan()
+		if len(p.WriteBack) != 0 {
+			t.Errorf("with anchors lost and K1's newest key file only in keys/, the plan's write-back is %+v; want none, as step 2 writes none (decision J39)", p.WriteBack)
+		}
+		puts := a.puts()
+		if _, err := a.v.AcceptFolder(t.Context(), a.pw(changed), p); err != nil {
+			t.Fatalf("AcceptFolder with the changed password, anchors lost: %v", err)
+		}
+		if n := a.puts() - puts; n != 0 {
+			t.Errorf("accepting made %d PutNew calls, want none", n)
+		}
+	})
+
+	t.Run("anchors lost, a planted key file and the current one gone", func(t *testing.T) {
+		tv := newTestVault(t, "accept plans past a planted key file")
+		k1 := tv.newKey(0)
+		const p0, p1 = "the old password", "the current password"
+		o, _ := testOptions(t, "accept plans past a planted key file")
+		f := newVaultFolder(t)
+		s := newRecordingFolder(f)
+		oldName := putKeyFile(t, f, 0, tv.keyFile(k1, 0, p0))
+		mustOpen(t, f, Unlocker{Password: []byte(p0), VaultID: tv.ID}, o).Close()
+		f1 := tv.keyFile(k1, 1, p1)
+		curName := putKeyFile(t, f, 1, f1)
+		mustOpen(t, f, Unlocker{Password: []byte(p1), VaultID: tv.ID}, o).Close()
+		removeKeyFiles(t, f.Root(), oldName, curName)
+		planted := tv.keyFile(testKey{ID: k1.ID, Gen: 0, Key: tv.newKey(0).Key}, 9, p0)
+		putKeyFile(t, f, 9, planted)
+		spoilAnchors(t, o.StateRoot, tv.ID)
+		v := mustOpen(t, s, Unlocker{Password: []byte(p0), VaultID: tv.ID}, o)
+		defer v.Close()
+		if st := v.keys.files[sha256.Sum256(planted)]; st == nil || st.auth == nil {
+			t.Fatal("the session opened with the old password did not authenticate the planted key file, so this case does not hold")
+		}
+		p, err := v.PlanAcceptFolder(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(p.WriteBack) != 1 || p.WriteBack[0].KeyID != k1.ID || p.WriteBack[0].FileGen != 1 {
+			t.Errorf("the plan's write-back is %+v; want K1's key file of fileGen 1, the planted file not counting as K1's newest (decision J39)", p.WriteBack)
+		}
+		puts := countCalls(s.Calls(), "PutNew")
+		if _, err := v.AcceptFolder(t.Context(), Unlocker{Password: []byte(p1), VaultID: tv.ID}, p); err != nil {
+			t.Fatalf("AcceptFolder with the current password: %v", err)
+		}
+		if n := countCalls(s.Calls(), "PutNew") - puts; n != 1 {
+			t.Errorf("accepting made %d PutNew calls, want the one write-back", n)
+		}
+		if got := readFile(t, f.Root(), "keys/"+curName); !bytes.Equal(got, f1) {
+			t.Error("K1's key file of fileGen 1 is not back in keys/ at its name")
+		}
 	})
 
 	t.Run("anchors and keyfiles both lost", func(t *testing.T) {
