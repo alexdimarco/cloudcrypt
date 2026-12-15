@@ -11,8 +11,12 @@ package engine
 // MatchContent.
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"errors"
+	"io"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -158,5 +162,232 @@ func TestContentFromHistoryFile(t *testing.T) {
 	}
 	if _, _, err := v.Content(t.Context(), node, p1); !errors.Is(err, ErrClosed) {
 		t.Errorf("Content after Close gives %v; want ErrClosed", err)
+	}
+}
+
+// readAll reads the whole content of e through Read, with one ReadAt.
+func readAll(t *testing.T, v *Vault, e Entry) ([]byte, error) {
+	t.Helper()
+	ra, n, err := v.Read(t.Context(), e)
+	if err != nil {
+		return nil, err
+	}
+	b := make([]byte, n)
+	got, err := ra.ReadAt(b, 0)
+	if errors.Is(err, io.EOF) && int64(got) == n {
+		err = nil
+	}
+	return b[:got], err
+}
+
+// packRanges returns the ranges of packs/ that calls read, each by GetRange
+// as its offset and length, a Get as the offset -1.
+func packRanges(calls []storeCall) [][2]int64 {
+	var out [][2]int64
+	for _, c := range calls {
+		switch {
+		case c.Kind != store.KindPack:
+		case c.Method == "GetRange":
+			out = append(out, [2]int64{c.Off, c.N})
+		case c.Method == "Get":
+			out = append(out, [2]int64{-1, 0})
+		}
+	}
+	return out
+}
+
+// headEntry returns the Entry of the one head of node in v's view.
+func headEntry(t *testing.T, v *Vault, node format.NodeID) Entry {
+	t.Helper()
+	e, ok, err := v.Snapshot().Entry(node, oneHead(t, v.Snapshot(), node))
+	if err != nil || !ok {
+		t.Fatalf("Entry of the head of %x gives %v, %v", node, ok, err)
+	}
+	return e
+}
+
+// writerOnly is a writer with no ReadFrom, so io.Copy into it reads its
+// source in pieces of 32 KiB.
+type writerOnly struct{ w io.Writer }
+
+func (w writerOnly) Write(p []byte) (int, error) { return w.w.Write(p) }
+
+// TestReadInPackOneHeaderOneFrame checks Read of chunks in a pack (design
+// 5.7 and 11.6; the slice 4 plan's 6.8): a file of three chunks in one pack,
+// read through a store that records its calls. A ReadAt inside the third
+// chunk reads the pack twice, its 42-byte header with GetRange(0, 42) and
+// the third frame by the offset and sealed length its chunk-list entry
+// gives (F-094), and gives the chunk's bytes; a ReadAt inside the first
+// chunk, through another reader of the same file, then reads the first
+// frame alone, the header being kept for the session. And io.Copy of a file
+// of three chunks of 100 KiB, which reads in pieces of 32 KiB, reads each of
+// its frames once, the reader keeping the last chunk it read (finding
+// readat-rereads-whole-chunk of the check of the design of the plan's
+// sub-steps 9 and 10).
+//
+// Rules: F-094.
+// Break it by: read the whole pack for each chunk (the first read reads
+// the pack whole); or keep no pack header (the second read reads the header
+// again); or keep no chunk between two ReadAt calls (io.Copy reads each
+// frame four times).
+func TestReadInPackOneHeaderOneFrame(t *testing.T) {
+	lv := newListingVault(t, "read one frame")
+	o, _ := testOptions(t, "read one frame")
+	f := newVaultFolder(t)
+	putKeyFile(t, f, 0, lv.kf0)
+	c1, c2, c3 := bytes.Repeat([]byte("a"), 100), bytes.Repeat([]byte("b"), 200), bytes.Repeat([]byte("c"), 300)
+	pack, refs := packOf(t, lv.tv, lv.k1, c1, c2, c3)
+	plantFile(t, f.Root(), format.PackPath(refs[0].Object), pack)
+	var big [][]byte
+	for i := range 3 {
+		big = append(big, bytes.Repeat([]byte{byte('x' + i)}, 100<<10))
+	}
+	bigPack, bigRefs := packOf(t, lv.tv, lv.k1, big...)
+	plantFile(t, f.Root(), format.PackPath(bigRefs[0].Object), bigPack)
+	small, large := format.NodeID{0x32, 1}, format.NodeID{0x32, 2}
+	seg := lv.tv.segmentOf(lv.k1, 0x32, 1, [32]byte{}, filePut(small, "three chunks", 1, refs), filePut(large, "three large chunks", 1, bigRefs))
+	plantFile(t, f.Root(), "log/"+segName(seg), seg)
+	s := newRecordingFolder(f)
+	v := mustOpen(t, s, lv.u, o)
+	defer v.Close()
+
+	e := headEntry(t, v, small)
+	ra, size, err := v.Read(t.Context(), e)
+	if err != nil || size != 600 {
+		t.Fatalf("Read gives the size %d, %v; want 600", size, err)
+	}
+	before := len(s.Calls())
+	buf := make([]byte, 10)
+	if _, err := ra.ReadAt(buf, 450); err != nil || !bytes.Equal(buf, c3[:10]) {
+		t.Fatalf("a ReadAt inside the third chunk gives %q, %v", buf, err)
+	}
+	want := [][2]int64{{0, format.ObjectHeaderSize}, {int64(refs[2].Offset), int64(refs[2].SealedLen)}}
+	if got := packRanges(s.Calls()[before:]); !slices.Equal(got, want) {
+		t.Errorf("a ReadAt inside the third chunk read the pack at %v (an offset of -1 is a Get of the whole pack); want one header read and one frame read, %v", got, want)
+	}
+	ra2, _, err := v.Read(t.Context(), e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before = len(s.Calls())
+	if _, err := ra2.ReadAt(buf, 20); err != nil || !bytes.Equal(buf, c1[:10]) {
+		t.Fatalf("a ReadAt inside the first chunk gives %q, %v", buf, err)
+	}
+	want = [][2]int64{{int64(refs[0].Offset), int64(refs[0].SealedLen)}}
+	if got := packRanges(s.Calls()[before:]); !slices.Equal(got, want) {
+		t.Errorf("a ReadAt inside the first chunk, the header read before, read the pack at %v; want the first frame alone, %v", got, want)
+	}
+
+	ra, size, err = v.Read(t.Context(), headEntry(t, v, large))
+	if err != nil {
+		t.Fatal(err)
+	}
+	before = len(s.Calls())
+	var out bytes.Buffer
+	if n, err := io.Copy(writerOnly{&out}, io.NewSectionReader(ra, 0, size)); err != nil || n != size || !bytes.Equal(out.Bytes(), bytes.Join(big, nil)) {
+		t.Fatalf("io.Copy of the file of three large chunks copies %d bytes, %v; want its %d bytes", n, err, size)
+	}
+	want = [][2]int64{{0, format.ObjectHeaderSize}}
+	for _, r := range bigRefs {
+		want = append(want, [2]int64{int64(r.Offset), int64(r.SealedLen)})
+	}
+	if got := packRanges(s.Calls()[before:]); !slices.Equal(got, want) {
+		t.Errorf("io.Copy of the file of three chunks of 100 KiB read the pack at %v; want its header and each frame once, %v", got, want)
+	}
+}
+
+// TestReadUncheckedPackNotDelivered checks how Read classes a chunk it
+// cannot read from a pack (design 5.7 and 11.6, its "not delivered" and
+// "refused chunk"; the slice 4 plan's 6.8), a pack of three chunks whose
+// file reads whole first:
+//   - a frame byte changed, so the pack no longer hashes to its name, its
+//     header kept from the read before: not delivered (F-163), the whole
+//     pack checked;
+//   - the same changed bytes named by their own hash, which a record's
+//     chunk list names: a refused chunk, of class wire.Malformed wrapping
+//     format.ErrChunkIDMismatch (F-163, F-095), and the chunk that reads
+//     whole in it reads;
+//   - a pack of zeros at the pack's name, as one still arriving: not
+//     delivered (the slice 1 note beside design 5.7);
+//   - the pack gone: waiting (F-023);
+//   - another pack, never read before, whose name holds a pack sealed
+//     under a key the device does not hold, as junk a writer with no key
+//     can put there: waiting, its header naming that key; once the real
+//     pack is at its name, the same session reads it, the header read from
+//     those unchecked bytes not kept (finding
+//     header-cache-poisoned-by-unchecked-bytes of the check of the design
+//     of the plan's sub-steps 9 and 10).
+//
+// Rules: F-163, F-095, F-023.
+// Break it by: class a frame failure from an unchecked pack as malformed
+// (design 11.2's SC-06 break; the changed frame byte and the pack of zeros
+// fail); or keep the header of a pack read from unchecked bytes (the last
+// case still waits).
+func TestReadUncheckedPackNotDelivered(t *testing.T) {
+	lv := newListingVault(t, "read unchecked")
+	o, _ := testOptions(t, "read unchecked")
+	f := newVaultFolder(t)
+	putKeyFile(t, f, 0, lv.kf0)
+	c1, c2, c3 := bytes.Repeat([]byte("d"), 100), bytes.Repeat([]byte("e"), 200), bytes.Repeat([]byte("f"), 300)
+	pack, refs := packOf(t, lv.tv, lv.k1, c1, c2, c3)
+	rel := format.PackPath(refs[0].Object)
+	plantFile(t, f.Root(), rel, pack)
+	bad := bytes.Clone(pack)
+	bad[refs[1].Offset+5] ^= 1
+	badRefs := slices.Clone(refs)
+	for i := range badRefs {
+		badRefs[i].Object = wire.ObjectIDOf(bad)
+	}
+	plantFile(t, f.Root(), format.PackPath(wire.ObjectIDOf(bad)), bad)
+	other, otherRefs := packOf(t, lv.tv, lv.k1, []byte("the other pack's one chunk"))
+	k9 := lv.tv.newKey(0)
+	junk, _ := packOf(t, lv.tv, k9, []byte("a pack under a key this device does not hold"))
+	otherRel := format.PackPath(otherRefs[0].Object)
+	plantFile(t, f.Root(), otherRel, junk)
+	file, changed, second := format.NodeID{0x33, 1}, format.NodeID{0x33, 2}, format.NodeID{0x33, 3}
+	seg := lv.tv.segmentOf(lv.k1, 0x33, 1, [32]byte{},
+		filePut(file, "the file", 1, refs), filePut(changed, "the changed bytes", 1, badRefs), filePut(second, "the other file", 1, otherRefs))
+	plantFile(t, f.Root(), "log/"+segName(seg), seg)
+	v := mustOpen(t, f, lv.u, o)
+	defer v.Close()
+
+	e := headEntry(t, v, file)
+	if got, err := readAll(t, v, e); err != nil || !bytes.Equal(got, bytes.Join([][]byte{c1, c2, c3}, nil)) {
+		t.Fatalf("the whole pack: Read gives %d bytes, %v", len(got), err)
+	}
+	plantFile(t, f.Root(), rel, bad)
+	if _, err := readAll(t, v, e); wire.ClassOf(err) != wire.NotDelivered {
+		t.Errorf("a frame byte changed, the pack not hashing to its name: Read gives %v; want an error of class not delivered", err)
+	}
+	ce := headEntry(t, v, changed)
+	if _, err := readAll(t, v, ce); wire.ClassOf(err) != wire.Malformed || !errors.Is(err, format.ErrChunkIDMismatch) {
+		t.Errorf("the changed bytes at their own name: Read gives %v; want a refused chunk, malformed and format.ErrChunkIDMismatch", err)
+	}
+	ra, _, err := v.Read(t.Context(), ce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, len(c3))
+	if _, err := ra.ReadAt(buf, 300); err != nil || !bytes.Equal(buf, c3) {
+		t.Errorf("the changed bytes at their own name: the third chunk, whole, reads %q, %v; want its bytes", buf, err)
+	}
+	plantFile(t, f.Root(), rel, make([]byte, len(pack)))
+	if _, err := readAll(t, v, e); wire.ClassOf(err) != wire.NotDelivered {
+		t.Errorf("a pack of zeros at its name: Read gives %v; want an error of class not delivered", err)
+	}
+	if err := os.Remove(filepath.Join(f.Root(), filepath.FromSlash(rel))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readAll(t, v, e); wire.ClassOf(err) != wire.Waiting {
+		t.Errorf("the pack gone: Read gives %v; want an error of class waiting (F-023)", err)
+	}
+
+	oe := headEntry(t, v, second)
+	if _, err := readAll(t, v, oe); wire.ClassOf(err) != wire.Waiting {
+		t.Errorf("a pack under a key not held at the other pack's name: Read gives %v; want an error of class waiting", err)
+	}
+	plantFile(t, f.Root(), otherRel, other)
+	if got, err := readAll(t, v, oe); err != nil || string(got) != "the other pack's one chunk" {
+		t.Errorf("the real pack at its name, in the same session: Read gives %q, %v; want its chunk", got, err)
 	}
 }

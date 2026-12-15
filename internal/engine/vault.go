@@ -370,6 +370,14 @@ type Vault struct {
 	// changed only under the gate, so that a view is report-only before
 	// Status says why (publishKeys).
 	otherVault bool
+	// rkeys is the copy of the ring's keys that Read and MatchContent use
+	// without the gate (readRing; design 5.1), published by publishKeys
+	// whenever the ring changed since the copy before, which rorder
+	// fingerprints (keyRing.order), read and changed only under the gate;
+	// packs is the session's cache of pack headers (design 5.7).
+	rkeys  atomic.Pointer[readRing]
+	rorder []byte
+	packs  packHeaders
 }
 
 // KeychainItem is the key M4 stores in the keychain after an unlock
@@ -447,6 +455,10 @@ func (v *Vault) Close() error {
 	if v.ring != nil {
 		v.ring.wipe()
 	}
+	// The copy Read uses is wiped once no reader is opening a file with it.
+	if r := v.rkeys.Swap(nil); r != nil {
+		r.wipe()
+	}
 	// The item a reader may still be copying is not wiped, only dropped.
 	v.keychain.Store(nil)
 	if v.ss == nil {
@@ -507,9 +519,11 @@ func (v *Vault) runKeys(ctx context.Context, now time.Time, copies [][]byte, pin
 // (design 6.1, "Versions"; finding fit/in-session-damage-not-report-only of
 // the review of slice 4's part A). So is a view whose report-only the
 // pass's other-vault fact changes (M2R-26), before Status lists the fact.
-// It reports whether it published a view.
+// It publishes the copy of the ring's keys that Read and MatchContent use
+// (publishReadRing). It reports whether it published a view.
 func (v *Vault) publishKeys(res *passResult) (published bool) {
 	v.otherVault = res.facts.otherVault
+	v.publishReadRing()
 	published = v.republish()
 	v.anchors = res.anchors
 	f := res.facts

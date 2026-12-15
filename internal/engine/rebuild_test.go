@@ -68,11 +68,14 @@ func oneHead(t *testing.T, w *Snapshot, node format.NodeID) format.VersionID {
 }
 
 // rebuildViews records each view a session publishes, and Status.Rebuilding
-// as each is published, through the seam Options.published.
+// as each is published, through the seam Options.published; and, when
+// during is set, calls it as a placeholder of a rebuild is published, while
+// the rebuild runs.
 type rebuildViews struct {
 	v        *Vault
 	views    []*Snapshot
 	statuses []bool
+	during   func()
 }
 
 func (r *rebuildViews) watch(o Options) Options {
@@ -80,6 +83,9 @@ func (r *rebuildViews) watch(o Options) Options {
 		r.views = append(r.views, s)
 		if r.v != nil {
 			r.statuses = append(r.statuses, r.v.Status().Rebuilding)
+		}
+		if s.Rebuilding() && r.during != nil {
+			r.during()
 		}
 	}
 	return o
@@ -118,11 +124,14 @@ func placeholders(views []*Snapshot) int {
 // open: the view taken before the rebuild still reads its history, the
 // first version, until Close, after which that read gives tree.ErrStore
 // (layout section 4). Status.Rebuilding is false once the rebuilt view is
-// published.
+// published. A Read of a file's Entry taken before the rebuild goes on while
+// the placeholder is the view, and gives the file's content (S4-5; question
+// Q13 of the slice 4 plan; its sub-step 10).
 //
 // Rules: F-211.
 // Break it by: rebuild while the old snapshot stays published (no
-// placeholder first).
+// placeholder first); or make Read wait while the view is the placeholder
+// (the Read during the rebuild fails).
 func TestRebuildUnpublishes(t *testing.T) {
 	cv := newCacheVault(t, "rebuild unpublishes")
 	o, clock := testOptions(t, "rebuild unpublishes")
@@ -130,7 +139,11 @@ func TestRebuildUnpublishes(t *testing.T) {
 	o.histFault = faults.fault
 	node := format.NodeID{0x70, 1}
 	first := format.Record{Kind: format.KindPut, NodeID: node, Name: "first", NodeKind: format.NodeFolder, Modified: 1, Written: 1}
-	b1 := cv.tv.segmentOf(cv.k1, 0x70, 1, [32]byte{}, first)
+	data := []byte("the content of a file read while the tree is rebuilt")
+	pack, refs := packOf(t, cv.tv, cv.k1, data)
+	plantFile(t, cv.f.Root(), format.PackPath(refs[0].Object), pack)
+	file := format.NodeID{0x70, 2}
+	b1 := cv.tv.segmentOf(cv.k1, 0x70, 1, [32]byte{}, first, filePut(file, "a file", 1, refs))
 	plantFile(t, cv.f.Root(), "log/"+segName(b1), b1)
 	v := mustOpen(t, cv.f, cv.u, o)
 	id1 := oneHead(t, v.Snapshot(), node)
@@ -153,6 +166,16 @@ func TestRebuildUnpublishes(t *testing.T) {
 	if _, ok, err := before.Version(node, id1); err != nil || !ok {
 		t.Fatalf("after the reopen, Version of the first version gives %v, %v; want it from the history file", ok, err)
 	}
+	fe, ok, err := before.Entry(file, oneHead(t, before, file))
+	if err != nil || !ok {
+		t.Fatalf("after the reopen, Entry of the file gives %v, %v", ok, err)
+	}
+	var during []byte
+	var duringErr error
+	rv.during = func() {
+		during, duringErr = readAll(t, v, fe)
+		rv.during = nil
+	}
 	gens := historyGens(t, o.StateRoot, cv.tv.ID)
 	rv.take()
 	faults.failRead(t, before, node, id1)
@@ -173,6 +196,9 @@ func TestRebuildUnpublishes(t *testing.T) {
 	hold := views[0]
 	if !hold.ReportOnly() {
 		t.Error("the placeholder is not report-only")
+	}
+	if duringErr != nil || string(during) != string(data) {
+		t.Errorf("a Read of the file's Entry taken before the rebuild, while the placeholder is the view, gives %q, %v; want the file's content", during, duringErr)
 	}
 	var we *wire.Error
 	if _, _, err := hold.Entry(node, id2); !errors.As(err, &we) || we.Class != wire.Waiting {

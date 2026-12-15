@@ -8,9 +8,18 @@ package engine
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"sort"
+	"strings"
+	"sync"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
+	"github.com/alexdimarco/cloudcrypt/internal/seal"
+	"github.com/alexdimarco/cloudcrypt/internal/store"
 	"github.com/alexdimarco/cloudcrypt/internal/tree"
 	"github.com/alexdimarco/cloudcrypt/internal/wire"
 )
@@ -19,11 +28,32 @@ import (
 // what Read needs of a version (Entry), here since the slice 4 plan's
 // sub-step 9, whose placeholder's Entry waits; and, from its sub-step 10,
 // Content, which gives a version's key id and chunk list from the newest
-// view. None of them takes the gate (design 4.2).
+// view, and Read, which reads a version's content chunk by chunk over a copy
+// of the session's keys (readRing), with the session's cache of pack
+// headers. None of them takes the gate (design 4.2).
+//
+// The keys Read uses are exactly those the merge uses, keyRing.held's, the
+// proven ones first: a candidate key that opens a frame is used for it and
+// never made proven, so reading changes no key the device trusts (the
+// binding of a key id to its key as built, the owner's decision on question
+// Q24 of the slice 4 plan, and its question Q32 (b), held until M7). The
+// plan's 4.2 "segment half", in which such a candidate would become proven,
+// is not built (the main Claude session's decision C1 of 2026-12-14).
 
-// errContentWaiting: the content of a version waits, as a move's whose put
-// has not arrived (L-8; Entry.Chunks is nil).
-var errContentWaiting = errors.New("engine: the content of this version is waiting for the put it takes it from")
+var (
+	// errContentWaiting: the content of a version waits, as a move's whose
+	// put has not arrived (L-8; Entry.Chunks is nil).
+	errContentWaiting = errors.New("engine: the content of this version is waiting for the put it takes it from")
+	// errWaitingForKey: no key the device holds has the id that the header
+	// of the pack or segment holding a chunk names (F-187).
+	errWaitingForKey = errors.New("engine: waiting for the key that seals this file (F-187)")
+	// errWaitingForData: the pack or segment that holds a chunk is not in
+	// the vault folder (F-023).
+	errWaitingForData = errors.New("engine: waiting for the file that holds this content (F-023)")
+	// errRingReplaced: a copy of the keys that a reader took was replaced
+	// and wiped meanwhile, so it takes the newest (Vault.withKeys).
+	errRingReplaced = errors.New("engine: the copy of the keys was replaced")
+)
 
 // Entry is what Read needs of one version of a node (design 5.1, with the
 // notes of L-2, L-8 and LR-13).
@@ -131,4 +161,529 @@ func (v *Vault) Content(ctx context.Context, n format.NodeID, ver format.Version
 		return [16]byte{}, nil, waiting(errContentWaiting)
 	}
 	return e.KeyID, e.Chunks, nil
+}
+
+// readRing is a copy of the keys the session holds, for Read and
+// MatchContent, which never take the gate (design 5.1 and 4.2; the slice 4
+// plan's 2.3): for each key id, the keys keyRing.held gives, the proven ones
+// first, in the order the merge tries them (openSegment). publishKeys
+// replaces it whole when the ring changed. A reader holds its read lock
+// only while it opens a frame or a segment, or derives the chunk-id keys of
+// MatchContent, so a copy replaced, and the last one at Close, is wiped once
+// no reader is doing so (best effort, design 5.3).
+type readRing struct {
+	mu    sync.RWMutex
+	keys  map[[16]byte][]seal.Key
+	wiped bool
+}
+
+// with calls fn with the keys of id, under the read lock, or reports that
+// the copy was wiped (errRingReplaced). fn keeps none of them.
+func (r *readRing) with(id [16]byte, fn func(keys []seal.Key) error) error {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.wiped {
+		return errRingReplaced
+	}
+	return fn(r.keys[id])
+}
+
+// wipe overwrites every key of the copy, once no reader holds its read
+// lock.
+func (r *readRing) wipe() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for id, ks := range r.keys {
+		wipeKeys(ks)
+		delete(r.keys, id)
+	}
+	r.wiped = true
+}
+
+// publishReadRing publishes a copy of the ring's keys for Read and
+// MatchContent when the ring changed since the last copy (keyRing.order),
+// and wipes the copy it replaces. It runs under the gate, from publishKeys,
+// at Open, Unlock and each refresh's key-file pass, so an Entry taken
+// before an Unlock reads with the keys that Unlock brought [judgement: the
+// copy sits on the Vault, not in each Snapshot].
+func (v *Vault) publishReadRing() {
+	order := v.ring.order()
+	if v.rkeys.Load() != nil && string(order) == string(v.rorder) {
+		return
+	}
+	r := &readRing{keys: make(map[[16]byte][]seal.Key, len(v.ring.keys))}
+	for id := range v.ring.keys {
+		r.keys[id] = v.ring.inOrder(id)
+	}
+	v.rorder = order
+	if old := v.rkeys.Swap(r); old != nil {
+		old.wipe()
+	}
+}
+
+// withKeys calls fn with the keys of the session's newest copy for id
+// (readRing.with), taking the newest copy again when the one it read was
+// replaced meanwhile. Once Close has begun it gives ErrClosed.
+func (v *Vault) withKeys(id [16]byte, fn func(keys []seal.Key) error) error {
+	for {
+		r := v.rkeys.Load()
+		if r == nil || v.shut.Load() {
+			return ErrClosed
+		}
+		if err := r.with(id, fn); !errors.Is(err, errRingReplaced) {
+			return err
+		}
+	}
+}
+
+// holdsKey reports whether the session holds a key of the id id for
+// reading.
+func (v *Vault) holdsKey(id [16]byte) (bool, error) {
+	held := false
+	err := v.withKeys(id, func(keys []seal.Key) error {
+		held = len(keys) > 0
+		return nil
+	})
+	return held, err
+}
+
+// Read returns a reader of the content of the version e names, and its
+// size (design 5.1 and 5.7): e comes from Snapshot.Entry. It never takes
+// the gate, and needs no view and no history file, so a Read of an Entry
+// taken before a rebuild goes on while the rebuild runs (S4-5; question
+// Q13 of the slice 4 plan). Its ReadAt reads, on ctx, only the chunks a
+// call needs, each chunk's plaintext checked against its chunk id (F-045,
+// F-095): a chunk in a pack by the offset and sealed length its entry
+// gives (F-094), the pack's 42-byte header read once per session (design
+// 5.7). The reader keeps the last chunk it read, so that a caller reading
+// in pieces smaller than a chunk, as io.Copy does, reads and decrypts each
+// chunk once (finding readat-rereads-whole-chunk of the check of the
+// design of the plan's sub-steps 9 and 10) [judgement: one chunk per
+// reader, at most 16 MiB (F-092)]. Errors keep their class: wire.Waiting
+// for a pack not in the vault folder (F-023) or whose key the device does
+// not hold (F-187); wire.NotDelivered for a pack whose bytes are not
+// checked against its name (F-163); and a refused chunk, of class
+// wire.Malformed wrapping format.ErrChunkIDMismatch (F-095, F-163). A
+// nil chunk list waits (L-8), and plain lengths that do not add up to the
+// size are an error. Read gives ErrClosed, and so does ReadAt, from the
+// moment Close begins. It writes nothing to the vault folder.
+func (v *Vault) Read(ctx context.Context, e Entry) (io.ReaderAt, int64, error) {
+	if v.shut.Load() {
+		return nil, 0, ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	if e.Chunks == nil {
+		return nil, 0, waiting(errContentWaiting)
+	}
+	e.Chunks = append([]format.ChunkRef(nil), e.Chunks...)
+	offs := make([]int64, len(e.Chunks)+1)
+	for i := range e.Chunks {
+		offs[i+1] = offs[i] + int64(e.Chunks[i].PlainLen)
+	}
+	if total := offs[len(e.Chunks)]; total < 0 || uint64(total) != e.Size {
+		return nil, 0, fmt.Errorf("engine: the chunks of version %x hold %d bytes, not its size of %d", e.Version[:8], total, e.Size)
+	}
+	return &contentReader{ctx: ctx, v: v, e: e, offs: offs, last: -1}, int64(e.Size), nil
+}
+
+// contentReader reads the content of one version (Vault.Read).
+type contentReader struct {
+	ctx context.Context
+	v   *Vault
+	e   Entry
+	// offs[i] is the offset in the content of chunk i, and offs[len] the
+	// content's size.
+	offs []int64
+	// mu guards last, the index of the chunk whose plaintext plain holds,
+	// -1 for none.
+	mu    sync.Mutex
+	last  int
+	plain []byte
+}
+
+// ReadAt reads len(p) bytes of the content from off (io.ReaderAt). Calls
+// may run at once.
+func (r *contentReader) ReadAt(p []byte, off int64) (int, error) {
+	if r.v.shut.Load() {
+		return 0, ErrClosed
+	}
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	size := r.offs[len(r.offs)-1]
+	switch {
+	case off < 0:
+		return 0, fmt.Errorf("engine: reading content at the negative offset %d", off)
+	case off >= size:
+		return 0, io.EOF
+	}
+	// The chunk that holds off.
+	i := sort.Search(len(r.e.Chunks), func(i int) bool { return r.offs[i+1] > off })
+	n := 0
+	for ; n < len(p) && i < len(r.e.Chunks); i++ {
+		b, err := r.chunk(i)
+		if err != nil {
+			return n, err
+		}
+		n += copy(p[n:], b[off+int64(n)-r.offs[i]:])
+	}
+	if n < len(p) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+// chunk returns the plaintext of chunk i, the one kept or read now.
+func (r *contentReader) chunk(i int) ([]byte, error) {
+	r.mu.Lock()
+	if r.last == i {
+		b := r.plain
+		r.mu.Unlock()
+		return b, nil
+	}
+	r.mu.Unlock()
+	b, err := r.v.chunk(r.ctx, &r.e, i)
+	if err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	r.last, r.plain = i, b
+	r.mu.Unlock()
+	return b, nil
+}
+
+// chunk returns the plaintext of chunk i of e, of its entry's plain length.
+func (v *Vault) chunk(ctx context.Context, e *Entry, i int) ([]byte, error) {
+	c := &e.Chunks[i]
+	var b []byte
+	var err error
+	switch c.Location {
+	case format.InPack:
+		b, err = v.packChunk(ctx, c)
+	case format.InlineHere, format.InlineElsewhere:
+		err = errors.New("engine: inline chunks are read from the plan's sub-step 10, part 10.3")
+	default:
+		err = refusedChunk(fmt.Errorf("location byte %#x", byte(c.Location)))
+	}
+	if err == nil && len(b) != int(c.PlainLen) {
+		err = refusedChunk(fmt.Errorf("%d plain bytes, its entry giving %d", len(b), c.PlainLen))
+	}
+	return b, err
+}
+
+// notDelivered gives cause the class wire.NotDelivered (F-018, F-163): the
+// file is retried later, never damage.
+func notDelivered(cause error) error {
+	return &wire.Error{Class: wire.NotDelivered, Offset: -1, Err: cause}
+}
+
+// refusedChunk gives a refused chunk (F-095, F-163, F-176): of class
+// wire.Malformed, wrapping format.ErrChunkIDMismatch, with cause in its
+// text. Only the content of the versions that name the chunk is
+// unreadable; nothing else is made malformed.
+func refusedChunk(cause error) error {
+	if wire.ClassOf(cause) == wire.Malformed && errors.Is(cause, format.ErrChunkIDMismatch) {
+		return cause
+	}
+	return &wire.Error{Class: wire.Malformed, Offset: -1, Err: fmt.Errorf("%w (%v)", format.ErrChunkIDMismatch, cause)}
+}
+
+// packName returns the name of the pack id as the store names it,
+// relative to packs/ (F-013).
+func packName(id wire.ObjectID) string { return strings.TrimPrefix(format.PackPath(id), "packs/") }
+
+// packChunk reads chunk c of a pack (design 5.7; F-094, F-095, F-163,
+// F-187): the pack's header, from the session's cache or read now
+// (packHeader); a header naming a key id the device does not hold waits
+// (F-187), the frame unread and the header not kept; then the frame, by its
+// offset and sealed length, opened under the keys held for the header's key
+// id, the proven ones first (openFrame). A frame that authenticates but
+// whose plaintext does not hash to its chunk id is refused at once (F-095).
+// A short read, or a frame that no key held opens, from a pack whose bytes
+// are not checked against its name, has the whole pack checked
+// (checkedChunk). A pack not in the vault folder waits (F-023). The header
+// is kept once a frame opened under it, or once the pack hashed to its
+// name, never from unchecked bytes alone (finding
+// header-cache-poisoned-by-unchecked-bytes of the check of the design of
+// the plan's sub-steps 9 and 10).
+func (v *Vault) packChunk(ctx context.Context, c *format.ChunkRef) ([]byte, error) {
+	name := packName(c.Object)
+	h, kept, err := v.packHeader(ctx, c.Object, name)
+	if err != nil {
+		return nil, err
+	}
+	switch held, err := v.holdsKey(h.KeyID); {
+	case err != nil:
+		return nil, err
+	case !held:
+		return nil, waiting(errWaitingForKey)
+	}
+	frame, ferr := getRange(ctx, v.s, store.KindPack, name, int64(c.Offset), int64(c.SealedLen))
+	var plain []byte
+	if ferr == nil {
+		plain, ferr = v.openFrame(&h, c, frame)
+	}
+	switch {
+	case ferr == nil:
+		if !kept {
+			v.packs.put(c.Object, h)
+		}
+		return plain, nil
+	case errors.Is(ferr, fs.ErrNotExist):
+		return nil, waiting(errWaitingForData)
+	case ctx.Err() != nil:
+		return nil, ctx.Err()
+	case errors.Is(ferr, ErrClosed), wire.ClassOf(ferr) == wire.Waiting:
+		return nil, ferr
+	case errors.Is(ferr, format.ErrChunkIDMismatch):
+		// An authentic frame of other bytes than its chunk id names: the
+		// header is right, and the chunk is refused (F-095).
+		if !kept {
+			v.packs.put(c.Object, h)
+		}
+		return nil, refusedChunk(ferr)
+	case !errors.Is(ferr, store.ErrNotDelivered) && wire.ClassOf(ferr) != wire.NotAuthentic && wire.ClassOf(ferr) != wire.Malformed:
+		// The pack cannot be read now: not delivered (design 5.4, "Read
+		// errors").
+		return nil, notDelivered(ferr)
+	}
+	return v.checkedChunk(ctx, c, name, ferr)
+}
+
+// checkedChunk reads chunk c of the pack name again after ferr, a short
+// read or a frame that does not open, from bytes not checked against the
+// pack's name (F-163): the whole pack is streamed through SHA-256, at most
+// format.PackMaxSize and one byte, never held whole, keeping the header and
+// the frame as they stream by (checkPack). A pack that does not hash to its
+// name is not delivered, and its header leaves the cache. One that does
+// gives its header to the cache, and the frame it streamed is opened: the
+// same failure refuses the chunk (F-095), and a key id not held waits
+// (F-187) [judgement: the frame is kept from the stream, not read again,
+// so the check and the frame are of the same bytes].
+func (v *Vault) checkedChunk(ctx context.Context, c *format.ChunkRef, name string, ferr error) ([]byte, error) {
+	ok, hb, frame, err := v.checkPack(ctx, name, c.Object, int64(c.Offset), int64(c.SealedLen))
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		v.packs.drop(c.Object)
+		return nil, notDelivered(ferr)
+	}
+	h, err := format.ReadPackHeader(hb)
+	if err != nil {
+		return nil, err
+	}
+	v.packs.put(c.Object, h)
+	if len(frame) < int(c.SealedLen) {
+		return nil, refusedChunk(fmt.Errorf("the pack ends %d bytes into the frame of %d", len(frame), c.SealedLen))
+	}
+	plain, err := v.openFrame(&h, c, frame)
+	switch {
+	case err == nil:
+		return plain, nil
+	case errors.Is(err, ErrClosed), wire.ClassOf(err) == wire.Waiting:
+		return nil, err
+	}
+	return nil, refusedChunk(err)
+}
+
+// packHeader returns the header of the pack id, whose store name is name:
+// from the session's cache, kept true, or read now with GetRange(0, 42) and
+// format.ReadPackHeader (design 5.7). A pack not in the vault folder waits
+// (F-023), and one that cannot be read now is not delivered. Any refusal of
+// a header read from bytes not checked against the pack's name, a short
+// file included, has the whole pack checked: one that does not hash to its
+// name is not delivered, and one that does gives the header it streamed,
+// kept, or that header's own refusal (the slice 1 note beside design 5.7:
+// a zero-filled pack still arriving fails on its magic).
+func (v *Vault) packHeader(ctx context.Context, id wire.ObjectID, name string) (h format.ObjectHeader, kept bool, err error) {
+	if h, ok := v.packs.get(id); ok {
+		return h, true, nil
+	}
+	b, err := getRange(ctx, v.s, store.KindPack, name, 0, format.ObjectHeaderSize)
+	switch {
+	case err == nil:
+		if h, err = format.ReadPackHeader(b); err == nil {
+			return h, false, nil
+		}
+	case errors.Is(err, fs.ErrNotExist):
+		return h, false, waiting(errWaitingForData)
+	case ctx.Err() != nil:
+		return h, false, ctx.Err()
+	case !errors.Is(err, store.ErrNotDelivered):
+		return h, false, notDelivered(err)
+	}
+	ok, hb, _, cerr := v.checkPack(ctx, name, id, 0, 0)
+	switch {
+	case cerr != nil:
+		return h, false, cerr
+	case !ok:
+		return h, false, notDelivered(err)
+	}
+	h, herr := format.ReadPackHeader(hb)
+	if herr != nil {
+		return h, false, herr
+	}
+	v.packs.put(id, h)
+	return h, true, nil
+}
+
+// openFrame opens frame, of chunk c, under the keys the session holds for
+// h's key id, the proven ones first (format.OpenPackFrame, which
+// authenticates it with its chunk id and checks that the plaintext hashes to
+// it; F-048, F-094, F-095). A candidate key that opens it is used and not
+// made proven (the main Claude session's decision C1 of 2026-12-14). No key
+// held waits (F-187); a frame that no key opens gives the last refusal,
+// not authentic; any other refusal decides.
+func (v *Vault) openFrame(h *format.ObjectHeader, c *format.ChunkRef, frame []byte) ([]byte, error) {
+	var plain []byte
+	err := v.withKeys(h.KeyID, func(keys []seal.Key) error {
+		if len(keys) == 0 {
+			return waiting(errWaitingForKey)
+		}
+		var last error
+		for i := range keys {
+			p, err := format.OpenPackFrame(*h, &keys[i], c.ChunkID, c.SealedLen, frame)
+			if err == nil {
+				plain = p
+				return nil
+			}
+			if wire.ClassOf(err) != wire.NotAuthentic {
+				return err
+			}
+			last = err
+		}
+		return last
+	})
+	return plain, err
+}
+
+// getRange reads n bytes of the file name of kind from off (store.Store's
+// GetRange): a file too short for them gives store.ErrNotDelivered.
+func getRange(ctx context.Context, s store.Store, kind store.Kind, name string, off, n int64) ([]byte, error) {
+	rc, err := s.GetRange(ctx, kind, name, off, n)
+	if err != nil {
+		return nil, err
+	}
+	defer rc.Close()
+	b := make([]byte, n)
+	if _, err := io.ReadFull(rc, b); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("engine: reading %v %s: %w (%v)", kind, name, store.ErrNotDelivered, err)
+	}
+	return b, nil
+}
+
+// checkPack streams the pack name through SHA-256, at most
+// format.PackMaxSize and one byte, and reports whether its bytes hash to
+// the object id id (F-012), with the first 42 bytes it streamed, its
+// header, and the n bytes from off, a frame, as far as the pack holds them
+// (the slice 4 plan's 5.7: no pack held whole). A pack past its cap, or
+// one that cannot be read now, does not hash to its name. A pack gone
+// waits (F-023); only that and the end of ctx are errors.
+func (v *Vault) checkPack(ctx context.Context, name string, id wire.ObjectID, off, n int64) (ok bool, header, frame []byte, err error) {
+	rc, err := v.s.Get(ctx, store.KindPack, name)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return false, nil, nil, waiting(errWaitingForData)
+	case err != nil && ctx.Err() != nil:
+		return false, nil, nil, ctx.Err()
+	case err != nil:
+		return false, nil, nil, nil
+	}
+	defer rc.Close()
+	sum := sha256.New()
+	keep := &streamKeep{off: off, n: n}
+	read, err := io.Copy(io.MultiWriter(sum, keep), io.LimitReader(rc, format.PackMaxSize+1))
+	switch {
+	case ctx.Err() != nil:
+		return false, nil, nil, ctx.Err()
+	case err != nil, read > format.PackMaxSize:
+		return false, nil, nil, nil
+	}
+	return wire.ObjectID(sum.Sum(nil)[:wire.ObjectIDSize]) == id, keep.header, keep.frame, nil
+}
+
+// streamKeep keeps, of a file streamed through it, its first
+// format.ObjectHeaderSize bytes, and the n bytes from off.
+type streamKeep struct {
+	off, n, at    int64
+	header, frame []byte
+}
+
+func (k *streamKeep) Write(p []byte) (int, error) {
+	start, end := k.at, k.at+int64(len(p))
+	if start < format.ObjectHeaderSize {
+		k.header = append(k.header, p[:min(end, format.ObjectHeaderSize)-start]...)
+	}
+	if lo, hi := max(start, k.off), min(end, k.off+k.n); lo < hi {
+		if k.frame == nil {
+			k.frame = make([]byte, 0, k.n)
+		}
+		k.frame = append(k.frame, p[lo-start:hi-start]...)
+	}
+	k.at = end
+	return len(p), nil
+}
+
+// maxPackHeaders is the most pack headers the session keeps (design 5.7:
+// "keeps it for the session") [judgement: the bound, the oldest dropped
+// first; about 100 bytes each].
+const maxPackHeaders = 4096
+
+// packHeaders keeps the headers of the packs Read read, for the session, at
+// most maxPackHeaders, the oldest dropped first. It is safe for concurrent
+// use.
+type packHeaders struct {
+	mu  sync.Mutex
+	m   map[wire.ObjectID]keptHeader
+	q   []keptSlot
+	seq uint64
+}
+
+// keptHeader is a header kept, with the number of its slot in the queue.
+type keptHeader struct {
+	h   format.ObjectHeader
+	seq uint64
+}
+
+// keptSlot is one place in the queue of the headers kept, oldest first.
+type keptSlot struct {
+	id  wire.ObjectID
+	seq uint64
+}
+
+func (p *packHeaders) get(id wire.ObjectID) (format.ObjectHeader, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	k, ok := p.m[id]
+	return k.h, ok
+}
+
+func (p *packHeaders) put(id wire.ObjectID, h format.ObjectHeader) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.m == nil {
+		p.m = map[wire.ObjectID]keptHeader{}
+	}
+	p.seq++
+	p.m[id] = keptHeader{h: h, seq: p.seq}
+	p.q = append(p.q, keptSlot{id: id, seq: p.seq})
+	for len(p.m) > maxPackHeaders || len(p.q) > 2*maxPackHeaders {
+		s := p.q[0]
+		p.q = p.q[1:]
+		if k, ok := p.m[s.id]; ok && k.seq == s.seq {
+			delete(p.m, s.id)
+		}
+	}
+}
+
+func (p *packHeaders) drop(id wire.ObjectID) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.m, id)
 }

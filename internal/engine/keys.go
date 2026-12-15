@@ -11,6 +11,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"io/fs"
 	"maps"
@@ -454,6 +455,42 @@ func (r *keyRing) held(id [16]byte) (proven, candidates []seal.Key) {
 		}
 	}
 	return proven, candidates
+}
+
+// inOrder returns a copy of the keys the ring holds for id, in the order
+// held gives them, the proven ones first, in one slice the caller wipes.
+func (r *keyRing) inOrder(id [16]byte) []seal.Key {
+	ks := make([]seal.Key, 0, len(r.keys[id]))
+	for _, proven := range []bool{true, false} {
+		for _, k := range r.keys[id] {
+			if k.proven == proven {
+				ks = append(ks, k.key)
+			}
+		}
+	}
+	return ks
+}
+
+// order fingerprints what the ring holds in the order held gives it: for
+// each key id, in byte order, the count of its keys and the sequence
+// number of each, the proven ones first. A ring key's bytes never change
+// while it is in the ring, and each new one takes a new sequence number
+// (add), so two rings of one session with the same fingerprint hold the
+// same keys in the same order (Vault.publishReadRing).
+func (r *keyRing) order() []byte {
+	var out []byte
+	for _, id := range slices.SortedFunc(maps.Keys(r.keys), func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) }) {
+		out = append(out, id[:]...)
+		out = binary.AppendUvarint(out, uint64(len(r.keys[id])))
+		for _, proven := range []bool{true, false} {
+			for _, k := range r.keys[id] {
+				if k.proven == proven {
+					out = binary.AppendUvarint(out, k.seq)
+				}
+			}
+		}
+	}
+	return out
 }
 
 // discard wipes k, which the caller takes out of the ring, and marks it
