@@ -877,9 +877,9 @@ func (ls *listSession) dueShards(now time.Time) map[string]bool {
 // t holds them; and, once they changed (listsDirty), the tags withholding
 // found withheld, in byte order of tag, the packs found missing or short,
 // and the segments waiting for a key, in byte order of object id, and the
-// orphan clock's times, the orphan
-// roots in byte order of node and parent id, the last whole full listing
-// and the start of the spell of roots past the share (orphans.go). It returns t itself, and false, when the entries
+// orphan clock's times, the orphan roots in byte order of node and parent
+// id, the last whole full listing and the start of the spell of roots past
+// the share (orphans.go). It returns t itself, and false, when the entries
 // of log/ and packs/, and those lists, are those t holds.
 func (ls *listSession) timers(t *state.Timers, sh timerShares) (*state.Timers, bool) {
 	inLog := func(name string) bool { return strings.HasPrefix(name, "log/") }

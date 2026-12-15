@@ -752,8 +752,11 @@ func TestSupersessionReachSkipsSupersededKeys(t *testing.T) {
 //     making K7 a current key (F-213).
 //
 // That a ninth candidate that opens a frame of a segment waiting for its
-// key is proven and kept comes with the segments (the slice 4 plan's
-// sub-steps 7 and 10).
+// key is proven and kept is the slice 4 plan's 4.2 "segment half", which
+// is not built: the main Claude session's decision C1 of 2026-12-14 holds
+// it until M7, with the plan's question Q32 (b), since it would change which
+// keys the device trusts; a candidate that opens a segment or a frame is
+// used and not made proven.
 //
 // Rules: F-064, F-073, F-213.
 // Break it by: keep only the first history key seen for an id.
