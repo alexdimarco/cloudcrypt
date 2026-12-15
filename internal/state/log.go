@@ -291,6 +291,32 @@ func (d *Dir) RemoveLogs(name string, keep [16]byte) error {
 	return errors.Join(errs...)
 }
 
+// RemoveLog removes generation gen of the log name, which the caller made
+// and has closed, nothing referring to it, as a rebuild during a session
+// that failed leaves it (layout 4). One it cannot remove now, such as one
+// another process holds open on Windows, stays for the next Open's
+// RemoveLogs, and the error says so; a missing one is no error. A file of
+// a newer schema is left as it is (6.1).
+func (d *Dir) RemoveLog(name string, gen [16]byte) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err := d.usable(true); err != nil {
+		return err
+	}
+	if err := checkLogName(name); err != nil {
+		return err
+	}
+	file := logFileName(name, gen)
+	p := d.file(file)
+	if logSaysNewer(p) {
+		return nil
+	}
+	if err := platform.RemoveWithRetry(p); err != nil {
+		return fmt.Errorf("state: removing %s, left for the next Open: %w", file, err)
+	}
+	return nil
+}
+
 // logSaysNewer reports whether the file at path has the header of a log of
 // a newer schema. A log has no hash to tell damage from a newer file by, so
 // the header decides [judgement: never removing a newer build's file is the

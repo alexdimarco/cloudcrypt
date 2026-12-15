@@ -317,9 +317,13 @@ type Vault struct {
 	// cache is what the session keeps for the write policy of the tree's
 	// cache (cache.go; the plan's 2.3 and 3.4). oldHists are the
 	// generations of the history file that a rebuild in the session left,
-	// open until Close for the views held over them (the plan's 2.4).
-	cache    cacheState
-	oldHists []*sessionStore
+	// each with views published over it, open until Close for the views
+	// held over them (the plan's 2.4). rebuildFailed is when a rebuild
+	// during the session last failed, zero once one succeeds: the next is
+	// not tried before Limits.FullListing has passed since (rebuildInSession).
+	cache         cacheState
+	oldHists      []*sessionStore
+	rebuildFailed time.Time
 	// staleLogs counts the old generations of the history file that Open
 	// could not remove (layout 4); it is set before Open returns.
 	staleLogs int
@@ -653,6 +657,7 @@ type stateDir interface {
 	CreateLog(name string, gen [16]byte) (*state.Log, error)
 	OpenLog(name string, gen [16]byte, n int64) (*state.Log, error)
 	RemoveLogs(name string, keep [16]byte) error
+	RemoveLog(name string, gen [16]byte) error
 	RebuildManifest() error
 	Close() error
 }

@@ -550,26 +550,49 @@ func (v *Vault) heldMissing() bool {
 // release state is settled
 // at now, the refresh's time, before it is published (Vault.settled; the
 // main Claude session's decision G1 of 2026-12-15). A rebuild that fails,
-// or whose settling fails, leaves the placeholder and no tree, and the next
-// refresh rebuilds with no wait. It reports whether it published a view.
+// or whose settling fails, leaves the placeholder and no tree, and gives
+// its error; its generation, over which no view was published, is closed
+// at once and its file removed, or left for the next Open's removal when
+// it cannot be removed now (dropRebuild), so that oldHists holds only the
+// generations views were published over. The next try comes at the first
+// refresh once Limits.FullListing has passed since the failure, with no
+// wait [judgement: each try reads every seen segment again until it
+// fails], the placeholder staying the view meanwhile, and the refreshes
+// before it make no try (the main Claude session's decision G6 of
+// 2026-12-15, finding failed-rebuild-generations-held-open of the review of
+// sub-step 9). A time of the failure ahead of now, after the clock went
+// back, is set to now first (design 6.4). It reports whether it published
+// a view.
 func (v *Vault) rebuildInSession(ctx context.Context, now time.Time, wait bool) (published bool, err error) {
-	if wait && v.tree != nil && v.heldMissing() {
+	switch {
+	case v.tree == nil:
+		if v.rebuildFailed.After(now) {
+			v.rebuildFailed = now
+		}
+		if now.Sub(v.rebuildFailed) < v.o.Limits.FullListing {
+			return false, nil
+		}
+	case wait && v.heldMissing():
 		return false, nil
-	}
-	v.publishPlaceholder()
-	v.tree = nil
-	v.oldHists = append(v.oldHists, v.hist)
-	v.hist = v.newSessionStore()
-	if err := v.rebuild(ctx); err != nil {
+	default:
+		// The views were published over the current generation, which
+		// stays open for those still held.
+		v.publishPlaceholder()
+		published = true
+		v.oldHists = append(v.oldHists, v.hist)
+		v.hist = v.newSessionStore()
 		v.tree = nil
-		return true, err
+	}
+	if err := v.rebuild(ctx); err != nil {
+		v.dropRebuild(now)
+		return published, err
 	}
 	t, err := v.settled(v.tree, now)
 	if err != nil {
-		v.tree = nil
-		return true, err
+		v.dropRebuild(now)
+		return published, err
 	}
-	v.tree = t
+	v.tree, v.rebuildFailed = t, time.Time{}
 	v.seen.each(func(r *seenRow) {
 		if r.unmerged() {
 			v.list.recheck[shardNames[r.id[0]]] = true
@@ -577,6 +600,25 @@ func (v *Vault) rebuildInSession(ctx context.Context, now time.Time, wait bool) 
 	})
 	v.publishView(v.tree)
 	return true, nil
+}
+
+// dropRebuild lets go of a rebuild during the session that failed at now
+// (rebuildInSession): no view was published over the generation of the
+// history file it made, if it made one, so its store is closed at once and
+// its file removed; a file that cannot be removed now, as one another
+// process holds open on Windows, is left for the next Open, whose removal
+// of the old generations takes it (removeOldHistory). The session then has
+// no tree and a store over no file yet, and the next try waits
+// Limits.FullListing from now (decision G6).
+func (v *Vault) dropRebuild(now time.Time) {
+	failed := v.hist
+	failed.close()
+	if gen, ok := failed.made(); ok {
+		// An error leaves the file for the next Open.
+		_ = v.ss.dir.RemoveLog(historyFile, gen)
+	}
+	v.hist = v.newSessionStore()
+	v.tree, v.rebuildFailed = nil, now
 }
 
 // placeholderStore is the tree.Store of the placeholder that a rebuild

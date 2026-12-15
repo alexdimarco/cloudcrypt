@@ -703,3 +703,165 @@ func TestListingAfterRebuildIsFull(t *testing.T) {
 		}
 	})
 }
+
+// diskFull is the tests' seam Options.histFault with every append to the
+// history file failing while full is set, as on a full disk, and every
+// read failing as reads, a histFaults, says.
+type diskFull struct {
+	full  atomic.Bool
+	reads histFaults
+}
+
+func (d *diskFull) fault(gen [16]byte, write bool) error {
+	if write && d.full.Load() {
+		return fmt.Errorf("%w: the disk is full", errInjected)
+	}
+	return d.reads.fault(gen, write)
+}
+
+// TestFailedRebuildLetsGo checks a rebuild during a session that fails, its
+// appends to the new generation of the history file failing through the
+// seam Options.histFault, as on a full disk (the slice 4 plan's 3.4, "When"
+// and "Unpublish first"; the main Claude session's decision G6 of
+// 2026-12-15, finding failed-rebuild-generations-held-open of the review of
+// the plan's sub-step 9). After a failed read of the history file, the
+// next refresh publishes the placeholder and gives the rebuild's error; the
+// generation the rebuild made is closed and removed at once, no view having
+// been published over it, so the state folder holds the old generation
+// alone, which stays open for the views held over it, the session's only
+// old generation. A refresh a minute later makes no try: it gives no
+// error, creates no history file and publishes nothing, the placeholder
+// staying the view. Once the disk has room and Limits.FullListing has
+// passed since the failure, the next refresh rebuilds, the rebuilt view
+// showing every folder over a new generation, and Close gives no error.
+//
+// Rules: F-211.
+// Break it by: keep the generation of a rebuild that failed open in
+// oldHists (dropRebuild: its file stays, and the session holds two old
+// generations); or try the rebuild again at every refresh (the refresh a
+// minute later creates a history file).
+func TestFailedRebuildLetsGo(t *testing.T) {
+	cv := newCacheVault(t, "failed rebuild")
+	o, clock := testOptions(t, "failed rebuild")
+	disk, rv := &diskFull{}, &rebuildViews{}
+	o.histFault = disk.fault
+	o, dir := withFaultDir(o)
+	cv.plant(t, 2, 0)
+	if err := mustOpen(t, cv.f, cv.u, o).Close(); err != nil {
+		t.Fatal(err)
+	}
+	o = rv.watch(forceRebuild(o))
+	v := mustOpen(t, cv.f, cv.u, o)
+	rv.v = v
+	defer v.Close()
+	old := historyGens(t, o.StateRoot, cv.tv.ID)
+	if len(old) != 1 {
+		t.Fatalf("setup: the state folder holds the history files %q; want the rebuild's alone", old)
+	}
+	creates := func() int { return countDirCalls(dir().Calls(), "CreateLog") }
+	disk.reads.failRead(t, v.Snapshot(), format.NodeID{1, 1}, oneHead(t, v.Snapshot(), format.NodeID{1, 1}))
+	disk.full.Store(true)
+	refresh := func(d time.Duration) (int, error) {
+		rv.take()
+		clock.Advance(d)
+		_, err := v.Refresh(t.Context())
+		views, _ := rv.take()
+		return placeholders(views), err
+	}
+	before := creates()
+	if n, err := refresh(time.Minute); n != 1 || !errors.Is(err, errInjected) {
+		t.Fatalf("the refresh whose rebuild fails published %d placeholders and gave %v; want 1 and the failed append", n, err)
+	}
+	if got := historyGens(t, o.StateRoot, cv.tv.ID); creates() != before+1 || !slices.Equal(got, old) || len(v.oldHists) != 1 || !v.Snapshot().Rebuilding() {
+		t.Errorf("after the failed rebuild: %d history files created, the state folder holding %q, %d old generations held, the view Rebuilding %v; want 1 created and removed, %q, 1 held and the placeholder",
+			creates()-before, got, len(v.oldHists), v.Snapshot().Rebuilding(), old)
+	}
+	before = creates()
+	if n, err := refresh(time.Minute); n != 0 || err != nil || creates() != before || !v.Snapshot().Rebuilding() || len(v.oldHists) != 1 {
+		t.Errorf("a minute after the failed rebuild, the refresh published %d placeholders, gave %v, created %d history files, the view Rebuilding %v, %d old generations held; want none, nil, none, the placeholder, 1",
+			n, err, creates()-before, v.Snapshot().Rebuilding(), len(v.oldHists))
+	}
+	disk.full.Store(false)
+	if _, err := refresh(o.Limits.FullListing); err != nil {
+		t.Fatalf("once the disk has room and Limits.FullListing has passed, the refresh gives %v", err)
+	}
+	_, one := v.Snapshot().Node(format.NodeID{1, 1})
+	_, two := v.Snapshot().Node(format.NodeID{2, 1})
+	if got := historyGens(t, o.StateRoot, cv.tv.ID); v.Snapshot().Rebuilding() || !one || !two || len(got) != 2 || !slices.Contains(got, old[0]) {
+		t.Errorf("after the rebuild that succeeds, the view Rebuilding %v, showing the two folders %v and %v, the state folder holding %q; want the rebuilt view, both, the old generation and a new one",
+			v.Snapshot().Rebuilding(), one, two, got)
+	}
+	if err := v.Close(); err != nil {
+		t.Errorf("Close gives %v", err)
+	}
+}
+
+// TestFailedSpillGoesOn checks a merge whose spill to the history file
+// fails, every append failing through the seam Options.histFault, as on a
+// full disk (the slice 4 plan's 3.3, "Spill" and "Errors"; the main Claude
+// session's decisions G4 and G6 of 2026-12-15): an arrival of 11 segments
+// of 1,000 folders, read through a store with no store.ShardTimer so that
+// one batch holds them, brings the overlay to tree.OverlayCap at its ninth
+// step, whose spill fails. The merge goes on: every arrival is shown, no
+// view is a spilled one, the session's view holds the overlay past the cap,
+// and Status.LastStateWriteFailure gives a failed write. Once the disk has
+// room, the next refresh rebuilds the tree, nothing missing holding it back
+// (layout L-5), and the rebuilt view shows every arrival, its overlay
+// below the cap.
+//
+// Rules: F-211.
+// Break it by: stop the batch at the spill that fails, the steps after it
+// marked stopped (Vault.merge: an arrival is not shown after the refresh).
+func TestFailedSpillGoesOn(t *testing.T) {
+	const segments, records = 11, 1000
+	cv := newCacheVault(t, "failed spill")
+	o, clock := testOptions(t, "failed spill")
+	disk, rv := &diskFull{}, &rebuildViews{}
+	o.histFault = disk.fault
+	v := mustOpen(t, newRecordingStore(cv.f), cv.u, rv.watch(o))
+	rv.v = v
+	defer v.Close()
+	disk.full.Store(true)
+	for i := range segments {
+		tag := byte(0x20 + i)
+		b := cv.tv.segmentOf(cv.k1, tag, 1, [32]byte{}, manyFolders(tag, records)...)
+		plantFile(t, cv.f.Root(), "log/"+segName(b), b)
+	}
+	rv.take()
+	clock.Advance(time.Minute)
+	mustRefresh(t, v)
+	views, _ := rv.take()
+	shown := func() int {
+		n := 0
+		for i := range segments {
+			tag := byte(0x20 + i)
+			last := records - 1
+			if _, ok := v.Snapshot().Node(format.NodeID{tag, byte(last >> 8), byte(last)}); ok {
+				n++
+			}
+		}
+		return n
+	}
+	spilled := false
+	for i, s := range views {
+		if i > 0 && views[i-1].OverlayBytes() >= tree.OverlayCap && s.OverlayBytes() == 0 {
+			spilled = true
+		}
+	}
+	if n := shown(); n != segments || spilled || v.Snapshot().OverlayBytes() < tree.OverlayCap {
+		t.Errorf("after the refresh whose spill failed, the view shows %d of the %d arrivals, a spilled view published %v, the session's overlay %d bytes; want all, none, and past tree.OverlayCap",
+			n, segments, spilled, v.Snapshot().OverlayBytes())
+	}
+	if f := v.Status().LastStateWriteFailure; f == nil || f.Class != StateWriteFailed {
+		t.Errorf("Status.LastStateWriteFailure is %+v, want a failed write", f)
+	}
+	disk.full.Store(false)
+	rv.take()
+	clock.Advance(time.Minute)
+	mustRefresh(t, v)
+	views, _ = rv.take()
+	if n := shown(); placeholders(views) != 1 || n != segments || v.Snapshot().OverlayBytes() >= tree.OverlayCap {
+		t.Errorf("once the disk has room, the refresh published %d placeholders, the view shows %d of the %d arrivals, its overlay %d bytes; want the rebuild, all, below tree.OverlayCap",
+			placeholders(views), n, segments, v.Snapshot().OverlayBytes())
+	}
+}

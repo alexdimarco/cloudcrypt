@@ -835,6 +835,13 @@ func (d *faultDir) RemoveLogs(name string, keep [16]byte) error {
 	return d.inner.RemoveLogs(name, keep)
 }
 
+func (d *faultDir) RemoveLog(name string, gen [16]byte) error {
+	if err := d.enter("RemoveLog", true); err != nil {
+		return err
+	}
+	return d.inner.RemoveLog(name, gen)
+}
+
 func (d *faultDir) RebuildManifest() error {
 	if err := d.enter("RebuildManifest", true); err != nil {
 		return err

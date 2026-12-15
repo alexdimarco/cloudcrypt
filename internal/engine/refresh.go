@@ -124,9 +124,13 @@ import (
 // LR-10, narrowed to the rows the tree holds by the main Claude session's
 // decision C5 of 2026-12-14); otherwise it publishes a placeholder,
 // Rebuilding and report-only, rebuilds into a new generation of the history
-// file, and publishes the rebuilt view, the listing that follows merging
-// what the rebuild could not read at its correct name. A rebuild that fails
-// leaves the placeholder, and the refresh gives its error.
+// file, and publishes the rebuilt view, the listing that follows, which is
+// full, merging what the rebuild could not read at its correct name. A
+// rebuild that fails leaves the placeholder, and the refresh gives its
+// error; the next try comes at a refresh once Limits.FullListing has
+// passed since, and a refresh before it lists and merges nothing, the
+// placeholder staying the view (rebuildInSession; the main Claude
+// session's decision G6 of 2026-12-15).
 //
 // A refresh that ends without error, and that Close did not end, then
 // writes the tree's cache when its write policy says so, the last of its
@@ -163,6 +167,11 @@ func (v *Vault) Refresh(ctx context.Context) (changed bool, err error) {
 		changed = changed || rebuilt
 		if err != nil {
 			return changed, err
+		}
+		if v.tree == nil {
+			// A rebuild that failed waits out its time (decision G6): the
+			// placeholder stays the view, and nothing is listed or merged.
+			return changed, nil
 		}
 	}
 	published, err := v.refreshFolder(ctx, now, false, aside)
