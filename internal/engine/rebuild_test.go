@@ -12,6 +12,7 @@ package engine
 // that a failure of the history file asks for.
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -251,6 +252,15 @@ func TestRebuildUnpublishes(t *testing.T) {
 //     the file is back, the refresh whose listing finds it still waits, and
 //     the refresh after it rebuilds, the placeholder first, the rebuilt view
 //     showing every folder, and writes the cache;
+//   - while that rebuild waits, every read of the history file failing, a
+//     refresh merges a delete of a folder whose versions are in the history
+//     file, which fails, and arrivals of new folders, of one record and of
+//     sixteen, some sorted after the delete: every arrival is shown, and
+//     only the delete stays unmerged, marked stopped, the failure recorded,
+//     at that refresh and at the next, which merges one more arrival sorted
+//     after it (the main Claude session's decision G4 of 2026-12-15,
+//     finding arrivals-held-behind-failing-step); once the file is back,
+//     the rebuild merges the delete;
 //   - a seen segment that the tree does not hold, which the rebuild at a
 //     reopen could not read, its file gone, holds no rebuild back: after a
 //     failed read of the history file, the next refresh rebuilds, though
@@ -268,12 +278,14 @@ func TestRebuildUnpublishes(t *testing.T) {
 // Break it by: let the Builder skip an unreadable seen segment and list it
 // in the key (the first case fails); or rebuild while a seen segment the
 // tree holds is missing (the second case fails); or stop every merge while
-// a rebuild waits (the second case fails at the arrival); or write the
+// a rebuild waits (the second case fails at the arrival); or stop the batch
+// at the step that fails to read the history file, its segments and every
+// later one marked stopped (Vault.merge; the third case fails); or write the
 // cache while the current generation of the history file has failed
 // (cacheDue; the second case fails); or wait while any seen segment is
-// missing, held by the tree or not (the third case fails); or keep at Open
+// missing, held by the tree or not (the fourth case fails); or keep at Open
 // the tree of a generation of the history file that failed (rebuildAtOpen;
-// the fourth case fails).
+// the fifth case fails).
 func TestRebuildWithSeenSegmentGone(t *testing.T) {
 	shows := func(w *Vault, tags ...byte) []byte {
 		var got []byte
@@ -411,6 +423,121 @@ func TestRebuildWithSeenSegmentGone(t *testing.T) {
 		}
 		if n := writes() - before; n != 1 {
 			t.Errorf("the refreshes up to the rebuild wrote the cache %d times, want 1: the write the rebuild forces", n)
+		}
+	})
+
+	t.Run("in a session, a lasting failure while the rebuild waits", func(t *testing.T) {
+		// The session reads the vault folder through a store with no
+		// store.ShardTimer, whose listing of log/ is one batch, so that
+		// every arrival is in the batch of the segment whose merge fails.
+		cv := newCacheVault(t, "rebuild lasting failure")
+		o, clock := testOptions(t, "rebuild lasting failure")
+		faults, rv := &histFaults{}, &rebuildViews{}
+		o.histFault = faults.fault
+		names := cv.plant(t, 3, 0)
+		if err := mustOpen(t, cv.f, cv.u, o).Close(); err != nil {
+			t.Fatal(err)
+		}
+		v := mustOpen(t, newRecordingStore(cv.f), cv.u, rv.watch(forceRebuild(o)))
+		rv.v = v
+		defer v.Close()
+		ss := &session{cv: cv, names: names, v: v, clock: clock, faults: faults, rv: rv}
+		ss.gone = remove(t, cv, names[1])
+		clock.Advance(o.Limits.FullListing)
+		mustRefresh(t, v)
+		if !v.Snapshot().ReportOnly() {
+			t.Fatal("setup: the view is not report-only, with a seen segment's file gone")
+		}
+		head := oneHead(t, v.Snapshot(), format.NodeID{1, 1})
+		gen, _ := v.hist.made()
+		faults.gen.Store(&gen)
+		faults.on.Store(true)
+		// The delete takes the merge's slow path, which reads the versions
+		// of {1,1} from the history file; the arrivals read nothing of it.
+		del := cv.tv.segmentOf(cv.k1, 0x40, 1, [32]byte{}, format.Record{Kind: format.KindDelete, NodeID: format.NodeID{1, 1}, Written: 5, Base: []format.VersionID{head}})
+		plantFile(t, cv.f.Root(), "log/"+segName(del), del)
+		delID := wire.ObjectIDOf(del)
+		type arrival struct {
+			id   wire.ObjectID
+			node format.NodeID
+		}
+		var arrivals []arrival
+		arrive := func(tag byte, records int) {
+			recs, node := []format.Record{folderPut(tag, 1, 1)}, format.NodeID{tag, 1}
+			if records > 1 {
+				recs, node = manyFolders(tag, records), format.NodeID{tag, 0, 0}
+			}
+			b := cv.tv.segmentOf(cv.k1, tag, 1, [32]byte{}, recs...)
+			plantFile(t, cv.f.Root(), "log/"+segName(b), b)
+			arrivals = append(arrivals, arrival{wire.ObjectIDOf(b), node})
+		}
+		for tag := byte(0x50); tag < 0x58; tag++ {
+			arrive(tag, 1)
+		}
+		for tag := byte(0x60); tag < 0x64; tag++ {
+			arrive(tag, 16)
+		}
+		after := 0
+		for _, a := range arrivals {
+			if bytes.Compare(a.id[:], delID[:]) > 0 {
+				after++
+			}
+		}
+		if after == 0 {
+			t.Fatal("setup: no arrival is sorted after the delete")
+		}
+		// live reports whether the view shows {1,1} live, its delete not
+		// merged.
+		live := func() bool {
+			n, ok := v.Snapshot().Node(format.NodeID{1, 1})
+			return ok && n.State == tree.StateLive
+		}
+		// check checks, after a refresh, that every arrival is shown and the
+		// delete is not merged, stopped, the failure recorded.
+		check := func(when string) {
+			t.Helper()
+			for _, a := range arrivals {
+				if _, ok := v.Snapshot().Node(a.node); !ok {
+					t.Errorf("%s: the arrival %x, sorted after the delete: %v, is not shown", when, a.id[:4], bytes.Compare(a.id[:], delID[:]) > 0)
+				}
+			}
+			if r := v.seen.row(delID); !live() || r == nil || !r.unmerged() || v.stopped[delID] == "" {
+				t.Errorf("%s: {1,1} live %v, the delete's row unmerged %v, marked stopped %v; want the delete held back alone", when, live(), r != nil && r.unmerged(), v.stopped[delID] != "")
+			}
+			if f := v.Status().LastStateWriteFailure; f == nil || f.Class != StateReadFailed {
+				t.Errorf("%s: Status.LastStateWriteFailure is %+v, want a failed read", when, f)
+			}
+		}
+		if n := step(t, ss); n != 0 {
+			t.Errorf("the refresh that met the failure published %d placeholders; want none, the rebuild waiting", n)
+		}
+		check(fmt.Sprintf("after the refresh that met the failure, %d of %d arrivals sorted after the delete", after, len(arrivals)))
+		for tag := byte(0x70); ; tag++ {
+			arrive(tag, 1)
+			if last := arrivals[len(arrivals)-1].id; bytes.Compare(last[:], delID[:]) > 0 {
+				break
+			}
+		}
+		if n := step(t, ss); n != 0 {
+			t.Errorf("the next refresh published %d placeholders; want none, the rebuild waiting", n)
+		}
+		check("after the next refresh, one more arrival sorted after the delete")
+		plantFile(t, cv.f.Root(), "log/"+ss.names[1], ss.gone)
+		setModTime(t, cv.f.Root(), "log/"+wire.ObjectIDOf(ss.gone).Shard(), fakeEpoch.Add(time.Hour))
+		step(t, ss)
+		if n := step(t, ss); n != 1 {
+			t.Fatalf("once the file is back, the refresh after its listing published %d placeholders, want 1: the rebuild", n)
+		}
+		if live() {
+			t.Error("the rebuilt view shows {1,1} live; want the delete merged")
+		}
+		if r := v.seen.row(delID); r == nil || r.unmerged() {
+			t.Error("after the rebuild, the delete's row is unmerged")
+		}
+		for _, a := range arrivals {
+			if _, ok := v.Snapshot().Node(a.node); !ok {
+				t.Errorf("the rebuilt view does not show the arrival %x", a.id[:4])
+			}
 		}
 	})
 

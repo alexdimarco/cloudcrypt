@@ -108,10 +108,11 @@ import (
 // view (the note beside design 5.3 step 9; finding
 // failed-refresh-publishes-partial-views-undocumented of the second fix
 // round of the review of slice 4's part B1). A failed read or write of the
-// history file by a merge or a spill stops that merge alone, after
-// published steps each of which state already remembers, and is recorded,
-// the refresh going on (Vault.merge); the merge of the release set once
-// the listing ends stops the refresh (releaseRoots).
+// history file by a merge or a spill is recorded and holds back only the
+// segments whose merge meets it, the merge and the refresh going on
+// (Vault.merge; the main Claude session's decision G4 of 2026-12-15); the
+// merge of the release set once the listing ends stops the refresh
+// (releaseRoots).
 //
 // A failure of the history file, by a merge, a spill or a query of any view
 // over its current generation, asks for a rebuild of the tree (rebuildDue;
@@ -396,22 +397,36 @@ const stepRecords = 16
 //     question Q29, (b)); the listing, which checks the same between two
 //     files, stops too.
 //
-// An error of the tree (tree.ErrStore, or tree.ErrEntry, which a decoded
-// record cannot give) stops the merge; what it published stays published,
-// and its segments not merged stay unmerged, marked stopped. A
-// tree.ErrStore, a failed read of the history file by a merge or a failed
-// write by a spill (M2R-55), stops this merge alone: it is recorded as
-// Status.LastStateWriteFailure and merge gives no error for it, so a
-// listing goes on, its later merges trying on the tree they have, and the
-// next refresh rebuilds the tree, or Open at once, which the failure asks
-// for (layout L-5; rebuildDue; the plan's 3.3 and 3.4, "When"). It reports
-// whether it published a view.
+// An error of the tree that is not a failure of the history file
+// (tree.ErrEntry, which a decoded record cannot give) stops the merge; what
+// it published stays published, and its segments not merged stay unmerged,
+// marked stopped. A failure of the history file (tree.ErrStore; M2R-55) is
+// recorded as Status.LastStateWriteFailure, and merge gives no error for
+// it, so a listing goes on, and it holds back only the segments it must
+// (the main Claude session's decision G4 of 2026-12-15, finding
+// arrivals-held-behind-failing-step): a step whose merge, or the settling
+// of its release state, fails to read the history file is merged again one
+// segment at a time on the tree as it stood, each segment that merges a
+// published step of its own, and only a segment whose merge still fails
+// stays unmerged, marked stopped, so that the next refresh tries it again
+// once its listing ends (refreshFolder); then the merge goes on with the
+// rest of the batch. The merge is order-independent (design 3.5), so the
+// segments it merges give the tree the batch's other segments would give
+// it. A spill that fails to write the history file leaves the steps merged
+// and published, the overlay past tree.OverlayCap, and the merge goes on
+// without spilling again [judgement: the next merge, or the rebuild, tries
+// again; each try encodes the whole overlay]. The failure asks for a
+// rebuild of the tree at the next refresh, or at Open (layout L-5;
+// rebuildDue; the plan's 3.3 and 3.4, "When"). It reports whether it
+// published a view.
 func (v *Vault) merge(ctx context.Context, pend map[wire.ObjectID]*pendingSeg, now time.Time, atOpen bool) (published bool, err error) {
 	if len(pend) == 0 {
 		return false, nil
 	}
 	all := slices.SortedFunc(maps.Values(pend), func(a, b *pendingSeg) int { return bytes.Compare(a.id[:], b.id[:]) })
 	unread := map[wire.ObjectID]bool{}
+	// An error ends the merge, a failure of the history file never doing so
+	// (flush): the segments not merged stay unmerged, marked stopped.
 	defer func() {
 		if err == nil {
 			return
@@ -421,25 +436,19 @@ func (v *Vault) merge(ctx context.Context, pend map[wire.ObjectID]*pendingSeg, n
 				v.stopped[p.id] = p.rel
 			}
 		}
-		if errors.Is(err, tree.ErrStore) {
-			// A failure of the history file stops this merge alone: it is
-			// recorded, and the next refresh rebuilds the tree
-			// (rebuildDue), the listing going on meanwhile (the plan's
-			// 3.3 and 3.4, "When").
-			v.noteFailure(err)
-			err = nil
-		}
 	}()
 
 	cur := v.tree
 	var step []tree.Entry
 	var segs []*pendingSeg
-	flush := func() error {
-		if len(segs) == 0 {
-			return nil
-		}
-		if len(step) > 0 {
-			next, _, err := tree.Merge(cur, v.list.release.input(step))
+	// ends holds where the records of each segment of segs end in step.
+	var ends []int
+	spillFailed := false
+	// apply merges recs, the records of the segments of in, into cur as one
+	// step, and publishes it but at Open.
+	apply := func(in []*pendingSeg, recs []tree.Entry) error {
+		if len(recs) > 0 {
+			next, _, err := tree.Merge(cur, v.list.release.input(recs))
 			if err != nil {
 				return historyFailure(fmt.Errorf("engine: merging segments: %w", err), true)
 			}
@@ -450,22 +459,65 @@ func (v *Vault) merge(ctx context.Context, pend map[wire.ObjectID]*pendingSeg, n
 			}
 			cur = next
 		}
-		for _, p := range segs {
+		for _, p := range in {
 			if r := v.seen.row(p.id); r != nil {
 				r.flags &^= rowUnmerged
 			}
 		}
-		v.cache.merged += len(segs)
+		v.cache.merged += len(in)
 		v.tree = cur
-		if len(step) > 0 && !atOpen {
+		if len(recs) > 0 && !atOpen {
 			v.publishView(cur)
 			published = true
 		}
-		step, segs = nil, nil
-		if cur.OverlayBytes() >= tree.OverlayCap {
+		return nil
+	}
+	// fail records a failure of the history file that the merge of p meets
+	// alone: p stays unmerged, marked stopped.
+	fail := func(p *pendingSeg, err error) {
+		v.noteFailure(err)
+		v.stopped[p.id] = p.rel
+	}
+	flush := func() error {
+		if len(segs) == 0 {
+			return nil
+		}
+		err := apply(segs, step)
+		switch {
+		case errors.Is(err, tree.ErrStore) && len(segs) == 1:
+			fail(segs[0], err)
+		case errors.Is(err, tree.ErrStore):
+			v.noteFailure(err)
+			start := 0
+			for i, p := range segs {
+				if i > 0 {
+					if err := v.ended(ctx); err != nil {
+						return err
+					}
+				}
+				recs := step[start:ends[i]]
+				start = ends[i]
+				switch err := apply(segs[i:i+1], recs); {
+				case errors.Is(err, tree.ErrStore):
+					fail(p, err)
+				case err != nil:
+					return err
+				}
+			}
+		case err != nil:
+			return err
+		}
+		step, segs, ends = nil, nil, nil
+		if cur.OverlayBytes() >= tree.OverlayCap && !spillFailed {
 			sp, err := cur.Spill()
 			if err != nil {
-				return historyFailure(fmt.Errorf("engine: spilling the tree to the history file: %w", err), false)
+				err = historyFailure(fmt.Errorf("engine: spilling the tree to the history file: %w", err), false)
+				if !errors.Is(err, tree.ErrStore) {
+					return err
+				}
+				v.noteFailure(err)
+				spillFailed = true
+				return nil
 			}
 			cur = sp
 			v.tree = cur
@@ -505,6 +557,7 @@ func (v *Vault) merge(ctx context.Context, pend map[wire.ObjectID]*pendingSeg, n
 		}
 		step = append(step, ents...)
 		segs = append(segs, p)
+		ends = append(ends, len(step))
 	}
 	return published, flush()
 }

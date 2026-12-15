@@ -534,8 +534,9 @@ func (v *Vault) heldMissing() bool {
 // first"). With wait set, as a refresh asks, it waits while a row the tree
 // holds counts as missing or not delivered (heldMissing; LR-10, narrowed by
 // the decision C5): the session keeps the views it has, its merges going on
-// into the current history file, each that meets the failure stopping alone
-// (Vault.merge), until a listing finds the segment present. Otherwise it
+// into the current history file, only the segments whose merge meets the
+// failure stopping (Vault.merge; decision G4), until a listing finds the
+// segment present. Otherwise it
 // first publishes a placeholder, an empty tree, Rebuilding and report-only,
 // whose Entry waits (LR-13), so that only the Builder is alive once M3 lets
 // go of the old views; then rebuilds into a new generation, the old one
