@@ -76,7 +76,14 @@ import (
 // pack entries move from offsets 3 and 5 to 42: the cache differs from
 // version 9's in those two bytes and the code version's, and the listing
 // is version 9's, line for line.
-const CodeVersion = 10
+//
+// Version 11: the release set has a mode, "only these" or "every orphan
+// root but these" (Input.ReleaseAllBut; the main Claude session's decision
+// G1 of 2026-12-15), which the cache holds in one byte after the set, its
+// last; the trees are those of version 10, and the fixed sets' caches,
+// whose mode is "only these", differ from version 10's in that byte and the
+// code version's.
+const CodeVersion = 11
 
 // Entry is one record of a merged segment, copied out of format.Record,
 // whose Raw and Fields alias the segment body (M2 design 3.1, 3.2). The
@@ -125,12 +132,23 @@ type Refused struct {
 // Input is one merge step. Refused and Release are whole sets, not changes
 // to them: a merge recomputes what differs from its previous snapshot's.
 // Release is the release set: the orphan roots whose hold has ended (M2
-// design 3.1 and 5.3.1), each named as Orphans gives it.
+// design 3.1 and 5.3.1), each named as Orphans gives it. Merge keeps it by
+// reference and never changes it; the caller must not change it either.
 type Input struct {
 	Add     []Entry
 	Remove  []wire.ObjectID
 	Refused map[format.VersionID]Refused
 	Release map[Root]bool
+	// ReleaseAllBut is the release set's mode. When false, "only these":
+	// the roots Release names are released. When true, "every orphan root
+	// but these": every orphan root is released but those Release names,
+	// a root that a later merge makes included, so that the engine's orphan
+	// clock, while the spell of roots past its share is due, names at most
+	// that share, the roots it still holds back, however many roots the
+	// tree holds (the main Claude session's decision G1 of 2026-12-15). The
+	// result is a function of the records, the refused-version map and this
+	// release state alone (M2 design 3.5).
+	ReleaseAllBut bool
 }
 
 // Root names one orphan root (F-207) in the release set, as the engine's

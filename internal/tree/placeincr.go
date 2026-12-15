@@ -11,7 +11,6 @@ import (
 	"cmp"
 	"fmt"
 	"iter"
-	"maps"
 	"slices"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
@@ -28,7 +27,8 @@ import (
 // and the new ones; the deleted folders on the way up from their old and
 // new placements whose kept state changes; the children of a node whose
 // kind, or whether it is unknown (F-206), changed; the nodes one of whose
-// orphan roots the release set names or no longer names; the members of
+// orphan roots the release state releases or no longer releases, in either
+// of its modes; the members of
 // every cycle a changed edge closes or opened; and the nodes below a
 // folder whose status (shown or waiting) changed. It
 // names again the folders that gain, lose or change a shown child. For any
@@ -565,18 +565,52 @@ func (p *incPlacer) parentChanges() {
 }
 
 // releases adds to the region the rows of the nodes one of whose orphan
-// roots the release set names or no longer names.
+// roots the release state releases or no longer releases (the main Claude
+// session's decision G1 of 2026-12-15). In one mode, those are roots that
+// one of the two sets names: a pass over each set, sorting neither, finds
+// those whose release changed, which it joins in the order of compareRoots,
+// so that what it does never depends on a map's order. When the mode
+// changed, any orphan root of prev may have changed: it walks prev's node
+// rows, as OrphanRootsAfter does, and joins each row one of whose roots
+// changed, building no set of them. A row the merge derived again, or
+// added, is in the region already, and a root that prev does not hold is
+// one of those rows', or of a child's of a node whose kind or whether it is
+// unknown changed (parentChanges).
 func (p *incPlacer) releases() {
 	prev, s := p.prev, p.s
-	for _, rel := range []map[Root]bool{prev.small.release, s.small.release} {
-		for _, rt := range slices.SortedFunc(maps.Keys(rel), compareRoots) {
-			if prev.small.release[rt] == s.small.release[rt] {
+	if prev.small.releaseAllBut != s.small.releaseAllBut {
+		var mine []Root
+		for r := uint32(rowRecovered + 1); r < prev.nodes.len(); r++ {
+			if p.d[r] {
 				continue
 			}
-			p.copies = true
-			if r, ok := s.nodeRowOf(rt.Node); ok {
-				p.join(r)
+			mine = prev.rootsOf(r, mine[:0])
+			for _, rt := range mine {
+				if prev.releases(rt) != s.releases(rt) {
+					p.copies = true
+					p.join(r)
+					break
+				}
 			}
+		}
+		return
+	}
+	var changed []Root
+	for rt := range prev.small.release {
+		if prev.releases(rt) != s.releases(rt) {
+			changed = append(changed, rt)
+		}
+	}
+	for rt := range s.small.release {
+		if _, both := prev.small.release[rt]; !both && prev.releases(rt) != s.releases(rt) {
+			changed = append(changed, rt)
+		}
+	}
+	slices.SortFunc(changed, compareRoots)
+	for _, rt := range changed {
+		p.copies = true
+		if r, ok := s.nodeRowOf(rt.Node); ok {
+			p.join(r)
 		}
 	}
 }

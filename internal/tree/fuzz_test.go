@@ -119,7 +119,8 @@ func (m *imageStore) Scan(fn func(r Ref, block []byte) error) error {
 // fuzzCacheSeeds returns caches with the store images they name, for
 // FuzzCacheDecode's seed corpus: eight small sets whose caches are mostly
 // what places their nodes and the folder index; the fresh merge of a set
-// that fills every table the cache holds (cacheSet); the part of that set
+// that fills every table the cache holds (cacheSet), in each of the release
+// set's two modes; the part of that set
 // with placements of every kind, without its random histories, as a fresh
 // merge, merged step by step with blocks in the overlay and a removed
 // segment, and spilled; the fresh merge of a set whose deleted nodes leave
@@ -211,6 +212,20 @@ func fuzzCacheSeeds(tb testing.TB) [][2][]byte {
 	entries, refused, release, _ := cacheSet(1)
 	s, st = build(entries, refused, release)
 	add(s, st, entries)
+
+	// The same set in the release set's mode "every orphan root but these"
+	// (the main Claude session's decision G1 of 2026-12-15), so that a seed
+	// holds the mode byte 1.
+	st = newMemStore()
+	bld := NewBuilder(st)
+	if err := bld.Add(entries); err != nil {
+		tb.Fatal(err)
+	}
+	if s, err := bld.FinishAllBut(refused, release); err != nil {
+		tb.Fatal(err)
+	} else {
+		add(s, st, entries)
+	}
 
 	// The part of the set with placements of every kind: randomSet's
 	// histories are on nodes 1 to 4.

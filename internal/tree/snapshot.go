@@ -369,11 +369,15 @@ type smallTables struct {
 	// is refused grouped by node, as deriving a node reads it, and
 	// refusedNames, by node, the ids its refused versions' base lists name
 	// (refusedByNode). A merge replaces them whole. release names orphan
-	// roots, not nodes (Root; finding rules/f207-release-keyed-by-node).
-	refused      map[format.VersionID]Refused
-	release      map[Root]bool
-	refusedBy    map[format.NodeID]map[format.VersionID][]format.VersionID
-	refusedNames map[format.NodeID]map[format.VersionID]bool
+	// roots, not nodes (Root; finding rules/f207-release-keyed-by-node), and
+	// releaseAllBut is its mode (Input.ReleaseAllBut); release is the map
+	// the merge or the Builder was given, which nothing changes, so it is
+	// shared with the caller and with every fork.
+	refused       map[format.VersionID]Refused
+	release       map[Root]bool
+	releaseAllBut bool
+	refusedBy     map[format.NodeID]map[format.VersionID][]format.VersionID
+	refusedNames  map[format.NodeID]map[format.VersionID]bool
 
 	// freeHeads are head rows that no head uses, and freeChunks the chunk
 	// ranges that no head uses, by length, each list in the order freed:

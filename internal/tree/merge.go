@@ -96,8 +96,12 @@ var errNilSnapshot = errors.New("tree: Merge needs a snapshot; Empty gives the o
 // holds leaves the set, and a version or discard another segment holds
 // stays, with that segment as its Home (layout section 6, condition LR-1);
 // then the records of in.Add join it, and a removed segment merged again
-// holds only the records added again. in.Refused and in.Release replace
-// prev's whole. Merge reads prev's Store and never writes it; the rows it
+// holds only the records added again. in.Refused and in.Release, with its
+// mode in.ReleaseAllBut, replace prev's whole; in.Release is kept by
+// reference, never changed, as Builder.Finish keeps it, so a merge whose
+// release state is unchanged copies nothing of it (the main Claude
+// session's decision G1 of 2026-12-15). Merge reads prev's Store and never
+// writes it; the rows it
 // merges go to the overlay, which Spill appends to the Store. It never
 // changes prev, which stays valid for whoever holds it. On an error it
 // returns only the error: one wrapping ErrStore for a failed read of the
@@ -284,7 +288,7 @@ func (m *merger) run(in *Input) error {
 			}
 		}
 	}
-	s.small.release = maps.Clone(in.Release)
+	s.small.release, s.small.releaseAllBut = in.Release, in.ReleaseAllBut
 	m.written = s.placeIncremental(m.prev, m.derived)
 	return nil
 }
@@ -730,11 +734,15 @@ func (a *rendering) equal(b *rendering) bool {
 // m.s: what Node shows of them, or their conflict copies. It compares only
 // candidates, which hold every node that can differ: a node derived again
 // or new, a node whose row the placement changed, a node one of whose
-// orphan roots the release set names or no longer names; a node waiting
-// for data under such a row on its way up, since its missing parent id
-// comes from there; and a node with a conflict copy placed in such a row,
+// orphan roots the release state releases or no longer releases; a node
+// waiting for data under such a row on its way up, since its missing parent
+// id comes from there; and a node with a conflict copy placed in such a row,
 // or waiting under one. Waiting nodes and nodes with two or more heads
-// come from s's lists, so it reads no other row. A new node has no
+// come from s's lists, so it reads no other row, but on a change of the
+// release set's mode, when any orphan root may have changed: it then walks
+// s's node rows for the roots whose release changed, as incPlacer.releases
+// does, building no set of them (the main Claude session's decision G1 of
+// 2026-12-15). A new node has no
 // rendering in m.prev, so it changed when Node shows it, when it is not
 // unknown (F-206); a row the merge brought back from m.prev's directory of deleted nodes
 // out of memory is compared with what m.prev shows of that node (layout
@@ -744,17 +752,37 @@ func (a *rendering) equal(b *rendering) bool {
 // equivalence/deep-chain-quadratic and hostile/deep-chain-walks).
 func (m *merger) changes() Changes {
 	s, prev := m.s, m.prev
+	switched := prev.small.releaseAllBut != s.small.releaseAllBut
 	released := make(map[uint32]bool)
-	for _, rel := range []map[Root]bool{prev.small.release, s.small.release} {
-		for rt := range rel {
-			if prev.small.release[rt] != s.small.release[rt] {
-				if r, ok := s.nodeRowOf(rt.Node); ok {
-					released[r] = true
+	if !switched {
+		for _, rel := range []map[Root]bool{prev.small.release, s.small.release} {
+			for rt := range rel {
+				if prev.releases(rt) != s.releases(rt) {
+					if r, ok := s.nodeRowOf(rt.Node); ok {
+						released[r] = true
+					}
 				}
 			}
 		}
 	}
-	dirty := func(r uint32) bool { return r >= prev.nodes.len() || m.derived[r] || m.written[r] || released[r] }
+	// relChanged says whether one of node row r's orphan roots is released
+	// in one snapshot and not the other. On a change of mode it asks s's
+	// roots of the row: a root that only one snapshot holds is one of a row
+	// derived again, or whose placement changed, which is dirty anyway.
+	var mine []Root
+	relChanged := func(r uint32) bool {
+		if !switched {
+			return released[r]
+		}
+		mine = s.rootsOf(r, mine[:0])
+		for _, rt := range mine {
+			if prev.releases(rt) != s.releases(rt) {
+				return true
+			}
+		}
+		return false
+	}
+	dirty := func(r uint32) bool { return r >= prev.nodes.len() || m.derived[r] || m.written[r] || relChanged(r) }
 	// up says whether a row, or a row on the way up that its missing
 	// parent id reads, is dirty.
 	up := make(map[uint32]bool)
@@ -791,6 +819,13 @@ func (m *merger) changes() Changes {
 	}
 	for r := prev.nodes.len(); r < s.nodes.len(); r++ {
 		cands[r] = true
+	}
+	if switched {
+		for r := uint32(rowRecovered + 1); r < min(prev.nodes.len(), s.nodes.len()); r++ {
+			if !cands[r] && relChanged(r) {
+				cands[r] = true
+			}
+		}
 	}
 	for _, r := range s.waits {
 		if !cands[r] && dirtyUp(r) {
