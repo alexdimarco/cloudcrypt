@@ -1101,7 +1101,7 @@ func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha
 	case op.u.RecoveryKey != nil:
 		ks.recOpened[sum] = true
 	}
-	v := &Vault{o: *op.o, s: op.s, ss: ss, vaultID: vault, ring: ring, keys: ks, anchors: ss.anchors}
+	v := &Vault{o: *op.o, s: op.s, ss: ss, vaultID: vault, ring: ring, keys: ks, anchors: ss.anchors, bound: tree.NewDeriveBound(deriveBoundBytes)}
 	res, err := v.runKeys(op.ctx, op.now, ss.keyFiles.Files, map[[sha256.Size]byte][]byte{sum: op.opened}, op.u.RecoveryKey, keyID)
 	if err != nil {
 		ring.wipe()

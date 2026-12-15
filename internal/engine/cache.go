@@ -318,7 +318,8 @@ func (v *Vault) writeCache(now time.Time) error {
 // damaged or newer, is kept in the tree and in later keys (cacheState.only),
 // with no catch-up and no rebuild for it (the plan's 2.5). A different
 // release state forces no rebuild: catchUp merges the session's into the
-// tree. Only the context's end is an error. The key is checked as
+// tree. The tree taken is bound to the bound of history queries
+// (Vault.bound). Only the context's end is an error. The key is checked as
 // soon as it is read, before any table is decoded, so a cache refused for
 // its key costs no decoded tree (tree.DecodeChecked; the main Claude
 // session's decision G8 of 2026-12-15), and state's check of the file's
@@ -364,7 +365,7 @@ func (v *Vault) loadCache(ctx context.Context) (loaded bool, release [32]byte, e
 			r.flags &^= rowUnmerged
 		}
 	}
-	v.tree = t
+	v.tree = v.bound.Bind(t)
 	v.cache.only, v.cache.keyed = only, inputsOf(&key)
 	return true, key.Release, nil
 }
@@ -448,8 +449,12 @@ func (v *Vault) openHistory(ctx context.Context, key *tree.CacheKey) (*state.Log
 // tree as far as it is caught up (decision G7); one that the merge of the
 // release state alone meets is returned wrapping errReleaseUnmerged too,
 // the tree then holding the cache's release state, and treeAtOpen rebuilds
-// (decision G27).
+// (decision G27). The bound of history queries (Vault.bound) is held
+// throughout, as for the merge of the rows a refresh stopped
+// (refreshFolder), though no view is published yet.
 func (v *Vault) catchUp(ctx context.Context, release [32]byte) error {
+	v.bound.Hold()
+	defer v.bound.Release()
 	pend := map[wire.ObjectID]*pendingSeg{}
 	v.seen.each(func(r *seenRow) {
 		if r.unmerged() {
@@ -602,7 +607,9 @@ func (v *Vault) heldMissing() bool {
 // it read is hidden no more (rowHidden; the main Claude session's decision
 // J35 of 2026-12-15). The rebuilt tree's release state is settled
 // at now, the refresh's time, before it is published (Vault.settled; the
-// main Claude session's decision G1 of 2026-12-15). A rebuild that fails,
+// main Claude session's decision G1 of 2026-12-15); the bound of history
+// queries (Vault.bound) is held while it rebuilds and while it settles,
+// not while the placeholder is published. A rebuild that fails,
 // or whose settling fails, leaves the placeholder and no tree, and gives
 // its error; its generation, over which no view was published, is closed
 // at once and its file removed, or left for the next Open's removal when
@@ -639,7 +646,11 @@ func (v *Vault) rebuildInSession(ctx context.Context, now time.Time, wait bool) 
 		v.dropRebuild(now, err)
 		return published, err
 	}
+	// The settling merges into the rebuilt tree, under the bound of history
+	// queries as the rebuild was (Vault.bound).
+	v.bound.Hold()
 	t, err := v.settled(v.tree, now)
+	v.bound.Release()
 	if err != nil {
 		v.dropRebuild(now, err)
 		return published, err
@@ -817,7 +828,12 @@ func (v *Vault) removeOldHistory() {
 // decision G30 of 2026-12-15, finding g19-rebuilt-tree-releases-held-new-root
 // of the review of sub-steps 8 to 10, round 3, which this sentence answers:
 // it said the rebuilt tree held the old tree's records alone).
+//
+// The bound of history queries (Vault.bound) is held throughout, and the
+// tree built is bound to it.
 func (v *Vault) rebuild(ctx context.Context) error {
+	v.bound.Hold()
+	defer v.bound.Release()
 	v.list.forgetTree()
 	b := tree.NewBuilder(v.hist)
 	var err error
@@ -856,8 +872,8 @@ func (v *Vault) rebuild(ctx context.Context) error {
 	if err != nil {
 		return historyFailure(fmt.Errorf("engine: rebuilding the tree: %w", err), false)
 	}
-	v.tree = t
-	v.list.startFrom(t)
+	v.tree = v.bound.Bind(t)
+	v.list.startFrom(v.tree)
 	// The rebuild forces the next write of the cache, so that the next Open
 	// does not rebuild again from the old cache (LR-10), and makes the next
 	// listing full, which finds the segments it could not read at their

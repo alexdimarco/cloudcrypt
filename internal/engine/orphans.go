@@ -406,12 +406,16 @@ func (ls *listSession) releasedUnread(lim Limits) int {
 // once it reaches tree.OverlayCap, as a merge's step does (Vault.merge). A
 // failed read or write of the history file stops the refresh, the tree
 // keeping its release state until the next listing's end tries again
-// (historyFailure). It reports whether it published a view.
+// (historyFailure). The bound of history queries (Vault.bound) is held
+// while it merges and spills, as for a listing's batch (lister.holdBound).
+// It reports whether it published a view.
 func (v *Vault) releaseRoots(atOpen bool) (published bool, err error) {
 	ls := v.list
 	if ls.releaseNext == nil || v.tree == nil {
 		return false, nil
 	}
+	v.bound.Hold()
+	defer v.bound.Release()
 	next, _, err := tree.Merge(v.tree, ls.releaseNext.input(nil))
 	if err != nil {
 		return false, historyFailure(fmt.Errorf("engine: releasing orphan roots: %w", err), true)

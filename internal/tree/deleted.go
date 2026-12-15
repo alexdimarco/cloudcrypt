@@ -429,17 +429,25 @@ var chainDerived func(id format.NodeID)
 // deriveChain reads the history of the node c names and derives it (steps
 // 1 to 6), in the working form of the slow path (condition LR-17); with
 // views, the set keeps every row's rowView too, for the views of all its
-// versions (History). An error wraps ErrStore.
+// versions (History). Under a bound (derive, historyRun.batch), whose lock
+// the caller holds, the set is charged to it as its chain is read, block
+// by block, and once it is derived. An error wraps ErrStore.
 func (s *Snapshot) deriveChain(c *nodeChain, views bool) (*derived, error) {
 	if chainDerived != nil {
 		chainDerived(c.id)
 	}
 	ws := newWorkSet(new(rowSet))
+	ws.bound = s.bound
 	if views {
 		ws.views = new(viewPages)
 	}
 	if err := s.readChainFrom(c.id, c.at, c.r, ws); err != nil {
 		return nil, err
 	}
-	return deriveNode(ws, s.small.refusedOf(c.id), s.segID)
+	d, err := deriveNode(ws, s.small.refusedOf(c.id), s.segID)
+	if err != nil {
+		return nil, err
+	}
+	s.bound.charge(d.bytes())
+	return d, nil
 }

@@ -294,16 +294,20 @@ func (s *Snapshot) Heads(n format.NodeID) ([]Head, error) {
 		}
 		return out, nil
 	case StateDeleted, StateKept:
-		d, err := s.deriveChain(&c, false)
+		var out []Head
+		err := s.derive(&c, false, func(d *derived) error {
+			out = make([]Head, len(d.heads))
+			for i, x := range d.heads {
+				var err error
+				if out[i].VersionView, err = s.versionView(n, d, x, true); err != nil {
+					return err
+				}
+				out[i].Bases = nil
+			}
+			return nil
+		})
 		if err != nil {
 			return nil, err
-		}
-		out := make([]Head, len(d.heads))
-		for i, x := range d.heads {
-			if out[i].VersionView, err = s.versionView(n, d, x, true); err != nil {
-				return nil, err
-			}
-			out[i].Bases = nil
 		}
 		return out, nil
 	}
@@ -398,12 +402,13 @@ func (s *Snapshot) Present(n format.NodeID, v format.VersionID) (bool, error) {
 	if !s.bloom.mayContain(&v) {
 		return false, nil
 	}
-	d, err := s.deriveChain(&c, false)
-	if err != nil {
-		return false, err
-	}
-	x, ok := d.find(&v)
-	return ok && d.version(x), nil
+	var present bool
+	err := s.derive(&c, false, func(d *derived) error {
+		x, ok := d.find(&v)
+		present = ok && d.version(x)
+		return nil
+	})
+	return present, err
 }
 
 // Version returns what the snapshot shows of version v of node n, and false
@@ -414,19 +419,22 @@ func (s *Snapshot) Version(n format.NodeID, v format.VersionID) (VersionView, bo
 	if !ok || !s.bloom.mayContain(&v) && !(c.mem && s.isHead(c.r, v)) {
 		return VersionView{}, false, nil
 	}
-	d, err := s.deriveChain(&c, false)
+	var view VersionView
+	found := false
+	err := s.derive(&c, false, func(d *derived) error {
+		x, ok := d.find(&v)
+		if !ok || !d.version(x) {
+			return nil
+		}
+		var err error
+		view, err = s.versionView(n, d, x, true)
+		found = err == nil
+		return err
+	})
 	if err != nil {
 		return VersionView{}, false, err
 	}
-	x, ok := d.find(&v)
-	if !ok || !d.version(x) {
-		return VersionView{}, false, nil
-	}
-	view, err := s.versionView(n, d, x, true)
-	if err != nil {
-		return VersionView{}, false, err
-	}
-	return view, true, nil
+	return view, found, nil
 }
 
 // MaxRaiseLevel returns the highest level of the merged raise-min-writer

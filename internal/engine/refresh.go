@@ -320,6 +320,11 @@ func (v *Vault) refreshFolder(ctx context.Context, now time.Time, atOpen bool, a
 		}
 	}
 	clear(v.stopped)
+	if len(pend) == 0 {
+		return published, nil
+	}
+	v.bound.Hold()
+	defer v.bound.Release()
 	merged, err := v.merge(ctx, pend, now, atOpen)
 	return published || merged, err
 }
@@ -436,6 +441,12 @@ var errOverlayHeld = errors.New("engine: the tree's overlay is held at its bound
 //     another name, by its listing, which is full (LR-2; the slice 4 plan's
 //     question Q29, (b)); the listing, which checks the same between two
 //     files, stops too.
+//
+// The caller holds the bound of history queries (Vault.bound) throughout,
+// so that no derived set of a query stands beside the merge's: every step
+// is short (stepRecords), and a hold for each would drop a History's kept
+// set at each step of a large arrival, which the History would derive
+// again between steps, each step waiting for it.
 //
 // An error of the tree that is not a failure of the history file
 // (tree.ErrEntry, which a decoded record cannot give) stops the merge; what

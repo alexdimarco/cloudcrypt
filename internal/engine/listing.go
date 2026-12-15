@@ -2140,6 +2140,7 @@ func (l *lister) backOff(a *arrival, sig fileSig) {
 // commit, when set, keeps what the listing learnt of the folder, its time,
 // and the batch is merged (flush).
 func (l *lister) endShard(commit func()) error {
+	defer l.holdBound()()
 	if err := l.saveBatch(); err != nil {
 		return err
 	}
@@ -2149,9 +2150,25 @@ func (l *lister) endShard(commit func()) error {
 	return l.mergeBatch()
 }
 
+// holdBound holds the bound of history queries (Vault.bound) while the
+// batch is saved and merged, when it holds anything to save or merge, and
+// returns what ends the hold: under decision Q3 no derived set of a query
+// stands beside a batch's saves and merge (the slice 4 plan's note of
+// 2026-12-12 beside 2.2). One hold covers the batch, not each step of its
+// merge, which is short (stepRecords): a hold for each would drop a
+// History's kept set at each step of a large arrival.
+func (l *lister) holdBound() (release func()) {
+	if len(l.pending) == 0 && len(l.ups) == 0 {
+		return func() {}
+	}
+	l.v.bound.Hold()
+	return l.v.bound.Release
+}
+
 // flush saves the batch, merges it and drops it, in the middle of a shard
 // folder once the batch holds its budget.
 func (l *lister) flush() error {
+	defer l.holdBound()()
 	if err := l.saveBatch(); err != nil {
 		return err
 	}

@@ -318,6 +318,20 @@ type Vault struct {
 	stopped map[wire.ObjectID]string
 	tree    *tree.Snapshot
 	hist    *sessionStore
+	// bound bounds the chain derivations of the history queries of every
+	// view of the session, older ones included (tree.DeriveBound; the slice
+	// 4 plan's note of 2026-12-11 beside 2.2): every tree the session
+	// builds is bound to it, the rebuilt one and the one decoded from the
+	// cache at Open, and the trees Merge and Spill make from them carry it.
+	// Its own lock, not the gate, guards it: the engine holds it (Hold)
+	// while it saves and merges a listing's batch (lister.holdBound),
+	// merges the rows a refresh stopped, catches the cache's tree up at
+	// Open, merges the release state of the orphan clock once a listing
+	// ends (releaseRoots), and rebuilds, settling the rebuilt tree included,
+	// which no derived set may stand beside under decision Q3; queries take
+	// it outside the gate. No history query may be asked while the engine
+	// holds it.
+	bound *tree.DeriveBound
 	// cache is what the session keeps for the write policy of the tree's
 	// cache (cache.go; the plan's 2.3 and 3.4). oldHists are the
 	// generations of the history file that a rebuild in the session left,
@@ -675,6 +689,18 @@ func (v *Vault) republish() bool {
 	v.publishView(s.Snapshot)
 	return true
 }
+
+// deriveBoundBytes is the limit of the session's tree.DeriveBound: what
+// the derived sets of history queries hold at once, but for a single
+// derivation larger than it, which runs alone [judgement: the 11.85 MiB
+// that the highest steady point of the slice 2 benchmark on macOS at 1.2
+// million versions left under 98 MiB, less the 3.00 MiB by which its two
+// runs differed (design 9.5's note of 2026-12-11), rounded down; it holds
+// the largest History set at the plan's scale, 7.83 MiB for the 90,001
+// versions of the memory benchmark's autosaved file, measured by
+// allocation; to be set again from BenchmarkMemoryAt200k's history-queries
+// case].
+const deriveBoundBytes = 8 << 20
 
 // stateDir is what the engine calls of the state folder of one vault (the
 // slice 4 plan's 2.5): a *state.Dir, or in tests a wrapper that fails the

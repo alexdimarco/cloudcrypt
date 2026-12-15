@@ -97,6 +97,11 @@ type Snapshot struct {
 
 	small *smallTables
 	ov    overlay // rows merged since the last spill (layout 2.2)
+
+	// bound, when not nil, bounds the chain derivations of the history
+	// queries of this snapshot and of every snapshot made from it
+	// (DeriveBound; DeriveBound.Bind).
+	bound *DeriveBound
 }
 
 // fork returns a snapshot that shares every page and small table of s and
@@ -114,6 +119,7 @@ func (s *Snapshot) fork() *Snapshot {
 		bloom: s.bloom.fork(), maxRaise: s.maxRaise, recShown: s.recShown, recName: s.recName,
 		waits: s.waits, multi: s.multi,
 		small: s.small.fork(), ov: s.ov.fork(),
+		bound: s.bound,
 	}
 }
 

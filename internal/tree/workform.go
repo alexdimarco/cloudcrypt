@@ -330,6 +330,9 @@ type workSet struct {
 	scratch *rowSet
 	peeks   *[2]peekBlock
 	clock   uint64
+	// bound, when not nil, is charged as a history query's chain read
+	// grows (chargeRead); a merge's set has none.
+	bound *DeriveBound
 }
 
 // newWorkSet returns the working set of rs's rows, every one in full.
@@ -581,6 +584,7 @@ type chainRows struct {
 // their working form, and returns how many of them it may keep in full.
 func (c *chainRows) reserve(n int) int {
 	ws := c.ws
+	ws.chargeRead(n)
 	ws.blk.clear(n)
 	ws.rows.reserve(n)
 	return max(0, min(n, c.full-ws.len()))
