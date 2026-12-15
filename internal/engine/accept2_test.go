@@ -16,6 +16,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -37,46 +38,69 @@ func seenGone(v *Vault, id wire.ObjectID) bool {
 // drops (the slice 4 plan's 4.8 steps 5 and 6; the accept-whole design's
 // open item 8): those the sentinel counts toward report-only now (sub-step
 // 8's verdict), a segment missing at once, and one whose file at its name
-// is not delivered only once 24 hours have passed since its first-missing
-// time; a row still within its grace is kept, so its segment merges if it
-// arrives whole. Right after each acceptance, before any refresh, Status
-// lists no segment that counted behind report-only, the sentinel's verdict
-// being judged again over the rows kept (finding
-// report-only-right-after-accept; the main Claude session's decision J18
-// of 2026-12-15): past B's grace, the view is no longer report-only; within
-// it, B's row, which the acceptance keeps and whose versions the view
-// showed before, cannot be read by the acceptance's rebuild, its file cut
-// in half, so the view stays report-only for it and Status names B's
-// segment alone (decision J35 of 2026-12-15, which changed this case's
-// expectation, a view no longer report-only, that J18 had given it).
-// A case of TestAcceptResultNamesOwnVersions.
+// is not delivered once 24 hours have passed since its first-missing time;
+// and, within its grace, one not delivered whose records the tree holds,
+// whose versions are listed (the main Claude session's decision J49 of
+// 2026-12-15, which changed this case's expectation, B kept and the view
+// report-only for B alone, that decision J35 had given it). A row within
+// its grace that the tree does not hold is kept, so its segment merges if
+// it arrives whole: C's, whose file was cut short before an Open that
+// rebuilt the tree and so could not read it. Segments A, B and C are
+// merged; C's file is cut in half and the vault opened again with a
+// rebuild; then A's file is removed and B's cut in half. Within their
+// grace the plan drops A's and B's segments and counts C's still arriving
+// until its grace ends, and the acceptance lists B's version. Right after
+// each acceptance, before any refresh, the view is not report-only and
+// Status lists no segment behind report-only, the sentinel's verdict being
+// judged again over the rows kept (finding report-only-right-after-accept;
+// decision J18 of 2026-12-15). Past C's grace the view is report-only, the
+// plan drops C's segment alone, and once accepted the view is report-only
+// no more. A case of TestAcceptResultNamesOwnVersions.
 //
 // Rules: F-188, F-018.
 // Break it by: keep every row whose file is listed at its correct name,
 // delivered or not, as the accept-whole prototype's missingRows did; or, in
 // AcceptFolder, leave the sentinel's verdict of step 0's listing standing
-// after the seen reset (drop the calls of rejudge).
+// after the seen reset (drop the calls of rejudge); or keep a row the tree
+// holds while it is within its grace, as decision J35 had it (dropsRow
+// without its clause for a row not delivered that the tree holds: within
+// B's grace the plan keeps B's segment).
 func TestAcceptDropsRowsThatCount(t *testing.T) {
 	a := newAcceptFixture(t, "accept drops the rows that count")
 	segA := a.tv.segmentOf(a.k1, 2, 1, [32]byte{}, folderPut(2, 1, 1))
 	segB := a.tv.segmentOf(a.k1, 3, 1, [32]byte{}, folderPut(3, 1, 1))
-	idA, idB := wire.ObjectIDOf(segA), wire.ObjectIDOf(segB)
-	plantFile(t, a.f.Root(), "log/"+segName(segA), segA)
-	plantFile(t, a.f.Root(), "log/"+segName(segB), segB)
+	segC := a.tv.segmentOf(a.k1, 4, 1, [32]byte{}, folderPut(4, 1, 1))
+	idA, idB, idC := wire.ObjectIDOf(segA), wire.ObjectIDOf(segB), wire.ObjectIDOf(segC)
+	for _, b := range [][]byte{segA, segB, segC} {
+		plantFile(t, a.f.Root(), "log/"+segName(b), b)
+	}
 	mustRefresh(t, a.v)
+	vB := versionOf(t, a, segB)
+	// C's file cut short, then an Open that rebuilds the tree, which cannot
+	// read it: the tree holds no record of C.
+	a.v.Close()
+	plantFile(t, a.f.Root(), "log/"+segName(segC), segC[:len(segC)/2])
+	a.o = forceRebuild(a.o)
+	a.open()
+	if r := a.v.seen.row(idC); r == nil || !r.unmerged() || !inView(a.v, format.NodeID{2, 1}) || !inView(a.v, format.NodeID{3, 1}) {
+		t.Fatal("setup: after the Open that rebuilt the tree, C's row is not unmerged, or A's or B's folder is not shown, so this case does not hold")
+	}
 	if err := os.Remove(filepath.Join(a.f.Root(), "log", filepath.FromSlash(segName(segA)))); err != nil {
 		t.Fatal(err)
 	}
 	plantFile(t, a.f.Root(), "log/"+segName(segB), segB[:len(segB)/2])
 	mustRefresh(t, a.v)
 	p := a.plan()
-	if len(p.Missing) != 1 || p.Missing[0].ObjectID != idA {
-		t.Fatalf("within B's grace the plan drops %+v, want A's segment alone", p.Missing)
+	dropped := func(p AcceptPlan, id wire.ObjectID) bool {
+		return slices.ContainsFunc(p.Missing, func(s SegmentRef) bool { return s.ObjectID == id })
+	}
+	if len(p.Missing) != 2 || !dropped(p, idA) || !dropped(p, idB) {
+		t.Fatalf("within their grace the plan drops %+v, want A's and B's segments, B's held by the tree and not delivered (decision J49)", p.Missing)
 	}
 	if want := a.clock.Now().Add(a.o.Limits.Grace); p.StillArriving != 1 || !p.StillArrivingUntil.Equal(want) {
-		t.Errorf("within B's grace the plan counts %d segments still arriving until %v, want 1 until %v (finding plan-hides-what-comes-back)", p.StillArriving, p.StillArrivingUntil, want)
+		t.Errorf("within C's grace the plan counts %d segments still arriving until %v, want C's alone until %v (finding plan-hides-what-comes-back)", p.StillArriving, p.StillArrivingUntil, want)
 	}
-	a.accept(a.pw(a.p1))
+	r := a.accept(a.pw(a.p1))
 	rightAfter := func(when string) {
 		t.Helper()
 		st := a.v.Status()
@@ -85,36 +109,36 @@ func TestAcceptDropsRowsThatCount(t *testing.T) {
 				when, a.v.Snapshot().ReportOnly(), hasStop(st, StopReportOnly), len(st.ReportOnly.Segments), st.ReportOnly.More)
 		}
 	}
-	// Within B's grace, B's row is kept and its versions left the view, its
-	// file cut in half: the view stays report-only for it, Status naming
-	// B's segment alone, no row that counted (decisions J18 and J35).
-	if st := a.v.Status(); !a.v.Snapshot().ReportOnly() || !hasStop(st, StopReportOnly) || len(st.ReportOnly.Segments) != 1 || st.ReportOnly.More != 0 || st.ReportOnly.Segments[0].ObjectID != idB {
-		t.Errorf("right after accepting within B's grace: the view report-only %v, StopReportOnly %v, Status.ReportOnly lists %+v and %d more; want report-only for B's segment alone, kept and not read again (decision J35), no row that counted (decision J18)",
-			a.v.Snapshot().ReportOnly(), hasStop(st, StopReportOnly), st.ReportOnly.Segments, st.ReportOnly.More)
+	rightAfter("within C's grace")
+	if !listsVersion(r, vB) {
+		t.Errorf("the acceptance within B's grace lists %+v, without B's version (decision J49)", r.Versions)
 	}
-	if !seenGone(a.v, idA) || seenGone(a.v, idB) {
-		t.Errorf("after accepting within B's grace: A gone %v, B gone %v; want A gone and B kept", seenGone(a.v, idA), seenGone(a.v, idB))
+	if !seenGone(a.v, idA) || !seenGone(a.v, idB) || seenGone(a.v, idC) {
+		t.Errorf("after accepting within C's grace: A gone %v, B gone %v, C gone %v; want A and B gone and C kept", seenGone(a.v, idA), seenGone(a.v, idB), seenGone(a.v, idC))
+	}
+	if inView(a.v, format.NodeID{2, 1}) || inView(a.v, format.NodeID{3, 1}) {
+		t.Errorf("after accepting within C's grace, the view shows A's folder %v and B's %v; want neither", inView(a.v, format.NodeID{2, 1}), inView(a.v, format.NodeID{3, 1}))
 	}
 	a.clock.Advance(25 * time.Hour)
 	mustRefresh(t, a.v)
 	if !a.v.Snapshot().ReportOnly() {
-		t.Fatal("B not delivered for 25 hours does not make the view report-only")
+		t.Fatal("C not delivered for 25 hours does not make the view report-only")
 	}
 	p = a.plan()
-	if len(p.Missing) != 1 || p.Missing[0].ObjectID != idB {
-		t.Fatalf("past B's grace the plan drops %+v, want B's segment alone", p.Missing)
+	if len(p.Missing) != 1 || p.Missing[0].ObjectID != idC {
+		t.Fatalf("past C's grace the plan drops %+v, want C's segment alone", p.Missing)
 	}
 	a.accept(a.pw(a.p1))
-	rightAfter("past B's grace")
-	if !seenGone(a.v, idB) {
-		t.Error("past its grace, accepting did not drop B's row")
+	rightAfter("past C's grace")
+	if !seenGone(a.v, idC) {
+		t.Error("past its grace, accepting did not drop C's row")
 	}
 	mustRefresh(t, a.v)
 	if a.v.Snapshot().ReportOnly() {
-		t.Error("after accepting past B's grace, the view is still report-only")
+		t.Error("after accepting past C's grace, the view is still report-only")
 	}
-	if _, ok := a.v.Snapshot().Node(format.NodeID{3, 1}); ok {
-		t.Error("B's dropped node is still in the view")
+	if _, ok := a.v.Snapshot().Node(format.NodeID{4, 1}); ok {
+		t.Error("C's dropped node is in the view")
 	}
 }
 

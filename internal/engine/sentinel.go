@@ -117,9 +117,13 @@ const (
 	// option 1). Until a merge or a rebuild reads it again (Vault.merge,
 	// rebuildInSession), or a later acceptance drops it (resetSeen), the
 	// verdict holds the view report-only for it and Status names it, though
-	// it does not count toward what accepting drops (judge, rejudge): the
-	// acceptance keeps such a row while it is still arriving, and drops it
-	// once it counts.
+	// it does not count toward what accepting drops (judge, rejudge). Since
+	// decision J49 of 2026-12-15 a later acceptance drops it once it is not
+	// delivered, within its grace or past it, or counts (dropsRow), and an
+	// acceptance drops every row the tree holds that is not delivered when
+	// its plan is made, so a row is hidden only when it became unreadable
+	// between the plan and the rebuild. The mark is held in memory only: a
+	// restart in that window loses it, a recorded residual (decision J49).
 	rowHidden
 	// rowHeld: the tree from before an acceptance held the row's records,
 	// marked as the acceptance's step 6 begins (Vault.markHeld); the next

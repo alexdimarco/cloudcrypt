@@ -52,7 +52,10 @@ package engine
 // write-back counts the key files the session authenticated under the key
 // the copies bind, as step 2 counts them (J39; plannedAnchors); while S4-7
 // holds, the plan judges key files against anchors as stored, with no trust
-// of the session's (J40).
+// of the session's (J40). Since decision J49 of 2026-12-15, a row the tree
+// holds that is not delivered when the plan is made is dropped and listed,
+// not kept while it arrives (droppedRows), so J35's mark covers only a row
+// that becomes unreadable between the plan and the rebuild.
 
 import (
 	"bytes"
@@ -83,11 +86,20 @@ type AcceptPlan struct {
 	Marks MarksView
 	// Missing lists the seen segments the acceptance drops: missing, or not
 	// delivered for Limits.Grace (F-222), at most planListCap, oldest first,
-	// MissingMore counting the rest [judgement: the cap of Status's list].
+	// MissingMore counting the rest [judgement: the cap of Status's list];
+	// and, within their grace, those not delivered whose records the
+	// session's tree holds, or whose versions an earlier acceptance's
+	// rebuild could not show again (rowHidden), so that their versions are
+	// listed in accepted rather than leave a view that is not report-only
+	// unlisted, after a restart too (the main Claude session's decision J49
+	// of 2026-12-15, finding j35-hidden-mark-lost-at-restart). Such a
+	// segment that comes back whole merges again (decision J2).
 	Missing     []SegmentRef
 	MissingMore int
 	// StillArriving counts the seen segments not delivered for less than
-	// Limits.Grace, which the acceptance keeps, and StillArrivingUntil is
+	// Limits.Grace whose records the session's tree does not hold, which
+	// the acceptance keeps (decision J49 narrows to them the rows within
+	// their 24 hours that decision J3 keeps), and StillArrivingUntil is
 	// when the first of their graces ends, after which the view may turn
 	// report-only again (finding plan-hides-what-comes-back) [judgement:
 	// the names].
@@ -401,7 +413,7 @@ func (v *Vault) buildPlan(ctx context.Context, now time.Time) (*planned, error) 
 	for _, n := range v.ss.newer {
 		p.Damaged = append(p.Damaged, DamagedFile{Name: n, Newer: true})
 	}
-	missing := v.countingRows()
+	missing := v.droppedRows()
 	pl.dropped = missing
 	p.StillArriving, p.StillArrivingUntil = v.stillArriving()
 	// Each dropped row's tag and sequence number come from the seen set in
@@ -733,25 +745,70 @@ func (v *Vault) writeBackItems(now time.Time, a *state.Anchors, present map[[sha
 	return items, gone
 }
 
-// countingRows returns the rows of the seen set that the sentinel's last
-// verdict counts toward report-only (rowCounts; sub-step 8's judge), in
-// ascending object id: a segment missing, or not delivered for
-// Limits.Grace since its first-missing time. planNow's full listing has
-// just judged them. A row still within its grace is kept, so its segment
-// merges if it arrives whole (the accept-whole design's open item 8).
-// The list, 16 bytes a row, is counted first and allocated once, so it
-// never holds twice that while it grows (step7 prototype; finding
-// per-row-maps-break-q3).
-func (v *Vault) countingRows() []wire.ObjectID {
+// planRows calls fn with each row of the seen set that is not gone, as
+// planNow's full listing has just judged it (sub-step 8's judge), with
+// arriving: the row's first-missing time when the verdict found it not
+// delivered within Limits.Grace of that time and does not count it, else 0.
+func (v *Vault) planRows(fn func(r *seenRow, arriving int64)) {
+	for b := range v.seen.shards {
+		sh := &v.seen.shards[b]
+		for i := range sh.rows {
+			r := &sh.rows[i]
+			if r.flags&rowGone != 0 {
+				continue
+			}
+			var t int64
+			if r.flags&rowCounts == 0 {
+				t = v.sent.timeOf(byte(b), i)
+			}
+			fn(r, t)
+		}
+	}
+}
+
+// heldByTree reports whether the view lacks row r's versions while r is
+// not delivered, were accepting the folder to keep it: the session's tree
+// holds its records, merged, so the acceptance's rebuild could not read
+// them again; or an earlier acceptance kept it and its rebuild could not
+// read it again (rowHidden), its versions out of a view that the mark holds
+// report-only only until a restart (the main Claude session's decision J49
+// of 2026-12-15) [judgement: a hidden row counts as held, so a later
+// acceptance lists it within its grace too, rather than keep the view
+// report-only until it counts].
+func heldByTree(r *seenRow) bool {
+	return r.flags&rowUnmerged == 0 || r.flags&rowHidden != 0
+}
+
+// dropsRow reports whether accepting the folder drops row r, which
+// planRows gives with arriving: a row the sentinel's last verdict counts
+// toward report-only (rowCounts), a segment missing or not delivered for
+// Limits.Grace since its first-missing time; or a row not delivered within
+// its grace that the tree holds (heldByTree), which, kept, would leave its
+// versions out of a view that is not report-only, listed nowhere, after a
+// restart, so it is dropped and its versions listed in accepted (decision
+// J49, finding j35-hidden-mark-lost-at-restart; its segment merges again
+// if it comes back whole, decision J2). A row within its grace that the
+// tree does not hold is kept, so its segment merges if it arrives whole
+// (the accept-whole design's open item 8, which decision J49 narrows to
+// such rows).
+func dropsRow(r *seenRow, arriving int64) bool {
+	return r.flags&rowCounts != 0 || arriving != 0 && heldByTree(r)
+}
+
+// droppedRows returns the rows of the seen set that accepting the folder
+// drops (dropsRow), in ascending object id. The list, 16 bytes a row, is
+// counted first and allocated once, so it never holds twice that while it
+// grows (step7 prototype; finding per-row-maps-break-q3).
+func (v *Vault) droppedRows() []wire.ObjectID {
 	n := 0
-	v.seen.each(func(r *seenRow) {
-		if r.flags&(rowCounts|rowGone) == rowCounts {
+	v.planRows(func(r *seenRow, arriving int64) {
+		if dropsRow(r, arriving) {
 			n++
 		}
 	})
 	out := make([]wire.ObjectID, 0, n)
-	v.seen.each(func(r *seenRow) {
-		if r.flags&(rowCounts|rowGone) == rowCounts {
+	v.planRows(func(r *seenRow, arriving int64) {
+		if dropsRow(r, arriving) {
 			out = append(out, r.id)
 		}
 	})
@@ -761,24 +818,20 @@ func (v *Vault) countingRows() []wire.ObjectID {
 
 // stillArriving counts the seen rows the sentinel's last verdict found
 // not delivered and does not count yet, within Limits.Grace of their
-// first-missing time, which the acceptance keeps, and returns when the
-// first of their graces ends.
+// first-missing time, which the acceptance keeps, those the tree holds
+// being dropped (dropsRow; decision J49), and returns when the first of
+// their graces ends.
 func (v *Vault) stillArriving() (n int, until time.Time) {
 	var first int64
-	for b := range v.seen.shards {
-		sh := &v.seen.shards[b]
-		for i := range sh.rows {
-			r := &sh.rows[i]
-			t := v.sent.timeOf(byte(b), i)
-			if t == 0 || r.flags&(rowGone|rowCounts) != 0 {
-				continue
-			}
-			n++
-			if first == 0 || t < first {
-				first = t
-			}
+	v.planRows(func(r *seenRow, arriving int64) {
+		if arriving == 0 || dropsRow(r, arriving) {
+			return
 		}
-	}
+		n++
+		if first == 0 || arriving < first {
+			first = arriving
+		}
+	})
 	if n > 0 {
 		until = time.Unix(0, first).Add(v.o.Limits.Grace).UTC()
 	}
@@ -1115,7 +1168,10 @@ func (v *Vault) AcceptFolder(ctx context.Context, u Unlocker, p AcceptPlan) (res
 	v.unpublishTree()
 	// The rows that tree held are marked, so that the rebuild leaves each it
 	// cannot read hidden, holding the view report-only until it is read
-	// again or a later acceptance drops it (markHeld; decision J35).
+	// again or a later acceptance drops it (markHeld; decision J35). Those
+	// not delivered when the plan was made are among the rows dropped
+	// (droppedRows; decision J49), so a row is hidden only when it became
+	// unreadable between the plan and the rebuild.
 	held := v.markHeld()
 	// The seen reset, with the damaged seen/xx files and seen/tags of step
 	// 7, then seen/tags.
@@ -2281,7 +2337,14 @@ func (v *Vault) rejudge(now time.Time) {
 // 2026-12-15); a row step 7 restores in a damaged seen/xx file takes the
 // mark of the row it replaces, or of a segment of the loaded cache that the
 // seen set lacked (resetSeen). It reports whether the tree held any row
-// or such a segment.
+// or such a segment. The rows of the plan that were not delivered when it
+// was made are dropped by step 6 (droppedRows; the main Claude session's
+// decision J49 of 2026-12-15), which clears their mark, so the rows left
+// marked were present then, and a row is hidden only when it became
+// unreadable between the plan and the rebuild, as after a passing read
+// error or a file changed in that window; the mark is held in memory only,
+// so a restart in that window loses it, a recorded residual (decision
+// J49).
 func (v *Vault) markHeld() bool {
 	held := len(v.cache.only) > 0
 	v.seen.each(func(r *seenRow) {
