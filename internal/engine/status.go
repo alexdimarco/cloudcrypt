@@ -382,6 +382,7 @@ func (v *Vault) Status() Status {
 	}
 	st.KeyFileCopiesMissing = f.copiesMissing
 	st.ReportOnly.OtherVault = f.otherVault
+	st.SetAside = slices.Clone(f.setAside)
 	st.SupersededKeyFiles, st.KeyFilesOverBudget = f.supersededFiles, f.overBudget
 	st.Overflow.KeyFiles = f.overKeyFiles
 	st.Overflow.Timers = f.overTimers + int(v.ss.timersCut.Load())
@@ -468,6 +469,8 @@ type keyFacts struct {
 	// (keyPass.otherVault; M2R-26), so every view is report-only
 	// (Vault.viewReportOnly).
 	otherVault bool
+	// setAside lists the set-aside key files (PROTOTYPE of sub-step 11).
+	setAside []SetAsideFact
 }
 
 // minWriterAbove reports whether the key-file half of the effective

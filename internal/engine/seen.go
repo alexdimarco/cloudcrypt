@@ -548,6 +548,14 @@ func (v *Vault) repairSeenTags(ctx context.Context) error {
 	if v.ss.durableBad {
 		return nil
 	}
+	// A crash between an acceptance's seen/xx files and its seen/tags leaves
+	// a tag whose highest merged row is gone; the tag comes down to the rows
+	// kept, as the acceptance would have saved it (lowerTags; PROTOTYPE of
+	// the revision of sub-step 11, finding seen-tags-lowering-not-crash-safe).
+	lowered, err := v.lowerGoneTops()
+	if err != nil {
+		return err
+	}
 	budget := v.o.seenTagsBudget()
 	// top holds, by the seen set's number of each tag its rows name, the
 	// highest merged sequence number seen/tags records for the tag, 0 when
@@ -600,7 +608,7 @@ func (v *Vault) repairSeenTags(ctx context.Context) error {
 			fold.add(id, &p.entry, seen)
 		}
 	}
-	if fold.n == 0 && len(v.ss.seenTags.Tags) <= budget {
+	if fold.n == 0 && len(v.ss.seenTags.Tags) <= budget && !lowered {
 		return nil
 	}
 	tags, dropped := fold.apply(v.ss.seenTags, budget)
@@ -855,6 +863,32 @@ func (f *tagFold) apply(t *state.SeenTags, budget int) (*state.SeenTags, int) {
 		emit(touched[i].st)
 	}
 	return &state.SeenTags{Tags: out}, n - keep
+}
+
+// lowerGoneTops brings down, in memory, each tag of seen/tags whose highest
+// merged row, by the object id its SHA-256 begins with (F-012), is a gone
+// row (lowerTags), and reports whether it changed seen/tags.
+func (v *Vault) lowerGoneTops() (bool, error) {
+	lower := map[uint32]bool{}
+	for _, t := range v.ss.seenTags.Tags {
+		if t.HighestSeq == 0 {
+			continue
+		}
+		i, ok := v.seen.tagAt[t.Tag]
+		r := v.seen.row(wire.ObjectID(t.HighestHash[:wire.ObjectIDSize]))
+		if ok && r != nil && r.flags&rowGone != 0 {
+			lower[i] = true
+		}
+	}
+	if len(lower) == 0 {
+		return false, nil
+	}
+	tags, err := v.lowerTags(v.ss.seenTags, lower)
+	if err != nil {
+		return false, err
+	}
+	v.ss.seenTags = tags
+	return true, nil
 }
 
 // withheldTag is what the session keeps of a device tag withholding found

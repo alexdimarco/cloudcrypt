@@ -1,0 +1,1711 @@
+// Copyright 2026 DiMarco Technology Solutions Inc
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+package engine
+
+// Sub-step 11 of the slice 4 plan (accepting the folder, its 4.8 and design
+// 7.7), from its prototype, revised (revise-11-12) on a scratch copy of
+// 8f26e92, sub-step 8 part 3, with the findings of the two checks of the
+// accept-whole design folded in: the plan and its digest, steps 0 to 6 and
+// 9, step 1 against anchors as saved or seeded from the stored copies with
+// M2R-5, the key half of step 7 (anchors and keyfiles rebuilt), the
+// accepted list within its budget with PendingAccepted and AckAccepted; and
+// the step7 prototype's two fixes of the revision, the per-row maps and
+// S4-7's session trust (the main Claude session's decisions J14 and J16 of
+// 2026-12-15). Ported onto sub-steps 8 to 10 on 2026-12-15: the other-vault
+// fact is the session's (Vault.otherVault). Not here: the other half of
+// step 7 (seen/xx, seen/tags, own, refused, accepted and the manifest
+// rebuilt), refused before any write; and sub-step 9's unpublished rebuild
+// (rebuildInSession): AcceptFolder ends with rebuild and publishView.
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/alexdimarco/cloudcrypt/internal/format"
+	"github.com/alexdimarco/cloudcrypt/internal/seal"
+	"github.com/alexdimarco/cloudcrypt/internal/state"
+	"github.com/alexdimarco/cloudcrypt/internal/store"
+	"github.com/alexdimarco/cloudcrypt/internal/wire"
+)
+
+// AcceptPlan is what accepting the folder would do (design 7.7; the slice
+// 4 plan's 4.8), which M4 shows before the person types the phrase.
+type AcceptPlan struct {
+	// Digest covers every fact below and every item behind the counts of
+	// the lists cut short; AcceptFolder computes it again (ErrPlanChanged).
+	Digest [32]byte
+	// Marks are the recorded marks and the folder's (7.1).
+	Marks MarksView
+	// Missing lists the seen segments the acceptance drops: missing, or not
+	// delivered for Limits.Grace (F-222), at most planListCap, oldest first,
+	// MissingMore counting the rest [judgement: the cap of Status's list].
+	Missing     []SegmentRef
+	MissingMore int
+	// StillArriving counts the seen segments not delivered for less than
+	// Limits.Grace, which the acceptance keeps, and StillArrivingUntil is
+	// when the first of their graces ends, after which the view may turn
+	// report-only again (finding plan-hides-what-comes-back) [judgement:
+	// the names].
+	StillArriving      int
+	StillArrivingUntil time.Time
+	// Unreadable lists the key files that cannot be authenticated and would
+	// Lock, each with its reason: the files the acceptance sets aside, those
+	// past S4-11's cap of rows of keys/ included, at most planListCap of
+	// them, UnreadableMore counting the rest [judgement: the name].
+	Unreadable     []KeyFileIssue
+	UnreadableMore int
+	// WriteBack lists, for each current key, its newest recorded key file
+	// when it left the folder or counts as missing (M2R-6).
+	WriteBack []WriteBackItem
+	// Damaged lists the durable state files that loaded damaged in both
+	// copies, or of a newer schema, with what accepting rebuilds.
+	Damaged []DamagedFile
+	// Nodes lists the nodes that hold a version the acceptance drops, any
+	// of which may show an older version again as a conflict copy (M2R-48),
+	// the smallest planListCap of them, NodesMore counting the dropped
+	// versions of the nodes not listed [judgement: versions, not nodes, so
+	// that planning holds no set of every node (step7 prototype; finding
+	// per-row-maps-break-q3)].
+	Nodes     []format.NodeID
+	NodesMore int
+}
+
+// planListCap is the most segments and nodes a plan lists [judgement:
+// Status's report-only list of sub-step 8].
+const planListCap = 1024
+
+// MarksView is the recorded marks and the folder's (7.1, 7.7).
+type MarksView struct {
+	MarkFileGen   uint64
+	MarkKeyGen    uint32
+	FolderFileGen uint64
+	FolderKeyGen  uint32
+}
+
+// KeyFileIssue is a key file that cannot be authenticated and would Lock,
+// and why (F-082, F-165, F-191, F-224).
+type KeyFileIssue struct {
+	KeyFile wire.ObjectID
+	Reason  StopReason
+}
+
+// WriteBackItem is a current key's newest key file that step 2 writes back
+// (M2R-6): OtherName when its correct name holds other bytes past the
+// grace, so it goes under a restored name; NoCopy when keyfiles holds no
+// copy of it, so it cannot be written back [judgement].
+type WriteBackItem struct {
+	KeyID     [16]byte
+	FileGen   uint64
+	KeyFile   wire.ObjectID
+	OtherName bool
+	NoCopy    bool
+}
+
+// DamagedFile is a durable state file that loaded damaged in both copies
+// (Rebuilt: accepting rebuilds it, as design 7.7's table says) or of a
+// newer schema (Newer: accepting refuses, only a newer build reads it)
+// [judgement: the prototype names the state file, never a vault file].
+type DamagedFile struct {
+	Name  string
+	Newer bool
+}
+
+// AcceptResult lists the versions that left the view, own versions first
+// (M2-D47, M2R-9), and the segments whose versions are unknown.
+type AcceptResult struct {
+	Versions []AcceptedVersion
+	Unknown  []AcceptedSegment
+	// Incomplete: the list holds as many segments in Unknown as its budget
+	// allows (acceptedBudget), so segments that left the view may be named
+	// nowhere; M3 then compares the whole mirror with the view before it
+	// confirms anything [judgement: the name, and the rule, are the
+	// owner's to confirm with the budget].
+	Incomplete bool
+}
+
+// acceptedBudget is what the accepted list holds at most (the slice 4 plan's
+// 5.7, lowered to fit decision Q3; finding accepted-list-memory-over-q3):
+// versions, and segments with their versions unknown. Past the versions, a
+// segment's versions go whole into Unknown, own segments first; past the
+// segments, the result is Incomplete.
+type acceptedBudget struct {
+	versions, unknown int
+}
+
+// AcceptedVersion is one version that left the view (M2R-9).
+type AcceptedVersion struct {
+	Version format.VersionID
+	Node    format.NodeID
+	Kind    format.RecordKind
+	Own     bool
+}
+
+// AcceptedSegment is a segment that left the view with its versions unknown
+// (M2R-9's residual).
+type AcceptedSegment struct {
+	ObjectID wire.ObjectID
+	Tag      [16]byte
+	Seq      uint64
+}
+
+// ErrUncheckable: AcceptFolder cannot check the unlocker against this
+// device's records of its keys: they are damaged and no recorded key file
+// of a current key can be read (keyBinding.blind), or a key-file pass of
+// this session ran so (keyPass.blind), so accepting would record what was
+// never checked (the main Claude session's decision (3) of 2026-12-14).
+// PROTOTYPE of the accept-whole design's open item 1 [judgement: the name
+// and the text are the main Claude session's to confirm].
+var ErrUncheckable = errors.New("engine: this device cannot check the key against its own records of the vault's keys")
+
+// maxSetAside is Rule E's budget of set-aside entries (the plan's 5.4).
+var maxSetAside = 16384
+
+// The reason codes of a set-aside entry (state.SetAside.Reason).
+const (
+	asideNewKey  uint8 = 1
+	asideWeaker  uint8 = 2
+	asideOther   uint8 = 3
+	writeBackTry       = 4
+)
+
+// planned is what one look at the folder gives an acceptance: the plan
+// and what its steps act on.
+type planned struct {
+	plan       AcceptPlan
+	otherVault bool
+	// dropped: the rows the acceptance makes gone, by object id, ascending.
+	dropped []wire.ObjectID
+	// aside: the key files to set aside, by SHA-256, with their reason:
+	// every file of keys/ that would Lock, past S4-11's cap of rows too, up
+	// to Rule E's budget and one more (readKeysForAccept).
+	aside map[[sha256.Size]byte]uint8
+	// left: the set-aside entries whose file has left the folder (S4-12).
+	left map[[sha256.Size]byte]bool
+	// gone: the anchors entries whose file is gone or counts as missing.
+	gone map[[sha256.Size]byte]bool
+	// lockCount counts every file of keys/ that would Lock, aside's and
+	// those past Rule E's budget.
+	lockCount int
+	// copies are the keyfiles copies as step 0 loaded them, nil when
+	// keyfiles loaded damaged or newer (noted then, S4-7): the binding's
+	// stored copies, step 2's bytes and, when anchors is lost, the anchors
+	// step 1 seeds.
+	copies [][]byte
+}
+
+// PlanAcceptFolder looks at the folder as a refresh with a full listing
+// does, and returns what accepting it would do (design 7.7). It writes
+// nothing to the vault folder; it refuses with ErrOtherVault when the
+// folder holds another vault (M2R-26).
+func (v *Vault) PlanAcceptFolder(ctx context.Context) (p AcceptPlan, err error) {
+	v.gate.Lock()
+	defer v.gate.Unlock()
+	if v.closed {
+		return AcceptPlan{}, ErrClosed
+	}
+	defer func() { v.noteFailure(err) }()
+	if err := ctx.Err(); err != nil {
+		return AcceptPlan{}, err
+	}
+	live, stop := v.living(ctx)
+	defer stop()
+	pl, err := v.planNow(live)
+	if err != nil {
+		return AcceptPlan{}, err
+	}
+	if pl.otherVault {
+		return AcceptPlan{}, ErrOtherVault
+	}
+	return pl.plan, nil
+}
+
+// planNow refreshes with a full reading of keys/ and a full listing of
+// log/ and packs/, then builds the plan from what the session holds.
+func (v *Vault) planNow(ctx context.Context) (*planned, error) {
+	now := v.o.Clock.Now()
+	aside, err := v.layoutStoodIn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(aside) > 0 {
+		return nil, fmt.Errorf("%w: accepting needs every folder of the vault", ErrLayout)
+	}
+	v.keys.lastFull = time.Time{}
+	v.list.fullNext = true
+	if _, err := v.refreshKeys(ctx, now); err != nil {
+		return nil, err
+	}
+	if _, err := v.refreshFolder(ctx, now, false, nil); err != nil {
+		return nil, err
+	}
+	return v.buildPlan(ctx, now)
+}
+
+// buildPlan builds the plan from the session's state after planNow's
+// refresh.
+func (v *Vault) buildPlan(ctx context.Context, now time.Time) (*planned, error) {
+	pl := &planned{aside: map[[sha256.Size]byte]uint8{}, left: map[[sha256.Size]byte]bool{}, gone: map[[sha256.Size]byte]bool{}}
+	f := v.facts.Load()
+	pl.otherVault = v.otherVault
+	p := &pl.plan
+	p.Marks = MarksView{MarkFileGen: v.anchors.MarkFileGen, MarkKeyGen: v.anchors.MarkKeyGen}
+	if f != nil && f.older != nil {
+		p.Marks.FolderFileGen, p.Marks.FolderKeyGen = f.older.FolderFileGen, f.older.FolderKeyGen
+	} else {
+		p.Marks.FolderFileGen, p.Marks.FolderKeyGen = v.anchors.MarkFileGen, v.anchors.MarkKeyGen
+	}
+	kr, err := v.readKeysForAccept(ctx)
+	if err != nil {
+		return nil, err
+	}
+	pl.aside, pl.lockCount = kr.lock, kr.count
+	for i, sum := range sortedSHAs(mapsBool(kr.lock)) {
+		if i == planListCap {
+			break
+		}
+		p.Unreadable = append(p.Unreadable, KeyFileIssue{KeyFile: wire.ObjectID(sum[:wire.ObjectIDSize]), Reason: stopOf(kr.lock[sum])})
+	}
+	p.UnreadableMore = kr.count - len(p.Unreadable)
+	for _, s := range v.anchors.SetAside {
+		if !s.AbsentWhenSetAside && !kr.present[s.SHA256] {
+			pl.left[s.SHA256] = true
+		}
+	}
+	// The durable files the plan reads (4.8: the damaged durable files,
+	// accepted included) are loaded now, so damage found here is noted,
+	// listed and stops the vault (S4-7) before the person types anything
+	// (finding keyfiles-damage-found-by-accept).
+	kf, err := v.ss.dir.LoadKeyFiles()
+	if err := v.noteLoad("keyfiles", err); err != nil {
+		return nil, err
+	}
+	if kf != nil && err == nil {
+		pl.copies = kf.Files
+	}
+	if _, err := v.ss.dir.LoadAccepted(); err != nil {
+		if err := v.noteLoad("accepted", err); err != nil {
+			return nil, err
+		}
+	}
+	present := v.presentKeySHAs()
+	wb, gone := v.writeBackItems(now, v.anchors, present, pl.copies)
+	p.WriteBack, pl.gone = wb, gone
+	for _, n := range v.ss.damaged {
+		p.Damaged = append(p.Damaged, DamagedFile{Name: n})
+	}
+	for _, n := range v.ss.newer {
+		p.Damaged = append(p.Damaged, DamagedFile{Name: n, Newer: true})
+	}
+	missing := v.countingRows()
+	pl.dropped = missing
+	p.StillArriving, p.StillArrivingUntil = v.stillArriving()
+	// Each dropped row's tag and sequence number come from the seen set in
+	// memory, as the sentinel's judge takes them, never from the seen
+	// entries of every dropped row (step7 prototype; findings
+	// per-row-maps-break-q3 and accept-holds-every-dropped-seen-entry).
+	for _, id := range missing[:min(len(missing), planListCap)] {
+		r := v.seen.row(id)
+		p.Missing = append(p.Missing, SegmentRef{Tag: v.seen.tag(r), Seq: r.seq, ObjectID: id})
+	}
+	p.MissingMore = len(missing) - len(p.Missing)
+	nl := newNodeList(planListCap)
+	for _, id := range missing {
+		fs, err := v.ss.dir.LoadFacts(id)
+		if err != nil || fs == nil {
+			continue
+		}
+		for _, r := range fs.Records {
+			nl.add(format.NodeID(r.Node))
+		}
+	}
+	p.Nodes, p.NodesMore = nl.nodes, nl.more
+	p.Digest = planDigest(v.vaultID, pl)
+	return pl, nil
+}
+
+// nodeList keeps the smallest distinct nodes it is given, at most n of them,
+// in ascending order, with how many versions name each, and counts in more
+// the versions whose node it does not keep, so planning holds no set of
+// every node of the dropped versions (step7 prototype; finding
+// per-row-maps-break-q3: about 40 bytes a node, 7.56 MiB at 200,000
+// nodes) [judgement: NodesMore counts versions, not nodes, since counting
+// distinct nodes needs them all].
+type nodeList struct {
+	n      int
+	nodes  []format.NodeID
+	counts []int
+	more   int
+}
+
+func newNodeList(n int) *nodeList {
+	return &nodeList{n: n, nodes: make([]format.NodeID, 0, n+1), counts: make([]int, 0, n+1)}
+}
+
+// add counts one version of node id.
+func (l *nodeList) add(id format.NodeID) {
+	i, found := slices.BinarySearchFunc(l.nodes, id, func(a, b format.NodeID) int { return bytes.Compare(a[:], b[:]) })
+	switch {
+	case found:
+		l.counts[i]++
+		return
+	case len(l.nodes) == l.n && i == l.n:
+		l.more++
+		return
+	case len(l.nodes) == l.n:
+		l.more += l.counts[l.n-1]
+		l.nodes, l.counts = l.nodes[:l.n-1], l.counts[:l.n-1]
+	}
+	l.nodes = slices.Insert(l.nodes, i, id)
+	l.counts = slices.Insert(l.counts, i, 1)
+}
+
+// keysReading is what an acceptance's own reading of keys/ finds (the slice
+// 4 plan's 4.8 step 3 and S4-12; PROTOTYPE of the revision of sub-step 11,
+// findings flood-past-key-cap-never-clears,
+// folded-locking-files-never-set-aside and
+// set-aside-entry-dropped-while-not-delivered of the checks of the
+// accept-whole design): lock holds, by SHA-256 and with its reason code,
+// every file of keys/ that would Lock by locked()'s rule, past S4-11's cap
+// of rows too, at most Rule E's budget and one more, count counting them
+// all; present holds the set-aside entries whose file is still in keys/,
+// delivered with that SHA-256, or listed at a name that fits F-015 and
+// claims its object id while not delivered or not ready (F-018).
+type keysReading struct {
+	lock    map[[sha256.Size]byte]uint8
+	count   int
+	present map[[sha256.Size]byte]bool
+}
+
+// readKeysForAccept reads every file of keys/ once, one at a time, as
+// readKeys does (the cost is time, not memory: R5, R8), and judges each by
+// locked()'s rule with the session's knowledge: a file of another build
+// (F-027, F-030), whatever its vault, Locks; a parsed key file of the vault
+// that this device does not record and the session did not authenticate
+// Locks when its unverified fileGen is above the recorded mark or its key
+// generation above the current key generation (F-082, F-224 without the
+// hold), with the weaker-settings reason when F-076 refused its password
+// slot (F-191). A set-aside file Locks nothing (F-225). It holds at most
+// Rule E's budget and one more SHA-256s of such files, and the set-aside
+// entries found, so a keys/ that someone filled costs no more memory than
+// the list it may give [judgement]. It stops between two files once ctx or
+// the session has ended (Vault.ended).
+func (v *Vault) readKeysForAccept(ctx context.Context) (*keysReading, error) {
+	stop := func() error { return v.ended(ctx) }
+	rec := recordedOf(v.anchors)
+	aside := setAsideOf(v.anchors)
+	byID := map[wire.ObjectID][sha256.Size]byte{}
+	for _, s := range v.anchors.SetAside {
+		if s.SHA256 != ([sha256.Size]byte{}) {
+			byID[wire.ObjectID(s.ObjectID)] = s.SHA256
+		}
+	}
+	mark, cur := v.anchors.MarkFileGen, curKeyGenOf(v.anchors)
+	kr := &keysReading{lock: map[[sha256.Size]byte]uint8{}, present: map[[sha256.Size]byte]bool{}}
+	err := listKeys(ctx, stop, v.s, func(it store.Item) error {
+		row, ok, err := readKeyRow(ctx, stop, v.s, it, v.o.Floor)
+		if err != nil || !ok {
+			return err
+		}
+		if row.arriving() {
+			if sum, ok := byID[row.nameID]; ok && row.fits {
+				kr.present[sum] = true
+			}
+			return nil
+		}
+		if aside[row.sha] {
+			kr.present[row.sha] = true
+			return nil
+		}
+		var reason uint8
+		switch {
+		case row.class == keyOtherBuild:
+			reason = asideOther
+		case row.class == keyParsed && row.hdr.VaultID == v.vaultID && !rec.sha[row.sha] && !v.keys.authenticated(row.sha) &&
+			(row.hdr.FileGen > mark || row.hdr.KeyGen > cur):
+			reason = asideNewKey
+			if row.pwRefused {
+				reason = asideWeaker
+			}
+		default:
+			return nil
+		}
+		if _, ok := kr.lock[row.sha]; ok {
+			return nil
+		}
+		kr.count++
+		if len(kr.lock) <= maxSetAside {
+			kr.lock[row.sha] = reason
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("engine: reading keys/: %w", err)
+	}
+	return kr, nil
+}
+
+// curKeyGenOf returns the current key generation that a records (F-221):
+// the smallest key generation among its entries of keys not superseded, as
+// keyPass.decide computes it.
+func curKeyGenOf(a *state.Anchors) uint32 {
+	sup := setOf(a.Superseded)
+	var cur uint32
+	first := true
+	for _, e := range a.Entries {
+		if sup[e.KeyID] {
+			continue
+		}
+		if first || e.KeyGen < cur {
+			cur, first = e.KeyGen, false
+		}
+	}
+	return cur
+}
+
+// stopOf returns the Locked reason of a set-aside reason code.
+func stopOf(code uint8) StopReason {
+	switch code {
+	case asideWeaker:
+		return StopLockedWeakerSettings
+	case asideOther:
+		return StopLockedOtherBuild
+	}
+	return StopLockedNewKey
+}
+
+// presentKeySHAs returns the SHA-256 of each file of keys/ that the last
+// reading read whole: parsed, of another build, or refused.
+func (v *Vault) presentKeySHAs() map[[sha256.Size]byte]bool {
+	m := map[[sha256.Size]byte]bool{}
+	for i := range v.keys.rows {
+		if r := &v.keys.rows[i]; !r.arriving() {
+			m[r.sha] = true
+		}
+	}
+	return m
+}
+
+// writeBackItems returns, for each current key, its newest recorded key
+// file when it neither is in keys/ nor counts as present while it arrives
+// (olderVault's rule, M2-D64), and the anchors entries whose file is gone
+// from the folder or counts as missing (step 4).
+func (v *Vault) writeBackItems(now time.Time, a *state.Anchors, present map[[sha256.Size]byte]bool, copies [][]byte) ([]WriteBackItem, map[[sha256.Size]byte]bool) {
+	copied := map[[sha256.Size]byte]bool{}
+	for _, c := range copies {
+		copied[sha256.Sum256(c)] = true
+	}
+	sup := setOf(a.Superseded)
+	first := v.ss.firstSeen()
+	arriving := map[wire.ObjectID]bool{}
+	atName := map[string]bool{}
+	for i := range v.keys.rows {
+		r := &v.keys.rows[i]
+		atName[r.name] = true
+		if r.arriving() && r.fits && now.Sub(time.Unix(0, first["keys/"+r.name])) < v.o.Limits.Grace {
+			arriving[r.nameID] = true
+		}
+	}
+	counts := func(e *state.KeyFileEntry) bool { return present[e.SHA256] || arriving[e.ObjectID()] }
+	gone := map[[sha256.Size]byte]bool{}
+	newest := map[[16]byte]*state.KeyFileEntry{}
+	for i := range a.Entries {
+		e := &a.Entries[i]
+		if !counts(e) {
+			gone[e.SHA256] = true
+		}
+		if sup[e.KeyID] {
+			continue
+		}
+		if n := newest[e.KeyID]; n == nil || e.FileGen > n.FileGen || (e.FileGen == n.FileGen && bytes.Compare(e.SHA256[:], n.SHA256[:]) > 0) {
+			newest[e.KeyID] = e
+		}
+	}
+	var items []WriteBackItem
+	for id, e := range newest {
+		if counts(e) {
+			continue
+		}
+		name := strings.TrimPrefix(format.KeyFilePath(e.FileGen, wire.ObjectID(e.ObjectID())), "keys/")
+		items = append(items, WriteBackItem{KeyID: id, FileGen: e.FileGen, KeyFile: wire.ObjectID(e.ObjectID()), OtherName: atName[name], NoCopy: !copied[e.SHA256]})
+	}
+	slices.SortFunc(items, func(a, b WriteBackItem) int { return bytes.Compare(a.KeyID[:], b.KeyID[:]) })
+	return items, gone
+}
+
+// countingRows returns the rows of the seen set that the sentinel's last
+// verdict counts toward report-only (rowCounts; sub-step 8's judge), in
+// ascending object id: a segment missing, or not delivered for
+// Limits.Grace since its first-missing time. planNow's full listing has
+// just judged them. A row still within its grace is kept, so its segment
+// merges if it arrives whole (the accept-whole design's open item 8).
+func (v *Vault) countingRows() []wire.ObjectID {
+	var out []wire.ObjectID
+	v.seen.each(func(r *seenRow) {
+		if r.flags&(rowCounts|rowGone) == rowCounts {
+			out = append(out, r.id)
+		}
+	})
+	slices.SortFunc(out, func(a, b wire.ObjectID) int { return bytes.Compare(a[:], b[:]) })
+	return out
+}
+
+// stillArriving counts the seen rows the sentinel's last verdict found
+// not delivered and does not count yet, within Limits.Grace of their
+// first-missing time, which the acceptance keeps, and returns when the
+// first of their graces ends.
+func (v *Vault) stillArriving() (n int, until time.Time) {
+	var first int64
+	for b := range v.seen.shards {
+		sh := &v.seen.shards[b]
+		for i := range sh.rows {
+			r := &sh.rows[i]
+			t := v.sent.timeOf(byte(b), i)
+			if t == 0 || r.flags&(rowGone|rowCounts) != 0 {
+				continue
+			}
+			n++
+			if first == 0 || t < first {
+				first = t
+			}
+		}
+	}
+	if n > 0 {
+		until = time.Unix(0, first).Add(v.o.Limits.Grace).UTC()
+	}
+	return n, until
+}
+
+// planDigest is the SHA-256 of a canonical encoding of the plan's facts and
+// of every item behind its cut lists: the vault id, the marks, each dropped
+// row, each key file to set aside with its reason, each set-aside entry
+// that left, each entry gone, each write-back item, each damaged file, and
+// the nodes listed with the count of the other versions. The nodes behind
+// that count come from the facts files of the dropped rows, which are
+// written once (M2R-9), so the dropped rows cover them (step7 prototype;
+// finding per-row-maps-break-q3) [judgement].
+func planDigest(vault [16]byte, pl *planned) [32]byte {
+	h := sha256.New()
+	var b [8]byte
+	u64 := func(x uint64) { binary.BigEndian.PutUint64(b[:], x); h.Write(b[:]) }
+	h.Write([]byte("cloudcrypt accept plan 1\x00"))
+	h.Write(vault[:])
+	p := &pl.plan
+	u64(p.Marks.MarkFileGen)
+	u64(uint64(p.Marks.MarkKeyGen))
+	u64(p.Marks.FolderFileGen)
+	u64(uint64(p.Marks.FolderKeyGen))
+	u64(uint64(len(pl.dropped)))
+	for _, id := range pl.dropped {
+		h.Write(id[:])
+	}
+	shas := func(m map[[sha256.Size]byte]bool) {
+		keys := make([][sha256.Size]byte, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		slices.SortFunc(keys, func(a, b [sha256.Size]byte) int { return bytes.Compare(a[:], b[:]) })
+		u64(uint64(len(keys)))
+		for _, k := range keys {
+			h.Write(k[:])
+		}
+	}
+	asideKeys := map[[sha256.Size]byte]bool{}
+	for k := range pl.aside {
+		asideKeys[k] = true
+	}
+	shas(asideKeys)
+	for _, k := range sortedSHAs(asideKeys) {
+		h.Write([]byte{pl.aside[k]})
+	}
+	u64(uint64(pl.lockCount))
+	shas(pl.left)
+	shas(pl.gone)
+	u64(uint64(len(p.WriteBack)))
+	for _, w := range p.WriteBack {
+		h.Write(w.KeyID[:])
+		u64(w.FileGen)
+		h.Write(w.KeyFile[:])
+		h.Write([]byte{boolByte(w.OtherName), boolByte(w.NoCopy)})
+	}
+	u64(uint64(len(p.Damaged)))
+	for _, d := range p.Damaged {
+		h.Write([]byte(d.Name))
+		h.Write([]byte{0, boolByte(d.Newer)})
+	}
+	u64(uint64(len(p.Nodes)))
+	for _, n := range p.Nodes {
+		h.Write(n[:])
+	}
+	u64(uint64(p.NodesMore))
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
+}
+
+func sortedSHAs(m map[[sha256.Size]byte]bool) [][sha256.Size]byte {
+	keys := make([][sha256.Size]byte, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.SortFunc(keys, func(a, b [sha256.Size]byte) int { return bytes.Compare(a[:], b[:]) })
+	return keys
+}
+
+func boolByte(b bool) byte {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// noteLoad notes, once, that an acceptance's own load of the durable state
+// file name gave err (sessionState.note): a file damaged in both copies or
+// of a newer schema starts S4-7 then, and the stop is the session's at once
+// (noteStateBad), so the plan lists it and Status shows it (finding
+// keyfiles-damage-found-by-accept). Any other error stops the call.
+func (v *Vault) noteLoad(name string, err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case !errors.Is(err, state.ErrDamaged) && !errors.Is(err, state.ErrNewer):
+		return failed(fmt.Errorf("engine: loading %s of this device's state: %w", name, err), true)
+	case slices.Contains(v.ss.damaged, name), slices.Contains(v.ss.newer, name):
+		return nil
+	}
+	if err := v.ss.note(name, true, err); err != nil {
+		return err
+	}
+	if name == "anchors" && errors.Is(err, state.ErrDamaged) {
+		v.ss.anchorsLost = true
+	}
+	v.noteStateBad(false)
+	return nil
+}
+
+// keyStateFiles are the durable files the key half of step 7 rebuilds
+// (keyStateRebuild); PROTOTYPE: the rest of step 7 is not prototyped.
+var keyStateFiles = []string{"anchors", "keyfiles"}
+
+// stateRefusal refuses an acceptance before step 1 when this device's state
+// holds what accepting cannot rebuild: a durable file of a newer schema,
+// which only a newer build reads (design 6.1; the accept-whole design's open
+// item 3), with an error wrapping state.ErrNewer; and, in this PROTOTYPE, a
+// damaged durable file other than anchors and keyfiles, whose rebuild is
+// the other half of step 7.
+func (v *Vault) stateRefusal() error {
+	var newer, other []string
+	for _, n := range v.ss.newer {
+		if n != "timers" && !strings.HasPrefix(n, "sentinel/") {
+			newer = append(newer, n)
+		}
+	}
+	if len(newer) > 0 {
+		return fmt.Errorf("engine: accepting the folder: %s of this device's state needs a newer CloudCrypt: %w", strings.Join(newer, ", "), state.ErrNewer)
+	}
+	for _, n := range v.ss.damaged {
+		if !slices.Contains(keyStateFiles, n) {
+			other = append(other, n)
+		}
+	}
+	if len(other) > 0 {
+		return fmt.Errorf("engine: PROTOTYPE: rebuilding %s is the other half of step 7, not prototyped", strings.Join(other, ", "))
+	}
+	return nil
+}
+
+// AcceptFolder accepts the folder as plan p showed it (design 7.7; the
+// slice 4 plan's 4.8; F-226), with a fresh unlock u, in the plan's order:
+// step 0 refuses a saved key (ErrFreshUnlock), plans again (ErrOtherVault,
+// ErrPlanChanged), and refuses state it cannot rebuild (stateRefusal);
+// step 1 authenticates u as Open does, against anchors as last saved, or
+// seeded from the stored copies when anchors must be rebuilt, under the
+// binding of a key id to its key as built (acceptUnlock); steps 3 to 6 are
+// computed and checked before anything is written; then step 2 writes back
+// the current keys' newest key files (ErrWriteBack, nothing else changed),
+// and state is saved in the order of the plan's 3.5: when anchors or
+// keyfiles must be rebuilt (S4-7), the key half of step 7 rebuilds both
+// before anything else is saved (keyStateRebuild). PROTOTYPE: the rest of
+// step 7 refuses.
+func (v *Vault) AcceptFolder(ctx context.Context, u Unlocker, p AcceptPlan) (res AcceptResult, err error) {
+	if err := u.check(); err != nil {
+		return AcceptResult{}, err
+	}
+	if u.VaultKey != nil {
+		return AcceptResult{}, ErrFreshUnlock
+	}
+	v.gate.Lock()
+	defer v.gate.Unlock()
+	if v.closed {
+		return AcceptResult{}, ErrClosed
+	}
+	defer func() { v.noteFailure(err) }()
+	if err := ctx.Err(); err != nil {
+		return AcceptResult{}, err
+	}
+	switch {
+	case u.VaultID != ([16]byte{}) && u.VaultID != v.vaultID:
+		return AcceptResult{}, errUnlockOtherVault
+	case u.RecoveryKey != nil && !u.RecoveryKey.BelongsTo(v.vaultID):
+		return AcceptResult{}, format.ErrRecoveryKeyOtherVault
+	}
+	live, stop := v.living(ctx)
+	defer stop()
+	// Step 0.
+	pl, err := v.planNow(live)
+	if err != nil {
+		return AcceptResult{}, err
+	}
+	if pl.otherVault {
+		return AcceptResult{}, ErrOtherVault
+	}
+	if pl.plan.Digest != p.Digest {
+		return AcceptResult{}, ErrPlanChanged
+	}
+	if err := v.stateRefusal(); err != nil {
+		return AcceptResult{}, err
+	}
+	// Step 1.
+	now := v.o.Clock.Now()
+	ap, err := v.acceptUnlock(ctx, live, u, now, pl.copies)
+	if err != nil {
+		return AcceptResult{}, err
+	}
+	// The pass's ring is its own: it is wiped as AcceptFolder returns, and
+	// on success u's key joins the session's ring, as at a successful Unlock.
+	defer func() { ap.ring.wipe(); ap.key.Wipe() }()
+	pass := ap.res
+	rebuild := v.ss.durableBad
+	// Steps 3 and 4, computed from the pass, then checked.
+	a := cloneAnchors(pass.anchors)
+	if ap.seeded {
+		a = rebuiltAnchors(a, ap.ks, pass, now)
+	}
+	keep, aside, err := v.setAsideFrom(ap, pl, now)
+	if err != nil {
+		return AcceptResult{}, err
+	}
+	a.SetAside = append(keep, aside...)
+	for i := range a.Entries {
+		if pl.gone[a.Entries[i].SHA256] {
+			a.Entries[i].AcceptedGone = true
+		}
+	}
+	// Step 5's list, computed before anything is written.
+	acc, err := v.acceptedList(live, pl.dropped, now)
+	if err != nil {
+		return AcceptResult{}, err
+	}
+	// Step 2: the write-back, before any state write. From here on what was
+	// written stays, and the next Open repairs a crash between two writes
+	// (the plan's 3.5).
+	written, err := v.writeBack(live, now, pass, pl.copies)
+	if err != nil {
+		return AcceptResult{}, err
+	}
+	for i := range a.Entries {
+		if written[a.Entries[i].SHA256] {
+			a.Entries[i].AcceptedGone = false
+		}
+	}
+	marks(a, setOf(a.Superseded), v.presentAfter(written))
+	// Persist (the plan's 3.5): keyfiles copies, then anchors. The session's
+	// own key session is the one told what keyfiles now holds, so its next
+	// pass gathers no copy twice (finding accept-new-key-wedges-session).
+	if rebuild {
+		// After an acceptance in a session where S4-7 held, the session goes
+		// on with step 1's key session and ring alone, and its own ring is
+		// wiped as AcceptFolder returns, so nothing that a pass of the
+		// session trusted while anchors was lost, or keyfiles could not
+		// check, is recorded by its next pass or given for the keychain
+		// (step7 prototype; finding s4-7-carry-reachable-before-m7). The
+		// swap comes before the rebuild's saves, so the key session that
+		// goes on is the one told what keyfiles holds.
+		v.keys, v.ring, ap.ring = ap.ks, ap.ring, v.ring
+		if err := v.keyStateRebuild(live, a, pl.copies); err != nil {
+			return AcceptResult{}, err
+		}
+	} else {
+		pass.anchors, pass.anchorsChanged = a, true
+		if err := v.ss.saveKeys(v.keys, pass); err != nil {
+			return AcceptResult{}, err
+		}
+	}
+	v.anchors = a
+	v.ring.root(ap.keyID, &ap.key)
+	// keyfiles' copies, up to about 10 MiB (the plan's 5.5), are held only
+	// while they are used (its 2.5), not through the tree's rebuild.
+	pl.copies = nil
+	// accepted, two copies, before the seen set changes; written only when
+	// this acceptance adds to it [judgement: no empty durable file].
+	if acc.added {
+		if err := v.ss.dir.SaveAccepted(&acc.Accepted); err != nil {
+			return AcceptResult{}, failed(fmt.Errorf("engine: saving accepted: %w", err), false)
+		}
+	}
+	// Step 6: the seen reset, then seen/tags.
+	if err := v.resetSeen(pl.dropped, acc.own); err != nil {
+		return AcceptResult{}, err
+	}
+	if rebuild {
+		if err := v.ss.dir.RebuildManifest(); err != nil {
+			return AcceptResult{}, failed(fmt.Errorf("engine: rebuilding the manifest: %w", err), false)
+		}
+	}
+	// The result is made once, and the list in state's form dropped, before
+	// the tree is rebuilt (finding accept-memory-past-q3).
+	result := resultOf(&acc.Accepted, v.o.acceptBudget())
+	acc = nil
+	// The session's own key-file pass, on the anchors accepted, gives the
+	// facts Status reports (Locked, an older vault, the set-aside list).
+	if _, err := v.refreshKeys(live, now); err != nil {
+		return AcceptResult{}, err
+	}
+	// The tree is rebuilt from the rows kept. PROTOTYPE: sub-step 9
+	// unpublishes first (LR-13) and writes the cache.
+	if err := v.rebuild(live); err != nil {
+		return AcceptResult{}, err
+	}
+	v.publishView(v.tree)
+	return result, nil
+}
+
+// acceptPass is step 1's result: the pass, on a key session and a ring of
+// its own, the key u opened, and its id; seeded says the pass began with
+// anchors seeded from the stored copies, anchors being lost.
+type acceptPass struct {
+	res    *passResult
+	ks     *keySession
+	ring   *keyRing
+	keyID  [16]byte
+	key    seal.Key
+	seeded bool
+}
+
+// storedAnchors returns the anchors step 1 checks the unlocker against
+// (finding step1-anchors-not-as-saved): the session's while no durable
+// file is damaged or newer, every pass's anchors being saved before it is
+// the session's; else anchors as last saved, loaded now, whatever Open
+// loaded and whenever S4-7 began; and when anchors must be rebuilt (M2R-25),
+// anchors seeded from the keyfiles copies, each copy's entry taken from its
+// header, which is trusted local state that may only refuse (design 6.4),
+// so that the copies bind their key ids before the unlocker is tried (the
+// note of 2026-12-14 beside the plan's 4.8 step 1; finding
+// step1-binding-before-seeding). With keyfiles lost too, the seeded anchors
+// record nothing.
+func (v *Vault) storedAnchors(copies [][]byte) (a *state.Anchors, seeded bool, err error) {
+	if !v.ss.durableBad {
+		return v.anchors, false, nil
+	}
+	if !v.ss.anchorsLost {
+		loaded, err := v.ss.dir.LoadAnchors()
+		if err == nil {
+			if loaded == nil {
+				loaded = &state.Anchors{}
+			}
+			return loaded, false, nil
+		}
+		if err := v.noteLoad("anchors", err); err != nil {
+			return nil, false, err
+		}
+		if !v.ss.anchorsLost {
+			return nil, false, fmt.Errorf("engine: loading anchors: %w", err)
+		}
+	}
+	a = &state.Anchors{VaultID: v.vaultID}
+	for _, c := range copies {
+		kf, err := format.ParseKeyFile(c, v.o.Floor)
+		if err != nil || kf.Unverified.VaultID != v.vaultID {
+			continue
+		}
+		h := &kf.Unverified
+		a.Entries = append(a.Entries, state.KeyFileEntry{SHA256: sha256.Sum256(c), FileGen: h.FileGen, KeyID: h.KeyID, KeyGen: h.KeyGen, MinWriter: h.MinWriter})
+	}
+	return a, true, nil
+}
+
+// acceptUnlock is step 1, as Open runs it, never as the session holds its
+// keys: u is tried on the key files of keys/ of the vault, then on the
+// stored copies of the current keys' key files that keys/ does not hold,
+// under the binding of a key id to its key as built (keyBinding,
+// opener.unlockOwn), against the anchors step 1 checks against
+// (storedAnchors), with no key of the session; then a key-file pass runs on
+// a key session and a ring of its own, rooted at u's key alone, as at Open
+// (opener.start), so that nothing the session trusted, a saved key or what
+// a blind pass took, is recorded by accepting. u must open a key file of a
+// key current after the pass. It refuses with ErrUncheckable when the
+// session's own pass ran blind, until the vault is opened again (finding
+// blind-refusal-sticky), and when the binding is blind, S4-7 holding while
+// no recorded key file of a current key can be read: accepting never
+// records what such a pass trusts (the note of 2026-12-14 beside the plan's
+// 4.8 step 1). When the stored anchors record nothing, as with anchors and
+// keyfiles both lost, there is nothing to check against, and u is checked
+// as at a first Open (design 13.1 item 7's residual) [judgement, for the
+// main Claude session]. When anchors must be rebuilt, a stored copy that
+// the pass did not authenticate, whose header key generation is above that
+// of every key file the pass authenticated, gives ErrStaleKey (M2R-5;
+// F-226).
+func (v *Vault) acceptUnlock(ctx, live context.Context, u Unlocker, now time.Time, copies [][]byte) (*acceptPass, error) {
+	if v.blind {
+		return nil, fmt.Errorf("%w: a key-file pass of this session could not check its keys; close and open the vault again, then accept", ErrUncheckable)
+	}
+	stored, seeded, err := v.storedAnchors(copies)
+	if err != nil {
+		return nil, err
+	}
+	rows := v.keys.rows
+	bind := newKeyBinding(live, v.s, v.o.Floor, stored, rows, copies, nil, v.ss.durableBad)
+	if len(stored.Entries) > 0 && bind.blind() {
+		return nil, fmt.Errorf("%w: no key file of a current key that this device records can be read; put it back in keys/, or remove this device's state of the vault", ErrUncheckable)
+	}
+	op := &opener{ctx: live, life: v.life, s: v.s, u: &u, o: &v.o, now: now, rows: rows, over: v.keys.over, bind: bind}
+	opened, sum, err := op.unlockOwn(&sessionState{anchors: stored, keyFiles: &state.KeyFiles{Files: copies}}, v.vaultID)
+	if err != nil {
+		if errors.Is(err, ErrStaleKey) {
+			return nil, err
+		}
+		if op.arriving(rows, v.vaultID, v.ss.timers, stored) {
+			return nil, waiting(errKeyFileArriving)
+		}
+		if u.RecoveryKey != nil && errors.Is(err, format.ErrRecoveryKeyOtherVault) {
+			_, err = format.UnlockWithPassword(nil, nil)
+		}
+		return nil, err
+	}
+	ap := &acceptPass{keyID: opened.Header.KeyID, key: opened.VaultKey, ring: newKeyRing(), seeded: seeded}
+	ap.ring.root(ap.keyID, &opened.VaultKey)
+	opened.Wipe()
+	ap.ks = newKeySession(v.vaultID, ap.keyID, rows, v.keys.over, now, v.o.Limits.FullListing, copies)
+	switch {
+	case u.Password != nil:
+		ap.ks.pwOpened[sum] = true
+	case u.RecoveryKey != nil:
+		ap.ks.recOpened[sum] = true
+	}
+	p := &keyPass{
+		ctx: ctx, s: v.s, floor: v.o.Floor, now: now, grace: v.o.Limits.Grace,
+		ks: ap.ks, ring: ap.ring, anchors: stored, copies: copies, pinned: map[[sha256.Size]byte][]byte{sum: op.opened},
+		firstSeen: v.ss.firstSeen(), rk: u.RecoveryKey, given: setOf([][16]byte{ap.keyID}), noCopies: v.ss.durableBad,
+		budget: v.o.keyBudget(), countPass: v.o.countPass, stop: func() error { return v.ended(ctx) },
+	}
+	res, err := p.run()
+	if err == nil && (res.blind || !res.current[ap.keyID]) {
+		err = ErrStaleKey
+	}
+	if err == nil && v.ss.anchorsLost {
+		err = m2r5(ap.ks, copies, v.o.Floor)
+	}
+	if err != nil {
+		var pu passUndone
+		if errors.As(err, &pu) {
+			err = pu.error
+		}
+		ap.ring.wipe()
+		ap.key.Wipe()
+		return nil, err
+	}
+	ap.res = res
+	return ap, nil
+}
+
+// m2r5 is M2R-5's check when anchors must be rebuilt (F-226): a stored copy
+// that step 1's pass did not authenticate, under any key the unlocker
+// yields, whose header key generation is above that of every key file the
+// pass authenticated, gives ErrStaleKey, so an old password or old recovery
+// key cannot make an older key current once anchors is lost.
+func m2r5(ks *keySession, copies [][]byte, floor seal.Floor) error {
+	var top uint32
+	for _, st := range ks.files {
+		if st.auth != nil {
+			top = max(top, st.auth.entry.KeyGen)
+		}
+	}
+	for _, c := range copies {
+		if ks.authenticated(sha256.Sum256(c)) {
+			continue
+		}
+		kf, err := format.ParseKeyFile(c, floor)
+		if err == nil && kf.Unverified.KeyGen > top {
+			return ErrStaleKey
+		}
+	}
+	return nil
+}
+
+// rebuiltAnchors returns the anchors the key half of step 7 rebuilds from
+// the pass of step 1 that began with anchors seeded from the stored copies
+// (design 7.7's table, the anchors row: "each authenticated again"): each
+// seeded entry the pass authenticated again, as its authenticated header
+// gives it (F-081), the others dropped; the pass's new entries; the
+// superseded keys the pass found; the retirements the current keys'
+// entries list (F-214); and marks over what is left (design 7.1).
+func rebuiltAnchors(a *state.Anchors, ks *keySession, pass *passResult, now time.Time) *state.Anchors {
+	out := cloneAnchors(a)
+	out.Entries = out.Entries[:0]
+	for _, e := range a.Entries {
+		st := ks.files[e.SHA256]
+		if st == nil || st.auth == nil {
+			continue
+		}
+		ne := st.auth.entry
+		ne.FirstAuthenticated = e.FirstAuthenticated
+		if ne.FirstAuthenticated == 0 {
+			ne.FirstAuthenticated = now.UnixNano()
+		}
+		ne.AcceptedGone = e.AcceptedGone
+		out.Entries = append(out.Entries, ne)
+	}
+	sup := setOf(out.Superseded)
+	cur := map[[16]byte]bool{}
+	for _, e := range out.Entries {
+		if !sup[e.KeyID] {
+			cur[e.KeyID] = true
+		}
+	}
+	retired := setOf(out.Retired)
+	for i := range out.Entries {
+		e := &out.Entries[i]
+		if !cur[e.KeyID] {
+			continue
+		}
+		for _, id := range idsOf(e) {
+			if !cur[id] && !retired[id] {
+				retired[id] = true
+				out.Retired = append(out.Retired, id)
+			}
+		}
+	}
+	return out
+}
+
+// keyStateRebuild is the key half of step 7 (design 7.7's table; the plan's
+// 4.8 step 7 and its keyfiles row), when anchors or keyfiles must be
+// rebuilt: keyfiles is saved holding exactly a copy of each key file anchors
+// a records, from the copies kept or else from keys/, a file found in
+// neither being lost (the table's keyfiles row); then a. Both then leave the
+// damaged list, S4-7 ends when nothing else is damaged or newer, and
+// KeyForKeychain gives a key again after the next pass (anchorsLost).
+func (v *Vault) keyStateRebuild(ctx context.Context, a *state.Anchors, copies [][]byte) error {
+	have := map[[sha256.Size]byte][]byte{}
+	for _, c := range copies {
+		have[sha256.Sum256(c)] = c
+	}
+	rows := rowsBySHA(v.keys.rows)
+	var files [][]byte
+	for _, e := range a.Entries {
+		b := have[e.SHA256]
+		if b == nil {
+			if r := rows[e.SHA256]; r != nil {
+				if _, rb, err := loadKeyFile(ctx, v.s, r, v.o.Floor); err == nil {
+					b = rb
+				} else if cerr := ctx.Err(); cerr != nil {
+					return cerr
+				}
+			}
+		}
+		if b != nil {
+			files = append(files, b)
+		}
+	}
+	if err := v.ss.saveKeyFiles(v.keys, files); err != nil {
+		return err
+	}
+	if err := v.ss.dir.SaveAnchors(a); err != nil {
+		return failed(fmt.Errorf("engine: saving anchors: %w", err), false)
+	}
+	v.ss.damaged = slices.DeleteFunc(v.ss.damaged, func(n string) bool { return slices.Contains(keyStateFiles, n) })
+	v.ss.anchors, v.ss.anchorsLost = a, false
+	v.ss.durableBad = len(v.ss.damaged) > 0
+	return nil
+}
+
+// setAsideFrom is step 3, from the pass of step 1: the entries kept, those
+// not flagged absent whose file is still in the folder and that the pass
+// did not record (F-225; S4-12), and the new entries: each key file the
+// plan showed as unreadable that the pass neither recorded nor
+// authenticated, by SHA-256, with the date and its reason (the plan
+// showed what Locks the session; a file the pass alone cannot read, as a
+// fork branch's that the session holds, is left for a later acceptance)
+// [judgement]. ErrSetAsideFull past Rule E's budget.
+func (v *Vault) setAsideFrom(ap *acceptPass, pl *planned, now time.Time) (keep, add []state.SetAside, err error) {
+	recorded := map[[sha256.Size]byte]bool{}
+	for _, e := range ap.res.anchors.Entries {
+		recorded[e.SHA256] = true
+	}
+	have := map[[sha256.Size]byte]bool{}
+	for _, s := range ap.res.anchors.SetAside {
+		if pl.left[s.SHA256] || recorded[s.SHA256] {
+			continue
+		}
+		keep = append(keep, s)
+		have[s.SHA256] = true
+	}
+	for _, sum := range sortedSHAs(mapsBool(pl.aside)) {
+		if have[sum] || recorded[sum] || ap.ks.authenticated(sum) {
+			continue
+		}
+		have[sum] = true
+		add = append(add, state.SetAside{ObjectID: [16]byte(sum[:16]), SHA256: sum, Reason: pl.aside[sum], Date: now.UnixNano()})
+	}
+	if len(keep)+len(add) > maxSetAside || pl.lockCount > len(pl.aside) {
+		return nil, nil, ErrSetAsideFull
+	}
+	return keep, add, nil
+}
+
+// mapsBool returns the keys of m as a set.
+func mapsBool[V any](m map[[sha256.Size]byte]V) map[[sha256.Size]byte]bool {
+	out := make(map[[sha256.Size]byte]bool, len(m))
+	for k := range m {
+		out[k] = true
+	}
+	return out
+}
+
+// writeBack is step 2 (finding write-back-ignores-arriving-rule): it
+// writes back exactly the items writeBackItems gives for the anchors step
+// 1's pass left, by the rule the plan's items follow (olderVault's, M2-D64):
+// each current key's newest recorded key file that keys/ neither holds nor
+// lists at its name while it arrives within Limits.Grace. Its bytes come
+// from its stored copy, with PutNew at its correct name, or, when that name
+// holds other bytes, under "<fileGen>-<hash32>-restored-<16 hex>.cck",
+// drawn from Options.Source (decision Q19), up to writeBackTry names; an
+// item with no stored copy gives ErrWriteBack (F-226, the accept-whole
+// design's open item on NoCopy as recommended). It returns the SHA-256 of
+// the files written back.
+func (v *Vault) writeBack(ctx context.Context, now time.Time, pass *passResult, copies [][]byte) (map[[sha256.Size]byte]bool, error) {
+	copyOf := map[[sha256.Size]byte][]byte{}
+	for _, c := range copies {
+		copyOf[sha256.Sum256(c)] = c
+	}
+	items, _ := v.writeBackItems(now, pass.anchors, v.presentKeySHAs(), copies)
+	bySHA := map[wire.ObjectID][sha256.Size]byte{}
+	for _, e := range pass.anchors.Entries {
+		bySHA[wire.ObjectID(e.ObjectID())] = e.SHA256
+	}
+	written := map[[sha256.Size]byte]bool{}
+	for _, it := range items {
+		sum := bySHA[it.KeyFile]
+		b := copyOf[sum]
+		if b == nil {
+			return nil, fmt.Errorf("%w: no stored copy of the key file", ErrWriteBack)
+		}
+		name := strings.TrimPrefix(format.KeyFilePath(it.FileGen, it.KeyFile), "keys/")
+		err := v.s.PutNew(ctx, store.KindKey, name, bytes.NewReader(b))
+		for try := 0; errors.Is(err, store.ErrNameTaken) && try < writeBackTry; try++ {
+			id, ierr := v.o.Source.ID()
+			if ierr != nil {
+				return nil, ierr
+			}
+			restored := strings.TrimSuffix(name, ".cck") + "-restored-" + hex.EncodeToString(id[:8]) + ".cck"
+			err = v.s.PutNew(ctx, store.KindKey, restored, bytes.NewReader(b))
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrWriteBack, err)
+		}
+		written[sum] = true
+	}
+	return written, nil
+}
+
+// presentAfter returns the SHA-256 of the key files of keys/ after the
+// write-back.
+func (v *Vault) presentAfter(written map[[sha256.Size]byte]bool) map[[sha256.Size]byte]bool {
+	m := v.presentKeySHAs()
+	for k := range written {
+		m[k] = true
+	}
+	return m
+}
+
+// marks sets a's marks over the entries whose key is not superseded and
+// whose file was not accepted as gone, or is back (design 7.1).
+func marks(a *state.Anchors, sup map[[16]byte]bool, present map[[sha256.Size]byte]bool) {
+	var fg uint64
+	var kg uint32
+	for _, e := range a.Entries {
+		if sup[e.KeyID] || (e.AcceptedGone && !present[e.SHA256]) {
+			continue
+		}
+		fg, kg = max(fg, e.FileGen), max(kg, e.KeyGen)
+	}
+	a.MarkFileGen, a.MarkKeyGen = fg, kg
+}
+
+// acceptedList is step 5: the entries still pending, then this
+// acceptance's, own versions first: those of this device's published own
+// segments no longer in the folder, from the own lines and their facts
+// files (decision Q9); then the versions of the dropped segments, from
+// their facts files. One entry per version id and one Unknown entry per
+// segment.
+// newAccepted is the list step 5 saves, and whether this acceptance added
+// to the entries pending.
+type newAccepted struct {
+	state.Accepted
+	added bool
+	// own holds the gone entries of the own segments no seen row held
+	// (ownGone), which step 6 saves.
+	own []state.SeenEntry
+	// incomplete: a segment found no room in Unknown.
+	incomplete bool
+}
+
+// acceptBudget returns the budget of the accepted list [judgement, for the
+// owner: 2^15 versions and 2^13 segments in Unknown, so that one
+// SaveAccepted of a full list allocates about 11.5 MiB, under the 12 MiB
+// the main Claude session took as its threshold for one save (the note of
+// 2026-12-14 beside the slice 4 plan's question Q31), measured on
+// darwin/arm64 at about 307 bytes a version and 244 a segment, and the list
+// holds about 1.9 MiB (50 and 40 bytes)].
+func (o *Options) acceptBudget() acceptedBudget {
+	if o.acceptCaps != nil {
+		return *o.acceptCaps
+	}
+	return acceptedBudget{versions: 1 << 15, unknown: 1 << 13}
+}
+
+func (v *Vault) acceptedList(ctx context.Context, dropped []wire.ObjectID, now time.Time) (*newAccepted, error) {
+	pending, err := v.ss.dir.LoadAccepted()
+	if err != nil {
+		return nil, failed(fmt.Errorf("engine: loading accepted: %w", err), true)
+	}
+	res := &newAccepted{}
+	out := &res.Accepted
+	seenV := map[[32]byte]bool{}
+	seenS := map[[16]byte]bool{}
+	if pending != nil {
+		out.Versions = slices.Clone(pending.Versions)
+		out.Unknown = slices.Clone(pending.Unknown)
+		for _, x := range out.Versions {
+			seenV[x.Version] = true
+		}
+		for _, s := range out.Unknown {
+			seenS[s.ObjectID] = true
+		}
+	}
+	budget := v.o.acceptBudget()
+	// addFacts lists a segment's versions whole from its facts file, within
+	// the versions budget, or else the segment in Unknown, within that
+	// budget, or else marks the list Incomplete; a missing or damaged facts
+	// file puts the segment in Unknown (M2R-9's residual). The id sets are
+	// bounded by the budget [judgement: about 2 MiB at 2^15 versions].
+	addFacts := func(id wire.ObjectID, own bool, tag [16]byte, seq uint64) {
+		fs, err := v.ss.dir.LoadFacts(id)
+		if err == nil && fs != nil {
+			fresh := 0
+			for _, r := range fs.Records {
+				if !seenV[r.Version] {
+					fresh++
+				}
+			}
+			if fresh == 0 {
+				return
+			}
+			if len(out.Versions)+fresh <= budget.versions {
+				for _, r := range fs.Records {
+					if seenV[r.Version] {
+						continue
+					}
+					seenV[r.Version] = true
+					res.added = true
+					out.Versions = append(out.Versions, state.AcceptedVersion{Version: r.Version, Node: r.Node, Kind: r.Kind, Own: own || fs.Own})
+				}
+				return
+			}
+		}
+		switch {
+		case seenS[id]:
+		case len(out.Unknown) < budget.unknown:
+			seenS[id] = true
+			res.added = true
+			out.Unknown = append(out.Unknown, state.AcceptedSegment{ObjectID: id, Tag: tag, Seq: seq})
+		default:
+			res.incomplete = true
+		}
+	}
+	gone := map[wire.ObjectID]bool{}
+	for _, id := range dropped {
+		gone[id] = true
+	}
+	ownGone, err := v.ownGone(ctx, gone, now)
+	if err != nil {
+		return nil, err
+	}
+	for _, o := range ownGone {
+		addFacts(o.id, true, o.tag, o.seq)
+		if o.entry != nil {
+			res.own = append(res.own, *o.entry)
+		}
+	}
+	// Tag and sequence number from the row in memory (step7 prototype;
+	// finding accept-holds-every-dropped-seen-entry).
+	for _, id := range dropped {
+		var tag [16]byte
+		var seq uint64
+		if r := v.seen.row(id); r != nil {
+			tag, seq = v.seen.tag(r), r.seq
+		}
+		addFacts(id, false, tag, seq)
+	}
+	slices.SortStableFunc(out.Versions, func(a, b state.AcceptedVersion) int {
+		switch {
+		case a.Own == b.Own:
+			return 0
+		case a.Own:
+			return -1
+		}
+		return 1
+	})
+	return res, nil
+}
+
+type ownSeg struct {
+	id  wire.ObjectID
+	tag [16]byte
+	seq uint64
+	// entry is, for an own segment no seen row holds, the gone entry step 6
+	// saves for it (M2R-8), so that a later acceptance does not list it
+	// again once the caller confirmed it (finding
+	// own-versions-relisted-after-ack).
+	entry *state.SeenEntry
+}
+
+// ownGone returns this device's published own segments that are not in
+// the folder, every own file the manifest names read (the plan's 4.8;
+// question Q9), each once (finding own-versions-relisted-after-ack): one
+// whose seen row this acceptance drops; and one no seen row holds that the
+// listing of step 0 does not hold as F-222 judges a seen segment (finding
+// own-version-behind-bytes-at-its-name), neither delivered at its correct
+// name (a file the listing keeps by object id) nor identified under another
+// name (a copy), nor listed at its correct name while it arrives within
+// Limits.Grace of its first-seen time (F-018, F-188). One whose seen row an
+// earlier acceptance dropped was listed then, and is not listed again.
+func (v *Vault) ownGone(ctx context.Context, dropped map[wire.ObjectID]bool, now time.Time) ([]ownSeg, error) {
+	names, err := v.ss.dir.LoadManifest()
+	if err != nil {
+		return nil, failed(fmt.Errorf("engine: loading the manifest: %w", err), true)
+	}
+	copies := map[wire.ObjectID]bool{}
+	for _, m := range v.list.misnamed {
+		copies[m.id] = true
+	}
+	present := func(id wire.ObjectID) bool {
+		if m := v.list.named[id[0]]; m != nil && m[id] != nil {
+			return true
+		}
+		if copies[id] {
+			return true
+		}
+		a := v.list.arriving[format.SegmentPath(id)]
+		return a != nil && now.Sub(time.Unix(0, a.firstSeen)) < v.o.Limits.Grace
+	}
+	var out []ownSeg
+	for _, n := range names {
+		rest, ok := strings.CutPrefix(n, "own/")
+		if !ok || rest == "chain" {
+			continue
+		}
+		tagHex, num, ok := strings.Cut(rest, "-")
+		tb, herr := hex.DecodeString(tagHex)
+		if !ok || herr != nil || len(tb) != 16 {
+			continue
+		}
+		var tag [16]byte
+		copy(tag[:], tb)
+		var k uint32
+		if _, err := fmt.Sscan(num, &k); err != nil {
+			continue
+		}
+		sh, err := v.ss.dir.LoadOwnTag(tag, k)
+		if err != nil {
+			return nil, failed(fmt.Errorf("engine: loading %s: %w", n, err), true)
+		}
+		for _, l := range sh.Lines {
+			if l.State != state.OwnPublished {
+				continue
+			}
+			id := wire.ObjectID(l.ObjectID())
+			r := v.seen.row(id)
+			switch {
+			case r != nil && dropped[id]:
+				out = append(out, ownSeg{id: id, tag: tag, seq: l.Seq})
+			case r != nil:
+				// Present by the sentinel's verdict, or dropped by an
+				// earlier acceptance, which listed it.
+			case !present(id):
+				prev, err := v.ownPrev(tag, l.Seq)
+				if err != nil {
+					return nil, err
+				}
+				e := &state.SeenEntry{SHA256: l.SHA256, Name: format.SegmentPath(id), Tag: tag, Seq: l.Seq, Prev: prev, KeyID: l.KeyID, Gone: true}
+				out = append(out, ownSeg{id: id, tag: tag, seq: l.Seq, entry: e})
+			}
+		}
+	}
+	slices.SortFunc(out, func(a, b ownSeg) int { return bytes.Compare(a.id[:], b.id[:]) })
+	return out, nil
+}
+
+// ownPrev returns the previous-segment hash of this device's own segment of
+// tag at sequence number seq (F-104): the SHA-256 its own line of seq-1
+// records, or zero for sequence number 1 and for a line no own file holds
+// [judgement: a walk then stops there, as at a segment never seen].
+func (v *Vault) ownPrev(tag [16]byte, seq uint64) ([32]byte, error) {
+	if seq <= 1 {
+		return [32]byte{}, nil
+	}
+	n, ok := state.OwnShardOf(seq - 1)
+	if !ok {
+		return [32]byte{}, nil
+	}
+	sh, err := v.ss.dir.LoadOwnTag(tag, n)
+	if err != nil {
+		return [32]byte{}, failed(fmt.Errorf("engine: loading an own shard: %w", err), true)
+	}
+	for _, l := range sh.Lines {
+		if l.Seq == seq-1 && l.State == state.OwnPublished {
+			return l.SHA256, nil
+		}
+	}
+	return [32]byte{}, nil
+}
+
+// resetSeen is step 6: each dropped row becomes a gone entry that keeps its
+// chain fields (M2R-8), in its seen/xx file, then in memory; then seen/tags
+// is brought to the rows kept: each tag's highest merged sequence number,
+// and its SHA-256, over the rows not gone, the highest named kept
+// [judgement].
+func (v *Vault) resetSeen(dropped []wire.ObjectID, own []state.SeenEntry) error {
+	if len(dropped) == 0 && len(own) == 0 {
+		return nil
+	}
+	byShard := map[byte]map[[16]byte]bool{}
+	for _, id := range dropped {
+		if byShard[id[0]] == nil {
+			byShard[id[0]] = map[[16]byte]bool{}
+		}
+		byShard[id[0]][id] = true
+	}
+	ownBy := map[byte][]state.SeenEntry{}
+	for _, e := range own {
+		id := e.ObjectID()
+		ownBy[id[0]] = append(ownBy[id[0]], e)
+		if byShard[id[0]] == nil {
+			byShard[id[0]] = map[[16]byte]bool{}
+		}
+	}
+	for _, b := range slices.Sorted(mapsKeys(byShard)) {
+		sh, err := v.ss.dir.LoadSeenShard(b)
+		if err != nil {
+			return failed(fmt.Errorf("engine: loading seen/%02x: %w", b, err), true)
+		}
+		out := &state.SeenShard{Entries: slices.Clone(sh.Entries)}
+		held := map[[16]byte]bool{}
+		for i := range out.Entries {
+			held[out.Entries[i].ObjectID()] = true
+			if byShard[b][out.Entries[i].ObjectID()] {
+				out.Entries[i].Gone = true
+			}
+		}
+		for _, e := range ownBy[b] {
+			if !held[e.ObjectID()] {
+				out.Entries = append(out.Entries, e)
+			}
+		}
+		if err := v.ss.dir.SaveSeenShard(b, out); err != nil {
+			return failed(fmt.Errorf("engine: saving seen/%02x: %w", b, err), false)
+		}
+	}
+	for _, id := range dropped {
+		if r := v.seen.row(id); r != nil {
+			r.flags |= rowGone
+		}
+	}
+	for i := range own {
+		v.seen.add(&own[i], 0)
+	}
+	// seen/tags: the tags of the rows dropped come down to the rows kept
+	// (lowerTags); every other tag is left as it is (finding
+	// seen-tags-lowering-not-crash-safe).
+	lower := map[uint32]bool{}
+	for _, id := range dropped {
+		if r := v.seen.row(id); r != nil {
+			lower[r.tag] = true
+		}
+	}
+	tags, err := v.lowerTags(v.ss.seenTags, lower)
+	if err != nil {
+		return err
+	}
+	if err := v.ss.dir.SaveSeenTags(tags); err != nil {
+		return failed(fmt.Errorf("engine: saving seen/tags: %w", err), false)
+	}
+	v.ss.seenTags = tags
+	return nil
+}
+
+// lowerTags returns t with the entry of each tag of lower, by the seen set's
+// number of the tag, brought down to the rows the seen set keeps of it (the
+// accept-whole design's open item 9 as recommended): its highest sequence
+// number among the rows not gone, the smaller object id at a tie, as a
+// refresh keeps it (tagTouch), with that row's SHA-256, read from its
+// seen/xx file; or no merged number when none is kept, an entry with no
+// merged number and no named number leaving the file. HighestNamed is kept
+// [judgement]. The order of t, which the budget reads as recency, is kept.
+func (v *Vault) lowerTags(t *state.SeenTags, lower map[uint32]bool) (*state.SeenTags, error) {
+	if len(lower) == 0 {
+		return t, nil
+	}
+	top := map[uint32]*seenRow{}
+	v.seen.each(func(r *seenRow) {
+		if !lower[r.tag] || r.flags&rowGone != 0 {
+			return
+		}
+		if x := top[r.tag]; x == nil || r.seq > x.seq || (r.seq == x.seq && bytes.Compare(r.id[:], x.id[:]) < 0) {
+			top[r.tag] = r
+		}
+	})
+	ids := make([]wire.ObjectID, 0, len(top))
+	for _, r := range top {
+		ids = append(ids, r.id)
+	}
+	entries, err := v.ss.seenEntries(ids)
+	if err != nil {
+		return nil, err
+	}
+	out := &state.SeenTags{Tags: make([]state.SeenTag, 0, len(t.Tags))}
+	for _, e := range t.Tags {
+		if i, ok := v.seen.tagAt[e.Tag]; ok && lower[i] {
+			if r := top[i]; r != nil {
+				e.HighestSeq, e.HighestHash = r.seq, entries[r.id].SHA256
+			} else {
+				e.HighestSeq, e.HighestHash = 0, [32]byte{}
+			}
+			if e.HighestSeq == 0 && e.HighestNamed == 0 {
+				continue
+			}
+		}
+		out.Tags = append(out.Tags, e)
+	}
+	return out, nil
+}
+
+func mapsKeys[K comparable, V any](m map[K]V) func(func(K) bool) {
+	return func(yield func(K) bool) {
+		for k := range m {
+			if !yield(k) {
+				return
+			}
+		}
+	}
+}
+
+// resultOf returns the stored list as an AcceptResult: Incomplete when
+// Unknown is at its budget, which a list keeps durably without a field of
+// its own [judgement].
+func resultOf(a *state.Accepted, b acceptedBudget) AcceptResult {
+	r := AcceptResult{Incomplete: len(a.Unknown) >= b.unknown}
+	for _, x := range a.Versions {
+		r.Versions = append(r.Versions, AcceptedVersion{Version: format.VersionID(x.Version), Node: format.NodeID(x.Node), Kind: format.RecordKind(x.Kind), Own: x.Own})
+	}
+	for _, s := range a.Unknown {
+		r.Unknown = append(r.Unknown, AcceptedSegment{ObjectID: wire.ObjectID(s.ObjectID), Tag: s.Tag, Seq: s.Seq})
+	}
+	return r
+}
+
+// PendingAccepted returns the stored list of versions that left the view
+// and that the caller has not confirmed (M2R-9), also after a restart.
+func (v *Vault) PendingAccepted() (res AcceptResult, err error) {
+	v.gate.Lock()
+	defer v.gate.Unlock()
+	if v.closed {
+		return AcceptResult{}, ErrClosed
+	}
+	defer func() { v.noteFailure(err) }()
+	a, err := v.ss.dir.LoadAccepted()
+	if err != nil {
+		return AcceptResult{}, failed(fmt.Errorf("engine: loading accepted: %w", err), true)
+	}
+	return resultOf(a, v.o.acceptBudget()), nil
+}
+
+// AckAccepted removes from the stored list the versions and segments the
+// caller confirms (M2R-9). Ids the list does not hold are ignored. While
+// S4-7 holds nothing is saved, and it refuses with an error wrapping
+// state.ErrDamaged, or state.ErrNewer when no file is damaged, so the
+// caller knows the confirmation was not kept (the accept-whole design's
+// open item 5 as recommended) [judgement].
+func (v *Vault) AckAccepted(versions []format.VersionID, unknown []wire.ObjectID) (err error) {
+	v.gate.Lock()
+	defer v.gate.Unlock()
+	if v.closed {
+		return ErrClosed
+	}
+	defer func() { v.noteFailure(err) }()
+	if v.ss.durableBad {
+		cause := state.ErrDamaged
+		if len(v.ss.damaged) == 0 {
+			cause = state.ErrNewer
+		}
+		return fmt.Errorf("engine: nothing is saved while this device's state must be rebuilt; accept the folder first: %w", cause)
+	}
+	a, err := v.ss.dir.LoadAccepted()
+	if err != nil {
+		return failed(fmt.Errorf("engine: loading accepted: %w", err), true)
+	}
+	drop := map[[32]byte]bool{}
+	for _, x := range versions {
+		drop[x] = true
+	}
+	dropS := map[[16]byte]bool{}
+	for _, x := range unknown {
+		dropS[x] = true
+	}
+	n := len(a.Versions) + len(a.Unknown)
+	a.Versions = slices.DeleteFunc(a.Versions, func(x state.AcceptedVersion) bool { return drop[x.Version] })
+	a.Unknown = slices.DeleteFunc(a.Unknown, func(x state.AcceptedSegment) bool { return dropS[x.ObjectID] })
+	if len(a.Versions)+len(a.Unknown) == n {
+		return nil
+	}
+	if err := v.ss.dir.SaveAccepted(a); err != nil {
+		return failed(fmt.Errorf("engine: saving accepted: %w", err), false)
+	}
+	return nil
+}
+
+// forgetRecordedAside drops from the anchors a key-file pass leaves each
+// set-aside entry of a key file the pass records (F-225: "one that
+// authenticates leaves the list", read as "is recorded" [judgement; the
+// accept-whole design's open item 4]), after the pass, at its one caller
+// (Vault.runKeys, which Open, Unlock and a refresh run), so the key code
+// itself is unchanged (finding key-code-edits). A file the binding leaves
+// recorded nowhere stays set aside, and Locks no more than before.
+func forgetRecordedAside(res *passResult) {
+	a := res.anchors
+	if len(a.SetAside) == 0 {
+		return
+	}
+	rec := map[[sha256.Size]byte]bool{}
+	for _, e := range a.Entries {
+		rec[e.SHA256] = true
+	}
+	n := len(a.SetAside)
+	kept := slices.DeleteFunc(slices.Clone(a.SetAside), func(s state.SetAside) bool { return rec[s.SHA256] })
+	if len(kept) != n {
+		c := *a
+		c.SetAside = kept
+		res.anchors, res.anchorsChanged = &c, true
+	}
+}

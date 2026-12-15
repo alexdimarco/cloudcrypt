@@ -102,6 +102,13 @@ const (
 	// for such a file the listing keeps. Folded as rowCopy is.
 	rowOver
 	rowOverNow
+	// rowCounts: the sentinel's last verdict (judge) counts the row toward
+	// report-only, missing or not delivered for Limits.Grace since its
+	// first-missing time, or past the times its shard keeps; accepting the
+	// folder drops exactly these rows (the slice 4 plan's 4.8 steps 5 and 6;
+	// PROTOTYPE of the revision of sub-step 11, finding
+	// sentinel-gives-no-full-verdict).
+	rowCounts
 )
 
 // here marks that this listing found the row's file at its correct name,
@@ -647,6 +654,7 @@ func (l *lister) judge() {
 		own := len(sh.rows) > 0 && l.ls.unlisted[logFolders[b]] != nil
 		for i := range sh.rows {
 			r := &sh.rows[i]
+			r.flags &^= rowCounts
 			if r.flags&rowGone != 0 {
 				s.clear(byte(b), i)
 				continue
@@ -663,6 +671,7 @@ func (l *lister) judge() {
 			if vd == rowWaiting && !past && at-first < grace {
 				continue
 			}
+			r.flags |= rowCounts
 			total++
 			pk := pick{first: first, ref: SegmentRef{Tag: l.set.tag(r), Seq: r.seq, ObjectID: r.id}}
 			switch {

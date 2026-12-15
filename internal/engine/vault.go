@@ -123,6 +123,10 @@ type Options struct {
 	// gives fails the call, so a test makes a failure of the history file
 	// that asks for a rebuild (the plan's 2.4 and 3.3).
 	histFault func(gen [16]byte, write bool) error
+	// acceptCaps lowers the budget of the accepted list (acceptedBudget), so
+	// a test reaches it with a few versions; nil gives the default.
+	// PROTOTYPE of the revision of sub-step 11.
+	acceptCaps *acceptedBudget
 }
 
 // unicodeTables returns what the cache key records of the Unicode tables
@@ -542,7 +546,11 @@ func (v *Vault) runKeys(ctx context.Context, now time.Time, copies [][]byte, pin
 	if v.life != nil {
 		p.stop = func() error { return v.ended(ctx) }
 	}
-	return p.run()
+	res, err := p.run()
+	if err == nil {
+		forgetRecordedAside(res)
+	}
+	return res, err
 }
 
 // publishKeys makes what a saved key-file pass decided the session's: the
@@ -564,6 +572,10 @@ func (v *Vault) publishKeys(res *passResult) (published bool) {
 	v.anchors = res.anchors
 	f := res.facts
 	f.stateDamaged, f.stateNewer = len(v.ss.damaged) > 0, len(v.ss.newer) > 0
+	// PROTOTYPE of sub-step 11: Status lists the set-aside key files.
+	for _, s := range res.anchors.SetAside {
+		f.setAside = append(f.setAside, SetAsideFact{KeyFile: wire.ObjectID(s.ObjectID), Date: time.Unix(0, s.Date).UTC()})
+	}
 	v.facts.Store(&f)
 	v.blind = v.blind || res.blind
 	var item *KeychainItem
