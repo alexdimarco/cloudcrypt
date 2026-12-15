@@ -248,7 +248,8 @@ func (v *Vault) cacheDue(now time.Time, atClose bool) bool {
 // file, or the zero generation and 0 when the session has none, which the
 // next Open then needs none of [judgement]. A cache file of a newer schema
 // is never written (state.ErrNewer; design 6.1): the session then writes no
-// cache. Any other failure leaves the older cache, from which the next Open
+// cache, and the file sets StopStateNewer, the view turning report-only, as
+// at Open (the plan's 2.5; decision G9). Any other failure leaves the older cache, from which the next Open
 // starts, or rebuilds when it cannot use it (design 6.2): it is returned as
 // a failed state write, which the session records in
 // Status.LastStateWriteFailure, the write staying due, but stops nothing
@@ -275,7 +276,14 @@ func (v *Vault) writeCache(now time.Time) error {
 			c.last, c.failedAt = now, time.Time{}
 			return nil
 		case errors.Is(err, state.ErrNewer):
+			// Another process wrote a cache of a newer schema into this
+			// state folder during the session: it sets StopStateNewer, as
+			// a state file of a newer schema does at Open, the view turning
+			// report-only (the plan's 2.5; the main Claude session's
+			// decision G9 of 2026-12-15).
 			c.newer = true
+			v.ss.newer = append(v.ss.newer, cacheFile)
+			v.noteStateBad(false)
 			return nil
 		}
 		err = fmt.Errorf("engine: writing the tree's cache: %w", err)

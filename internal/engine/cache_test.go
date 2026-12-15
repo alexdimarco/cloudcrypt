@@ -11,7 +11,9 @@ package engine
 // that fails, and Open with the cache.
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -822,5 +824,129 @@ func TestCacheKeepsMergedSegments(t *testing.T) {
 			t.Errorf("the Open with the cache, the shard folder not listable, shows %d of the 3 folders, want 3, which the cache's tree holds", n)
 		}
 		x.outcome("three merged segments whose shard folder cannot be listed, at an Open with the cache", t0, false, 3)
+	})
+}
+
+// TestNewerCacheStopsWrites checks the tree's cache and the history file of
+// a newer schema (the slice 4 plan's 2.5 and 3.4, "At Open"; design 6.1,
+// "Versions"): each sets StopStateNewer and makes the view report-only, and
+// is left as it is. F-211 is cited weakly, as by the plan's other tests of
+// the cache: no rule covers local state's own files (the plan's decision
+// Q15).
+//   - At Open, a cache of a newer schema: the tree is rebuilt, the view
+//     showing every folder, and the session writes no cache, at a refresh
+//     or at Close.
+//   - At Open, the generation of the history file that the cache names, of
+//     a newer schema: the tree is rebuilt into a new generation.
+//   - During a session, a cache that another process wrote, of a newer
+//     schema, which the next write the policy makes finds: the refresh
+//     gives no error, the view turns report-only, and no later write is
+//     tried (the main Claude session's decision G9 of 2026-12-15, finding
+//     cache-newer-mid-session-no-stop of the review of the plan's sub-step
+//     9).
+//
+// Rules: F-211.
+// Break it by: in writeCache, leave StopStateNewer unset for a cache of a
+// newer schema (the third case fails); or in loadCache (the first case
+// fails); or in openHistory (the second case fails).
+func TestNewerCacheStopsWrites(t *testing.T) {
+	stateOf := func(o Options, cv *cacheVault) string {
+		return filepath.Join(o.StateRoot, "vaults", hex.EncodeToString(cv.tv.ID[:]))
+	}
+	// newerHeader returns b, a history file, with the schema of its header
+	// raised; a log has no SHA-256 to fix (state's log.go).
+	newerHeader := func(b []byte) []byte { return patchU16(b, 4, binary.BigEndian.Uint16(b[4:])+1) }
+	// stopped checks that the session stops with StopStateNewer and that its
+	// view is report-only and shows the planted folders.
+	stopped := func(t *testing.T, when string, v *Vault, tags ...byte) {
+		t.Helper()
+		if !hasStop(v.Status(), StopStateNewer) || !v.Snapshot().ReportOnly() {
+			t.Errorf("%s: Status.Stops is %+v, the view report-only %v; want StopStateNewer and report-only", when, v.Status().Stops, v.Snapshot().ReportOnly())
+		}
+		for _, tag := range tags {
+			if _, ok := v.Snapshot().Node(format.NodeID{tag, 1}); !ok {
+				t.Errorf("%s: the view does not show folder %d", when, tag)
+			}
+		}
+	}
+
+	t.Run("at Open, a cache of a newer schema", func(t *testing.T) {
+		cv := newCacheVault(t, "newer cache at Open")
+		o, clock := testOptions(t, "newer cache at Open")
+		o.cachePol = &cachePolicy{afterRefresh: 1, atClose: 1}
+		o, dir := withFaultDir(o)
+		cv.plant(t, 2, 0)
+		if err := mustOpen(t, cv.f, cv.u, o).Close(); err != nil {
+			t.Fatal(err)
+		}
+		newer := newerSchema(readFile(t, stateOf(o, cv), cacheFile))
+		plantFile(t, stateOf(o, cv), cacheFile, newer)
+		v := mustOpen(t, cv.f, cv.u, o)
+		stopped(t, "after the Open", v, 1, 2)
+		cv.plant(t, 1, 0)
+		clock.Advance(time.Minute)
+		mustRefresh(t, v)
+		if err := v.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if n := countDirCalls(dir().Calls(), "SaveCache"); n != 0 || !bytes.Equal(readFile(t, stateOf(o, cv), cacheFile), newer) {
+			t.Errorf("the session tried to write the cache %d times, the file left as it was: %v; want none, and left", n, bytes.Equal(readFile(t, stateOf(o, cv), cacheFile), newer))
+		}
+	})
+
+	t.Run("at Open, a history file of a newer schema", func(t *testing.T) {
+		cv := newCacheVault(t, "newer history at Open")
+		o, _ := testOptions(t, "newer history at Open")
+		cv.plant(t, 2, 0)
+		if err := mustOpen(t, cv.f, cv.u, o).Close(); err != nil {
+			t.Fatal(err)
+		}
+		o = forceRebuild(o)
+		if err := mustOpen(t, cv.f, cv.u, o).Close(); err != nil {
+			t.Fatal(err)
+		}
+		key, ok := cacheKeyOf(t, o.StateRoot, cv.tv.ID)
+		if !ok || key.StoreLen == 0 {
+			t.Fatalf("setup: the cache loads: %v, naming a history file of %d bytes; want the rebuild's", ok, key.StoreLen)
+		}
+		name := fmt.Sprintf("%s-%x", historyFile, key.StoreGen)
+		newer := newerHeader(readFile(t, stateOf(o, cv), name))
+		plantFile(t, stateOf(o, cv), name, newer)
+		v := mustOpen(t, cv.f, cv.u, o)
+		defer v.Close()
+		stopped(t, "after the Open", v, 1, 2)
+		if gens := historyGens(t, o.StateRoot, cv.tv.ID); len(gens) != 2 || !slices.Contains(gens, name) || !bytes.Equal(readFile(t, stateOf(o, cv), name), newer) {
+			t.Errorf("after the Open, the state folder holds the history files %q, the newer one left as it was: %v; want it and a new generation", gens, bytes.Equal(readFile(t, stateOf(o, cv), name), newer))
+		}
+	})
+
+	t.Run("during a session, a cache that turns newer", func(t *testing.T) {
+		cv := newCacheVault(t, "newer cache in session")
+		o, clock := testOptions(t, "newer cache in session")
+		o.cachePol = &cachePolicy{afterRefresh: 1, atClose: 1}
+		o, dir := withFaultDir(o)
+		cv.plant(t, 2, 0)
+		v := mustOpen(t, cv.f, cv.u, o)
+		defer v.Close()
+		clock.Advance(time.Minute)
+		mustRefresh(t, v)
+		saves := func() int { return countDirCalls(dir().Calls(), "SaveCache") }
+		if saves() != 1 || v.Snapshot().ReportOnly() {
+			t.Fatalf("setup: the first refresh wrote the cache %d times, the view report-only %v; want 1, not report-only", saves(), v.Snapshot().ReportOnly())
+		}
+		newer := newerSchema(readFile(t, stateOf(o, cv), cacheFile))
+		plantFile(t, stateOf(o, cv), cacheFile, newer)
+		cv.plant(t, 1, 0)
+		clock.Advance(time.Minute)
+		if _, err := v.Refresh(t.Context()); err != nil {
+			t.Fatalf("the refresh whose write of the cache finds it newer gives %v", err)
+		}
+		stopped(t, "after the refresh whose write finds the cache newer", v, 1, 2, 3)
+		cv.plant(t, 1, 0)
+		clock.Advance(time.Minute)
+		mustRefresh(t, v)
+		if n := saves(); n != 2 || !bytes.Equal(readFile(t, stateOf(o, cv), cacheFile), newer) {
+			t.Errorf("the session tried to write the cache %d times, the file left as it was: %v; want 2, the second finding it newer, and left", n, bytes.Equal(readFile(t, stateOf(o, cv), cacheFile), newer))
+		}
 	})
 }
