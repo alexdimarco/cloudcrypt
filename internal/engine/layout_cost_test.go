@@ -21,8 +21,11 @@ import (
 // scratch test zz_adv_rootflood_test.go put 20,000 there), with log/ there
 // and with log/ moved away, as such a writer or a sync client's rename of
 // the folder can do (finding q30-choice-a-keeps-flood-when-kind-absent). An
-// Open of 20 merged segments, each read again by the Open's rebuild, is
-// measured with and without 3,000 empty files at the top level; packs/,
+// Open of 20 merged segments, each read again by the Open's rebuild, each
+// Open made to rebuild the tree, the cache written under other Unicode
+// tables (forceRebuild; the main Claude session's decision C7 of
+// 2026-12-14), is measured with and without 3,000 empty files at the top
+// level; packs/,
 // which no commit made, is absent throughout. What the files add to an
 // Open, in allocations, is below one and a half times what they add to one
 // CheckLayout, which reads them once.
@@ -43,7 +46,7 @@ func TestOpenCostOfFloodedVaultFolder(t *testing.T) {
 	}
 	mustOpen(t, f, lv.u, o).Close()
 	open := func() float64 {
-		return testing.AllocsPerRun(2, func() { mustOpen(t, f, lv.u, o).Close() })
+		return testing.AllocsPerRun(2, func() { mustOpen(t, f, lv.u, forceRebuild(o)).Close() })
 	}
 	check := func() float64 {
 		return testing.AllocsPerRun(2, func() {

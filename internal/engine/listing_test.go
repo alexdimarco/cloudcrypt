@@ -896,7 +896,9 @@ var errUnlistable = errors.New("engine test: the shard folder cannot be listed n
 //     identification. A conflict copy of the segment beside its correct name
 //     is listed too, which the Open after a restart, whose rebuild finds no
 //     file at the correct name, merges, so that Open's view shows the
-//     segment while zz cannot be listed.
+//     segment while zz cannot be listed; that Open is made to rebuild the
+//     tree (forceRebuild; decision C7), since an Open that takes the cache
+//     keeps the segment from it.
 //   - Status.Waiting.NotDelivered counts each of the two folders from the
 //     first listing that could not list it, and timers keeps that first-seen
 //     time: a restart, whose Open succeeds, keeps it, and F-188's report
@@ -1123,12 +1125,14 @@ func TestUnlistableShardFolderNotReady(t *testing.T) {
 		t.Errorf("a minute after log/zz's time changed, the refresh tried to list it %d times, want 1", n)
 	}
 
-	// A restart while zz cannot be listed: Open succeeds and keeps the
+	// A restart while zz cannot be listed, its Open made to rebuild the
+	// tree (forceRebuild), whose rebuild finds no file at the segment's
+	// correct name: Open succeeds, merges the conflict copy, and keeps the
 	// first-seen times, and F-188's report comes 24 hours after them.
 	if err := v.Close(); err != nil {
 		t.Fatal(err)
 	}
-	v = mustOpen(t, s, lv.u, o)
+	v = mustOpen(t, s, lv.u, forceRebuild(o))
 	wantWait(t, "after a restart", v.Status().Waiting.NotDelivered, 2, 0, first)
 	if _, ok := v.Snapshot().Node(format.NodeID{3, 1}); !ok {
 		t.Error("after a restart, the view lacks the folder of the segment in zz")
@@ -2338,7 +2342,10 @@ func (s *longPathStore) Get(ctx context.Context, kind store.Kind, name string) (
 //   - the second segment merges, and its row in the seen set records the
 //     segment's correct name (F-014), where no file is, so the restart's
 //     Open, whose rebuild cannot read it there, merges it from its copy
-//     (F-021) by its listing;
+//     (F-021) by its listing, that Open made to rebuild the tree, the cache
+//     written under other Unicode tables (forceRebuild; the main Claude
+//     session's decision C7 of 2026-12-14), since an Open that takes the
+//     cache reads none of these files;
 //   - no row by name can keep any of the three files, so each is counted
 //     past the budget of S4-11 (Status.Overflow.Segments), as a file the
 //     budget cannot keep is, and read again at the next full listing, which
@@ -2406,7 +2413,7 @@ func TestLongMisnamedPath(t *testing.T) {
 	if err := v.Close(); err != nil {
 		t.Fatal(err)
 	}
-	v = mustOpen(t, s, lv.u, o)
+	v = mustOpen(t, s, lv.u, forceRebuild(o))
 	shows("after a restart", 1, 2)
 
 	delete(s.offline, "zz/c.ccj")
