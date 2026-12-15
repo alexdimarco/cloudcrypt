@@ -16,12 +16,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sync"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
+	"github.com/alexdimarco/cloudcrypt/internal/state"
 	"github.com/alexdimarco/cloudcrypt/internal/store"
 	"github.com/alexdimarco/cloudcrypt/internal/wire"
 )
@@ -536,3 +539,116 @@ func TestAcceptListsCandidateStep6CannotRestore(t *testing.T) {
 // sha256Of returns the SHA-256 of b, a segment's previous-segment hash for
 // the next one of its chain.
 func sha256Of(b []byte) [32]byte { return sha256.Sum256(b) }
+
+// keyFilesWatch wraps this device's state of a vault for
+// TestAcceptLetsGoOfKeyFileCopies: once armed, it takes a weak pointer to
+// the stored copies each LoadKeyFiles gives.
+type keyFilesWatch struct {
+	stateDir
+	mu     sync.Mutex
+	armed  bool
+	copies []weak.Pointer[[]byte]
+}
+
+func (w *keyFilesWatch) LoadKeyFiles() (*state.KeyFiles, error) {
+	kf, err := w.stateDir.LoadKeyFiles()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.armed && kf != nil && len(kf.Files) > 0 {
+		w.copies = append(w.copies, weak.Make(&kf.Files[0]))
+	}
+	return kf, err
+}
+
+// held returns how many of the copies watched are reachable, and how many
+// were watched.
+func (w *keyFilesWatch) held() (reachable, watched int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, p := range w.copies {
+		if p.Value() != nil {
+			reachable++
+		}
+	}
+	return reachable, len(w.copies)
+}
+
+// TestAcceptLetsGoOfKeyFileCopies checks that accepting the folder holds no
+// stored copy of a key file, which keyfiles holds up to about 10 MiB of
+// (the slice 4 plan's 5.5), through the tree's rebuild (its 2.5; finding
+// keyfiles-copies-held-through-rebuild of the review of sub-step 11's
+// landing; the main Claude session's decision J37 of 2026-12-15): folders
+// 2-1 and 3-1 each have a segment, merged, and the one of 2-1 leaves the
+// folder; as the rebuild's Builder first appends, after two collections,
+// none of the copies that any load of keyfiles gave during the acceptance
+// is reachable, with anchors whole, and with anchors lost, when step 1
+// seeds anchors from the copies and the key half of step 7 rebuilds
+// keyfiles from them. F-211 is the rule of the tree the rebuild makes, as
+// for TestAcceptRebuildsUnpublishedFirst; no rule covers what local state
+// holds in memory (decision Q7).
+//
+// Rules: F-211.
+// Break it by: in AcceptFolder, keep step 1's pass result reachable through
+// the rebuild (drop the line that sets ap.res and pass to nil).
+func TestAcceptLetsGoOfKeyFileCopies(t *testing.T) {
+	for _, lost := range []bool{false, true} {
+		name := "anchors whole"
+		if lost {
+			name = "anchors lost"
+		}
+		t.Run(name, func(t *testing.T) {
+			a := newAcceptFixture(t, "accept lets go of the key file copies")
+			s2 := a.tv.segmentOf(a.k1, 2, 1, [32]byte{}, folderPut(2, 1, 1))
+			s3 := a.tv.segmentOf(a.k1, 3, 1, [32]byte{}, folderPut(3, 1, 1))
+			plantFile(t, a.f.Root(), "log/"+segName(s2), s2)
+			plantFile(t, a.f.Root(), "log/"+segName(s3), s3)
+			mustRefresh(t, a.v)
+			a.v.Close()
+			if lost {
+				spoilAnchors(t, a.o.StateRoot, a.tv.ID)
+			}
+			var w *keyFilesWatch
+			a.o.openDir = func(root string, vault [16]byte) (stateDir, error) {
+				d, err := state.Open(root, vault)
+				if err != nil {
+					return nil, err
+				}
+				w = &keyFilesWatch{stateDir: d}
+				return w, nil
+			}
+			var armed, appended bool
+			reachable, watched := -1, 0
+			a.o.histFault = func(gen [16]byte, write bool) error {
+				if armed && write && !appended {
+					appended = true
+					runtime.GC()
+					runtime.GC()
+					reachable, watched = w.held()
+				}
+				return nil
+			}
+			a.open()
+			if lost != hasStop(a.v.Status(), StopStateDamaged) {
+				t.Fatalf("setup: S4-7 holds %v, want %v", hasStop(a.v.Status(), StopStateDamaged), lost)
+			}
+			if err := os.Remove(filepath.Join(a.f.Root(), "log", filepath.FromSlash(segName(s2)))); err != nil {
+				t.Fatal(err)
+			}
+			mustRefresh(t, a.v)
+			p := a.plan()
+			w.mu.Lock()
+			w.armed = true
+			w.mu.Unlock()
+			armed = true
+			if _, err := a.v.AcceptFolder(t.Context(), a.pw(a.p1), p); err != nil {
+				t.Fatalf("AcceptFolder: %v", err)
+			}
+			if !appended || watched == 0 {
+				t.Fatalf("the Builder appended %v, with %d loads of keyfiles watched, so this case does not hold", appended, watched)
+			}
+			if reachable != 0 {
+				t.Errorf("as the rebuild's Builder first appended, %d of the %d stored copies loaded during the acceptance were reachable; want none", reachable, watched)
+			}
+		})
+	}
+}

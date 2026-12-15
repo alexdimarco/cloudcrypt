@@ -45,7 +45,9 @@ package engine
 // versions the view showed and that the rebuild cannot read keeps the view
 // report-only until it is read again or dropped (J35; rowHidden); a
 // candidate step 5 kept that step 6 cannot restore is listed, accepted
-// saved again before its seen/xx file (J36; listLost).
+// saved again before its seen/xx file (J36; listLost); step 1's pass
+// result is dropped before step 6, so no stored copy of a key file is held
+// through the rebuild (J37).
 
 import (
 	"bytes"
@@ -1013,8 +1015,14 @@ func (v *Vault) AcceptFolder(ctx context.Context, u Unlocker, p AcceptPlan) (res
 	v.anchors = a
 	v.ring.root(ap.keyID, &ap.key)
 	// keyfiles' copies, up to about 10 MiB (the plan's 5.5), are held only
-	// while they are used (its 2.5), not through the tree's rebuild.
+	// while they are used (its 2.5), not through the tree's rebuild: the
+	// plan's, and step 1's pass result, whose undo holds the pass, with the
+	// copies and the bytes of the key file u opened, and which the deferred
+	// wipe would otherwise keep reachable through ap until AcceptFolder
+	// returns (the main Claude session's decision J37 of 2026-12-15,
+	// finding keyfiles-copies-held-through-rebuild).
 	pl.copies = nil
+	ap.res, pass = nil, nil
 	// accepted, two copies, before the seen set changes; written only when
 	// this acceptance adds to it [judgement: no empty durable file], or when
 	// it loaded damaged, which step 7 rebuilds from this acceptance's
