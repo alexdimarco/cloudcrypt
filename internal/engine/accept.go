@@ -34,9 +34,10 @@ package engine
 // when the session's bound key of its key id authenticates it (J21); of
 // J23, Open's repair lowers a tag none of whose rows is kept, with a
 // crash-order test of step 7, and the own versions of own segments with
-// gone rows are listed again when accepted is damaged (decision S7). Not
-// here yet: decisions J2 and J22; J11's two cases of 11.4; and the dated
-// notes the decisions ask for.
+// gone rows are listed again when accepted is damaged (decision S7); a
+// dropped segment that comes back merges again (J2; listing.go, seen.go).
+// Not here yet: decision J22; J11's two cases of 11.4; and the dated notes
+// the decisions ask for.
 
 import (
 	"bytes"

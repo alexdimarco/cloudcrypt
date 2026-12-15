@@ -1023,9 +1023,14 @@ func missingOneRule(t *testing.T, deletion bool) {
 // missingGoneRow is the gone-row case of TestSentinelMissingSeenSegment: a
 // segment of the vault merges from its shard folder, and accepting the
 // folder then drops it, its row kept gone (M2R-8), which the test writes
-// into this device's state. Its file is removed (folder false), or its shard
-// folder cannot be listed nor its file read (folder true); neither ever
-// gives report-only, 25 hours on included, nor a first-missing time.
+// into this device's state. Its file is removed before the vault is opened
+// with the row gone, as a segment accepting drops has left the folder
+// (folder false), or its shard folder cannot be listed nor its file read
+// (folder true); neither ever gives report-only, 25 hours on included, nor
+// a first-missing time. A file of the row present when the vault is opened
+// with the row gone would be the segment coming back, which merges again,
+// its row no longer gone (the main Claude session's decision J2 of
+// 2026-12-15; TestDroppedSegmentMergesAgain), so the file is removed first.
 func missingGoneRow(t *testing.T, folder bool) {
 	lv := newListingVault(t, "gone row")
 	o, clock := testOptions(t, "gone row")
@@ -1039,6 +1044,9 @@ func missingGoneRow(t *testing.T, folder bool) {
 	v := mustOpen(t, s, lv.u, o)
 	v.Close()
 	markSeenGone(t, o.StateRoot, lv.tv.ID, id)
+	if !folder {
+		removeFile(t, root, "log/"+segName(b))
+	}
 	if folder {
 		s.failCalls(func(c storeCall) error {
 			switch {
@@ -1053,9 +1061,6 @@ func missingGoneRow(t *testing.T, folder bool) {
 	v = mustOpen(t, s, lv.u, o)
 	defer func() { v.Close() }()
 	wantReportOnly(t, v, "at Open, the row gone", false, 0)
-	if !folder {
-		removeFile(t, root, "log/"+segName(b))
-	}
 	clock.Advance(time.Minute)
 	t0 := clock.Now()
 	mustRefresh(t, v)

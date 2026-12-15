@@ -59,7 +59,11 @@ type seenRow struct {
 // The flags of a seenRow.
 const (
 	// rowGone: accepting the folder dropped the segment; its row keeps its
-	// chain fields for walks and never counts for the sentinel (M2R-8).
+	// chain fields for walks and never counts for the sentinel (M2R-8),
+	// until its segment comes back delivered and opens, when a listing
+	// clears the mark, in its seen/xx file and then here, and merges it
+	// (lister.returns; the main Claude session's decision J2 of
+	// 2026-12-15).
 	rowGone uint16 = 1 << iota
 	// rowUnmerged: the segment is in the seen set but its records are not
 	// in the tree: a rebuild could not read it, or a refresh saved its row
@@ -71,7 +75,8 @@ const (
 )
 
 // unmerged reports whether r's records belong in the tree and are not
-// there: unmerged, and not gone, since a gone row is never merged (M2R-8).
+// there: unmerged, and not gone, since a gone row is not merged while it
+// is gone (M2R-8; decision J2).
 func (r *seenRow) unmerged() bool { return r.flags&(rowUnmerged|rowGone) == rowUnmerged }
 
 // keyFar is the key number of a row whose key id is past the 65,535 that
@@ -363,16 +368,26 @@ type pendingSeg struct {
 	size  uint32
 	entry state.SeenEntry
 	ents  []tree.Entry
+	// back: the segment is a gone row's, which accepting the folder dropped,
+	// come back delivered and opened under the row's key (lister.returns;
+	// the main Claude session's decision J2 of 2026-12-15); entry is its
+	// row as its bytes give it, which saveSeen writes back in its seen/xx
+	// file with the gone mark cleared, before the merge shows it, and folds
+	// into seen/tags as a fresh segment's is.
+	back bool
 }
 
-// saveSeen saves the rows of the fresh segments of add, and the updates ups
-// of rows of the seen set (rowUpdate), in their seen/xx files, one shard
-// file at a time, each loaded, changed and saved, then, when add holds a
-// segment, seen/tags (the plan's 3.3 and 3.5; design 6.3) with fold, which
-// holds what those segments give it, within its budget, the tags dropped
-// past it counted (tagFold.apply), and only then adds the fresh rows to the
-// seen set in memory, unmerged until the merge holds them, and gives the
-// rows their updates. A shard whose load gives
+// saveSeen saves the rows of the fresh segments of add, the rows of the
+// gone segments of back, which came back, with their gone marks cleared
+// (decision J2), and the updates ups of rows of the seen set (rowUpdate), in
+// their seen/xx files, one shard file at a time, each loaded, changed and
+// saved, then, when add or back holds a segment, seen/tags (the plan's 3.3
+// and 3.5; design 6.3) with fold, which holds what those segments give it,
+// within its budget, the tags dropped past it counted (tagFold.apply), and
+// only then adds the fresh rows to the seen set in memory, unmerged until
+// the merge holds them, clears the gone marks of back's rows there, which
+// are unmerged until the merge holds them, and gives the rows their
+// updates. A shard whose load gives
 // state.ErrDamaged or state.ErrNewer starts S4-7: no more is saved, and
 // stopped reports it, so that nothing new is merged; the shards saved
 // before it hold rows the tree does not, which the next Open merges, by its
@@ -383,16 +398,23 @@ type pendingSeg struct {
 // publishes a view that shows what it saves, the views of a listing's
 // earlier batches staying published (design 6.3; Refresh), and the rows in
 // memory keep what they recorded, so a later listing finds the update
-// again. A crash between two saves leaves the same, or shards that name
+// again, a row of back staying gone in memory, which a later listing finds
+// back again, its gone mark cleared or not in the seen/xx files saved. A
+// crash between two saves leaves the same, or shards that name
 // segments seen/tags does not count yet, which the repair at Open of the
 // plan's 3.5 puts right (repairSeenTags); the facts files of the segments
 // whose rows were not saved are removed at Open (cleanFacts).
-func (v *Vault) saveSeen(add []*pendingSeg, ups map[wire.ObjectID]rowUpdate, fold *tagFold) (stopped bool, err error) {
+func (v *Vault) saveSeen(add, back []*pendingSeg, ups map[wire.ObjectID]rowUpdate, fold *tagFold) (stopped bool, err error) {
 	byShard := map[byte][]*pendingSeg{}
 	for _, p := range add {
 		byShard[p.id[0]] = append(byShard[p.id[0]], p)
 	}
+	backBy := map[byte][]*pendingSeg{}
 	upShards := map[byte]bool{}
+	for _, p := range back {
+		backBy[p.id[0]] = append(backBy[p.id[0]], p)
+		upShards[p.id[0]] = true
+	}
 	for id := range ups {
 		upShards[id[0]] = true
 	}
@@ -417,6 +439,10 @@ func (v *Vault) saveSeen(add []*pendingSeg, ups map[wire.ObjectID]rowUpdate, fol
 			sh = &state.SeenShard{}
 		}
 		out := &state.SeenShard{Entries: slices.Clone(sh.Entries)}
+		backs := map[[16]byte]bool{}
+		for _, p := range backBy[b] {
+			backs[p.id] = true
+		}
 		have := map[[16]byte]bool{}
 		for i := range out.Entries {
 			e := &out.Entries[i]
@@ -424,9 +450,13 @@ func (v *Vault) saveSeen(add []*pendingSeg, ups map[wire.ObjectID]rowUpdate, fol
 			if u, ok := ups[wire.ObjectID(e.ObjectID())]; ok {
 				e.Name, e.Size, e.ModTime = format.SegmentPath(wire.ObjectID(e.ObjectID())), uint64(u.sig.size), u.sig.mtime
 			}
+			if backs[e.ObjectID()] {
+				e.Gone = false
+			}
 		}
-		for _, p := range byShard[b] {
+		for _, p := range append(byShard[b], backBy[b]...) {
 			if !have[p.id] {
+				have[p.id] = true
 				out.Entries = append(out.Entries, p.entry)
 			}
 		}
@@ -434,7 +464,7 @@ func (v *Vault) saveSeen(add []*pendingSeg, ups map[wire.ObjectID]rowUpdate, fol
 			return false, failed(fmt.Errorf("engine: saving %s: %w", name, err), false)
 		}
 	}
-	if len(add) > 0 {
+	if len(add) > 0 || len(back) > 0 {
 		tags, dropped := fold.apply(v.ss.seenTags, v.o.seenTagsBudget())
 		if err := v.ss.dir.SaveSeenTags(tags); err != nil {
 			return false, failed(fmt.Errorf("engine: saving seen/tags: %w", err), false)
@@ -444,6 +474,11 @@ func (v *Vault) saveSeen(add []*pendingSeg, ups map[wire.ObjectID]rowUpdate, fol
 	}
 	for _, p := range add {
 		v.seen.add(&p.entry, rowUnmerged)
+	}
+	for _, p := range back {
+		if r := v.seen.row(p.id); r != nil {
+			r.flags = r.flags&^rowGone | rowUnmerged
+		}
 	}
 	v.updateRows(ups)
 	return false, nil

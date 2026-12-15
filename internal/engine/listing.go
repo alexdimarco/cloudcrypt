@@ -2176,7 +2176,7 @@ func (l *lister) saveBatch() error {
 		return err
 	}
 	for id, p := range l.pending {
-		if r := l.set.row(id); p.fresh && r != nil {
+		if r := l.set.row(id); (p.fresh || p.back) && r != nil {
 			r.flags |= l.admitted(p)
 		}
 	}
@@ -2286,7 +2286,7 @@ func (l *lister) handle(it store.Item) error {
 		// row records, is the row's (F-222), for the sentinel whatever the
 		// row's merge state or key (here).
 		r := l.set.row(id)
-		if r != nil && !r.unmerged() && r.matches(sig) {
+		if r != nil && !r.unmerged() && !l.returns(r) && r.matches(sig) {
 			r.here()
 			return nil
 		}
@@ -2319,12 +2319,14 @@ func (l *lister) handle(it store.Item) error {
 // settled reports whether a file read before as the object id id and
 // classed c, at the keys epoch keys, need not be read again while its size
 // and time stay the same: its object id is a row of the seen set that is
-// merged, or gone (M2R-8); or its class holds whatever the keys are; or it
-// rests on the keys held, which have not changed since (the plan's 2.3). A
-// file of a row of the seen set that is not merged is read again, under any
-// name, so that classify merges it once it is delivered (F-019, F-021;
-// LR-10), unless no key held opened it and the keys have not changed since
-// (segSeenWaiting) [the main Claude session's decision on findings
+// merged, or gone (M2R-8) while its return cannot be taken (returns); or
+// its class holds whatever the keys are; or it rests on the keys held,
+// which have not changed since (the plan's 2.3). A file of a row of the
+// seen set that is not merged, or gone while its return can be taken, is
+// read again, under any name, so that classify merges it once it is
+// delivered (F-019, F-021; LR-10), unless no key held opened it and the
+// keys have not changed since (segSeenWaiting) [the main Claude session's
+// decision on findings
 // renamed-seen-segment-dropped-after-restart and renamed-merged-segment-
 // never-merged-after-restart, which the owner will confirm]. A file
 // admitted but not yet in the seen set, as while a durable state file is
@@ -2332,7 +2334,7 @@ func (l *lister) handle(it store.Item) error {
 // with no class, are read again too.
 func (l *lister) settled(id wire.ObjectID, c segClass, keys uint64) bool {
 	switch r := l.set.row(id); {
-	case r != nil && !r.unmerged():
+	case r != nil && !r.unmerged() && !l.returns(r):
 		return true
 	case c == segUnclassified || c == segAdmitted || c == segMerged:
 		return false
@@ -2340,6 +2342,30 @@ func (l *lister) settled(id wire.ObjectID, c segClass, keys uint64) bool {
 		return keys == l.ls.keys
 	}
 	return true
+}
+
+// returns reports whether a listing takes the return of the gone row r's
+// segment now (the main Claude session's decision J2 of 2026-12-15, part
+// 11.7 of the revision of sub-steps 11 and 12): a row that accepting the
+// folder dropped (M2R-8) is not settled, so its file, at its correct name
+// or a copy under another name, is read again as an unmerged row's is, and
+// a segment delivered whose bytes have the row's object id and that opens
+// under the row's key, whatever that key is now (S4-2), merges again
+// (classify), its gone mark cleared in its seen/xx file before the merge
+// shows it (saveSeen), after which the row counts for the sentinel again;
+// the accepted entries listing its versions stay until the caller confirms
+// them. Not while S4-7 holds, when no durable file is saved, nor while an
+// entry stands in the place of keys/ (keysAside), when nothing new is
+// merged: the first listing after either ends is full.
+func (l *lister) returns(r *seenRow) bool {
+	return r.flags&rowGone != 0 && !l.ss.durableBad && !l.keysAside
+}
+
+// back reports whether the batch holds the segment of object id id as a
+// gone row's that came back (pendingSeg.back).
+func (l *lister) back(id wire.ObjectID) bool {
+	p := l.pending[id]
+	return p != nil && p.back
 }
 
 // read reads the file of log/ it, of name rel and change signal sig, and
@@ -2435,7 +2461,7 @@ func (l *lister) read(it store.Item, rel string, sig fileSig, claimed wire.Objec
 	if r != nil {
 		r.here()
 	}
-	if r != nil && r.flags&rowGone == 0 && !r.matches(fileSig{size: int64(len(b)), mtime: sig.mtime}) {
+	if r != nil && (r.flags&rowGone == 0 || l.back(id)) && !r.matches(fileSig{size: int64(len(b)), mtime: sig.mtime}) {
 		if _, ok := l.ups[id]; !ok {
 			l.held += upCost
 		}
@@ -2496,7 +2522,7 @@ func (l *lister) read(it store.Item, rel string, sig fileSig, claimed wire.Objec
 func (l *lister) classify(id wire.ObjectID, rel string, sig fileSig, b []byte) (segClass, [16]byte, *segChain, error) {
 	if r := l.set.row(id); r != nil {
 		key := l.set.keyID(r)
-		if r.unmerged() && l.pending[id] == nil {
+		if (r.unmerged() || l.returns(r)) && l.pending[id] == nil {
 			if h, _, err := format.ParseSegment(b); err == nil && h.KeyID == key {
 				seg, c := openSegment(l.ring, key, b)
 				if c != segAdmitted {
@@ -2504,6 +2530,14 @@ func (l *lister) classify(id wire.ObjectID, rel string, sig fileSig, b []byte) (
 				}
 				p := &pendingSeg{id: id, rel: rel, key: key, size: uint32(len(b))}
 				l.held += pendingCost(rel)
+				if r.flags&rowGone != 0 {
+					// A gone row's segment came back (decision J2): its row,
+					// as its bytes give it, goes back in its seen/xx file with
+					// the gone mark cleared, and into seen/tags, before the
+					// merge shows it (saveSeen).
+					p.back, p.entry = true, seenEntryOf(b, id, seg, sig.mtime)
+					l.held += foldTagCost * l.tags.add(id, &p.entry, seg.Seen)
+				}
 				l.keep(p, seg, len(b))
 				l.pending[id] = p
 			}

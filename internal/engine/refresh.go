@@ -325,37 +325,51 @@ func (v *Vault) refreshFolder(ctx context.Context, now time.Time, atOpen bool, a
 }
 
 // saveFresh saves in the seen set the rows of the segments of pend, a
-// batch, admitted now (fresh), and the listing's updates ups of rows it
-// holds (rowUpdate), in their seen/xx files and then, for fresh rows,
-// seen/tags with fold, which holds what the fresh segments give it, their
-// facts files having been written as each was admitted (saveSeen; M2R-9;
-// design 6.3 and 5.3 step 9). A failed save stops the refresh before it
-// publishes a view that shows them. While S4-7 holds, no durable file is
-// saved, and the updates go to the rows in memory only, which the session
-// reads. A save that finds a durable state file damaged or newer starts
-// S4-7: nothing new is merged, the segments admitted now leave pend, and
-// the view turns report-only, published again but at Open (noteStateBad),
-// which it reports.
+// batch, admitted now (fresh), the rows of its gone segments that came back
+// with their gone marks cleared (back; the main Claude session's decision
+// J2 of 2026-12-15), and the listing's updates ups of rows it holds
+// (rowUpdate), in their seen/xx files and then, for fresh rows and those
+// that came back, seen/tags with fold, which holds what those segments give
+// it, the fresh ones' facts files having been written as each was
+// admitted (saveSeen; M2R-9; design 6.3 and 5.3 step 9). A failed save
+// stops the refresh before it publishes a view that shows them. While S4-7
+// holds, no durable file is saved, and the updates go to the rows in
+// memory only, which the session reads. A save that finds a durable state
+// file damaged or newer starts S4-7: nothing new is merged, the segments
+// admitted now and those that came back leave pend, the rows of the second
+// staying gone, and the view turns report-only, published again but at
+// Open (noteStateBad), which it reports.
 func (v *Vault) saveFresh(pend map[wire.ObjectID]*pendingSeg, ups map[wire.ObjectID]rowUpdate, fold *tagFold, atOpen bool) (published bool, err error) {
-	var fresh []*pendingSeg
+	var fresh, back []*pendingSeg
 	for _, p := range pend {
-		if p.fresh {
+		switch {
+		case p.fresh:
 			fresh = append(fresh, p)
+		case p.back:
+			back = append(back, p)
 		}
 	}
-	if len(fresh) == 0 && len(ups) == 0 {
+	if len(fresh) == 0 && len(back) == 0 && len(ups) == 0 {
 		return false, nil
 	}
-	if v.ss.durableBad && len(fresh) == 0 {
+	if v.ss.durableBad && len(fresh) == 0 && len(back) == 0 {
 		v.updateRows(ups)
 		return false, nil
 	}
-	slices.SortFunc(fresh, func(a, b *pendingSeg) int { return bytes.Compare(a.id[:], b.id[:]) })
-	stopped, err := v.saveSeen(fresh, ups, fold)
-	if err != nil || !stopped {
+	byID := func(a, b *pendingSeg) int { return bytes.Compare(a.id[:], b.id[:]) }
+	slices.SortFunc(fresh, byID)
+	slices.SortFunc(back, byID)
+	stopped, err := v.saveSeen(fresh, back, ups, fold)
+	if err != nil {
+		for _, p := range back {
+			delete(pend, p.id)
+		}
 		return false, err
 	}
-	for _, p := range fresh {
+	if !stopped {
+		return false, nil
+	}
+	for _, p := range append(fresh, back...) {
 		delete(pend, p.id)
 	}
 	return v.noteStateBad(atOpen), nil

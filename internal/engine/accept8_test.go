@@ -623,3 +623,67 @@ func TestAcceptCrashOrderOfStep7(t *testing.T) {
 		})
 	}
 }
+
+// TestDroppedSegmentMergesAgain checks that a segment accepting the folder
+// dropped merges again once it comes back (part 11.7 of the revision of
+// sub-steps 11 and 12, its open item 2 (a); the main Claude session's
+// decision J2 of 2026-12-15): folder 2-1's segment leaves the folder, the
+// view turns report-only, and accepting drops its row, which becomes a gone
+// entry, and lists its version. The same segment is then put back at its
+// correct name: the next refresh reads it, as a gone row's file whose
+// segment may come back, clears the gone mark in its seen/xx file and in
+// memory, and merges it, so 2-1 is in the view again, which is not
+// report-only, and the version stays pending until the caller confirms it;
+// 2-1 stays in the view after a reopen; and a second loss of the segment
+// counts again, the view turning report-only. Invariant (2) of the alpha
+// design's 11.4: "every device that has all files shows the same tree". F-222
+// itself is listed in ci/rules-later.txt until slice 5; F-018 (a file
+// counts once delivered) is the rule the return rests on.
+//
+// Rules: F-018.
+// Break it by: in lister.classify, class a gone row's delivered segment as
+// merged and leave it gone, as before (lister.returns reporting false).
+func TestDroppedSegmentMergesAgain(t *testing.T) {
+	a := newAcceptFixture(t, "a dropped segment merges again")
+	seg := a.tv.segmentOf(a.k1, 2, 1, [32]byte{}, folderPut(2, 1, 1))
+	id := wire.ObjectIDOf(seg)
+	plantFile(t, a.f.Root(), "log/"+segName(seg), seg)
+	mustRefresh(t, a.v)
+	ver := versionOf(t, a, seg)
+	if err := os.Remove(filepath.Join(a.f.Root(), "log", filepath.FromSlash(segName(seg)))); err != nil {
+		t.Fatal(err)
+	}
+	mustRefresh(t, a.v)
+	if !a.v.Snapshot().ReportOnly() {
+		t.Fatal("the missing segment does not make the view report-only, so this case does not hold")
+	}
+	if r := a.accept(a.pw(a.p1)); !listsVersion(r, ver) || !seenGone(a.v, id) {
+		t.Fatalf("accepting lists %+v and leaves the row gone %v; want the version listed and the row gone, so this case does not hold", r.Versions, seenGone(a.v, id))
+	}
+	plantFile(t, a.f.Root(), "log/"+segName(seg), seg)
+	a.clock.Advance(a.o.Limits.FullListing + 1)
+	mustRefresh(t, a.v)
+	if !inView(a.v, format.NodeID{2, 1}) || seenGone(a.v, id) || a.v.Snapshot().ReportOnly() {
+		t.Errorf("once the dropped segment is back, after a refresh: 2-1 in the view %v, the row gone %v, the view report-only %v; want 2-1 shown, the row not gone, not report-only",
+			inView(a.v, format.NodeID{2, 1}), seenGone(a.v, id), a.v.Snapshot().ReportOnly())
+	}
+	if e, ok := entryOf(t, a.o.StateRoot, a.tv.ID, id); !ok || e.Gone {
+		t.Errorf("the segment's entry in its seen/xx file is there %v, gone %v; want it there, the gone mark cleared", ok, e.Gone)
+	}
+	if p, err := a.v.PendingAccepted(); err != nil || !listsVersion(p, ver) {
+		t.Errorf("PendingAccepted gives %+v (%v); want the version still pending until the caller confirms it", p.Versions, err)
+	}
+	a.v.Close()
+	a.open()
+	if !inView(a.v, format.NodeID{2, 1}) || seenGone(a.v, id) {
+		t.Errorf("after a reopen: 2-1 in the view %v, the row gone %v; want 2-1 shown and the row not gone", inView(a.v, format.NodeID{2, 1}), seenGone(a.v, id))
+	}
+	if err := os.Remove(filepath.Join(a.f.Root(), "log", filepath.FromSlash(segName(seg)))); err != nil {
+		t.Fatal(err)
+	}
+	a.clock.Advance(a.o.Limits.FullListing + 1)
+	mustRefresh(t, a.v)
+	if !a.v.Snapshot().ReportOnly() {
+		t.Error("a second loss of the segment that came back does not make the view report-only; its row no longer counts")
+	}
+}
