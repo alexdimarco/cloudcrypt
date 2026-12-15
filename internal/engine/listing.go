@@ -180,8 +180,11 @@ type listSession struct {
 	// misnamed holds the identifications of misnamed files of log/, by
 	// name relative to the vault folder: what timers.Misnamed keeps across
 	// restarts (design 5.4), within S4-10's share of that kind, those of
-	// the least names (timers.go).
-	misnamed map[string]*misnamedFile
+	// the least names (timers.go). copiesChanged is set once a name or
+	// its object id came or went since the index of copies that Read uses
+	// was last published (Vault.publishCopies).
+	misnamed      map[string]*misnamedFile
+	copiesChanged bool
 	// misRefused holds, by name relative to the vault folder, each
 	// misnamed file of log/ refused since the last full listing: its size
 	// and time, so it is not read again before the next full listing while
@@ -672,7 +675,14 @@ func (v *Vault) listFolder(ctx context.Context, now time.Time, atOpen bool, asid
 		if aside[kind] {
 			continue
 		}
-		if err := l.list(kind); err != nil {
+		err := l.list(kind)
+		if kind == store.KindSegment {
+			// What the listing of log/ identified under other names is
+			// Read's from now, also when the listing stopped part way
+			// (publishCopies).
+			l.v.publishCopies()
+		}
+		if err != nil {
 			return l.published, err
 		}
 		if kind == store.KindSegment {
@@ -1102,9 +1112,12 @@ type lister struct {
 	// needs is what the listing of packs/ checks of the packs kept heads
 	// name (packNeeds), taken once it is first needed; segFound marks each
 	// segment of listSession.segNeeds that the listing of log/ found at its
-	// correct name, nil while it checks none (lister.startSegs).
-	needs    *packNeeds
-	segFound []bool
+	// correct name, nil while it checks none (lister.startSegs); and
+	// segChecked what the check of each shard's segments found
+	// (lister.checkSegs).
+	needs      *packNeeds
+	segFound   []bool
+	segChecked [256]uint8
 }
 
 // folderCounts is what a listing of the shard folders of one kind held of
@@ -2134,13 +2147,17 @@ func (l *lister) saveBatch() error {
 }
 
 // mergeBatch merges the segments of the batch in published steps (merge),
-// and drops the batch.
+// and drops the batch. The index of copies that Read uses is published
+// first, when it changed, so a step that shows a version whose content
+// home or 0x03 segment is in the vault folder only under another name
+// comes with an index that names it (publishCopies).
 func (l *lister) mergeBatch() error {
 	pend := l.pending
 	l.pending, l.held = map[wire.ObjectID]*pendingSeg{}, 0
 	if len(pend) == 0 {
 		return nil
 	}
+	l.v.publishCopies()
 	published, err := l.v.merge(l.ctx, pend, l.now, l.atOpen)
 	l.published = l.published || published
 	return err

@@ -378,11 +378,17 @@ type Vault struct {
 	// without the gate (readRing; design 5.1), published by publishKeys
 	// whenever the ring changed since the copy before, which rorder
 	// fingerprints (keyRing.order), read and changed only under the gate;
-	// packs and inline are the session's caches of pack headers and of
-	// inline tables (design 5.7), and found what Read found missing, which
-	// the next refresh hands to the presence check (readFound).
+	// copies is the index of the copies of segments under other names that
+	// the listing identified, by object id, which Read reads a segment's
+	// inline table from when its correct name holds no file or not its
+	// bytes (copyIndex; Vault.segmentBytes; Vault.publishCopies), published
+	// under the gate; packs and inline are the session's caches of
+	// pack headers and of inline tables (design 5.7), and found what Read
+	// found missing, which the next refresh hands to the presence check
+	// (readFound).
 	rkeys  atomic.Pointer[readRing]
 	rorder []byte
+	copies atomic.Pointer[copyIndex]
 	packs  packHeaders
 	inline inlineTables
 	found  readFound

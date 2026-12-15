@@ -14,6 +14,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
 	"github.com/alexdimarco/cloudcrypt/internal/store"
+	"github.com/alexdimarco/cloudcrypt/internal/tree"
 	"github.com/alexdimarco/cloudcrypt/internal/wire"
 )
 
@@ -605,4 +607,286 @@ func (s *smallReads) Read(p []byte) (int, error) {
 	k := copy(p[:min(len(p), s.n)], s.b)
 	s.b = s.b[k:]
 	return k, nil
+}
+
+// copiesFixture is the vault of TestReadCopiesUnderOtherNames: segment S1
+// holds file F1's one chunk inline (0x02), segment S2 file F2's, and a
+// third segment puts G1 and G2, whose chunks are those inline chunks,
+// named by location-0x03 entries in S1 and S2 (F-176).
+type copiesFixture struct {
+	lv             *listingVault
+	root           string
+	f              *store.Folder
+	s1, s2         []byte
+	id1, id2       wire.ObjectID
+	data           map[format.NodeID][]byte
+	f1, f2, g1, g2 format.NodeID
+}
+
+func newCopiesFixture(t *testing.T, name string) *copiesFixture {
+	lv := newListingVault(t, name)
+	f := newVaultFolder(t)
+	putKeyFile(t, f, 0, lv.kf0)
+	x := &copiesFixture{lv: lv, root: f.Root(), f: f,
+		f1: format.NodeID{0x62, 1}, f2: format.NodeID{0x63, 1}, g1: format.NodeID{0x64, 1}, g2: format.NodeID{0x64, 2}}
+	one, two := []byte("a small file, inline in its own segment"), []byte("another small file, inline in its own segment")
+	ic1, ref1 := inlineOf(t, lv.k1, one)
+	ic2, ref2 := inlineOf(t, lv.k1, two)
+	x.s1 = lv.tv.inlineSegmentOf(lv.k1, 0x62, 1, [32]byte{}, []format.InlineChunk{ic1}, filePut(x.f1, "inline in its own segment", 1, []format.ChunkRef{ref1}))
+	x.s2 = lv.tv.inlineSegmentOf(lv.k1, 0x63, 1, [32]byte{}, []format.InlineChunk{ic2}, filePut(x.f2, "inline in its own segment too", 1, []format.ChunkRef{ref2}))
+	x.id1, x.id2 = wire.ObjectIDOf(x.s1), wire.ObjectIDOf(x.s2)
+	s3 := lv.tv.segmentOf(lv.k1, 0x64, 1, [32]byte{},
+		filePut(x.g1, "inline in the first segment", 1, []format.ChunkRef{elsewhere(ref1, x.id1)}),
+		filePut(x.g2, "inline in the second segment", 1, []format.ChunkRef{elsewhere(ref2, x.id2)}))
+	for _, b := range [][]byte{x.s1, x.s2, s3} {
+		plantFile(t, x.root, "log/"+segName(b), b)
+	}
+	x.data = map[format.NodeID][]byte{x.f1: one, x.f2: two, x.g1: one, x.g2: two}
+	return x
+}
+
+// rename moves S1 to its conflict-copy name in its shard folder, and S2
+// into the shard folder "<xx> (1)" beside its own, which stays, empty, as a
+// sync client leaves it (F-017 makes both shard folders).
+func (x *copiesFixture) rename(t *testing.T) {
+	t.Helper()
+	renameFile(t, x.root, "log/"+segName(x.s1), "log/"+conflictCopyName(x.s1))
+	plantFolder(t, x.root, "log/"+x.id2.Shard()+" (1)")
+	renameFile(t, x.root, "log/"+segName(x.s2), "log/"+x.id2.Shard()+" (1)/"+x.id2.String()+".ccj")
+}
+
+// reads fails t unless each of the four files is shown and reads its
+// content.
+func (x *copiesFixture) reads(t *testing.T, when string, v *Vault) {
+	t.Helper()
+	for _, n := range []format.NodeID{x.f1, x.f2, x.g1, x.g2} {
+		if _, ok := v.Snapshot().Node(n); !ok {
+			t.Errorf("%s: the view does not show file %x", when, n[:2])
+			continue
+		}
+		if got, err := readAll(t, v, headEntry(t, v, n)); err != nil || !bytes.Equal(got, x.data[n]) {
+			t.Errorf("%s: file %x reads %q, %v; want %q", when, n[:2], got, err, x.data[n])
+		}
+	}
+}
+
+// nothingMissing fails t unless Status counts no data missing and lists
+// none, and the view is not report-only.
+func nothingMissing(t *testing.T, when string, v *Vault) {
+	t.Helper()
+	st := v.Status()
+	if st.Waiting.DataMissing.Count != 0 || len(st.MissingData) != 0 || v.Snapshot().ReportOnly() {
+		t.Errorf("%s: Status counts %d data missing and lists %+v, the view report-only %v; want none and not report-only",
+			when, st.Waiting.DataMissing.Count, st.MissingData, v.Snapshot().ReportOnly())
+	}
+}
+
+// TestReadCopiesUnderOtherNames checks that Read reads a segment that the
+// vault folder holds only under another name, and that the presence of the
+// segments of location-0x03 entries counts such a copy (F-019: a misnamed
+// file is used exactly as if it were correctly named; F-021: any copy of an
+// object is that object; F-176; the main Claude session's decision G12 of
+// 2026-12-15). File F1's chunk is inline (0x02) in its own segment S1, F2's
+// in S2, and G1 and G2, of a third segment, name those chunks by
+// location-0x03 entries in S1 and S2. While the device is off, S1 is
+// renamed to its conflict-copy name in its shard folder, and S2 moved into
+// the shard folder "<xx> (1)" beside its own, which stays, empty. Then:
+//   - a restart whose Open takes the cache, which merges nothing, and one
+//     made to rebuild the tree (forceRebuild), each with an empty cache of
+//     inline tables: the four files read their content, and nothing is
+//     counted missing, at Open and through 25 hours of refreshes, a full
+//     listing among them, nor listed in Status.MissingData;
+//   - a device that joins the folder as renamed: the same;
+//   - S1's correct name then holding the first half of S1, as a copy still
+//     arriving, and S2's a file past the segment cap: an Open's session
+//     reads all four from the copies, the files at the correct names not
+//     hashing to their ids (F-018, F-007).
+//
+// Packs under other names stay the slice 4 plan's question Q23's residual
+// (TestMissingPackReportedAfter24h).
+//
+// Rules: F-019, F-021, F-176.
+// Break it by: read a segment's inline table at its correct name only
+// (every read after the rename fails); or count no copy under another name
+// in the check of the segments of location-0x03 entries (S1 and S2 are
+// counted missing after the restarts); or publish the index of copies only
+// before a batch's merge (the Open that takes the cache reads neither
+// renamed segment); or check no shard of those segments again once the
+// listing of log/ ends (the Open that takes the cache, the first to list the
+// renamed files, counts S2, in the folder listed after its own, missing);
+// or read a copy only when the correct name holds no file (the last step
+// fails).
+func TestReadCopiesUnderOtherNames(t *testing.T) {
+	x := newCopiesFixture(t, "read copies")
+	o, clock := testOptions(t, "read copies")
+	v := mustOpen(t, x.f, x.lv.u, o)
+	x.reads(t, "before the rename", v)
+	if err := v.Close(); err != nil {
+		t.Fatal(err)
+	}
+	x.rename(t)
+	hours := func(when string, v *Vault, clock *fakeClock) {
+		t.Helper()
+		for range 25 {
+			clock.Advance(time.Hour)
+			mustRefresh(t, v)
+		}
+		x.reads(t, when+", 25 hours on", v)
+		nothingMissing(t, when+", 25 hours on", v)
+	}
+	for _, c := range []struct {
+		name string
+		o    Options
+	}{{"a restart that takes the cache", o}, {"a restart made to rebuild the tree", forceRebuild(o)}} {
+		v = mustOpen(t, x.f, x.lv.u, c.o)
+		x.reads(t, c.name, v)
+		nothingMissing(t, c.name, v)
+		hours(c.name, v, clock)
+		if err := v.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	jo, jclock := testOptions(t, "read copies joining")
+	v = mustOpen(t, x.f, x.lv.u, jo)
+	x.reads(t, "a joining device", v)
+	nothingMissing(t, "a joining device", v)
+	hours("a joining device", v, jclock)
+	if err := v.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	plantFile(t, x.root, "log/"+segName(x.s1), x.s1[:len(x.s1)/2])
+	plantFile(t, x.root, "log/"+segName(x.s2), make([]byte, format.SegmentMaxSize+1))
+	clock.Advance(time.Minute)
+	v = mustOpen(t, x.f, x.lv.u, o)
+	defer v.Close()
+	x.reads(t, "the correct names holding a copy still arriving and a file past the cap", v)
+}
+
+// readsWith fails t unless Read of the head of node in v's view gives an
+// error of class class.
+func readsWith(t *testing.T, when string, v *Vault, node format.NodeID, class wire.Class) {
+	t.Helper()
+	if _, err := readAll(t, v, headEntry(t, v, node)); wire.ClassOf(err) != class {
+		t.Errorf("%s: file %x reads with %v; want an error of class %v", when, node[:2], err, class)
+	}
+}
+
+// TestReadWaitShowsInStatus checks that each way in which Read of an
+// inline chunk waits for good, short of a key replacement (M7), shows in
+// Status (the main Claude session's decision G12 of 2026-12-15; F-023,
+// F-176), with the files of TestReadCopiesUnderOtherNames: F1's chunk
+// inline (0x02) in its own segment S1, G1's named by a location-0x03 entry
+// in S1:
+//   - S1 removed while the device is off: at the Open after, F1 and G1
+//     wait; the view is report-only, Status listing S1 among the seen
+//     segments missing (F-222's sentinel) with StopReportOnly; and
+//     Status.Waiting.DataMissing counts S1, which Status.MissingData lists
+//     24 hours on with G1's version (design 5.7);
+//   - S1 renamed while the device is off, with the budget of S4-11 so low
+//     that its copy keeps no identification (Status.Overflow.Segments
+//     counts it): F1 and G1 wait, the copy being one Read has no name for;
+//     the view is not report-only, the sentinel counting the seen segment
+//     present by that copy until the next full listing finds it again
+//     (rowCopy), and Status.Waiting.DataMissing counts S1;
+//   - files whose chunks are named by location-0x03 entries in segments
+//     at their correct names that wait: one under a key the device does not
+//     hold, counted in Status.Waiting.ForKey (F-187); one held for an
+//     unknown must-understand item (F-036), counted in
+//     Status.NeedsNewer.NewerFormat with StopNewerFormat; and one of another
+//     format minor (F-028), counted in Status.NewerFiles; none counted in
+//     Status.Waiting.DataMissing.
+//
+// A segment at its correct name that does not hash to it is counted in
+// Status.Waiting.NotDelivered from the listing that reads it (F-188), as
+// any file not delivered is. The ways that only two keys of a vault
+// reach, as after a key replacement (M7), are filed with question Q32 (b)
+// of the slice 4 plan: a content home or a 0x03 segment merged under a key
+// this session does not hold, which no fact counts (the main Claude
+// session's note (c) of 2026-12-15), one that no key held opens, and a held
+// segment under a retired key.
+//
+// Rules: F-023, F-187, F-036, F-028.
+// Break it by: give no segment of a location-0x03 entry a first-seen time
+// when the listing checks its shard (the first two cases count nothing
+// missing); or list no seen segment in Status.ReportOnly (the first case);
+// or count no file past S4-11's budget in Status.Overflow.Segments (the
+// second case); or let the sentinel count no copy past that budget (the
+// second case's view turns report-only); or count no segment under a key
+// not held in Status.Waiting.ForKey, or no held segment in
+// Status.NeedsNewer.NewerFormat, or no segment of another minor in
+// Status.NewerFiles (the third case).
+func TestReadWaitShowsInStatus(t *testing.T) {
+	t.Run("the segment gone", func(t *testing.T) {
+		x := newCopiesFixture(t, "read wait gone")
+		o, clock := testOptions(t, "read wait gone")
+		mustOpen(t, x.f, x.lv.u, o).Close()
+		removeFile(t, x.root, "log/"+segName(x.s1))
+		v := mustOpen(t, x.f, x.lv.u, o)
+		defer v.Close()
+		t0 := clock.Now()
+		readsWith(t, "S1 gone", v, x.f1, wire.Waiting)
+		readsWith(t, "S1 gone", v, x.g1, wire.Waiting)
+		st := v.Status()
+		if !v.Snapshot().ReportOnly() || !hasStop(st, StopReportOnly) || !slices.ContainsFunc(st.ReportOnly.Segments, func(s SegmentRef) bool { return s.ObjectID == x.id1 }) {
+			t.Errorf("S1 gone: the view is report-only %v, Status stops %+v and lists %+v; want report-only, StopReportOnly and S1", v.Snapshot().ReportOnly(), st.Stops, st.ReportOnly.Segments)
+		}
+		if st.Waiting.DataMissing.Count != 1 || !st.Waiting.DataMissing.Oldest.Equal(t0) {
+			t.Errorf("S1 gone: Status counts %+v data missing; want S1, first seen at %v", st.Waiting.DataMissing, t0)
+		}
+		clock.Advance(o.Limits.Grace)
+		mustRefresh(t, v)
+		if st := v.Status(); len(st.MissingData) != 1 || st.MissingData[0].Object != x.id1 ||
+			!slices.Equal(st.MissingData[0].Versions, []tree.VersionRef{{Node: x.g1, Version: oneHead(t, v.Snapshot(), x.g1)}}) {
+			t.Errorf("S1 gone, 24 hours on: Status lists %+v missing; want S1 with G1's version", st.MissingData)
+		}
+	})
+	t.Run("the copy past the budget of S4-11", func(t *testing.T) {
+		x := newCopiesFixture(t, "read wait past budget")
+		o, _ := testOptions(t, "read wait past budget")
+		o.caps = &tableCaps{keyRows: 4096, segBytes: 1, folderBytes: 128 << 10}
+		mustOpen(t, x.f, x.lv.u, o).Close()
+		renameFile(t, x.root, "log/"+segName(x.s1), "log/"+conflictCopyName(x.s1))
+		v := mustOpen(t, x.f, x.lv.u, o)
+		defer v.Close()
+		readsWith(t, "S1's copy past the budget", v, x.f1, wire.Waiting)
+		readsWith(t, "S1's copy past the budget", v, x.g1, wire.Waiting)
+		st := v.Status()
+		if v.Snapshot().ReportOnly() || st.Overflow.Segments != 1 || st.Waiting.DataMissing.Count != 1 {
+			t.Errorf("S1's copy past the budget: the view is report-only %v, and Status counts %d segments past the budget and %+v data missing; want not report-only, 1 and 1",
+				v.Snapshot().ReportOnly(), st.Overflow.Segments, st.Waiting.DataMissing)
+		}
+	})
+	t.Run("segments of location-0x03 entries that wait", func(t *testing.T) {
+		lv := newListingVault(t, "read wait in the folder")
+		o, _ := testOptions(t, "read wait in the folder")
+		f := newVaultFolder(t)
+		putKeyFile(t, f, 0, lv.kf0)
+		k9 := lv.tv.newKey(0)
+		noKey := lv.tv.segmentOf(k9, 0x65, 1, [32]byte{}, folderPut(0x65, 1, 1))
+		held := lv.tv.held(lv.k1, 0x66, 1, [32]byte{}, folderPut(0x66, 1, 1))
+		otherMinor := patchU16(lv.tv.segment(lv.k1, 0x67), 6, 2)
+		ref := format.ChunkRef{Location: format.InlineElsewhere, ChunkID: format.ChunkID{0x68, 1}, PlainLen: 10}
+		files := map[string]format.NodeID{}
+		var recs []format.Record
+		for i, b := range [][]byte{noKey, held, otherMinor} {
+			plantFile(t, f.Root(), "log/"+segName(b), b)
+			n := format.NodeID{0x68, byte(i + 1)}
+			files[[]string{"under a key not held", "held", "of another minor"}[i]] = n
+			recs = append(recs, filePut(n, fmt.Sprint("inline elsewhere ", i), 1, []format.ChunkRef{elsewhere(ref, wire.ObjectIDOf(b))}))
+		}
+		s := lv.tv.segmentOf(lv.k1, 0x68, 1, [32]byte{}, recs...)
+		plantFile(t, f.Root(), "log/"+segName(s), s)
+		v := mustOpen(t, f, lv.u, o)
+		defer v.Close()
+		for name, n := range files {
+			readsWith(t, "a segment "+name, v, n, wire.Waiting)
+		}
+		st := v.Status()
+		if st.Waiting.ForKey.Count != 1 || st.NeedsNewer.NewerFormat != 1 || !hasStop(st, StopNewerFormat) || st.NewerFiles != 1 || st.Waiting.DataMissing.Count != 0 {
+			t.Errorf("Status counts %d waiting for a key, %d held with stops %+v, %d newer files and %d data missing; want 1, 1 with StopNewerFormat, 1 and 0",
+				st.Waiting.ForKey.Count, st.NeedsNewer.NewerFormat, st.Stops, st.NewerFiles, st.Waiting.DataMissing.Count)
+		}
+	})
 }

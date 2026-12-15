@@ -8,6 +8,7 @@ package engine
 
 import (
 	"bytes"
+	"cmp"
 	"container/list"
 	"context"
 	"crypto/sha256"
@@ -15,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -272,12 +274,15 @@ func (v *Vault) holdsKey(id [16]byte) (bool, error) {
 // gives (F-094), the pack's 42-byte header read once per session (design
 // 5.7); an inline chunk from the inline table of its content home, for
 // location 0x02, or of the segment its entry names, for 0x03 (F-126,
-// F-176), each table opened kept in the session's cache of at most 8 MiB
-// (design 5.7). The reader keeps the last chunk it read, so that a caller
-// reading in pieces smaller than a chunk, as io.Copy does, reads and
-// decrypts each chunk once (finding readat-rereads-whole-chunk of the
-// check of the design of the plan's sub-steps 9 and 10) [judgement: one
-// chunk per reader, at most 16 MiB (F-092)]. Errors keep their class:
+// F-176), read at the segment's correct name or, when that holds no file or
+// not its bytes, from a copy under another name that the listing identified
+// (F-019, F-021; segmentBytes), each table opened kept in the session's
+// cache of at most 8 MiB (design 5.7). The reader keeps the last chunk it
+// read, so that a caller reading in pieces smaller than a chunk, as
+// io.Copy does, reads and decrypts each chunk once (finding
+// readat-rereads-whole-chunk of the check of the design of the plan's
+// sub-steps 9 and 10) [judgement: one chunk per reader, at most 16 MiB
+// (F-092)]. Errors keep their class:
 // wire.Waiting for a pack or segment not in the vault folder (F-023), whose
 // key the device does not hold (F-187), or, for a segment, held (F-176);
 // wire.NotDelivered for a pack whose bytes are not checked against its
@@ -754,11 +759,12 @@ func (v *Vault) inlineChunk(ctx context.Context, id wire.ObjectID, c *format.Chu
 	return bytes.Clone(b), nil
 }
 
-// inlineTable reads the segment id whole, within the segment cap, and
-// returns a segment that holds its inline table alone, kept in the
-// session's cache when the cache can hold it (inlineTables.keep), as F-176
-// resolves an entry only in a segment that is present, hashes to its id, and
-// authenticated and decoded fully:
+// inlineTable reads the segment id whole, within the segment cap, at its
+// correct name or at the name of a copy the listing identified
+// (segmentBytes), and returns a segment that holds its inline table alone,
+// kept in the session's cache when the cache can hold it
+// (inlineTables.keep), as F-176 resolves an entry only in a segment that is
+// present, hashes to its id, and authenticated and decoded fully:
 //   - missing, it waits (F-023); one that cannot be read now, past the cap,
 //     or not hashing to its name, is not delivered;
 //   - a header of another format minor or for a newer reader waits
@@ -777,18 +783,9 @@ func (v *Vault) inlineChunk(ctx context.Context, id wire.ObjectID, c *format.Chu
 // A candidate key that opens the segment is used and not made proven (the
 // main Claude session's decision C1 of 2026-12-14).
 func (v *Vault) inlineTable(ctx context.Context, id wire.ObjectID) (*format.Segment, error) {
-	b, err := readSegment(ctx, v.s, trimLog(format.SegmentPath(id)), format.SegmentMaxSize)
-	switch {
-	case err == nil:
-	case errors.Is(err, fs.ErrNotExist):
-		return nil, waiting(errWaitingForData)
-	case ctx.Err() != nil:
-		return nil, ctx.Err()
-	default:
-		return nil, notDelivered(err)
-	}
-	if wire.ObjectIDOf(b) != id {
-		return nil, notDelivered(errSegmentNotItsName)
+	b, err := v.segmentBytes(ctx, id)
+	if err != nil {
+		return nil, err
 	}
 	h, _, err := format.ParseSegment(b)
 	switch {
@@ -821,6 +818,111 @@ func (v *Vault) inlineTable(ctx context.Context, id wire.ObjectID) (*format.Segm
 		return nil, err
 	}
 	return v.inline.keep(id, seg), nil
+}
+
+// segmentBytes reads the segment id whole, within the segment cap: at its
+// correct name (F-014), and, when no file is there or the file there does
+// not hash to id, a file past the cap included, at the name of each copy of
+// it that the listing identified (copyIndex), in byte order, the first whose
+// bytes hash to id giving them (F-019: a misnamed file is used exactly as if
+// it were correctly named; F-021: any copy of an object is that object; the
+// main Claude session's decision G12 of 2026-12-15). Otherwise it gives what
+// the correct name gave: missing, it waits (F-023); a file there that does
+// not hash to id, or that cannot be read now, is not delivered (F-018;
+// design 5.4, "Read errors"), and a file there that cannot be read now
+// sends Read to no copy [the decision's words: "missing or does not hash to
+// its id"].
+func (v *Vault) segmentBytes(ctx context.Context, id wire.ObjectID) ([]byte, error) {
+	b, err := readSegment(ctx, v.s, trimLog(format.SegmentPath(id)), format.SegmentMaxSize)
+	switch {
+	case err == nil && wire.ObjectIDOf(b) == id:
+		return b, nil
+	case err == nil:
+		err = notDelivered(errSegmentNotItsName)
+	case errors.Is(err, fs.ErrNotExist):
+		err = waiting(errWaitingForData)
+	case ctx.Err() != nil:
+		return nil, ctx.Err()
+	case wire.ClassOf(err) == wire.TooLarge:
+		err = notDelivered(err)
+	default:
+		return nil, notDelivered(err)
+	}
+	for _, c := range v.copies.Load().of(id) {
+		cb, cerr := readSegment(ctx, v.s, trimLog(c.rel), format.SegmentMaxSize)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if cerr == nil && wire.ObjectIDOf(cb) == id {
+			return cb, nil
+		}
+	}
+	return nil, err
+}
+
+// copyIndex is the index of the copies of segments under other names that
+// the listing identified (listSession.misnamed), by object id, which Read
+// reads a segment from when its correct name holds no file or not its bytes
+// (segmentBytes; the main Claude session's decision G12 of 2026-12-15).
+// Vault.publishCopies publishes it whole, beside the copy of the keys
+// (readRing), and nothing changes it after, so Read, which never takes the
+// gate, reads it as it is.
+type copyIndex struct {
+	// copies holds each identification's object id and its file's name
+	// relative to the vault folder, in ascending order of object id and
+	// then of name.
+	copies []segCopy
+}
+
+// segCopy is one identification of a misnamed file of log/: the object id
+// its bytes hashed to when the listing read it, and its name relative to
+// the vault folder.
+type segCopy struct {
+	id  wire.ObjectID
+	rel string
+}
+
+// of returns the copies of the segment id that x holds, in byte order of
+// name; none for a nil x.
+func (x *copyIndex) of(id wire.ObjectID) []segCopy {
+	if x == nil {
+		return nil
+	}
+	lo := sort.Search(len(x.copies), func(i int) bool { return bytes.Compare(x.copies[i].id[:], id[:]) >= 0 })
+	hi := lo
+	for hi < len(x.copies) && x.copies[hi].id == id {
+		hi++
+	}
+	return x.copies[lo:hi]
+}
+
+// publishCopies publishes the index of the copies of segments under other
+// names that the session identified (copyIndex), for Read, once a name or
+// its object id came or went since the index it last published
+// (listSession.copiesChanged): before each merge of a listing's batch,
+// whose steps publish views (lister.mergeBatch), and once a listing of log/
+// ends, so a view that shows a version whose content home or 0x03 segment
+// is in the vault folder only under another name comes with an index that
+// names it. It runs under the gate. The index holds what
+// listSession.misnamed holds, which the budget of S4-11 bounds, with the
+// identifications timers.Misnamed kept within S4-10's share of the kind
+// across a restart (newListSession): its names are those strings, shared,
+// and it adds 32 bytes an entry [arithmetic: a 16-byte object id and a
+// string header].
+func (v *Vault) publishCopies() {
+	ls := v.list
+	if ls == nil || !ls.copiesChanged {
+		return
+	}
+	ls.copiesChanged = false
+	x := &copyIndex{copies: make([]segCopy, 0, len(ls.misnamed))}
+	for rel, m := range ls.misnamed {
+		x.copies = append(x.copies, segCopy{id: m.id, rel: rel})
+	}
+	slices.SortFunc(x.copies, func(a, b segCopy) int {
+		return cmp.Or(bytes.Compare(a.id[:], b.id[:]), strings.Compare(a.rel, b.rel))
+	})
+	v.copies.Store(x)
 }
 
 // inlineBudget is what the session's cache of inline tables holds at most

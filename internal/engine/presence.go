@@ -58,7 +58,11 @@ import (
 // entries of kept heads name (F-176) are checked the same way, as their
 // shard folders of log/ are listed (lister.checkSegs): present when the
 // listing finds one at its correct name (F-014), of any length, the tree
-// giving a segment no end its length must reach [judgement]; the segments
+// giving a segment no end its length must reach [judgement], or holds an
+// identification of a copy of it under another name in a folder it can
+// list now, which Read reads too (lister.copied; F-019, F-021; the main
+// Claude session's decision G12 of 2026-12-15, by which packs under other
+// names stay question Q23's residual); the segments
 // to check are taken from the tree at each full listing of log/, before the
 // listing merges, so a segment that only a version merged since names is
 // checked from the next full listing on [judgement: up to
@@ -459,11 +463,15 @@ func (ls *listSession) segShard(b byte) (lo, hi int) {
 // checkSegs ends the check of the segments of location-0x03 entries of the
 // shard of first byte b, whose shard folder of log/ the listing listed
 // whole (listed) or found not ready or gone (not listed), as checkPacks
-// does for packs: a segment found clears its first-seen time, and one that
-// Read handed over is checked no more; any other keeps the one it has, or
-// takes the listing's time now while the share of timers.DataMissing has
-// room, the others counted past it (segOver). A time ahead of now, after
-// the clock went back, is set to now (design 6.4).
+// does for packs: a segment found, at its correct name or as a copy under
+// another name that the listing identified (copied), clears its first-seen
+// time, and one that Read handed over is checked no more; any other keeps
+// the one it has, or takes the listing's time now while the share of
+// timers.DataMissing has room, the others counted past it (segOver). A
+// time ahead of now, after the clock went back, is set to now (design 6.4).
+// It notes the shard as checked, and whether any of its segments was found
+// nowhere (segChecked), for the check again once the listing of log/ ends
+// (endSegs).
 func (l *lister) checkSegs(b byte, listed bool) {
 	if l.segFound == nil {
 		return
@@ -473,11 +481,19 @@ func (l *lister) checkSegs(b byte, listed bool) {
 	now := max(l.now.UnixNano(), 1)
 	share := l.v.o.timerShares().dataMissing
 	over := 0
+	l.segChecked[b] = segShardListed
+	if !listed {
+		l.segChecked[b] = segShardUnlisted
+	}
 	for i := lo; i < hi; i++ {
 		id := ls.segNeeds[i]
 		first, ok := ls.segMissing[id]
+		found := listed && l.segFound[i] || l.copied(id)
+		if !found {
+			l.segChecked[b] |= segShardMissing
+		}
 		switch {
-		case listed && l.segFound[i]:
+		case found:
 			if ok {
 				delete(ls.segMissing, id)
 				ls.listsDirty = true
@@ -499,13 +515,39 @@ func (l *lister) checkSegs(b byte, listed bool) {
 	ls.segOver[b] = over
 }
 
+// What checkSegs notes of a shard in lister.segChecked: whether it checked
+// it, with its shard folder of log/ listed whole or not, and whether it
+// found any of its segments nowhere.
+const (
+	segShardListed   = 1
+	segShardUnlisted = 2
+	segShardMissing  = 4
+)
+
+// copied reports whether the listing holds an identification of a copy of
+// the segment id under another name, in a shard folder it can list now, as
+// the sentinel counts one (lister.copyOf): a misnamed file is used exactly
+// as if it were correctly named (F-019), any copy of an object being that
+// object (F-021), and Read reads it (segmentBytes; the main Claude
+// session's decision G12 of 2026-12-15). One in a folder that cannot be
+// listed now does not count, as a segment in such a shard folder of its
+// own does not.
+func (l *lister) copied(id wire.ObjectID) bool {
+	present, _ := l.copyOf(l.places(), id)
+	return present
+}
+
 // endSegs ends a listing of log/ that checked the segments of
 // location-0x03 entries, with there the shard folders it found: the
 // segments of each shard whose folder it did not find, gone, are missing;
-// at a full listing, a segment that no kept head names any more, and that
-// Read did not hand over, loses its time, but while the tree does not hold
-// the records of every seen segment (seenSet.anyUnmerged), as endPacks
-// does; and a shard with no segment to check counts none past the share.
+// each shard in which the listing found a segment nowhere is checked again,
+// so a segment whose copy sits in a folder listed after its own shard
+// folder, as a "<xx> (1)" that a sync client made beside "<xx>", or a
+// folder past the budget of folders, counts as found by it (copied); at a
+// full listing, a segment that no kept head names any more, and that Read
+// did not hand over, loses its time, but while the tree does not hold the
+// records of every seen segment (seenSet.anyUnmerged), as endPacks does;
+// and a shard with no segment to check counts none past the share.
 func (l *lister) endSegs(there func(shard string) bool) {
 	ls := l.ls
 	if l.segFound != nil {
@@ -516,6 +558,11 @@ func (l *lister) endSegs(there func(shard string) bool) {
 				l.checkSegs(b, false)
 			}
 			lo = hi
+		}
+		for b, c := range l.segChecked {
+			if c&segShardMissing != 0 {
+				l.checkSegs(byte(b), c&segShardListed != 0)
+			}
 		}
 	}
 	if l.full && !l.set.anyUnmerged() {

@@ -578,7 +578,8 @@ func (ls *listSession) dropNamed(id wire.ObjectID) {
 // long-misnamed-path-over-state-name-cap of the review of slice 4's part
 // B1): a new row then sets nothing, and one in the place of a row that
 // counts less, as one that now keeps a segment's chain fields, drops the
-// row it would replace (misnamedCost).
+// row it would replace (misnamedCost). A new name, or a new object id for
+// one, changes the index of copies that Read uses (copiesChanged).
 func (ls *listSession) putMisnamed(rel string, m *misnamedFile) bool {
 	old := ls.misnamed[rel]
 	cost := misnamedCost(rel, m)
@@ -592,17 +593,22 @@ func (ls *listSession) putMisnamed(rel string, m *misnamedFile) bool {
 	if old == nil {
 		ls.noteRow(shardOf(rel), 1)
 	}
+	if old == nil || old.id != m.id {
+		ls.copiesChanged = true
+	}
 	ls.bytes += cost
 	ls.misnamed[rel] = m
 	return true
 }
 
-// dropMisnamed drops the identification of the misnamed file rel.
+// dropMisnamed drops the identification of the misnamed file rel, which
+// changes the index of copies that Read uses (copiesChanged).
 func (ls *listSession) dropMisnamed(rel string) {
 	if m := ls.misnamed[rel]; m != nil {
 		delete(ls.misnamed, rel)
 		ls.bytes -= misnamedCost(rel, m)
 		ls.noteRow(shardOf(rel), -1)
+		ls.copiesChanged = true
 	}
 }
 
