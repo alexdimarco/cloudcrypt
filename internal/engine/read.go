@@ -1045,7 +1045,12 @@ func (t *inlineTables) keep(id wire.ObjectID, seg *format.Segment) *format.Segme
 // folder's or a delete's zero key id included, can be given to it (finding
 // matchcontent-waits-for-folder-and-delete of the review of the slice 4
 // plan's sub-step 10 and the main Claude session's decision G15 of
-// 2026-12-15). It stops when ctx ends, gives ErrClosed from the
+// 2026-12-15). A nil chunk list, which Entry gives while a version's
+// content waits (L-8) and Content never gives, waits, as Read of it does
+// (errContentWaiting; decision G28, finding
+// matchcontent-nil-list-matches-empty of the review of sub-step 10's round
+// 2), so an empty file is never taken to match a version whose content is
+// not known yet. It stops when ctx ends, gives ErrClosed from the
 // moment Close begins, and never takes the gate (design 4.2). A candidate
 // key under which the pieces match is not made proven (the main Claude
 // session's decision C1 of 2026-12-14).
@@ -1055,6 +1060,9 @@ func (v *Vault) MatchContent(ctx context.Context, keyID [16]byte, chunks []forma
 	}
 	if err := ctx.Err(); err != nil {
 		return false, err
+	}
+	if chunks == nil {
+		return false, waiting(errContentWaiting)
 	}
 	var idKeys []seal.Key
 	defer func() { wipeKeys(idKeys) }()

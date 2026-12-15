@@ -1016,12 +1016,18 @@ func TestReadInlineNotDelivered(t *testing.T) {
 // whatever the key id: an empty reader matches and a reader of one byte
 // does not, and so for an empty list under a key id the session does not
 // hold, which needs no key, where such a key id makes a list that holds
-// chunks wait (F-187).
+// chunks wait (F-187). A nil chunk list, which Entry gives while a
+// version's content waits (L-8), waits with an empty reader, under the zero
+// key id and under the vault key's, as Read of it does (the main Claude
+// session's decision G28 of 2026-12-15, finding
+// matchcontent-nil-list-matches-empty of the review of sub-step 10's round
+// 2).
 //
 // Rules: F-135, F-187.
 // Break it by: look the key id up before the chunk list (the folder's and
 // the delete's empty lists wait for the zero key id, and the empty list
-// under a key id not held waits).
+// under a key id not held waits); or take a nil chunk list for an empty
+// one (MatchContent: the nil list matches the empty reader).
 func TestMatchContentEmptyNeedsNoKey(t *testing.T) {
 	lv := newListingVault(t, "match content empty")
 	o, clock := testOptions(t, "match content empty")
@@ -1073,6 +1079,11 @@ func TestMatchContentEmptyNeedsNoKey(t *testing.T) {
 	}
 	if _, err := v.MatchContent(t.Context(), notHeld, []format.ChunkRef{ref}, bytes.NewReader(data)); wire.ClassOf(err) != wire.Waiting {
 		t.Errorf("MatchContent of a list that holds a chunk under a key id not held gives %v; want an error of class waiting (F-187)", err)
+	}
+	for _, key := range [][16]byte{{}, lv.k1.ID} {
+		if ok, err := v.MatchContent(t.Context(), key, nil, bytes.NewReader(nil)); ok || wire.ClassOf(err) != wire.Waiting || !errors.Is(err, errContentWaiting) {
+			t.Errorf("MatchContent of a nil chunk list under the key id %x and an empty reader gives %v, %v; want no match and the content waiting (L-8), as Read gives", key, ok, err)
+		}
 	}
 }
 
