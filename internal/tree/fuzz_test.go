@@ -445,6 +445,7 @@ func queryEvery(t *testing.T, s *Snapshot, key CacheKey) {
 	s.Conflicts()
 	s.Orphans()
 	s.LosingFolders()
+	s.ConflictCounts()
 	objects := []wire.ObjectID{{0xab, 0xcd}}
 	s.Objects(func(u ObjectUse) bool {
 		objects = append(objects, u.Object)

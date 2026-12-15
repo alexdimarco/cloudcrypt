@@ -30,7 +30,7 @@ import (
 // runs each but Encode, OverlayBytes and the Context forms of the queries
 // that derive a chain, and readEvery runs those (contextAnswers).
 var concurrentQueries = []string{
-	"Canonical", "Chunk", "Collides", "CollidesRecovered", "Conflicts", "Descends", "DescendsContext",
+	"Canonical", "Chunk", "Collides", "CollidesRecovered", "ConflictCounts", "Conflicts", "Descends", "DescendsContext",
 	"Encode", "Group", "HeadSetDigest", "HeadSetDigestContext", "Heads", "HeadsContext", "History",
 	"HistoryContext", "IsOrphanRoot", "List", "ListRecovered", "LosingFolders", "MaxRaiseLevel",
 	"Node", "Objects", "OrphanRootsAfter", "Orphans", "OverlayBytes", "Present", "PresentContext",

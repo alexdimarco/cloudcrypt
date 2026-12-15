@@ -30,8 +30,9 @@
 // to the Store. For any record set, the result equals the fresh merge of
 // that set. The queries that show the rendered tree (Node, Stat,
 // List, Conflicts, Orphans, Collides, Canonical), and those the engine's
-// presence check and Status read (Objects, Using, LosingFolders), read
-// only memory; the version queries take the node and may read the Store.
+// presence check and Status read (Objects, Using, LosingFolders,
+// ConflictCounts), read only memory; the version queries take the node and
+// may read the Store.
 // Memory keeps of each entry of a head's chunk list the chunk id's first 8
 // bytes (layout section 8, cut 1), so Chunk, the dedup lookup, and Heads,
 // which give whole ids, read for each head they need the one block that

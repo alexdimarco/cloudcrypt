@@ -258,6 +258,74 @@ func TestLosingFolders(t *testing.T) {
 	})
 }
 
+// TestConflictCounts checks that ConflictCounts gives how many nodes
+// Conflicts lists, the file nodes with conflict heads, and how many
+// LosingFolders lists, the folder nodes with a losing placement (F-205;
+// M2-D6; condition M2R-28), without building either list: it allocates
+// nothing, so the engine's Status can count both once for each view it
+// publishes (the M2 slice 4 plan's sub-step 12, part 12.1; the main Claude
+// session's decisions J4 and J24 of 2026-12-15). The set is
+// TestLosingFolders' with one more file node: the folders F0 and F1 with a
+// losing placement; the file N with one conflict head and the file M with
+// two, each counted once; the folder F4, whose winner is a move whose
+// content waits, so its other group is a conflict head and it counts with
+// the conflicts; and, counted in neither, two moves to one place, which
+// are one group, a folder whose later put names both moves, one whose
+// losing move a discard names, and a deleted folder. A merge that ends
+// F1's losing head, and one that ends N's conflict, each lower their count
+// by one, the snapshot merged from keeping its counts.
+//
+// Rules: F-205.
+// Break it by: in Snapshot.ConflictCounts, count a folder node's losing
+// placement as a conflict (5 conflicts); or count a node once for each of
+// its conflict heads (M counts twice, 4 conflicts).
+func TestConflictCounts(t *testing.T) {
+	f0, f1, f2, n := nid(0x10), nid(0x11), nid(0x12), nid(0x13)
+	f3, f4, f6, f7, m := nid(0x14), nid(0x15), nid(0x16), nid(0x17), nid(0x18)
+	entries := []Entry{
+		folderPut("F0p", f0, root, "Z", 1), move("F0m1", f0, root, "Y", 10, "F0p"), move("F0m2", f0, root, "X", 20, "F0p"),
+		folderPut("F1p", f1, root, "A", 1), move("F1m1", f1, root, "B", 10, "F1p"), move("F1m2", f1, root, "C", 20, "F1p"),
+		folderPut("F2p", f2, root, "D", 1), move("F2m1", f2, root, "E", 10, "F2p"), move("F2m2", f2, root, "E", 20, "F2p"),
+		filePut("Na", n, root, "n.txt", 10, inline("na", 1)), filePut("Nb", n, root, "n.txt", 20, inline("nb", 1)),
+		filePut("Ma", m, root, "m.txt", 10, inline("ma", 1)), filePut("Mb", m, root, "m.txt", 20, inline("mb", 1)),
+		filePut("Mc", m, root, "m.txt", 30, inline("mc", 1)),
+		folderPut("F3p", f3, root, "F", 1), move("F3m1", f3, root, "G", 10, "F3p"), move("F3m2", f3, root, "H", 20, "F3p"),
+		folderPut("F3q", f3, root, "H", 30, "F3m1", "F3m2"),
+		folderPut("F4q", f4, root, "I", 10), move("F4m", f4, root, "J", 30, "F4-absent"),
+		folderPut("F6p", f6, root, "K", 1), move("F6m1", f6, root, "L", 10, "F6p"), move("F6m2", f6, root, "M", 20, "F6p"),
+		discard("F6x", f6, 30, "F6m1"),
+		folderPut("F7p", f7, root, "N", 1), move("F7m1", f7, root, "O", 10, "F7p"), move("F7m2", f7, root, "P", 20, "F7p"),
+		del("F7d", f7, 30, "F7m1", "F7m2"),
+	}
+	check := func(t *testing.T, when string, s *Snapshot, conflicts, losing int) {
+		t.Helper()
+		gotC, gotL := s.ConflictCounts()
+		if gotC != conflicts || gotL != losing {
+			t.Errorf("%s: ConflictCounts() = %d, %d; want %d conflicts and %d losing folders", when, gotC, gotL, conflicts, losing)
+		}
+		if c, l := len(s.Conflicts()), len(s.LosingFolders()); gotC != c || gotL != l {
+			t.Errorf("%s: ConflictCounts() = %d, %d; Conflicts lists %d nodes and LosingFolders %d", when, gotC, gotL, c, l)
+		}
+		if a := testing.AllocsPerRun(10, func() { s.ConflictCounts() }); a != 0 {
+			t.Errorf("%s: ConflictCounts allocates %v times a call; want none, a count that builds no list", when, a)
+		}
+	}
+	eachObjectSnapshot(t, entries, func(t *testing.T, s *Snapshot) {
+		check(t, "the set", s, 3, 2)
+		ended, _, err := Merge(s, Input{Add: []Entry{folderPut("F1q", f1, root, "C", 40, "F1m1", "F1m2")}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(t, "F1's losing head ended", ended, 3, 1)
+		both, _, err := Merge(ended, Input{Add: []Entry{filePut("Nc", n, root, "n.txt", 40, inline("nc", 1), "Na", "Nb")}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(t, "N's conflict ended too", both, 2, 1)
+		check(t, "the snapshot merged from", s, 3, 2)
+	})
+}
+
 // TestScanBlockValidUntilFnReturns checks that the tree keeps nothing of a
 // block that Store.Scan hands it once fn returns, as the Scan contract
 // says, since the engine's Store passes on state.Log.Scan's buffer, which
