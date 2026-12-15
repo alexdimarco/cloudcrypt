@@ -374,10 +374,12 @@ type Vault struct {
 	// without the gate (readRing; design 5.1), published by publishKeys
 	// whenever the ring changed since the copy before, which rorder
 	// fingerprints (keyRing.order), read and changed only under the gate;
-	// packs is the session's cache of pack headers (design 5.7).
+	// packs and inline are the session's caches of pack headers and of
+	// inline tables (design 5.7).
 	rkeys  atomic.Pointer[readRing]
 	rorder []byte
 	packs  packHeaders
+	inline inlineTables
 }
 
 // KeychainItem is the key M4 stores in the keychain after an unlock

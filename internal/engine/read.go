@@ -7,6 +7,8 @@
 package engine
 
 import (
+	"bytes"
+	"container/list"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -29,8 +31,8 @@ import (
 // sub-step 9, whose placeholder's Entry waits; and, from its sub-step 10,
 // Content, which gives a version's key id and chunk list from the newest
 // view, and Read, which reads a version's content chunk by chunk over a copy
-// of the session's keys (readRing), with the session's cache of pack
-// headers. None of them takes the gate (design 4.2).
+// of the session's keys (readRing), with the session's caches of pack
+// headers and of inline tables. None of them takes the gate (design 4.2).
 //
 // The keys Read uses are exactly those the merge uses, keyRing.held's, the
 // proven ones first: a candidate key that opens a frame is used for it and
@@ -53,6 +55,16 @@ var (
 	// errRingReplaced: a copy of the keys that a reader took was replaced
 	// and wiped meanwhile, so it takes the newest (Vault.withKeys).
 	errRingReplaced = errors.New("engine: the copy of the keys was replaced")
+	// errSegmentNotItsName: the segment that holds an inline chunk does not
+	// hash to its name (F-012, F-018).
+	errSegmentNotItsName = errors.New("engine: the segment holding the chunk does not hash to its name")
+	// errSegmentHeld: the segment that holds an inline chunk holds an
+	// unknown must-understand item (F-036), so the chunk waits (F-176).
+	errSegmentHeld = errors.New("engine: the segment holding the chunk is held for a newer CloudCrypt (F-036)")
+	// errNoKeyOpens: no key the device holds for the key id of the segment
+	// that holds an inline chunk opens it, so the chunk waits for one that
+	// does [judgement; F-176's reading, the dated note beside it].
+	errNoKeyOpens = errors.New("engine: no key this device holds opens the segment holding the chunk")
 )
 
 // Entry is what Read needs of one version of a node (design 5.1, with the
@@ -255,18 +267,23 @@ func (v *Vault) holdsKey(id [16]byte) (bool, error) {
 // call needs, each chunk's plaintext checked against its chunk id (F-045,
 // F-095): a chunk in a pack by the offset and sealed length its entry
 // gives (F-094), the pack's 42-byte header read once per session (design
-// 5.7). The reader keeps the last chunk it read, so that a caller reading
-// in pieces smaller than a chunk, as io.Copy does, reads and decrypts each
-// chunk once (finding readat-rereads-whole-chunk of the check of the
-// design of the plan's sub-steps 9 and 10) [judgement: one chunk per
-// reader, at most 16 MiB (F-092)]. Errors keep their class: wire.Waiting
-// for a pack not in the vault folder (F-023) or whose key the device does
-// not hold (F-187); wire.NotDelivered for a pack whose bytes are not
-// checked against its name (F-163); and a refused chunk, of class
-// wire.Malformed wrapping format.ErrChunkIDMismatch (F-095, F-163). A
-// nil chunk list waits (L-8), and plain lengths that do not add up to the
-// size are an error. Read gives ErrClosed, and so does ReadAt, from the
-// moment Close begins. It writes nothing to the vault folder.
+// 5.7); an inline chunk from the inline table of its content home, for
+// location 0x02, or of the segment its entry names, for 0x03 (F-126,
+// F-176), each table opened kept in the session's cache of at most 8 MiB
+// (design 5.7). The reader keeps the last chunk it read, so that a caller
+// reading in pieces smaller than a chunk, as io.Copy does, reads and
+// decrypts each chunk once (finding readat-rereads-whole-chunk of the
+// check of the design of the plan's sub-steps 9 and 10) [judgement: one
+// chunk per reader, at most 16 MiB (F-092)]. Errors keep their class:
+// wire.Waiting for a pack or segment not in the vault folder (F-023), whose
+// key the device does not hold (F-187), or, for a segment, held (F-176);
+// wire.NotDelivered for a pack whose bytes are not checked against its
+// name (F-163), or a segment that does not hash to its name; and a refused
+// chunk, of class wire.Malformed wrapping format.ErrChunkIDMismatch (F-095,
+// F-163, F-176). A nil chunk list waits (L-8), and plain lengths that do
+// not add up to the size are an error. Read gives ErrClosed, and so does
+// ReadAt, from the moment Close begins. It writes nothing to the vault
+// folder.
 func (v *Vault) Read(ctx context.Context, e Entry) (io.ReaderAt, int64, error) {
 	if v.shut.Load() {
 		return nil, 0, ErrClosed
@@ -362,8 +379,10 @@ func (v *Vault) chunk(ctx context.Context, e *Entry, i int) ([]byte, error) {
 	switch c.Location {
 	case format.InPack:
 		b, err = v.packChunk(ctx, c)
-	case format.InlineHere, format.InlineElsewhere:
-		err = errors.New("engine: inline chunks are read from the plan's sub-step 10, part 10.3")
+	case format.InlineHere:
+		b, err = v.inlineChunk(ctx, e.ContentHome, c)
+	case format.InlineElsewhere:
+		b, err = v.inlineChunk(ctx, c.Object, c)
 	default:
 		err = refusedChunk(fmt.Errorf("location byte %#x", byte(c.Location)))
 	}
@@ -686,4 +705,173 @@ func (p *packHeaders) drop(id wire.ObjectID) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	delete(p.m, id)
+}
+
+// inlineChunk returns a copy of the plaintext of the inline chunk c in the
+// inline table of the segment id (F-126, F-176): Entry.ContentHome for
+// location 0x02, the segment c names for 0x03. The table comes from the
+// session's cache, or from the segment read now (inlineTable); format's
+// Segment.InlineData finds the chunk by its id and plain length, both
+// checked under the segment's key when it was decoded (F-111), and an entry
+// the table does not hold refuses the chunk (F-095, F-176).
+func (v *Vault) inlineChunk(ctx context.Context, id wire.ObjectID, c *format.ChunkRef) ([]byte, error) {
+	t := v.inline.get(id)
+	if t == nil {
+		var err error
+		if t, err = v.inlineTable(ctx, id); err != nil {
+			return nil, err
+		}
+	}
+	b, err := t.InlineData(*c)
+	if err != nil {
+		return nil, refusedChunk(err)
+	}
+	return bytes.Clone(b), nil
+}
+
+// inlineTable reads the segment id whole, within the segment cap, and
+// returns a segment that holds its inline table alone, kept in the
+// session's cache when the cache can hold it (inlineTables.keep), as F-176
+// resolves an entry only in a segment that is present, hashes to its id, and
+// authenticated and decoded fully:
+//   - missing, it waits (F-023); one that cannot be read now, past the cap,
+//     or not hashing to its name, is not delivered;
+//   - a header of another format minor or for a newer reader waits
+//     [judgement: as a newer-format segment, which F-176 makes waiting];
+//     any other refusal of the header refuses the chunk;
+//   - it is opened with format.OpenSegmentChain under each key the session
+//     holds for its header's key id, the proven ones first: none held, it
+//     waits (F-187); held for an unknown must-understand item, it waits
+//     (F-036, F-176); refused by a decoder past its seal, the chunk is
+//     refused (F-008, F-176); and one that no key held opens waits for a key
+//     that does [judgement: the merge reads such a segment again when the
+//     keys held change, and a key held may be a wrong candidate; the note
+//     beside F-176 gives this reading, by which packs, refused once they
+//     hash to their names (F-163), answer otherwise].
+//
+// A candidate key that opens the segment is used and not made proven (the
+// main Claude session's decision C1 of 2026-12-14).
+func (v *Vault) inlineTable(ctx context.Context, id wire.ObjectID) (*format.Segment, error) {
+	b, err := readSegment(ctx, v.s, trimLog(format.SegmentPath(id)), format.SegmentMaxSize)
+	switch {
+	case err == nil:
+	case errors.Is(err, fs.ErrNotExist):
+		return nil, waiting(errWaitingForData)
+	case ctx.Err() != nil:
+		return nil, ctx.Err()
+	default:
+		return nil, notDelivered(err)
+	}
+	if wire.ObjectIDOf(b) != id {
+		return nil, notDelivered(errSegmentNotItsName)
+	}
+	h, _, err := format.ParseSegment(b)
+	switch {
+	case err != nil && headerClass(err) == segNewer:
+		return nil, waiting(err)
+	case err != nil:
+		return nil, refusedChunk(err)
+	}
+	var seg *format.Segment
+	err = v.withKeys(h.KeyID, func(keys []seal.Key) error {
+		if len(keys) == 0 {
+			return waiting(errWaitingForKey)
+		}
+		for i := range keys {
+			s, held, err := format.OpenSegmentChain(b, &keys[i])
+			switch {
+			case wire.ClassOf(err) == wire.NotAuthentic:
+				continue
+			case err != nil:
+				return refusedChunk(err)
+			case held:
+				return waiting(errSegmentHeld)
+			}
+			seg = s
+			return nil
+		}
+		return waiting(errNoKeyOpens)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return v.inline.keep(id, seg), nil
+}
+
+// inlineBudget is what the session's cache of inline tables holds at most
+// (design 5.7: "at most 8 MiB", counted in the memory budget, 3.7), each
+// table counting its chunks' bytes and inlineEntryCost for each chunk.
+const (
+	inlineBudget    = 8 << 20
+	inlineEntryCost = 64
+)
+
+// inlineTables keeps the inline tables Read opened most recently, the least
+// recently used dropped first, within inlineBudget. It is safe for
+// concurrent use.
+type inlineTables struct {
+	mu    sync.Mutex
+	lru   *list.List // of *inlineKept, the most recent first
+	m     map[wire.ObjectID]*list.Element
+	bytes int
+}
+
+// inlineKept is one table kept: its segment's id, a segment that holds that
+// table alone, and what it counts toward inlineBudget.
+type inlineKept struct {
+	id    wire.ObjectID
+	seg   *format.Segment
+	bytes int
+}
+
+// get returns the table of the segment id, if kept, and makes it the most
+// recent.
+func (t *inlineTables) get(id wire.ObjectID) *format.Segment {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if el, ok := t.m[id]; ok {
+		t.lru.MoveToFront(el)
+		return el.Value.(*inlineKept).seg
+	}
+	return nil
+}
+
+// keep returns the inline table of seg, the opened segment id, to read a
+// chunk from: a copy that holds the table alone, its chunks' bytes in one
+// buffer, kept as the most recent table, when it counts no more than
+// inlineBudget; seg itself otherwise, which is not kept, so that a table
+// past the budget is never copied [judgement: F-110's 1 MiB of inline data
+// in a segment of up to 16 MiB can come in hundreds of thousands of chunks].
+func (t *inlineTables) keep(id wire.ObjectID, seg *format.Segment) *format.Segment {
+	n, size := len(seg.Inline)*inlineEntryCost, 0
+	for _, ic := range seg.Inline {
+		size += len(ic.Data)
+	}
+	if n += size; n > inlineBudget {
+		return seg
+	}
+	buf := make([]byte, 0, size)
+	table := &format.Segment{Inline: make([]format.InlineChunk, len(seg.Inline))}
+	for i, ic := range seg.Inline {
+		buf = append(buf, ic.Data...)
+		table.Inline[i] = format.InlineChunk{ID: ic.ID, Data: buf[len(buf)-len(ic.Data) : len(buf) : len(buf)]}
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.m == nil {
+		t.m, t.lru = map[wire.ObjectID]*list.Element{}, list.New()
+	}
+	if el, ok := t.m[id]; ok {
+		t.lru.MoveToFront(el)
+		return el.Value.(*inlineKept).seg
+	}
+	t.m[id] = t.lru.PushFront(&inlineKept{id: id, seg: table, bytes: n})
+	for t.bytes += n; t.bytes > inlineBudget; {
+		el := t.lru.Back()
+		k := el.Value.(*inlineKept)
+		t.lru.Remove(el)
+		delete(t.m, k.id)
+		t.bytes -= k.bytes
+	}
+	return table
 }

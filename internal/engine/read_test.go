@@ -391,3 +391,152 @@ func TestReadUncheckedPackNotDelivered(t *testing.T) {
 		t.Errorf("the real pack at its name, in the same session: Read gives %q, %v; want its chunk", got, err)
 	}
 }
+
+// inlineOf returns the inline chunk data under k, with its chunk-list entry
+// of location 0x02 (F-126, F-045).
+func inlineOf(t *testing.T, k testKey, data []byte) (format.InlineChunk, format.ChunkRef) {
+	t.Helper()
+	id, err := format.ChunkIDOf(&k.Key, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return format.InlineChunk{ID: id, Data: data}, format.ChunkRef{Location: format.InlineHere, ChunkID: id, PlainLen: uint32(len(data))}
+}
+
+// inlineSegmentOf returns a segment sealed under k, by the device of tag
+// {tag, 0, ...} at sequence number seq after prev, whose inline table holds
+// inline, with the records recs (F-110).
+func (v *testVault) inlineSegmentOf(k testKey, tag byte, seq uint64, prev [32]byte, inline []format.InlineChunk, recs ...format.Record) []byte {
+	v.tb.Helper()
+	s := &format.Segment{DeviceTag: [16]byte{tag}, Seq: seq, Prev: prev, Time: int64(seq), Label: "engine test", Inline: inline}
+	b, err := format.EncodeSegment(v.src, &k.Key, k.ID, s, recs)
+	if err != nil {
+		v.tb.Fatalf("EncodeSegment: %v", err)
+	}
+	return b
+}
+
+// elsewhere returns the entry of location 0x03 of the inline chunk of ref,
+// in the segment seg (F-126).
+func elsewhere(ref format.ChunkRef, seg wire.ObjectID) format.ChunkRef {
+	ref.Location, ref.Object = format.InlineElsewhere, seg
+	return ref
+}
+
+// TestReadInlineElsewhere checks Read of inline chunks (design 5.7 and
+// 11.6; the slice 4 plan's 6.8): a file whose chunk is inline in its own
+// segment S1, of location 0x02, reads; and of the files of another
+// segment, each of whose chunks has location 0x03 (F-176):
+//   - one naming S1, whole, at the chunk's id and plain length, reads;
+//   - one naming S1 at a chunk id its inline table does not hold is refused,
+//     of class wire.Malformed wrapping format.ErrChunkIDMismatch;
+//   - one naming a segment held for an unknown must-understand item
+//     (F-036), the fixture's held segment, waits (wire.Waiting);
+//   - one naming a segment not in the vault folder waits;
+//   - one naming bytes at a segment's name that hash to it but that no
+//     decoder takes for a segment, refused by a decoder (F-008), is refused.
+//
+// A segment that the acceptance filter refused still resolving an entry is
+// slice 6's (F-235).
+//
+// Rules: F-176.
+// Break it by: refuse a 0x03 chunk whose segment is held instead of
+// waiting.
+func TestReadInlineElsewhere(t *testing.T) {
+	lv := newListingVault(t, "read inline elsewhere")
+	o, _ := testOptions(t, "read inline elsewhere")
+	f := newVaultFolder(t)
+	putKeyFile(t, f, 0, lv.kf0)
+	data := []byte("a small file, inline in its segment")
+	ic, ref := inlineOf(t, lv.k1, data)
+	here := format.NodeID{0x34, 1}
+	s1 := lv.tv.inlineSegmentOf(lv.k1, 0x34, 1, [32]byte{}, []format.InlineChunk{ic}, filePut(here, "inline here", 1, []format.ChunkRef{ref}))
+	plantFile(t, f.Root(), "log/"+segName(s1), s1)
+	held := lv.tv.held(lv.k1, 0x36, 1, [32]byte{}, folderPut(0x36, 1, 1))
+	plantFile(t, f.Root(), "log/"+segName(held), held)
+	junk := []byte("not a segment, at a segment's name: its own hash")
+	plantFile(t, f.Root(), format.SegmentPath(wire.ObjectIDOf(junk)), junk)
+	other := ref
+	other.ChunkID[0] ^= 1
+	cases := []struct {
+		name  string
+		ref   format.ChunkRef
+		class wire.Class
+	}{
+		{"naming the first segment, whole", elsewhere(ref, wire.ObjectIDOf(s1)), 0},
+		{"naming the first segment at a chunk id its table does not hold", elsewhere(other, wire.ObjectIDOf(s1)), wire.Malformed},
+		{"naming a held segment", elsewhere(ref, wire.ObjectIDOf(held)), wire.Waiting},
+		{"naming a segment not in the vault folder", elsewhere(ref, junkID("an inline segment not here")), wire.Waiting},
+		{"naming bytes no decoder takes for a segment", elsewhere(ref, wire.ObjectIDOf(junk)), wire.Malformed},
+	}
+	var recs []format.Record
+	for i, c := range cases {
+		recs = append(recs, filePut(format.NodeID{0x35, byte(i + 1)}, c.name, 1, []format.ChunkRef{c.ref}))
+	}
+	s2 := lv.tv.segmentOf(lv.k1, 0x35, 1, [32]byte{}, recs...)
+	plantFile(t, f.Root(), "log/"+segName(s2), s2)
+	v := mustOpen(t, f, lv.u, o)
+	defer v.Close()
+
+	if got, err := readAll(t, v, headEntry(t, v, here)); err != nil || !bytes.Equal(got, data) {
+		t.Errorf("a chunk inline in its own segment (0x02) reads %q, %v; want %q", got, err, data)
+	}
+	for i, c := range cases {
+		got, err := readAll(t, v, headEntry(t, v, format.NodeID{0x35, byte(i + 1)}))
+		switch {
+		case c.class == 0 && (err != nil || !bytes.Equal(got, data)):
+			t.Errorf("a chunk of location 0x03 %s reads %q, %v; want %q", c.name, got, err, data)
+		case c.class != 0 && wire.ClassOf(err) != c.class:
+			t.Errorf("a chunk of location 0x03 %s: Read gives %v; want an error of class %v", c.name, err, c.class)
+		case c.class == wire.Malformed && !errors.Is(err, format.ErrChunkIDMismatch):
+			t.Errorf("a chunk of location 0x03 %s: Read gives %v; want a refused chunk, wrapping format.ErrChunkIDMismatch", c.name, err)
+		}
+	}
+}
+
+// TestReadMovedFileWhosePutIsNotAHead checks the content of a move (design
+// 3.3 step 3 and 11.6; layout L-8; the slice 4 plan's 6.8): a file whose
+// put P, in segment S1, holds its chunk inline (0x02), then moved in
+// segment S2, so P is no longer a head. The move's Entry names P's segment
+// S1 as its content record and content home, and reads P's content, which
+// Content gives too. Its chunk is inline on purpose: a chunk in a pack never
+// reads the content home, so a wrong one would not show.
+//
+// Rules: F-126.
+// Break it by: in Snapshot.Entry, take the content home from the
+// version's own record rather than from its put's (the moved file reads
+// no content: the move's segment holds no inline table).
+func TestReadMovedFileWhosePutIsNotAHead(t *testing.T) {
+	lv := newListingVault(t, "read moved file")
+	o, clock := testOptions(t, "read moved file")
+	f := newVaultFolder(t)
+	putKeyFile(t, f, 0, lv.kf0)
+	data := []byte("the content of a file that is moved")
+	ic, ref := inlineOf(t, lv.k1, data)
+	node := format.NodeID{0x37, 1}
+	s1 := lv.tv.inlineSegmentOf(lv.k1, 0x37, 1, [32]byte{}, []format.InlineChunk{ic}, filePut(node, "before", 1, []format.ChunkRef{ref}))
+	plantFile(t, f.Root(), "log/"+segName(s1), s1)
+	v := mustOpen(t, f, lv.u, o)
+	defer v.Close()
+	put := oneHead(t, v.Snapshot(), node)
+	move := format.Record{Kind: format.KindMove, NodeID: node, Name: "after", Written: 2, Base: []format.VersionID{put}}
+	s2 := lv.tv.segmentOf(lv.k1, 0x37, 2, sha256.Sum256(s1), move)
+	plantFile(t, f.Root(), "log/"+segName(s2), s2)
+	clock.Advance(time.Minute)
+	mustRefresh(t, v)
+	head := oneHead(t, v.Snapshot(), node)
+	if head == put {
+		t.Fatal("the move did not become the head")
+	}
+	e := headEntry(t, v, node)
+	if e.Version != head || e.ContentRecord.Segment != wire.ObjectIDOf(s1) || e.ContentHome != wire.ObjectIDOf(s1) || e.KeyID != lv.k1.ID {
+		t.Errorf("the move's Entry gives the version %x, the content record in %v, the content home %v and the key id %x; want %x, the put's segment %v for both, and %x",
+			e.Version[:4], e.ContentRecord.Segment, e.ContentHome, e.KeyID, head[:4], wire.ObjectIDOf(s1), lv.k1.ID)
+	}
+	if got, err := readAll(t, v, e); err != nil || !bytes.Equal(got, data) {
+		t.Errorf("the moved file reads %q, %v; want its put's content %q", got, err, data)
+	}
+	if k, chunks, err := v.Content(t.Context(), node, head); err != nil || k != lv.k1.ID || !slices.Equal(chunks, []format.ChunkRef{ref}) {
+		t.Errorf("Content of the move gives %x, %v, %v; want the put's key id and chunk list", k, chunks, err)
+	}
+}
