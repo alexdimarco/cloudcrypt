@@ -551,6 +551,7 @@ func (l *lister) markShard(b byte) {
 		first, _, past := s.clock(b, i, at)
 		if vd == rowMissing || past || at-first >= grace {
 			s.provisional = true
+			l.v.provisional.Store(true)
 			return
 		}
 	}
@@ -713,6 +714,7 @@ func (v *Vault) showVerdict(atOpen bool) (published bool, err error) {
 		published = true
 	}
 	v.sfacts.Store(&sentFacts{segs: v.sent.segs, more: v.sent.more, reportOnly: v.sent.reportOnly})
+	v.provisional.Store(v.sent.provisional)
 	return published, err
 }
 

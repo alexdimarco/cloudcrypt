@@ -480,7 +480,13 @@ func sentinelIDs(n int) []wire.ObjectID {
 //     state keeps the row's first-missing time, at once or once saves work
 //     again (findings verdict-unsaved-when-refresh-fails-after-judge and
 //     packs-failure-hides-verdict of the reviews of the sub-step's parts 1
-//     to 4).
+//     to 4);
+//   - refreshes that stop between the provisional verdict and the judged
+//     one, a batch's save failing in a shard folder listed after the
+//     missing row's: Status lists StopReportOnly from the first of them on,
+//     and with every report-only view they publish (finding
+//     e5-stop-lags-provisional-verdict of the review of the fixes of the
+//     sub-step's parts 1 to 4).
 //
 // The rules it cites frame the cases above without being them: F-222, the
 // sentinel's own rule, stays in ci/rules-later.txt until slice 5 shows that
@@ -513,7 +519,9 @@ func sentinelIDs(n int) []wire.ObjectID {
 // and saved timers (the cases of a refresh that fails once the verdict is
 // judged fail); or list no StopReportOnly in Status.Stops while the
 // sentinel's verdict holds the view report-only (every case that wants
-// report-only fails on Status.Stops).
+// report-only fails on Status.Stops); or list it from the judged verdict
+// alone, not the provisional one (the case of refreshes that stop between
+// the two fails).
 func TestSentinelMissingSeenSegment(t *testing.T) {
 	t.Run("removal, copies, return and an arrival", missingRemovalCopiesArrival)
 	for _, past := range []bool{false, true} {
@@ -543,6 +551,76 @@ func TestSentinelMissingSeenSegment(t *testing.T) {
 	t.Run("a segment admitted from a listing that failed part way, its file removed", missingAdmittedInPartialListing)
 	t.Run("a refresh whose listing of packs fails once the verdict is judged", func(t *testing.T) { missingVerdictBeforeFailure(t, false) })
 	t.Run("a refresh whose save of the sentinel file fails", func(t *testing.T) { missingVerdictBeforeFailure(t, true) })
+	t.Run("refreshes that stop between the provisional verdict and the verdict", missingProvisionalStop)
+}
+
+// missingProvisionalStop is the case of TestSentinelMissingSeenSegment of
+// refreshes that stop between the provisional verdict and the judged one
+// (finding e5-stop-lags-provisional-verdict of the review of the fixes of
+// the sub-step's parts 1 to 4): a seen segment's file removed, and an
+// arrival in shard folders listed after its own whose batch's save of
+// seen/xx fails, so each refresh marks the row missing and stops before
+// judging. Status lists StopReportOnly from the first such refresh on,
+// before the verdict lists the segment, and with every report-only view a
+// refresh publishes meanwhile; once saves work again, the verdict lists it.
+func missingProvisionalStop(t *testing.T) {
+	var last func() *faultDir
+	var x *sentFix
+	for i := 0; ; i++ {
+		x = newSentFix(t, fmt.Sprint("provisional stop ", i), func(o *Options, _ string) { *o, last = withFaultDir(*o) })
+		if x.ids[0][0] < 0x60 {
+			break
+		}
+		x.v.Close()
+	}
+	type during struct{ view, stop bool }
+	var mu sync.Mutex
+	var seen []during
+	x.v.Close()
+	x.o.published = func(s *Snapshot) {
+		st := x.v.Status()
+		mu.Lock()
+		defer mu.Unlock()
+		seen = append(seen, during{s.ReportOnly(), hasStop(st, StopReportOnly)})
+	}
+	x.v = mustOpen(t, x.wrap(), x.lv.u, x.o)
+	removeFile(t, x.root, "log/"+x.file(0))
+	x.bumpFolder(x.shard)
+	x.arrival(150, func(b byte) bool { return b > x.ids[0][0] })
+	last().failCalls(func(call string) error {
+		if call == "SaveSeenShard" {
+			return errInjected
+		}
+		return nil
+	})
+	for i := 1; i <= 2; i++ {
+		mu.Lock()
+		seen = nil
+		mu.Unlock()
+		x.clock.Advance(time.Minute)
+		if _, err := x.v.Refresh(t.Context()); !errors.Is(err, errInjected) {
+			t.Fatalf("refresh %d gives %v; want the injected failure of the batch's save", i, err)
+		}
+		st := x.v.Status()
+		mu.Lock()
+		t.Logf("refresh %d: views during it (report-only, StopReportOnly listed) %+v; after it the view report-only %v, Status lists %d segments, StopReportOnly %v", i, seen, x.v.Snapshot().ReportOnly(), len(st.ReportOnly.Segments), hasStop(st, StopReportOnly))
+		for _, d := range seen {
+			if d.view && !d.stop {
+				t.Errorf("refresh %d published a report-only view while Status listed no StopReportOnly", i)
+			}
+		}
+		mu.Unlock()
+		if !hasStop(st, StopReportOnly) {
+			t.Errorf("after refresh %d, which stopped once it marked the row missing, Status lists the stops %+v; want StopReportOnly", i, st.Stops)
+		}
+	}
+	if !x.v.Snapshot().ReportOnly() {
+		t.Error("after the second refresh, the view is not report-only")
+	}
+	last().failCalls(nil)
+	x.clock.Advance(time.Minute)
+	mustRefresh(t, x.v)
+	x.report("once saves work again", true, 1)
 }
 
 // missingRemovalCopiesArrival is 6.6's row of TestSentinelMissingSeenSegment.
@@ -1904,11 +1982,12 @@ func graceFolderRenamedUnlistable(t *testing.T) {
 }
 
 // gracePlaceholder is the addition of decision D1: a sync client replaces a
-// seen segment's file with a placeholder whose name wraps the file's, as
-// iCloud's stub "<name>.icloud" does (in the form a listing gives the
-// engine: the hidden ".<name>.icloud" begins with "." and is never listed,
-// F-017), holding a few bytes of its own, which the listing reads by
-// content and refuses (F-019): it counts as a renamed copy of the segment.
+// seen segment's file with a visible placeholder whose name wraps the
+// file's, "<name>.icloud" (not known to be iCloud's own form, whose stub
+// ".<name>.icloud" begins with "." and is never listed, F-017: the main
+// Claude session's decision E2 of 2026-12-14), holding a few bytes of its
+// own, which the listing reads by content and refuses (F-019): it counts as
+// a renamed copy of the segment.
 func gracePlaceholder(t *testing.T) {
 	x := newSentFix(t, "placeholder", nil)
 	removeFile(t, x.root, "log/"+x.file(0))
@@ -1983,6 +2062,38 @@ func graceSaveCost(t *testing.T) {
 	}
 	if got, ok := sentinelTimeOf(t, x.o.StateRoot, x.lv.tv.ID, x.v.seen.shards[x.ids[0][0]].rows[0].id); !ok || got.UnixNano() != at+1 {
 		t.Errorf("state gives the changed row %v (%v), want the new time", got, ok)
+	}
+}
+
+// TestPlacesIndexNamesEachFileOnce checks the index of the places of log/
+// that a listing could not read (lister.places), which the sentinel's
+// verdict reads, so that a seen segment waits its 24 hours while a file not
+// delivered under another name could hold it (F-018; the main Claude
+// session's decision D1 of 2026-12-14): built once the verdict first needs
+// it, the index names each such file once, the files the session held then
+// and those that arrive after, also when a later folder's listing reads a
+// file again while it stays not delivered (finding
+// places-index-built-early-duplicates of the review of the fixes of the
+// plan's sub-step 8, parts 1 to 4).
+//
+// Rules: F-018.
+// Break it by: in lister.arrive, add the file to the index whether or not
+// the session already held it (the file read again is named twice).
+func TestPlacesIndexNamesEachFileOnce(t *testing.T) {
+	o, _ := testOptions(t, "places index")
+	ls := newListSession(&state.Timers{}, o.tableCaps().segBytes, o.timerShares(), shareUse{})
+	held, fresh := junkID("places index: held"), junkID("places index: new")
+	name := func(id wire.ObjectID) string { return "log/" + id.Shard() + "/" + id.String() + " (1).ccj" }
+	ls.putArriving(name(held), &arrival{firstSeen: fakeEpoch.UnixNano()})
+	l := &lister{v: &Vault{o: o}, ls: ls, ss: &sessionState{}, now: fakeEpoch, fullEvery: o.Limits.FullListing}
+	p := l.places()
+	for _, id := range []wire.ObjectID{held, fresh, held} {
+		l.arrive(name(id), fileSig{size: 10, mtime: 1}, wire.ObjectID{}, false)
+	}
+	for _, id := range []wire.ObjectID{held, fresh} {
+		if got := p.named[id]; !slices.Equal(got, []string{name(id)}) {
+			t.Errorf("the index names %q for %x; want %q once", got, id, name(id))
+		}
 	}
 }
 

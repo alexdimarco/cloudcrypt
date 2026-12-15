@@ -304,9 +304,16 @@ type Vault struct {
 	// sent is the sentinel of the seen set (sentinel.go), read and changed
 	// only under the gate, and sfacts what its last verdict gives Status,
 	// replaced whole as each verdict is shown, once the view is published
-	// with it (showVerdict).
-	sent   *sentinel
-	sfacts atomic.Pointer[sentFacts]
+	// with it (showVerdict). provisional is a copy of sent.provisional for
+	// Status, set as a listing marks a row (lister.markShard) and cleared
+	// once the verdict it leads to is shown, so that Status lists
+	// StopReportOnly from the moment the views a refresh publishes turn
+	// report-only, also when the refresh stops before its verdict (finding
+	// e5-stop-lags-provisional-verdict of the review of the fixes of the
+	// plan's sub-step 8, parts 1 to 4).
+	sent        *sentinel
+	sfacts      atomic.Pointer[sentFacts]
+	provisional atomic.Bool
 	// otherVault is the other-vault fact of the last key-file pass whose
 	// results the session took (keyPass.otherVault; M2R-26), read and
 	// changed only under the gate, so that a view is report-only before

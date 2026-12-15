@@ -2454,6 +2454,11 @@ func (l *lister) arrive(rel string, sig fileSig, claimed wire.ObjectID, fits boo
 		}
 		a = &arrival{firstSeen: first}
 		l.ls.putArriving(rel, a)
+		// The index of the places the listing could not read, once built,
+		// holds every arrival the session held then (lister.places), so
+		// only a new one is added (finding places-index-built-early-duplicates
+		// of the review of the fixes of the plan's sub-step 8, parts 1 to 4).
+		l.addArriving(rel)
 	}
 	l.backOff(a, sig)
 	l.ls.dropMisnamed(rel)
@@ -2461,7 +2466,6 @@ func (l *lister) arrive(rel string, sig fileSig, claimed wire.ObjectID, fits boo
 	if fits {
 		l.ls.dropNamed(claimed)
 	}
-	l.addArriving(rel)
 }
 
 // passOver handles the file rel of log/, not delivered or not ready and new

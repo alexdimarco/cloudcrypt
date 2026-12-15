@@ -379,10 +379,10 @@ func (v *Vault) Status() Status {
 			st.MissingData = append(st.MissingData, m)
 		}
 	}
-	seen := false
+	seen := v.provisional.Load()
 	if sf := v.sfacts.Load(); sf != nil {
 		st.ReportOnly.Segments, st.ReportOnly.More = slices.Clone(sf.segs), sf.more
-		seen = sf.reportOnly
+		seen = seen || sf.reportOnly
 	}
 	st.Stops = f.stops()
 	if seen || f.otherVault {
@@ -469,8 +469,11 @@ func (f *keyFacts) stops() []WriteStop {
 // once, while the vault-folder sentinel holds the view report-only (F-222:
 // the seen set "with the vault id"; the main Claude session's decision E5
 // of 2026-12-14): a seen segment missing, or not delivered for
-// Limits.Grace (seen), or keys/ holding another vault's key files and none
-// of this vault's (other; M2R-26). It names no file (5.8).
+// Limits.Grace (seen), by the sentinel's last verdict or by the provisional
+// one a listing under way set (Vault.provisional), which may come before
+// Status.ReportOnly lists the segment; or keys/ holding another vault's
+// key files and none of this vault's (other; M2R-26). It names no file
+// (5.8).
 func reportOnlyDetail(seen, other bool) string {
 	const (
 		segs  = "a segment this device merged is missing from the vault folder, or not delivered for 24 hours"
