@@ -257,3 +257,73 @@ func TestAcceptListsHeldRowItsRebuildCannotRead(t *testing.T) {
 		})
 	}
 }
+
+// TestAcceptMarksIncompleteWhenHeldRowFindsNoRoom checks that a row the
+// acceptance's rebuild cannot read, whose segment finds no room within the
+// accepted list's budget of segments, marks the list Incomplete, as an
+// entry of an acceptance that finds no room does (the main Claude
+// session's decisions J17 of 2026-12-15 and J59 of 2026-12-19): with a
+// budget of no segment of unknown versions, folders 2-1 and 3-1 each have
+// a segment, merged; a writer with no key removes 2-1's, and zero-fills
+// 3-1's during the acceptance, after its list is saved and before its
+// rebuild. The acceptance's result lists 2-1's version and carries the
+// Incomplete mark, with no entry for 3-1's segment, and PendingAccepted
+// gives the same after a reopen: the version that left the view is not
+// named, and the mark says that some may not be, which M3 reads before it
+// confirms anything (AcceptResult.Incomplete). F-129 (the version ids
+// listed) is the closest rule, as for decision J17's own test; F-226,
+// accepting the folder, stays in ci/rules-later.txt until slice 6
+// (decision Q7).
+//
+// Rules: F-129.
+// Break it by: in listUnread, leave the list as it was when a segment
+// finds no room (neither the result nor the list after the reopen carries
+// the mark).
+func TestAcceptMarksIncompleteWhenHeldRowFindsNoRoom(t *testing.T) {
+	a := newAcceptFixture(t, "accept marks incomplete when a held row finds no room")
+	s2 := a.tv.segmentOf(a.k1, 2, 1, [32]byte{}, folderPut(2, 1, 1))
+	s3 := a.tv.segmentOf(a.k1, 3, 1, [32]byte{}, folderPut(3, 1, 1))
+	id2, id3 := wire.ObjectIDOf(s2), wire.ObjectIDOf(s3)
+	plantFile(t, a.f.Root(), "log/"+segName(s2), s2)
+	plantFile(t, a.f.Root(), "log/"+segName(s3), s3)
+	mustRefresh(t, a.v)
+	v2 := versionOf(t, a, s2)
+	a.v.Close()
+	a.o.acceptCaps = &acceptedBudget{versions: 1 << 15, unknown: 0}
+	fd := a.faultOpen()
+	if err := os.Remove(filepath.Join(a.f.Root(), "log", filepath.FromSlash(segName(s2)))); err != nil {
+		t.Fatal(err)
+	}
+	a.clock.Advance(time.Minute)
+	mustRefresh(t, a.v)
+	p := a.plan()
+	if len(p.Missing) != 1 || p.Missing[0].ObjectID != id2 {
+		t.Fatalf("setup: the plan drops %+v; want 2-1's segment alone, 3-1's delivered", p.Missing)
+	}
+	zeroed := false
+	fd.failCalls(func(call string) error {
+		if call == "SaveAccepted" && !zeroed {
+			zeroed = true
+			plantFile(t, a.f.Root(), "log/"+segName(s3), make([]byte, len(s3)))
+		}
+		return nil
+	})
+	r := a.acceptOK(p)
+	fd.failCalls(nil)
+	if !zeroed {
+		t.Fatal("setup: 3-1's segment was not zero-filled during the acceptance")
+	}
+	names3 := func(r AcceptResult) bool {
+		return slices.ContainsFunc(r.Unknown, func(s AcceptedSegment) bool { return s.ObjectID == id3 })
+	}
+	if !r.Incomplete || !listsVersion(r, v2) || names3(r) {
+		t.Errorf("the acceptance gives Incomplete %v, 2-1's version listed %v, 3-1's segment listed %v; want the mark, 2-1's version, and no room for 3-1's segment (decisions J17 and J59)", r.Incomplete, listsVersion(r, v2), names3(r))
+	}
+	a.v.Close()
+	a.open()
+	pend, err := a.v.PendingAccepted()
+	if err != nil || !pend.Incomplete || !listsVersion(pend, v2) || names3(pend) {
+		t.Errorf("after a reopen, PendingAccepted gives Incomplete %v, 2-1's version listed %v, 3-1's segment listed %v (%v); want the mark kept, 2-1's version, and no entry for 3-1's segment",
+			pend.Incomplete, listsVersion(pend, v2), names3(pend), err)
+	}
+}
