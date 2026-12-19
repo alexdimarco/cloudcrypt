@@ -1076,6 +1076,59 @@ func TestKeyFilePasswordNFC(t *testing.T) {
 	}
 }
 
+// TestSlotKeysHelperOpensSlots checks the test-only helper TestOnlySlotKeys
+// (the main Claude session's decision J62 of 2026-12-19), on which the
+// engine's search of a device's state for every derived key rests, so that
+// search cannot pass while looking for the wrong bytes: the password
+// wrapping key it gives opens the password slot, and the recovery wrapping
+// key the recovery slot, each to the vault key; the password is
+// NFC-normalised first, so its decomposed form gives the same key; a wrong
+// password gives a key that opens nothing; and a nil password or recovery
+// key leaves its key zero.
+// Rules: F-043, F-060, F-061.
+// Break it by: in TestOnlySlotKeys, derive the password wrapping key over
+// the recovery slot's salt (the password slot does not open).
+func TestSlotKeysHelperOpensSlots(t *testing.T) {
+	v := newKFTestVault(t)
+	v.password = []byte("café au lait")
+	kf := kfTestParse(t, kfTestEncode(t, v.spec(0)))
+	pw, rec, err := TestOnlySlotKeys(kf, v.password, v.recovery(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &kf.Unverified
+	for _, c := range []struct {
+		name     string
+		key      seal.Key
+		slot, ad []byte
+	}{
+		{"the password slot", pw, kf.passwordSlot, kfHeaderAD(kfADPassword, kf.raw[:kf.headerEnd])},
+		{"the recovery slot", rec, kf.recoverySlot, kfRecoveryAD(h.VaultID, h.KeyID)},
+	} {
+		got, err := seal.Open(&c.key, c.slot[seal.SaltSize:], c.ad)
+		if err != nil || !bytes.Equal(got, v.vk[:]) {
+			t.Errorf("%s does not open to the vault key under the helper's key: %v", c.name, err)
+		}
+	}
+	nfd, _, err := TestOnlySlotKeys(kf, []byte("café au lait"), nil)
+	if err != nil || nfd != pw {
+		t.Errorf("the decomposed password gives another key (%v); want the composed form's", err)
+	}
+	wrong, none, err := TestOnlySlotKeys(kf, []byte("a wrong password"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := seal.Open(&wrong, kf.passwordSlot[seal.SaltSize:], kfHeaderAD(kfADPassword, kf.raw[:kf.headerEnd])); err == nil {
+		t.Error("a wrong password's key opens the password slot")
+	}
+	if none != (seal.Key{}) {
+		t.Error("with no recovery key, the helper gives a recovery wrapping key that is not zero")
+	}
+	if _, rec2, err := TestOnlySlotKeys(kf, nil, v.recovery(t)); err != nil || rec2 != rec {
+		t.Errorf("with no password, the recovery wrapping key differs (%v)", err)
+	}
+}
+
 // TestKeyFileSupersedes checks that a key file is superseded only by a file
 // whose history entry for its key authenticates its keycheck block, so a
 // made-up entry cannot retire a real key.
