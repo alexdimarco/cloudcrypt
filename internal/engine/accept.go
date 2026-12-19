@@ -217,8 +217,14 @@ type AcceptedVersion struct {
 	Own     bool
 }
 
-// AcceptedSegment is a segment that left the view with its versions unknown
-// (M2R-9's residual).
+// AcceptedSegment is a segment whose versions left the view, listed by its
+// tag and sequence number rather than version by version: its facts file
+// was damaged while it was gone (M2R-9's residual); its versions found no
+// room within the list's budget of versions (acceptedBudget); or an
+// acceptance kept its row, whose records the tree held, and a rebuild
+// could not read it (Vault.listUnread; the main Claude session's decision
+// J59 of 2026-12-19), a segment that may come back whole and merge again,
+// its entry staying until the caller confirms it.
 type AcceptedSegment struct {
 	ObjectID wire.ObjectID
 	Tag      [16]byte

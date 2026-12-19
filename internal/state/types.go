@@ -411,7 +411,11 @@ type Accepted struct {
 	// unknown, because their one-copy facts file was damaged while the
 	// segment was gone; doctor names them by tag and sequence number
 	// (M2R-9's residual) [judgement: the note names them and gives no
-	// file for them].
+	// file for them]. The engine also lists here, by tag and sequence
+	// number, a segment whose versions found no room within its budget of
+	// versions, and one whose row an acceptance kept and a rebuild could
+	// not read, which may merge again (the main Claude session's decision
+	// J59 of 2026-12-19, for M2's slice 4).
 	Unknown []AcceptedSegment
 	// Incomplete marks a list that could not hold every acceptance whole:
 	// since the caller last confirmed the whole list, an entry found no
