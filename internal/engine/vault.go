@@ -386,7 +386,9 @@ type Vault struct {
 	layout atomic.Bool
 	// merged is Status.Merged: set as each listing ends, with the merges
 	// that end it (refreshFolder), from what it left; cleared when it fails,
-	// and when a rebuild unpublishes the tree (unpublishTree).
+	// when a refresh or an acceptance's plan fails before its listing ends
+	// (Refresh, planNow; the main Claude session's decision J62 of
+	// 2026-12-19), and when a rebuild unpublishes the tree (unpublishTree).
 	merged atomic.Bool
 	// failure is the session's last failed access to its state that
 	// stopped a refresh or an unlock (Status.LastStateWriteFailure, M2R-55).
