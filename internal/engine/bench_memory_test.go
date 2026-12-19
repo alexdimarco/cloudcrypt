@@ -26,9 +26,11 @@ import (
 	"time"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
+	"github.com/alexdimarco/cloudcrypt/internal/platform"
 	"github.com/alexdimarco/cloudcrypt/internal/seal"
 	"github.com/alexdimarco/cloudcrypt/internal/state"
 	"github.com/alexdimarco/cloudcrypt/internal/store"
+	"github.com/alexdimarco/cloudcrypt/internal/tree"
 	"github.com/alexdimarco/cloudcrypt/internal/wire"
 )
 
@@ -46,6 +48,12 @@ const (
 	// J27: no hook in keys.go, so the pass is sampled every 1 ms).
 	benchSampleEvery = 10 * time.Millisecond
 	benchPassEvery   = time.Millisecond
+	// benchSlowPathEvery: the tree's hook samples at the slow path's place
+	// at every benchSlowPathEvery-th call of a phase, and at its other
+	// places at every call (caseRun.treeHook) [judgement, the review's
+	// probe's rate: the slow path runs for each node whose chain a merge
+	// reads, and a sample collects].
+	benchSlowPathEvery = 8
 	// benchCatchUp is the records the catch-up of every case's Open merges,
 	// written after the cache, and benchSession those a year's session
 	// merges, internal/tree's 10,000 and about the 4 MiB of rows of its
@@ -168,7 +176,25 @@ var memCases = []memCase{
 // internal/tree's benchmark does, on its own copy of the state folder and
 // its own folder of hard links to the vault's files, which the engine
 // never changes in place; so what one case changes in the vault folder no
-// other case sees.
+// other case sees. The small years of -short have 600 folders and lower
+// the engine's limits that the orphans, copies-flood, accept-flood and
+// history cases are named for, so that each case reaches its path at small
+// scale (benchScaled; decision J67); the design's years keep every default.
+//
+// No state file is flushed while the benchmark runs, the full run
+// included: it sets platform.TestOnlySkipFlushes for its own process and
+// each case's, so WriteFileAtomic and WriteFileAtomicFunc, through which
+// the state package writes every state file but the history file, write
+// and rename as always but flush nothing (decision J67). That moves no
+// memory the benchmark measures: a flush is a system call that allocates
+// nothing in the process and holds none of its memory, and the measure is
+// the runtime's own count of the memory it has from the system, of which
+// the system's file cache is no part [judgement]. It moves time: run with
+// -short, the benchmark took 25.6 s with the seam and 304.4 s without it,
+// the small year's first Open 0.79 s against 35.6 s, and each case's
+// steady and peak figures differed by at most 1.37 MiB between the two
+// runs, as two runs with the seam differ [measured, darwin/arm64, Go
+// 1.26.0, the note of 2026-12-19 beside the plan's 6.11].
 //
 // Each case opens the vault with the cache and catches up (its first
 // phase, sampled), fills the inline-table cache to 8 MiB by reading inline
@@ -186,6 +212,8 @@ var memCases = []memCase{
 //     C, held whole by the pass until plan decides; every pass sampled
 //     every 1 ms, Open's included after a restart, which holds the current
 //     keys' readings in anchors and in the session's authenticated files;
+//     each step's key files made and written before its phase, with
+//     sampling off, and not kept, so a phase counts the pass alone;
 //   - sentinel-flood: every segment of log/ replaced by an empty file, not
 //     delivered (F-018), and 20,000 more files not delivered at unknown
 //     names past S4-10's share, so one judge gives every seen row a
@@ -238,20 +266,35 @@ var memCases = []memCase{
 // each listing of a shard folder as it ends (countFolders), each read and
 // append of the history file (histFault), and inside the state folder's
 // cache read and write and the saves of seen/xx, sentinel/xx, timers and
-// accepted (openDir, a wrapping state folder). A sample hands memory back
-// first and brackets the process's memory between a floor, what the
-// benchmark fails on, and its highest value, as internal/tree's
-// benchmark's samples do. Timings are reported, not checked.
+// accepted (openDir, a wrapping state folder); and inside the tree's own
+// calls at the places LR-15 names, through tree.TestOnlyPeakHook: the slow
+// path at every 8th call of a phase, and Finish, Merge before it returns
+// and Spill at every call (caseRun.treeHook; decision J67). A sample hands
+// memory back first and brackets the process's memory between a floor,
+// what the benchmark fails on, and its highest value, as internal/tree's
+// benchmark's samples do. What runs between two phases is sampled under a
+// checked name of its own ("work between phases, after ..."), so no sample
+// counts under a known limit's name, and a Close is a checked phase of its
+// own, the case's last one included, whose error fails the case. Timings
+// are reported, not checked.
 //
 // Run it alone, with -run '^$' -bench BenchmarkMemoryAt200k -benchtime 1x
 // -timeout 0 -v; with -short it runs every case on a small year, to check
 // that it runs (sub-step 12.4: the main Claude session runs it in full,
-// alone on the machine).
+// alone on the machine). One case runs alone by its name: -bench
+// '^BenchmarkMemoryAt200k$/^versions=/^year$' runs the year case of the
+// two checked years, each year prepared first, as the main Claude session
+// runs it before the rest (decision J68: arithmetic predicts that the
+// largest segment's steps pass Q3 at a year's scale).
 // Break it by: in caseRun.hooked, keep every view the session publishes in
 // a slice that lives to the end of the case (Options.published); the year
-// case of 0.5 million versions then passes the limit [judgement: not run,
-// since only the main Claude session runs the benchmark in full].
+// case then passes the limit [measured: with -short, the small year's
+// steady point after its session of merges is 294.20 MiB, darwin/arm64, Go
+// 1.26.0].
 func BenchmarkMemoryAt200k(b *testing.B) {
+	// No state file is flushed while the benchmark runs, in this process
+	// and in each case's (platform.TestOnlySkipFlushes; decision J67).
+	defer platform.TestOnlySkipFlushes()()
 	years := benchYears
 	if testing.Short() {
 		years = smallYears
@@ -669,18 +712,22 @@ func (p *peakRecorder) sample(label string) {
 	pk.live, pk.floor = max(pk.live, live), max(pk.floor, floor)
 }
 
-// hit samples at the first call of a place in the phase, and then at
-// every n-th, so places called thousands of times sample at a rate
-// [judgement: a sample collects, and one at each call would leave the
+// hit samples at the first call of a place inside the engine in the
+// phase, and then at every n-th, as rate does.
+func (p *peakRecorder) hit(place string, n int) { p.rate("inside the engine: "+place, n) }
+
+// rate samples, labelled label, at the first call of label in the phase,
+// and then at every n-th, so places called thousands of times sample at a
+// rate [judgement: a sample collects, and one at each call would leave the
 // process with fewer free pages than one that collects as the agent does,
 // as internal/tree's benchmark found].
-func (p *peakRecorder) hit(place string, n int) {
+func (p *peakRecorder) rate(label string, n int) {
 	p.mu.Lock()
-	k := p.hits[place]
-	p.hits[place] = k + 1
+	k := p.hits[label]
+	p.hits[label] = k + 1
 	p.mu.Unlock()
 	if k%n == 0 {
-		p.sample("inside the engine: " + place)
+		p.sample(label)
 	}
 }
 
@@ -778,12 +825,40 @@ func runCase(b *testing.B, y benchYear, c memCase, dir string) *memReport {
 	}
 	r.logf("case %s/%s (%s); the year: %d segments of %d bytes, %d of them inline data, the largest %d bytes; its catch-up %d segments",
 		y.name, c.name, role, r.facts.Segments, r.facts.SegBytes, r.facts.InlineBytes, r.facts.Largest, r.facts.CatchUp)
+	// The tree's own places of LR-15 are sampled from the case's first
+	// Open to its last Close (decision J67).
+	defer tree.TestOnlyPeakHook(r.treeHook)()
 	c.run(r)
 	if r.v != nil {
-		r.v.Close()
+		// The case's last Close, which writes the cache when the write
+		// policy asks, is a checked phase of its own, and its error fails
+		// the case (finding close-samples-land-in-last-phase; decision
+		// J67). The session is let go in the phase, so the steady point
+		// after it holds what a caller that let go of it keeps.
+		r.phase("the last Close", benchSampleEvery, func() {
+			if err := r.v.Close(); err != nil {
+				r.fail("the last Close: %v", err)
+			}
+			r.v = nil
+		})
 	}
 	r.report()
 	return &r.rep
+}
+
+// treeHook samples inside the tree's own calls at each place of layout
+// condition LR-15 (tree.TestOnlyPeakHook): at the slow path's place at
+// every benchSlowPathEvery-th call of the phase, at the others at every
+// call (finding lr15-tree-hook-not-sampled of the review of parts 12.4 and
+// 12.5; the main Claude session's decision J67 of 2026-12-19). The tree
+// calls it on the goroutine that called it, which waits for the sample
+// with the transient of that place alive.
+func (r *caseRun) treeHook(place string) {
+	n := 1
+	if strings.HasPrefix(place, "the slow path") {
+		n = benchSlowPathEvery
+	}
+	r.rec.rate("inside the tree: "+place, n)
 }
 
 func (r *caseRun) logf(format string, args ...any) {
@@ -932,8 +1007,18 @@ func (r *caseRun) phase(name string, d time.Duration, fn func()) {
 	took := time.Since(start)
 	stop()
 	r.rec.sample("as the phase ends, before its garbage is collected")
+	// What runs between this phase and the next, as a Close before a
+	// restart or a refresh between two phases, is sampled apart and
+	// checked, so no sample counts under a known limit's name (finding
+	// close-samples-land-in-last-phase; decision J67).
+	r.rec.setPhase(benchBetween + name)
 	r.steadyAt("after "+name, took, r.known[name])
 }
+
+// benchBetween begins the name under which the samples taken between a
+// phase and the next count (caseRun.phase); report lists one only when it
+// sampled.
+const benchBetween = "work between phases, after "
 
 // steadyAt measures the process between the case's calls; known is why the
 // point is reported only, or "".
@@ -988,7 +1073,9 @@ func (r *caseRun) report() {
 	for _, name := range r.rec.order {
 		pk := r.rec.peaks[name]
 		if pk.samples == 0 {
-			r.logf("peak of %s: no sample", name)
+			if !strings.HasPrefix(name, benchBetween) {
+				r.logf("peak of %s: no sample", name)
+			}
 			continue
 		}
 		low, high := r.m2(pk.procFloor), r.m2(pk.proc)
@@ -1020,6 +1107,20 @@ func (r *caseRun) open(name string) *Vault {
 	})
 	r.v = v
 	return v
+}
+
+// closeAs closes the session in the middle of a case as the phase name,
+// sampled and checked as any phase, Close writing the cache when the write
+// policy asks, and lets go of it; it stops the case on an error of Close,
+// which it cannot go on after.
+func (r *caseRun) closeAs(name string) {
+	r.b.Helper()
+	r.phase(name, benchSampleEvery, func() {
+		if err := r.v.Close(); err != nil {
+			r.b.Fatalf("%s: %v", name, err)
+		}
+		r.v = nil
+	})
 }
 
 // refresh refreshes the session, failing the case on an error.

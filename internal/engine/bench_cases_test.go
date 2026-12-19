@@ -105,36 +105,35 @@ func caseKeysFlood(r *caseRun) {
 	tv, k1 := r.tv, r.k1
 	k0, k2 := tv.newKey(0), tv.newKey(1)
 	const p2 = "the replacement's password"
-	put := func(gen uint64, b []byte) {
+	// put writes the key file b into keys/, and returns its length. Each
+	// step's files are made and written before its phase, with sampling
+	// off, and not kept, so a phase counts the session's pass alone, not
+	// the benchmark's own copies of the files (finding
+	// keys-flood-test-bytes-counted of the review of parts 12.4 and 12.5;
+	// the main Claude session's decision J67 of 2026-12-19).
+	put := func(gen uint64, b []byte) int {
 		writeFile(r.b, r.root, format.KeyFilePath(gen, wire.ObjectIDOf(b)), b)
-	}
-	sizes := func(files [][]byte) (n int) {
-		for _, b := range files {
-			n += len(b)
-		}
-		return n
+		return len(b)
 	}
 
 	// Rule D: K1's 16 newest key files stay recorded once K2 replaces K1,
 	// filling Rule D's 2 MiB with key files of about 128 KiB, large cutoff
 	// blocks retiring K0, which their history lists (F-168).
-	var d [][]byte
 	r.rec.off.Store(true)
+	n := 0
 	for gen := uint64(1); gen < 16; gen++ {
-		d = append(d, tv.keyFile(k1, gen, benchPassword, withHistory(k0), bigCutoffs(k1, k0, 1, 2150, int(gen))))
+		n += put(gen, tv.keyFile(k1, gen, benchPassword, withHistory(k0), bigCutoffs(k1, k0, 1, 2150, int(gen))))
 	}
 	r.rec.off.Store(false)
-	r.phase(fmt.Sprintf("a pass recording 15 more key files of the current key K1, %d bytes, sampled every 1 ms", sizes(d)), benchPassEvery, func() {
-		for i, b := range d {
-			put(uint64(i+1), b)
-		}
+	r.phase(fmt.Sprintf("a pass recording 15 more key files of the current key K1, %d bytes, sampled every 1 ms", n), benchPassEvery, func() {
 		r.clock.Advance(time.Minute)
 		r.refresh("K1's key files")
 	})
 	r.logf("that pass held %+v", lastPass())
-	rep := tv.keyFile(k2, 16, p2, withHistory(k1, k0))
+	r.rec.off.Store(true)
+	put(16, tv.keyFile(k2, 16, p2, withHistory(k1, k0)))
+	r.rec.off.Store(false)
 	r.phase("the key replacement K2, unlocked, K1's 16 newest key files kept by Rule D, sampled every 1 ms", benchPassEvery, func() {
-		put(16, rep)
 		if err := r.v.Unlock(r.b.Context(), Unlocker{Password: []byte(p2), VaultID: tv.ID}); err != nil {
 			r.b.Fatalf("Unlock with the replacement's password: %v", err)
 		}
@@ -144,21 +143,19 @@ func caseKeysFlood(r *caseRun) {
 	// Rule C: 1,023 more key files of the current key K2, about 4 KiB each,
 	// within its 1,024 files and 4 MiB; and 10,000 junk files at key-file
 	// names, which do not hash to them [judgement: 1 KiB each].
-	var c [][]byte
 	r.rec.off.Store(true)
+	files, n := 0, 0
 	for gen := uint64(17); gen < 17+1023; gen++ {
-		c = append(c, tv.keyFile(k2, gen, p2, withHistory(k1, k0), bigCutoffs(k2, k0, 1, 56, int(gen))))
+		n += put(gen, tv.keyFile(k2, gen, p2, withHistory(k1, k0), bigCutoffs(k2, k0, 1, 56, int(gen))))
+		files++
+	}
+	for i := range 10000 {
+		junk := benchBytes(uint64(i)|1<<61, 1024)
+		id := wire.ObjectIDOf(benchBytes(uint64(i)|1<<60, 32))
+		writeFile(r.b, r.root, format.KeyFilePath(uint64(2000+i), id), junk)
 	}
 	r.rec.off.Store(false)
-	r.phase(fmt.Sprintf("a pass recording Rule C's files, %d key files of K2 in %d bytes, beside 10,000 junk files, sampled every 1 ms", len(c), sizes(c)), benchPassEvery, func() {
-		for i, b := range c {
-			put(uint64(17+i), b)
-		}
-		for i := range 10000 {
-			junk := benchBytes(uint64(i)|1<<61, 1024)
-			id := wire.ObjectIDOf(benchBytes(uint64(i)|1<<60, 32))
-			writeFile(r.b, r.root, format.KeyFilePath(uint64(2000+i), id), junk)
-		}
+	r.phase(fmt.Sprintf("a pass recording Rule C's files, %d key files of K2 in %d bytes, beside 10,000 junk files, sampled every 1 ms", files, n), benchPassEvery, func() {
 		r.clock.Advance(time.Minute)
 		r.refresh("Rule C's files and the junk")
 	})
@@ -169,16 +166,13 @@ func caseKeysFlood(r *caseRun) {
 	// Past Rule C (item (2) of the note of 2026-12-12 beside section 7 item
 	// 12): four key files of K2 of about 1 MiB each, which a pass holds
 	// whole from their authentication until plan leaves them unrecorded.
-	var big [][]byte
 	r.rec.off.Store(true)
+	n = 0
 	for i := range 4 {
-		big = append(big, tv.keyFile(k2, uint64(1100+i), p2, withHistory(k1, k0), bigCutoffs(k2, k0, 4, 4300, 100+i)))
+		n += put(uint64(1100+i), tv.keyFile(k2, uint64(1100+i), p2, withHistory(k1, k0), bigCutoffs(k2, k0, 4, 4300, 100+i)))
 	}
 	r.rec.off.Store(false)
-	r.phase(fmt.Sprintf("a pass authenticating 4 key files of K2 past Rule C, %d bytes, sampled every 1 ms", sizes(big)), benchPassEvery, func() {
-		for i, b := range big {
-			put(uint64(1100+i), b)
-		}
+	r.phase(fmt.Sprintf("a pass authenticating 4 key files of K2 past Rule C, %d bytes, sampled every 1 ms", n), benchPassEvery, func() {
 		r.clock.Advance(time.Minute)
 		r.refresh("the key files past Rule C")
 	})
@@ -191,10 +185,7 @@ func caseKeysFlood(r *caseRun) {
 	// A restart: Open's pass authenticates every file again, and the
 	// session holds the current keys' readings in anchors as loaded and in
 	// its authenticated files (item (1) of that note).
-	if err := r.v.Close(); err != nil {
-		r.b.Fatal(err)
-	}
-	r.v = nil
+	r.closeAs("Close before the restart")
 	u := Unlocker{Password: []byte(p2), VaultID: tv.ID}
 	r.phase("Open after a restart, its key-file pass sampled every 1 ms", benchPassEvery, func() {
 		v, err := Open(r.b.Context(), r.f, u, r.o)
@@ -253,6 +244,12 @@ func caseSentinelFlood(r *caseRun) {
 // as sync conflicts rename them, so the identifications of their segments
 // fill S4-11's 2 MiB of log/.
 func caseCopiesFlood(r *caseRun) {
+	if sc := r.y.scaled; sc != nil {
+		caps := defaultTableCaps()
+		caps.segBytes = sc.logBytes
+		r.o.caps = &caps
+		r.logf("the small year lowers S4-11's budget of log/'s rows of files that cannot merge to %d bytes (benchScaled)", caps.segBytes)
+	}
 	r.openAndFill()
 	const renamed = 24 // [judgement: about 9,400 copies at 100,000 segments, past the budget's 5,600 or so]
 	copies := 0
@@ -284,8 +281,10 @@ func caseCopiesFlood(r *caseRun) {
 	junkID := wire.ObjectIDOf(benchBytes(1<<57, 32))
 	junk := "log/" + shard + "/" + junkID.String() + ".ccj"
 	writeFile(r.b, r.root, junk, benchBytes(1<<56, 512))
-	r.clock.Advance(time.Minute)
-	r.refresh("the file that cannot merge")
+	r.phase("a refresh finding a file that cannot merge", benchSampleEvery, func() {
+		r.clock.Advance(time.Minute)
+		r.refresh("the file that cannot merge")
+	})
 	node := benchNodeID(r.y.folders + r.y.files + r.y.deleted + 600)
 	var seg []byte
 	for i := uint64(1); ; i++ {
@@ -318,6 +317,11 @@ func caseCopiesFlood(r *caseRun) {
 // checks of the revision of sub-steps 11 and 12): every segment of the
 // year but the imports leaves log/, and the person accepts the folder.
 func caseAcceptFlood(r *caseRun) {
+	if sc := r.y.scaled; sc != nil {
+		budget := sc.accept
+		r.o.acceptCaps = &budget
+		r.logf("the small year lowers the accepted list's budget to %d versions and %d segments (benchScaled)", budget.versions, budget.unknown)
+	}
 	r.openAndFill()
 	keep := map[string]bool{}
 	for _, n := range r.facts.Imports {
@@ -390,6 +394,12 @@ func caseOrphans(r *caseRun) {
 	}
 	// A first sync: a state folder of its own, no cache.
 	r.o.StateRoot = filepath.Join(r.cdir, "first sync")
+	if sc := r.y.scaled; sc != nil {
+		shares := defaultTimerShares(r.o.tableCaps())
+		shares.orphanRoots = sc.orphanRoots
+		r.o.shares = &shares
+		r.logf("the small year lowers S4-10's share of orphan roots to %d (benchScaled)", shares.orphanRoots)
+	}
 	r.logf("the %d import segments that hold the year's %d folders arrive late", folderSegs, r.y.folders)
 	r.open("a first sync's Open, the folders not arrived: the tree rebuilt, every file an orphan root")
 	roots := func(when string) {
@@ -438,10 +448,7 @@ func caseOrphans(r *caseRun) {
 	// An Open whose listing brings the rest home while timers holds a
 	// spell, the tree it started from held until the orphan clock's first
 	// run (decision G20).
-	if err := r.v.Close(); err != nil {
-		r.b.Fatal(err)
-	}
-	r.v = nil
+	r.closeAs("Close before the last Open")
 	r.linkSide(lateFiles, lateNames, 1, len(lateFiles))
 	r.clock.Advance(time.Minute)
 	r.open("an Open whose listing brings every other root home while timers holds the spell (decision G20)")
@@ -507,6 +514,12 @@ func caseRebuild(r *caseRun) {
 // beside holds and the derivation of large chunk lists, are reported only
 // (knownLimit); every other step is checked.
 func caseHistory(r *caseRun) {
+	if sc := r.y.scaled; sc != nil {
+		pol := defaultCachePolicy()
+		pol.afterRefresh = sc.cacheAfter
+		r.o.cachePol = &pol
+		r.logf("the small year lowers the segments merged after which a refresh writes the cache to %d (benchScaled)", pol.afterRefresh)
+	}
 	r.openAndFill()
 	ctx := r.b.Context()
 	facts := func(when string) tree.DeriveFacts {
@@ -576,7 +589,8 @@ func caseHistory(r *caseRun) {
 	facts("eight Histories begun")
 	written := r.cacheWrites.Load()
 	r.phase(fmt.Sprintf("a refresh merging %d segments an hour on, beside the eight", first), benchSampleEvery, func() { arrive(first, 61*time.Minute) })
-	r.logf("that refresh wrote the cache: %v (the write policy: 2,000 segments merged since the last write, not within an hour of it)", r.cacheWrites.Load() > written)
+	pol := r.o.cachePolicy()
+	r.logf("that refresh wrote the cache: %v (the write policy: %d segments merged since the last write, not within %v of it)", r.cacheWrites.Load() > written, pol.afterRefresh, pol.within)
 	facts("after that refresh")
 	for _, p := range eight {
 		p.stop()

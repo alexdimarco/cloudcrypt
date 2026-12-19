@@ -92,6 +92,31 @@ type benchYear struct {
 	// limit; a year that is not checked is a point of LR-14's curve,
 	// reported only (the slice 4 plan's 6.11).
 	checked bool
+	// scaled, set for the small years alone, lowers the engine's limits
+	// that the cases are named for (benchScaled).
+	scaled *benchScaled
+}
+
+// benchScaled is what a small year lowers of the engine's limits, so that
+// each case reaches the path it is named for, which a year of 1,200
+// segments would not reach at the defaults, and runs it at small scale
+// before the main Claude session's full run does (finding
+// small-run-misses-case-paths of the review of parts 12.4 and 12.5; the
+// main Claude session's decision J67 of 2026-12-19) [judgement: the
+// figures, the review's probe's]: orphanRoots, S4-10's share of orphan
+// roots, 4,096 by default, so the orphans case's spell runs past it;
+// logBytes, S4-11's budget of log/'s rows of files that cannot merge
+// (tableCaps.segBytes), 2 MiB by default, so the copies flood passes it,
+// the next full listing reads copies again, and the new segment waits;
+// accept, the accepted list's budget, 32,768 versions and 8,192 segments
+// by default, so the accept flood's list is incomplete; and cacheAfter,
+// the segments merged after which a refresh writes the cache, 2,000 by
+// default, so the refresh beside the history case's eight Histories
+// writes it. A year of the design's scale lowers nothing.
+type benchScaled struct {
+	orphanRoots, logBytes int
+	accept                acceptedBudget
+	cacheAfter            int
 }
 
 // agrees returns why the year's figures disagree with each other, or nil
@@ -141,11 +166,18 @@ var benchYears = []benchYear{
 // smallYears are the years a run with -short takes, to check that every
 // case runs: internal/tree's small year, whose figures agree too, checked
 // like the design's, and one point of the curve, with less added past the
-// year [judgement: the sizes].
+// year [judgement: the sizes]. Each has 600 folders, internal/tree's 100
+// raised so that the folders fill three import segments, and the orphans
+// case's Open past a spell brings some home, as the design's year does,
+// and lowers the engine's limits that the cases are named for
+// (smallScaled; decision J67 of 2026-12-19).
 var smallYears = []benchYear{
-	{name: "small", folders: 100, files: 4000, deleted: 1000, autosaves: 900, edits: 2000, renames: 100, segments: 1200, packs: 200, catchUp: 500, session: 1500, history: 5000, smallHistory: 100, chunky: 100, checked: true},
-	{name: "small-curve", folders: 100, files: 4000, deleted: 1000, autosaves: 900, edits: 2000, renames: 100, segments: 1500, packs: 200, catchUp: 500, session: 1500, history: 5000, smallHistory: 100, chunky: 100},
+	{name: "small", folders: 600, files: 4000, deleted: 1000, autosaves: 900, edits: 2000, renames: 100, segments: 1200, packs: 200, catchUp: 500, session: 1500, history: 5000, smallHistory: 100, chunky: 100, checked: true, scaled: &smallScaled},
+	{name: "small-curve", folders: 600, files: 4000, deleted: 1000, autosaves: 900, edits: 2000, renames: 100, segments: 1500, packs: 200, catchUp: 500, session: 1500, history: 5000, smallHistory: 100, chunky: 100, scaled: &smallScaled},
 }
+
+// smallScaled is what the small years lower (benchScaled).
+var smallScaled = benchScaled{orphanRoots: 512, logBytes: 16 << 10, accept: acceptedBudget{versions: 1024, unknown: 64}, cacheAfter: 500}
 
 // benchPlan is the year's arithmetic.
 type benchPlan struct {
