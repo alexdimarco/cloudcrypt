@@ -191,7 +191,7 @@ var memCases = []memCase{
 // the runtime's own count of the memory it has from the system, of which
 // the system's file cache is no part [judgement]. It moves time: run with
 // -short, the benchmark took 25.6 s with the seam and 304.4 s without it,
-// the small year's first Open 0.79 s against 35.6 s, and each case's
+// the small year's first Open 0.78 s against 35.6 s, and each case's
 // steady and peak figures differed by at most 1.37 MiB between the two
 // runs, as two runs with the seam differ [measured, darwin/arm64, Go
 // 1.26.0, the note of 2026-12-19 beside the plan's 6.11].
