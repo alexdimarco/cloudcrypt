@@ -955,8 +955,15 @@ func statusStaleStore(t *testing.T, seen *statusSeen) {
 		}
 		return d, err
 	}
-	st := seen.take(openFor(t, f, lv.u, o3))
+	v3 := openFor(t, f, lv.u, o3)
+	st := seen.take(v3)
 	wantStatus(t, "an Open whose removal of the older generation fails", "StaleStoreFiles", st.StaleStoreFiles, 1)
+	// The third session is closed first: on Windows a file another handle
+	// holds open cannot be removed, so the next Open would leave the third
+	// session's generation and count it, as it should, and its removal would
+	// not succeed (the Windows run of 2026-12-19 at 714b200; the main Claude
+	// session's decision J73 of 2026-12-19).
+	v3.Close()
 	st = seen.take(openFor(t, f, lv.u, forceRebuild(o)))
 	wantStatus(t, "an Open whose removal succeeds", "StaleStoreFiles", st.StaleStoreFiles, 0)
 }
