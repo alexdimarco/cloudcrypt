@@ -54,7 +54,11 @@ import (
 // segment; from the end of the first acceptance to the start of the one
 // that ends S4-7, no save of accepted is made while S4-7 holds. Within the
 // session, refreshes a minute, Limits.FullListing and an hour later each
-// succeed, none rebuilding again, and so does PlanAcceptFolder; the
+// succeed, none rebuilding again (none publishes the placeholder, as a
+// rebuild during the session does first; finding
+// s47-test-doc-claims-unchecked of the review of the fix7 round, the main
+// Claude session's decision J69 of 2026-12-19), and so does
+// PlanAcceptFolder; the
 // acceptance that ends S4-7, planned in the session with the damaged file
 // named, then succeeds and lists 3-1's version or segment, and
 // PendingAccepted lists it, after a Close and a reopen too, at refreshes a
@@ -76,7 +80,9 @@ import (
 // and Status does not name 3-1); or, in rebuildInSession, leave a held row
 // it could not read without J35's mark while S4-7 holds (every order
 // fails: Status does not name 3-1, and the acceptance that ends S4-7 does
-// not list it).
+// not list it); or have rebuildDue report a rebuild due while S4-7 holds
+// (every order fails: a refresh or a plan in the session publishes the
+// placeholder).
 func TestAcceptHeldRowListingWaitsOutS47(t *testing.T) {
 	for _, c := range []struct {
 		name string
@@ -194,6 +200,7 @@ func TestAcceptHeldRowListingWaitsOutS47(t *testing.T) {
 				t.Errorf("after the rebuild that cannot read 3-1: the placeholder %v, report-only %v, StopStateDamaged %v, Status names 3-1 %v; want the rebuilt view published, report-only through S4-7, 3-1 named (decisions J65 and J66)",
 					s.Rebuilding(), s.ReportOnly(), hasStop(st, StopStateDamaged), named)
 			}
+			log.mark("in the session")
 			for _, d := range []time.Duration{time.Minute, a.o.Limits.FullListing, time.Hour} {
 				a.clock.Advance(d)
 				_, rerr := a.v.Refresh(t.Context())
@@ -203,6 +210,14 @@ func TestAcceptHeldRowListingWaitsOutS47(t *testing.T) {
 						d, rerr, perr, s.Rebuilding(), s.ReportOnly())
 				}
 			}
+			// A rebuild during the session publishes the placeholder first
+			// (unpublishTree), so a placeholder published by these refreshes
+			// and plans is a rebuild again, reading every seen segment, the
+			// cost decision G6 avoids.
+			if slices.ContainsFunc(log.views("in the session"), func(s viewSeen) bool { return s.rebuilding }) {
+				t.Error("in the session, a refresh or a plan published the placeholder: the tree was rebuilt again while S4-7 held; want the rebuilt view kept")
+			}
+			log.mark("before the list")
 			if s47Saves != 0 {
 				t.Errorf("accepted was saved %d times while S4-7 held, outside an acceptance; want none (question Q17; decision J65)", s47Saves)
 			}
@@ -261,7 +276,7 @@ func TestAcceptHeldRowListingWaitsOutS47(t *testing.T) {
 			a.clock.Advance(a.o.Limits.Grace)
 			mustRefresh(t, a.v)
 			check("past the grace")
-			for _, seen := range log.views("before the list") {
+			for _, seen := range append(log.views("before the list"), log.views("in the session")...) {
 				if !seen.reportOnly && !seen.shows {
 					t.Error("before 3-1 was listed, a view that is not report-only lacked 3-1")
 				}
