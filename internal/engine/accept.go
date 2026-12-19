@@ -58,7 +58,11 @@ package engine
 // 2026-12-19, a row the tree held that the acceptance kept and its rebuild
 // cannot read, its bytes changed with its size and time kept or unreadable
 // since the plan, is listed in accepted before the rebuilt view is
-// published (listUnread), J35's mark staying as a second guard.
+// published (listUnread), J35's mark staying as a second guard; since
+// decisions J65 and J66 of 2026-12-19, while S4-7 holds that listing saves
+// nothing and the rebuilt view is published all the same, report-only, the
+// row keeping J35's mark until the acceptance that ends S4-7 drops it and
+// lists its versions.
 
 import (
 	"bytes"
@@ -873,8 +877,10 @@ func (v *Vault) oldestDropped(at int64) []SegmentRef {
 // read it again (rowHidden), its versions out of a view that the mark holds
 // report-only only until a restart (the main Claude session's decision J49
 // of 2026-12-15), that rebuild having listed its segment in accepted
-// (listUnread; decision J59 of 2026-12-19) [judgement: a hidden row counts
-// as held, so a later acceptance lists its versions within its grace too,
+// (listUnread; decision J59 of 2026-12-19), or, while S4-7 held, listed
+// nothing, so that the acceptance that ends S4-7 lists its versions here
+// (decisions J65 and J66 of 2026-12-19) [judgement: a hidden row counts as
+// held, so a later acceptance lists its versions within its grace too,
 // rather than keep the view report-only until it counts].
 func heldByTree(r *seenRow) bool {
 	return r.flags&rowUnmerged == 0 || r.flags&rowHidden != 0
@@ -1102,9 +1108,13 @@ func (v *Vault) stateRefusal() error {
 // no wait; decision J31), which lists in accepted each row the tree from
 // before the acceptance held that it cannot read, as a segment of unknown
 // versions, and saves the list before it publishes its view (listUnread;
-// the main Claude session's decision J59 of 2026-12-19); a rebuild that
-// fails, or whose listing fails, gives its error, what was saved staying,
-// and the placeholder stays the view until a refresh rebuilds. Last, the
+// the main Claude session's decision J59 of 2026-12-19), but lists and
+// saves nothing while S4-7 holds, as when accepted itself loads damaged
+// then, each such row keeping J35's mark until the acceptance that ends
+// S4-7 drops it and lists its versions (decisions J65 and J66 of
+// 2026-12-19); a rebuild that fails, or whose listing fails, gives its
+// error, what was saved staying, and the placeholder stays the view until
+// a refresh rebuilds. Last, the
 // session's own key-file pass on the anchors accepted (refreshKeys), after
 // the rebuild (decision J34).
 //
@@ -1329,12 +1339,16 @@ func (v *Vault) AcceptFolder(ctx context.Context, u Unlocker, p AcceptPlan) (res
 	// once they are delivered; those of them whose records the tree from
 	// before the acceptance held are listed in accepted, each as a segment
 	// of unknown versions, the list saved before the rebuilt view is
-	// published (listUnread; decision J59), and hidden (rowHidden; decision
-	// J35); the rebuilt view's release state is settled before it is
-	// published (decision G1), report-only while any row is held; and the
-	// next write of the cache is forced. What that listing adds joins the
-	// result, as the list saved holds it (decision J38). A rebuild that
-	// fails, or whose listing cannot load or save accepted, gives its error,
+	// published (listUnread; decision J59), unless S4-7 holds, as when the
+	// rest of step 7 did not end it or accepted loads damaged now, which
+	// lists and saves nothing (decisions J65 and J66), and hidden
+	// (rowHidden; decision J35); the rebuilt view's release state is
+	// settled before it is published (decision G1), report-only while any
+	// row is held; and the next write of the cache is forced. What that
+	// listing adds joins the result, as the list saved holds it (decision
+	// J38). A rebuild that fails, or whose listing cannot load accepted for
+	// another reason than damage or a newer schema, or cannot save it, gives
+	// its error,
 	// what the acceptance saved staying, and leaves the placeholder, which
 	// shows no version the acceptance dropped; the next refresh tries again,
 	// at once after the end of the context, a failed listing or another
@@ -2468,10 +2482,18 @@ func (v *Vault) rejudge(now time.Time) {
 // unreadable between the plan and the rebuild, as after a passing read
 // error. The mark is held in memory only, until a rebuild during the
 // session ends; one that fails, or whose listing fails, leaves it for the
-// next. A restart before a rebuild lists a row loses it, after a failed
-// rebuild or listing, or a crash, a recorded residual [judgement]: the
-// row then waits its grace as any seen segment not delivered (F-222), and
-// a later acceptance drops it and lists its versions.
+// next, and one under S4-7 lists nothing, the row keeping J35's mark
+// instead, in memory too (decisions J65 and J66 of 2026-12-19). A restart
+// before a rebuild lists a row loses both marks, a recorded residual that
+// the main Claude session holds for the owner: after a failed rebuild or
+// listing, a Close or the end of the acceptance's context before its
+// rebuild ends, a crash, or while S4-7 holds (findings
+// j59-mark-lost-on-cancel-or-close of the review of the fix6 round and
+// j59-quit-during-accept-rebuild-unlisted of the fitness review of
+// 2026-12-19). The row then waits its grace as any seen segment not
+// delivered (F-222), an acceptance within it keeping the row as still
+// arriving and listing nothing, and an acceptance past it drops the row
+// and lists its versions [the reviews' probes, run by go test -overlay].
 func (v *Vault) markHeld() bool {
 	held := len(v.cache.only) > 0
 	v.seen.each(func(r *seenRow) {
@@ -2503,17 +2525,28 @@ func (v *Vault) markHeld() bool {
 // lasts, and the list names the row from the first view without it]. A
 // segment the list holds already is not added again, and one that finds no
 // room within the list's budget marks it Incomplete (decision J17). It
-// returns what it added, with that mark when it set it. A list that loads
-// damaged or newer is noted as when an acceptance meets it (noteLoad,
-// which starts S4-7, the way out being an acceptance), and that error, or
-// a failed load or save, is returned with nothing added; rebuildInSession
-// then leaves the placeholder, and the rebuild is due at the next refresh.
-// The list is loaded whole while it is changed, under the bound of history
-// queries (holdBound), and only when such a row is found: at the owner's
-// cap one call allocated 6.22 MiB, 5.64 MiB of it the load [measured: a
-// scratch probe, not kept, darwin/arm64, Go 1.26.0], the decoded list
-// holding about 1.9 MiB (acceptBudget).
+// returns what it added, with that mark when it set it. While S4-7 holds
+// it saves nothing, accepted included, as question Q17 has it, and adds
+// nothing, with no error, and so when the list loads damaged or newer,
+// which starts S4-7 (noteLoad): rebuildInSession then publishes its view,
+// report-only through S4-7, and each such row keeps J35's mark, which
+// holds the views report-only once S4-7 ends too, until a later
+// acceptance, the one that ends S4-7 among them, drops the row and lists
+// its versions (dropsRow) or a merge reads it, so the session never locks
+// on the placeholder (findings listunread-damaged-accepted-locks-session
+// and listunread-saves-accepted-under-s4-7 of the review of the fix6
+// round; the main Claude session's decisions J65 and J66 of 2026-12-19).
+// Any other failed load, and a failed save, is returned with nothing
+// added; rebuildInSession then leaves the placeholder, and the rebuild is
+// due at the next refresh. The list is loaded whole while it is changed,
+// under the bound of history queries (holdBound), and only when such a row
+// is found: at the owner's cap one call allocated 6.22 MiB, 5.64 MiB of it
+// the load [measured: a scratch probe, not kept, darwin/arm64, Go 1.26.0],
+// the decoded list holding about 1.9 MiB (acceptBudget).
 func (v *Vault) listUnread() (AcceptResult, error) {
+	if v.ss.durableBad {
+		return AcceptResult{}, nil
+	}
 	var unread []state.AcceptedSegment
 	v.seen.each(func(r *seenRow) {
 		if r.flags&rowHeld != 0 && r.unmerged() {
@@ -2526,10 +2559,9 @@ func (v *Vault) listUnread() (AcceptResult, error) {
 	defer v.holdBound()()
 	acc, err := v.ss.dir.LoadAccepted()
 	if err != nil {
-		if nerr := v.noteLoad("accepted", err); nerr != nil {
-			return AcceptResult{}, nerr
-		}
-		return AcceptResult{}, fmt.Errorf("engine: accepted of this device's state was found damaged or newer while listing a segment the rebuild could not read; accept the folder: %w", err)
+		// A list damaged or newer starts S4-7, and noteLoad gives no error
+		// then: nothing is saved, as above.
+		return AcceptResult{}, v.noteLoad("accepted", err)
 	}
 	add := make(map[[16]byte]bool, len(unread))
 	for _, u := range unread {

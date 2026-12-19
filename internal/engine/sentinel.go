@@ -127,14 +127,18 @@ const (
 	// rebuild. Since decision J59 of 2026-12-19 the rebuild lists each such
 	// row in accepted, as a segment of unknown versions, before it
 	// publishes its view (Vault.listUnread), so the mark, held in memory
-	// only and lost at a restart, is a second guard of the session's views.
+	// only and lost at a restart, is a second guard of the session's views;
+	// while S4-7 holds the rebuild lists nothing, and the mark is then what
+	// has the acceptance that ends S4-7 drop the row and list its versions
+	// (decisions J65 and J66 of 2026-12-19).
 	rowHidden
 	// rowHeld: the tree from before an acceptance held the row's records,
 	// marked as the acceptance's step 6 begins (Vault.markHeld); the next
 	// rebuild during the session that ends lists in accepted a row it could
-	// not read (Vault.listUnread; decision J59), makes it rowHidden, and
-	// clears the mark (rebuildInSession). A rebuild that fails, or whose
-	// listing fails, leaves the mark for the next.
+	// not read (Vault.listUnread; decision J59), unless S4-7 holds
+	// (decisions J65 and J66), makes it rowHidden, and clears the mark
+	// (rebuildInSession). A rebuild that fails, or whose listing fails,
+	// leaves the mark for the next.
 	rowHeld
 )
 

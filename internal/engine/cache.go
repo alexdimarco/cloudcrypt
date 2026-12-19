@@ -632,7 +632,13 @@ func (v *Vault) heldMissing() bool {
 // session's decision J59 of 2026-12-19), and hidden, holding the views of
 // the session report-only until it is read again, a second guard, and a
 // row it read is hidden no more (rowHidden; decision J35 of 2026-12-15);
-// what it listed is returned in listed, for AcceptFolder's result. The
+// what it listed is returned in listed, for AcceptFolder's result. While
+// S4-7 holds, as when accepted itself loads damaged or newer now, nothing
+// is listed or saved, as question Q17 has it, and the rebuilt view is
+// published all the same, report-only through S4-7, so the session never
+// locks on the placeholder; each such row is hidden, and the acceptance
+// that ends S4-7 drops it and lists its versions (dropsRow; decisions J65
+// and J66 of 2026-12-19). The
 // rebuilt tree's release state is settled
 // at now, the refresh's time, before it is published (Vault.settled; the
 // main Claude session's decision G1 of 2026-12-15); the bound of history
@@ -652,12 +658,13 @@ func (v *Vault) heldMissing() bool {
 // the end of the refresh's context, or any other error, the next refresh
 // tries again at once (decision G26 of 2026-12-15, finding
 // g6-cancelled-rebuild-waits-full-listing of the review of sub-step 9's
-// round 2). A listing of the rows it could not read whose load or save of
-// accepted fails drops the rebuild in the same way, the rows keeping their
-// mark, and the next refresh tries again at once, as after an error of an
-// acceptance's step 6 (decisions J59 and J34) [judgement: a save that keeps
-// failing, as on a full disk, has each refresh rebuild again, the cost
-// decision G6 avoids for the history file]. A time of the failure ahead of
+// round 2). A listing of the rows it could not read whose load of accepted
+// fails, but by damage or a newer schema, or whose save of it fails, drops
+// the rebuild in the same way, the rows keeping their mark, and the next
+// refresh tries again at once, as after an error of an acceptance's step 6
+// (decisions J59 and J34) [judgement: a save that keeps failing, as on a
+// full disk, has each refresh rebuild again, the cost decision G6 avoids
+// for the history file]. A time of the failure ahead of
 // now, after the clock went back, is set to now first (design 6.4). It
 // reports whether it published a view.
 func (v *Vault) rebuildInSession(ctx context.Context, now time.Time, wait bool) (published bool, listed AcceptResult, err error) {
@@ -690,9 +697,10 @@ func (v *Vault) rebuildInSession(ctx context.Context, now time.Time, wait bool) 
 	}
 	// The rows the tree from before an acceptance held that the rebuild
 	// could not read are listed, and the list saved, before the rebuilt view
-	// is published (decision J59). A failure leaves the placeholder, each
-	// row keeping its mark, and the rebuild due at the next refresh, with no
-	// wait (decision J34).
+	// is published (decision J59), but not while S4-7 holds, which lists
+	// nothing and publishes (decisions J65 and J66). A failure leaves the
+	// placeholder, each row keeping its mark, and the rebuild due at the
+	// next refresh, with no wait (decision J34).
 	if listed, err = v.listUnread(); err != nil {
 		v.dropRebuild(now, err)
 		v.rebuildFailed = time.Time{}
