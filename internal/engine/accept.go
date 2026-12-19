@@ -309,8 +309,17 @@ func (v *Vault) PlanAcceptFolder(ctx context.Context) (p AcceptPlan, err error) 
 
 // planNow refreshes with a full reading of keys/ and a full listing of
 // log/ and packs/, a rebuild of the tree first when one is due, as Refresh
-// makes it, then builds the plan from what the session holds.
-func (v *Vault) planNow(ctx context.Context) (*planned, error) {
+// makes it, then builds the plan from what the session holds. Its refresh
+// failing before its listing ends leaves Status.Merged false, as a
+// refresh does (the main Claude session's decision J62 of 2026-12-19); the
+// listing sets it as it ends (refreshFolder).
+func (v *Vault) planNow(ctx context.Context) (pl *planned, err error) {
+	listed := false
+	defer func() {
+		if err != nil && !listed {
+			v.merged.Store(false)
+		}
+	}()
 	now := v.o.Clock.Now()
 	aside, err := v.layoutStoodIn(ctx)
 	if err != nil {
@@ -343,6 +352,7 @@ func (v *Vault) planNow(ctx context.Context) (*planned, error) {
 	if _, err := v.refreshFolder(ctx, now, false, nil); err != nil {
 		return nil, err
 	}
+	listed = true
 	return v.buildPlan(ctx, now)
 }
 

@@ -236,6 +236,14 @@ type listSession struct {
 	// log/ past the budget of folders, whatever the session keeps of it
 	// (Status.Merged; listSession.merged).
 	farUnlisted bool
+	// keptOut: a listing kept out of the merge a segment delivered to log/,
+	// admitted, whose row S4-7 kept from the seen set, as classify takes it
+	// while S4-7 holds or saveFresh once a save finds S4-7, since S4-7
+	// began; it holds until a listing begins with S4-7 ended, the first
+	// being full, which merges the segment (Status.Merged;
+	// listSession.merged; the main Claude session's decision J62 of
+	// 2026-12-19, finding merged-true-while-held-or-s47).
+	keptOut bool
 	// use is what the entries of arriving, and of unlisted that have a
 	// first-seen time for a shard folder whose name is not a shard name,
 	// take of S4-10's share of unknown names (timers.go): every file of
@@ -688,6 +696,11 @@ func (v *Vault) listFolder(ctx context.Context, now time.Time, atOpen bool, asid
 	ls := v.list
 	full := atOpen || ls.fullNext && len(aside) == 0 || now.Before(ls.lastFull) || !now.Before(ls.lastFull.Add(v.o.Limits.FullListing))
 	ls.epoch++
+	// A segment S4-7 kept out of the merge counts until S4-7 has ended
+	// (keptOut), a listing meanwhile perhaps not listing its folder.
+	if !v.ss.durableBad {
+		ls.keptOut = false
+	}
 	current := v.currentKeys()
 	ls.noteKeys(v.ring, current)
 	l := &lister{
@@ -997,11 +1010,15 @@ func (ls *listSession) timers(t *state.Timers, sh timerShares) (*state.Timers, b
 // waitOver past S4-10's share of their kind), no file past the caps of
 // S4-11 (over, overFar), which keeps no row, so that the listing cannot tell
 // what it waits for, a file not delivered past S4-10's share of unknown
-// names among them, and no shard folder of log/ that could not be listed,
+// names among them, no shard folder of log/ that could not be listed,
 // within the budget of folders (unlisted) or past it, as the last full
-// listing found them (farUnlisted).
+// listing found them (farUnlisted), and no delivered segment that S4-7
+// kept out of the merge (keptOut; the main Claude session's decision J62
+// of 2026-12-19). A segment held for a newer format (F-036) is the facts'
+// to count, under a current key (listSession.facts), which
+// Vault.refreshFolder reads.
 func (ls *listSession) merged() bool {
-	if len(ls.arriving) > 0 || len(ls.waitKey) > 0 || ls.waitOver > 0 || ls.farUnlisted || ls.overFar.files > 0 {
+	if len(ls.arriving) > 0 || len(ls.waitKey) > 0 || ls.waitOver > 0 || ls.farUnlisted || ls.overFar.files > 0 || ls.keptOut {
 		return false
 	}
 	for _, o := range ls.over {
@@ -2567,10 +2584,12 @@ func (l *lister) read(it store.Item, rel string, sig fileSig, claimed wire.Objec
 //     while they fit the batch's budget, its seen list
 //     folded into the batch's tags for seen/tags (tagFold) and not kept;
 //     while a durable state file is damaged or newer (S4-7), nothing new is
-//     merged and no facts file is written, and so while an entry stands in
-//     the place of keys/ (keysAside; the plan's 3.2 step 0, since F-212
-//     puts keys/ before any segment), the segment being read again at the
-//     first listing after the layout is put right, which is full.
+//     merged and no facts file is written, the segment kept out leaving
+//     Status.Merged false until S4-7 ends (listSession.keptOut; the main
+//     Claude session's decision J62 of 2026-12-19), and so while an entry
+//     stands in the place of keys/ (keysAside; the plan's 3.2 step 0, since
+//     F-212 puts keys/ before any segment), the segment being read again at
+//     the first listing after the layout is put right, which is full.
 //
 // With a class that rests on a segment held for a newer format or under a
 // retired key, it returns that segment's chain fields (segChain), and nil
@@ -2624,7 +2643,13 @@ func (l *lister) classify(id wire.ObjectID, rel string, sig fileSig, b []byte) (
 		return c, h.KeyID, nil, nil
 	case !l.current[h.KeyID]:
 		return segRetired, h.KeyID, chainOf(seg), nil
-	case l.ss.durableBad, l.keysAside:
+	case l.ss.durableBad:
+		// S4-7 keeps it out of the merge, as saveFresh does once a save
+		// finds it, until an acceptance ends S4-7 (keptOut; Status.Merged;
+		// the main Claude session's decision J62 of 2026-12-19).
+		l.ls.keptOut = true
+		return segAdmitted, h.KeyID, nil, nil
+	case l.keysAside:
 		return segAdmitted, h.KeyID, nil, nil
 	}
 	if err := l.ss.saveFacts(id, factsOf(seg)); err != nil {

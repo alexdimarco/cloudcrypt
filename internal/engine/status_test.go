@@ -16,6 +16,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -176,8 +177,9 @@ func stopReasons(st Status) []StopReason {
 // with its Segments, More and OtherVault; OlderVault; NeedsNewer by its
 // three states; NewerFiles, warn-only, with no stop; Stops; the five kinds
 // of Waiting; MissingData; SetAside; Conflicts and LosingFolders, which
-// Status counts once for each published view through tree's count
-// (Snapshot.ConflictCounts); OrphansReleasedUnread; SupersededKeyFiles;
+// Status counts once for each published view, by the first Status that
+// reads it, through tree's count (Snapshot.ConflictCounts), a new view
+// counting again; OrphansReleasedUnread; SupersededKeyFiles;
 // KeyFilesOverBudget; the six counts of Overflow, Candidates among them,
 // the candidate keys that Rule E's cap of 8 drops (keyRing.dropped);
 // KeyFileCopiesMissing; LastStateWriteFailure by its three classes, each on
@@ -185,14 +187,22 @@ func stopReasons(st Status) []StopReason {
 // of keyfiles); Rebuilding; StaleStoreFiles; and Merged, true while the last
 // listing found no file of log/ not delivered or not ready, within S4-10's
 // share of unknown names or past it, no segment waiting for its key or
-// under a retired key, no file past the caps of S4-11, which keeps no row,
-// though refused, no shard folder of log/ that cannot be listed, within the
-// budget of folders or past it, no folder stood in for, keys/ or log/, and
-// no seen segment whose records the tree does not hold, while the listing
-// did not fail and no rebuild has unpublished the tree since: false for
-// each of those alone, and true for a seen segment that is missing while
-// the tree holds its records (report-only), a tag withheld, data missing,
-// and files of another build within the caps, which wait for no segment.
+// under a retired key, within S4-10's share of that kind or past it, no
+// file past the caps of S4-11, which keeps no row, though refused, in a
+// shard folder the session keeps or in one past the budget of folders, no
+// shard folder of log/ that cannot be listed, within the budget of folders
+// or past it, no folder stood in for, keys/ or log/, no segment held for a
+// newer format (F-036), no delivered segment that S4-7 keeps out of the
+// merge, since S4-7 began, and no seen segment whose records the tree does
+// not hold, while the listing did not fail, nor the refresh or the plan
+// before it, as when keys/ cannot be read, and no rebuild has unpublished
+// the tree since: false for each of those alone (the main Claude session's
+// decision J62 of 2026-12-19 adds the held and kept-out segments, the
+// failed reading of keys/, and the cases of the two conditions no case
+// had), and true for a seen segment that is missing while the tree holds
+// its records (report-only), a tag withheld, data missing, files of
+// another build within the caps, which wait for no segment, and a session
+// under S4-7 that keeps nothing out.
 // It also fails unless the arrangements cover every fact of Status, as
 // reflection lists them (statusFacts), and unless no string of any Status
 // they read holds the name of a file they planted, its base name, or its
@@ -205,7 +215,15 @@ func stopReasons(st Status) []StopReason {
 // as a conflict too (the case of conflicts fails); or give Merged from the
 // last listing alone, whatever the seen set's rows (the case of a seen
 // segment the tree does not hold fails); or leave the candidates past Rule
-// E's cap out of Overflow (the case of candidates fails).
+// E's cap out of Overflow (the case of candidates fails); or leave out of
+// Merged a segment held for a newer format, a segment S4-7 keeps out of
+// the merge, a segment waiting for its key past S4-10's share, or a file
+// past the caps of S4-11 in a shard folder past the budget of folders (the
+// case of what else Merged counts as waiting fails, in the sub-case of
+// each); or leave Merged as it was after a refresh, or a plan, that fails
+// before it lists log/ (the same case fails, in its sub-case of a failed
+// reading of keys/); or count a view's conflicts at each Status call (the
+// case of conflicts fails, at the same view's counts changed by hand).
 func TestStatusFacts(t *testing.T) {
 	cases := []statusCase{
 		{"a vault merged whole", []string{"Merged"}, statusMergedWhole},
@@ -659,12 +677,40 @@ func statusConflicts(t *testing.T, seen *statusSeen) {
 	st = seen.take(v)
 	wantStatus(t, "the file put twice, the folder moved twice", "Conflicts", st.Conflicts, 1)
 	wantStatus(t, "the file put twice, the folder moved twice", "LosingFolders", st.LosingFolders, 1)
-	// A view published again counts again.
+	// A refresh a minute on merges nothing new and publishes no new view,
+	// so Status gives the counts of the view it keeps (finding
+	// conflicts-republish-claim-false of the review of 12.1, which found
+	// that this step's comment claimed a view published again; the main
+	// Claude session's decision J62 of 2026-12-19).
+	before := v.Snapshot()
 	clock.Advance(time.Minute)
 	mustRefresh(t, v)
+	if v.Snapshot() != before {
+		t.Fatal("setup: the refresh a minute on published a new view")
+	}
 	st = seen.take(v)
-	wantStatus(t, "a refresh on", "Conflicts", st.Conflicts, 1)
-	wantStatus(t, "a refresh on", "LosingFolders", st.LosingFolders, 1)
+	wantStatus(t, "a refresh on, the same view", "Conflicts", st.Conflicts, 1)
+	wantStatus(t, "a refresh on, the same view", "LosingFolders", st.LosingFolders, 1)
+	// The counts are taken once for each view, by the first Status that
+	// reads it (decision J4): with the counts that view keeps changed by
+	// hand, Status gives them, not a count made again.
+	before.conflicts, before.losingFolders = 7, 5
+	st = seen.take(v)
+	wantStatus(t, "the same view, its kept counts changed by hand", "Conflicts", st.Conflicts, 7)
+	wantStatus(t, "the same view, its kept counts changed by hand", "LosingFolders", st.LosingFolders, 5)
+	// A new view counts again: an unrelated segment arrives, so the refresh
+	// publishes a new view, and Status gives that view's own counts.
+	s4 := lv.tv.segmentOf(lv.k1, 0x62, 1, [32]byte{}, folderPut(0x62, 1, 1))
+	plantFile(t, f.Root(), "log/"+segName(s4), s4)
+	seen.planted("log/" + segName(s4))
+	clock.Advance(time.Minute)
+	mustRefresh(t, v)
+	if v.Snapshot() == before || !inView(v, format.NodeID{0x62, 1}) {
+		t.Fatal("setup: the refresh that merged an unrelated segment published no new view showing it")
+	}
+	st = seen.take(v)
+	wantStatus(t, "a new view, the unrelated segment merged", "Conflicts", st.Conflicts, 1)
+	wantStatus(t, "a new view, the unrelated segment merged", "LosingFolders", st.LosingFolders, 1)
 }
 
 func statusOrphansUnread(t *testing.T, seen *statusSeen) {
@@ -976,9 +1022,17 @@ func statusStoodIn(t *testing.T, seen *statusSeen) {
 
 // statusMergedWaiting is the case of what else Merged counts as waiting, each
 // alone: a file past the caps of S4-11, which keeps no row, though refused,
-// a file not delivered past S4-10's share of unknown names, which keeps no
-// time, a listing that fails, and a shard folder of log/ past the budget of
-// folders that cannot be listed.
+// in a shard folder the session keeps and in one past the budget of
+// folders; a file not delivered past S4-10's share of unknown names, which
+// keeps no time; a segment waiting for its key past S4-10's share of that
+// kind, which keeps no time; a listing that fails, and a refresh, or an
+// acceptance's plan, that fails before it lists log/, its reading of keys/
+// failing; a shard folder of log/ past the budget of folders that cannot be
+// listed; a segment held for a newer format (F-036); and a delivered
+// segment that S4-7 keeps out of the merge, which counts until S4-7 ends,
+// not S4-7 alone (the main Claude session's decision J62 of 2026-12-19,
+// findings merged-true-while-held-or-s47, merged-waitover-overfar-unguarded
+// and merged-kept-after-failed-keys-step).
 func statusMergedWaiting(t *testing.T, seen *statusSeen) {
 	t.Run("a file of another build past the caps of S4-11", func(t *testing.T) {
 		lv := newListingVault(t, "status merged past caps")
@@ -988,6 +1042,130 @@ func statusMergedWaiting(t *testing.T, seen *statusSeen) {
 		wantStatus(t, "at Open, no room for a row of log/", "Overflow.Segments", st.Overflow.Segments, 1)
 		wantStatus(t, "at Open, no room for a row of log/", "NewerFiles", st.NewerFiles, 1)
 		wantStatus(t, "at Open, no room for a row of log/", "Merged", st.Merged, false)
+	})
+	t.Run("a file of another build past the caps of S4-11 in a shard folder past the budget of folders", func(t *testing.T) {
+		lv := newListingVault(t, "status merged far past caps")
+		f, o, _ := statusVault(t, lv, seen, "status merged far past caps")
+		o.caps = &tableCaps{keyRows: 4096, segBytes: 0, folderBytes: 0}
+		b := patchU16(lv.tv.segment(lv.k1, 3), 6, 2)
+		rel := "log/" + wire.ObjectIDOf(b).Shard() + " (1)/" + wire.ObjectIDOf(b).String() + ".ccj"
+		plantFile(t, f.Root(), rel, b)
+		seen.planted(rel)
+		st := seen.take(openFor(t, f, lv.u, o))
+		wantStatus(t, "at Open, a full listing, no room for a row or a folder", "Overflow.Segments", st.Overflow.Segments, 1)
+		wantStatus(t, "at Open, a full listing, no room for a row or a folder", "NewerFiles", st.NewerFiles, 1)
+		wantStatus(t, "at Open, a full listing, no room for a row or a folder", "Merged", st.Merged, false)
+	})
+	t.Run("a segment waiting for its key past S4-10's share", func(t *testing.T) {
+		lv := newListingVault(t, "status merged wait past share")
+		k2 := lv.tv.newKey(1)
+		f, o, _ := statusVault(t, lv, seen, "status merged wait past share", lv.tv.segmentOf(k2, 0x40, 1, [32]byte{}, folderPut(0x40, 1, 1)))
+		o.shares = lowShares(&o, func(sh *timerShares) { sh.waitingForKey = 0 })
+		st := seen.take(openFor(t, f, lv.u, o))
+		wantStatus(t, "at Open, no room in the share", "Waiting.ForKey", st.Waiting.ForKey, WaitCount{})
+		wantStatus(t, "at Open, no room in the share", "Overflow.Timers", st.Overflow.Timers, 1)
+		wantStatus(t, "at Open, no room in the share", "Merged", st.Merged, false)
+	})
+	t.Run("a refresh and a plan whose reading of keys/ fails", func(t *testing.T) {
+		lv := newListingVault(t, "status merged keys fail")
+		f, o, clock := statusVault(t, lv, seen, "status merged keys fail", lv.tv.segmentOf(lv.k1, 1, 1, [32]byte{}, folderPut(1, 1, 1)))
+		s := newRecordingFolder(f)
+		var mu sync.Mutex
+		fail := false
+		s.failCalls(func(c storeCall) error {
+			mu.Lock()
+			defer mu.Unlock()
+			if fail && c.Kind == store.KindKey {
+				return errInjected
+			}
+			return nil
+		})
+		setFail := func(b bool) {
+			mu.Lock()
+			fail = b
+			mu.Unlock()
+		}
+		v := openFor(t, s, lv.u, o)
+		wantStatus(t, "at Open", "Merged", seen.take(v).Merged, true)
+		setFail(true)
+		clock.Advance(o.Limits.FullListing)
+		if _, err := v.Refresh(t.Context()); !errors.Is(err, errInjected) {
+			t.Fatalf("the refresh whose reading of keys/ fails gives %v", err)
+		}
+		wantStatus(t, "after a refresh whose reading of keys/ failed", "Merged", seen.take(v).Merged, false)
+		setFail(false)
+		clock.Advance(o.Limits.FullListing)
+		mustRefresh(t, v)
+		wantStatus(t, "after a refresh that succeeded", "Merged", seen.take(v).Merged, true)
+		setFail(true)
+		clock.Advance(time.Minute)
+		if _, err := v.PlanAcceptFolder(t.Context()); !errors.Is(err, errInjected) {
+			t.Fatalf("the plan whose reading of keys/ fails gives %v", err)
+		}
+		wantStatus(t, "after a plan whose reading of keys/ failed", "Merged", seen.take(v).Merged, false)
+		setFail(false)
+		clock.Advance(o.Limits.FullListing)
+		mustRefresh(t, v)
+		wantStatus(t, "after a refresh that succeeded again", "Merged", seen.take(v).Merged, true)
+	})
+	t.Run("a segment held for a newer format", func(t *testing.T) {
+		tv := newTestVault(t, "status merged held")
+		k1 := tv.newKey(0)
+		const p1 = "the first password"
+		o, _ := testOptions(t, "status merged held")
+		f := newVaultFolder(t)
+		seen.planted("keys/" + putKeyFile(t, f, 0, tv.keyFile(k1, 0, p1)))
+		held := tv.held(k1, 7, 1, [32]byte{}, folderPut(7, 1, 1))
+		plantFile(t, f.Root(), "log/"+segName(held), held)
+		seen.planted("log/" + segName(held))
+		st := seen.take(openFor(t, f, Unlocker{Password: []byte(p1), VaultID: tv.ID}, o))
+		wantStatus(t, "at Open, a segment held under the current key", "NeedsNewer", st.NeedsNewer, NeedsNewerFact{NewerFormat: 1})
+		wantStatus(t, "at Open, a segment held under the current key", "Merged", st.Merged, false)
+	})
+	t.Run("a delivered segment that S4-7 keeps out of the merge", func(t *testing.T) {
+		lv := newListingVault(t, "status merged kept out")
+		a := lv.tv.segmentOf(lv.k1, 0x0A, 1, [32]byte{}, folderPut(0x0A, 1, 1))
+		f, o, clock := statusVault(t, lv, seen, "status merged kept out", a)
+		var e []byte
+		var tagE byte
+		for tag := byte(0x0E); ; tag++ {
+			e = lv.tv.segmentOf(lv.k1, tag, 1, [32]byte{}, folderPut(tag, 1, 1))
+			if wire.ObjectIDOf(e).Shard() != wire.ObjectIDOf(a).Shard() {
+				tagE = tag
+				break
+			}
+		}
+		rel := "log/" + segName(e)
+		seen.planted(rel)
+		v := openFor(t, f, lv.u, o)
+		wantStatus(t, "at Open", "Merged", seen.take(v).Merged, true)
+		// Both copies of the seen/xx file E's row would go in are damaged,
+		// so the refresh that admits E finds S4-7 and keeps E out.
+		damageShard(t, o.StateRoot, lv.tv.ID, wire.ObjectIDOf(e).Shard())
+		plantFile(t, f.Root(), rel, e)
+		clock.Advance(time.Minute)
+		mustRefresh(t, v)
+		st := seen.take(v)
+		if !hasStop(st, StopStateDamaged) || inView(v, format.NodeID{tagE, 1}) {
+			t.Fatalf("setup: S4-7 holds %v; want it to hold and keep E out", hasStop(st, StopStateDamaged))
+		}
+		wantStatus(t, "E delivered and kept out by S4-7", "Merged", st.Merged, false)
+		clock.Advance(o.Limits.FullListing)
+		mustRefresh(t, v)
+		wantStatus(t, "a full listing later, E still kept out", "Merged", seen.take(v).Merged, false)
+		// With E gone from log/, a session under S4-7 keeps nothing out.
+		v.Close()
+		removeFile(t, f.Root(), rel)
+		v = openFor(t, f, lv.u, o)
+		st = seen.take(v)
+		if !hasStop(st, StopStateDamaged) {
+			t.Fatal("setup: S4-7 does not hold after the reopen")
+		}
+		wantStatus(t, "reopened under S4-7, nothing kept out", "Merged", st.Merged, true)
+		plantFile(t, f.Root(), rel, e)
+		clock.Advance(o.Limits.FullListing)
+		mustRefresh(t, v)
+		wantStatus(t, "E delivered again and kept out", "Merged", seen.take(v).Merged, false)
 	})
 	t.Run("a file not delivered past S4-10's share", func(t *testing.T) {
 		lv := newListingVault(t, "status merged past share")

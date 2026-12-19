@@ -149,6 +149,16 @@ func (v *Vault) Refresh(ctx context.Context) (changed bool, err error) {
 		return false, ErrClosed
 	}
 	defer func() { v.noteFailure(err) }()
+	// A refresh that fails leaves Status.Merged false, one that fails before
+	// it lists log/ too, as when its key-file pass cannot read keys/ or save
+	// what it found (the main Claude session's decision J62 of 2026-12-19,
+	// finding merged-kept-after-failed-keys-step); a listing sets it as it
+	// ends (refreshFolder).
+	defer func() {
+		if err != nil {
+			v.merged.Store(false)
+		}
+	}()
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -315,11 +325,15 @@ func (v *Vault) saveKeys(res *passResult) error {
 // the kinds aside, which an entry stands in the place of (layoutStoodIn),
 // are not listed (listFolder). As it ends, Status.Merged becomes what it
 // left (Vault.merged): true when it listed log/ and keys/, nothing of log/
-// waits (listSession.merged), and the tree holds the records of every
-// seen segment it should (seenSet.anyUnmerged); false when it failed.
+// waits (listSession.merged), no segment is held for a newer format under
+// a current key (F-036; the count NeedsNewer.NewerFormat gives, the main
+// Claude session's decision J62 of 2026-12-19), and the tree holds the
+// records of every seen segment it should (seenSet.anyUnmerged); false
+// when it failed.
 func (v *Vault) refreshFolder(ctx context.Context, now time.Time, atOpen bool, aside map[store.Kind]bool) (published bool, err error) {
 	defer func() {
-		v.merged.Store(err == nil && !aside[store.KindKey] && !aside[store.KindSegment] && v.list.merged() && !v.seen.anyUnmerged())
+		lf := v.lfacts.Load()
+		v.merged.Store(err == nil && !aside[store.KindKey] && !aside[store.KindSegment] && v.list.merged() && !v.seen.anyUnmerged() && (lf == nil || lf.held == 0))
 	}()
 	published, err = v.listFolder(ctx, now, atOpen, aside)
 	if err != nil {
@@ -358,7 +372,9 @@ func (v *Vault) refreshFolder(ctx context.Context, now time.Time, atOpen bool, a
 // file damaged or newer starts S4-7: nothing new is merged, the segments
 // admitted now and those that came back leave pend, the rows of the second
 // staying gone, and the view turns report-only, published again but at
-// Open (noteStateBad), which it reports.
+// Open (noteStateBad), which it reports. Segments S4-7 keeps out so leave
+// Status.Merged false until S4-7 ends (listSession.keptOut; the main
+// Claude session's decision J62 of 2026-12-19).
 func (v *Vault) saveFresh(pend map[wire.ObjectID]*pendingSeg, ups map[wire.ObjectID]rowUpdate, fold *tagFold, atOpen bool) (published bool, err error) {
 	var fresh, back []*pendingSeg
 	for _, p := range pend {
@@ -391,6 +407,9 @@ func (v *Vault) saveFresh(pend map[wire.ObjectID]*pendingSeg, ups map[wire.Objec
 	}
 	for _, p := range append(fresh, back...) {
 		delete(pend, p.id)
+	}
+	if len(fresh)+len(back) > 0 {
+		v.list.keptOut = true
 	}
 	return v.noteStateBad(atOpen), nil
 }

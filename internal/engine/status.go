@@ -113,15 +113,21 @@ type Status struct {
 	// segment waiting for its key or under a retired key, no file of log/
 	// past the caps of S4-11, which keeps no row, so that the listing cannot
 	// tell what it waits for, no shard folder of log/ that could not be
-	// listed, and no seen segment whose records the tree does not hold
+	// listed, no segment held for a newer format under a current key
+	// (F-036; NeedsNewer.NewerFormat), no delivered segment kept out of the
+	// merge while this device's state must be rebuilt (S4-7), since it
+	// began, and no seen segment whose records the tree does not hold
 	// (seenRow.unmerged), while neither keys/ nor log/ was stood in for; and
 	// no rebuild of the tree has unpublished it since (Vault.merged; the
 	// main Claude session's decisions J4 and J24 of 2026-12-15, which
 	// confirm the meaning the design of the slice 4 plan's sub-steps 9 to 12
-	// gave it [judgement]). A listing that fails leaves it false. A seen
-	// segment that is missing while the tree holds its records (report-only),
-	// a tag withheld (F-233) and data missing (5.7) leave it true: nothing in
-	// log/ waits.
+	// gave it [judgement], and J62 of 2026-12-19, which adds the held and
+	// kept-out segments and the refresh that fails before it lists). A
+	// refresh that fails leaves it false, one that fails before it lists
+	// log/, as when keys/ cannot be read, included, and so does an
+	// acceptance's plan that fails so. A seen segment that is missing while
+	// the tree holds its records (report-only), a tag withheld (F-233) and
+	// data missing (5.7) leave it true: nothing in log/ waits.
 	Merged bool
 }
 
