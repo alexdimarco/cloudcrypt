@@ -2482,9 +2482,11 @@ func (v *Vault) markHeld() bool {
 // which starts S4-7, the way out being an acceptance), and that error, or
 // a failed load or save, is returned with nothing added; rebuildInSession
 // then leaves the placeholder, and the rebuild is due at the next refresh.
-// The list is held whole while it is changed, about 1.9 MiB at the budget
-// (acceptBudget) [judgement], under the bound of history queries
-// (holdBound), and only when such a row is found.
+// The list is loaded whole while it is changed, under the bound of history
+// queries (holdBound), and only when such a row is found: at the owner's
+// cap one call allocated 6.22 MiB, 5.64 MiB of it the load [measured: a
+// scratch probe, not kept, darwin/arm64, Go 1.26.0], the decoded list
+// holding about 1.9 MiB (acceptBudget).
 func (v *Vault) listUnread() (AcceptResult, error) {
 	var unread []state.AcceptedSegment
 	v.seen.each(func(r *seenRow) {
