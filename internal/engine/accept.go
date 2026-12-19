@@ -96,7 +96,10 @@ type AcceptPlan struct {
 	// listed in accepted rather than leave a view that is not report-only
 	// unlisted, after a restart too (the main Claude session's decision J49
 	// of 2026-12-15, finding j35-hidden-mark-lost-at-restart). Such a
-	// segment that comes back whole merges again (decision J2).
+	// segment that comes back whole merges again (decision J2). Oldest
+	// first is by the time this device first found each segment missing or
+	// not delivered, then by object id, as Status's report-only list
+	// (oldestDropped; decision J28 of 2026-12-15).
 	Missing     []SegmentRef
 	MissingMore int
 	// StillArriving counts the seen segments not delivered for less than
@@ -438,13 +441,8 @@ func (v *Vault) buildPlan(ctx context.Context, now time.Time) (*planned, error) 
 	missing := v.droppedRows()
 	pl.dropped = missing
 	p.StillArriving, p.StillArrivingUntil = v.stillArriving()
-	// Each dropped row's tag and sequence number come from the seen set in
-	// memory, as the sentinel's judge takes them, never from the seen
-	// entries of every dropped row (step7 prototype; findings
-	// per-row-maps-break-q3 and accept-holds-every-dropped-seen-entry).
-	for _, id := range missing[:min(len(missing), planListCap)] {
-		r := v.seen.row(id)
-		p.Missing = append(p.Missing, SegmentRef{Tag: v.seen.tag(r), Seq: r.seq, ObjectID: id})
+	if len(missing) > 0 {
+		p.Missing = v.oldestDropped(max(now.UnixNano(), 1))
 	}
 	p.MissingMore = len(missing) - len(p.Missing)
 	nl := newNodeList(planListCap)
@@ -821,9 +819,10 @@ func (v *Vault) writeBackItems(now time.Time, a *state.Anchors, present map[[sha
 
 // planRows calls fn with each row of the seen set that is not gone, as
 // planNow's full listing has just judged it (sub-step 8's judge), with
-// arriving: the row's first-missing time when the verdict found it not
-// delivered within Limits.Grace of that time and does not count it, else 0.
-func (v *Vault) planRows(fn func(r *seenRow, arriving int64)) {
+// first, the first-missing time the sentinel keeps for the row, or 0, and
+// arriving: that time when the verdict found the row not delivered within
+// Limits.Grace of it and does not count it, else 0.
+func (v *Vault) planRows(fn func(r *seenRow, arriving, first int64)) {
 	for b := range v.seen.shards {
 		sh := &v.seen.shards[b]
 		for i := range sh.rows {
@@ -831,13 +830,40 @@ func (v *Vault) planRows(fn func(r *seenRow, arriving int64)) {
 			if r.flags&rowGone != 0 {
 				continue
 			}
-			var t int64
+			first, arriving := v.sent.timeOf(byte(b), i), int64(0)
 			if r.flags&rowCounts == 0 {
-				t = v.sent.timeOf(byte(b), i)
+				arriving = first
 			}
-			fn(r, t)
+			fn(r, arriving, first)
 		}
 	}
+}
+
+// oldestDropped returns the rows accepting the folder drops (dropsRow), the
+// oldest first, by the first-missing time the sentinel keeps for each, then
+// by object id, at most planListCap of them, through the bounded selection
+// with which the sentinel's judge makes Status's report-only list
+// (verdictList): so AcceptPlan.Missing lists the oldest, as its doc says,
+// where the first planListCap by object id were listed before (the main
+// Claude session's decision J28 of 2026-12-15; finding missing-doc-order of
+// the checks of the revision of sub-steps 11 and 12). A row that keeps no
+// time, one past its shard's times (the plan's 5.7), takes the time at of
+// the listing that judged it, as judge gives it. Each row's tag and
+// sequence number come from the seen set in memory, as judge takes them,
+// never from the seen entries of every dropped row (step7 prototype;
+// findings per-row-maps-break-q3 and accept-holds-every-dropped-seen-entry).
+func (v *Vault) oldestDropped(at int64) []SegmentRef {
+	vl := newVerdictList(planListCap)
+	v.planRows(func(r *seenRow, arriving, first int64) {
+		if !dropsRow(r, arriving) {
+			return
+		}
+		if first == 0 {
+			first = at
+		}
+		vl.add(pick{first: first, ref: SegmentRef{Tag: v.seen.tag(r), Seq: r.seq, ObjectID: r.id}})
+	})
+	return vl.oldest()
 }
 
 // heldByTree reports whether the view lacks row r's versions while r is
@@ -876,13 +902,13 @@ func dropsRow(r *seenRow, arriving int64) bool {
 // grows (step7 prototype; finding per-row-maps-break-q3).
 func (v *Vault) droppedRows() []wire.ObjectID {
 	n := 0
-	v.planRows(func(r *seenRow, arriving int64) {
+	v.planRows(func(r *seenRow, arriving, _ int64) {
 		if dropsRow(r, arriving) {
 			n++
 		}
 	})
 	out := make([]wire.ObjectID, 0, n)
-	v.planRows(func(r *seenRow, arriving int64) {
+	v.planRows(func(r *seenRow, arriving, _ int64) {
 		if dropsRow(r, arriving) {
 			out = append(out, r.id)
 		}
@@ -898,7 +924,7 @@ func (v *Vault) droppedRows() []wire.ObjectID {
 // their graces ends.
 func (v *Vault) stillArriving() (n int, until time.Time) {
 	var first int64
-	v.planRows(func(r *seenRow, arriving int64) {
+	v.planRows(func(r *seenRow, arriving, _ int64) {
 		if arriving == 0 || dropsRow(r, arriving) {
 			return
 		}

@@ -756,6 +756,15 @@ func (vl *verdictList) addHidden(r *seenRow, pk pick) {
 // is hidden (addHidden), the oldest of them for Status, and the count of
 // the rest.
 func (vl *verdictList) done(s *sentinel) {
+	s.segs = vl.oldest()
+	s.more = vl.total - len(vl.h)
+	s.reportOnly, s.provisional, s.hidden = vl.total > 0, false, vl.hidden
+}
+
+// oldest returns the picks the selection kept, the oldest first (before):
+// Status's report-only list, and the plan's list of the segments accepting
+// the folder drops (oldestDropped).
+func (vl *verdictList) oldest() []SegmentRef {
 	slices.SortFunc(vl.h, func(a, b pick) int {
 		switch {
 		case a.before(b):
@@ -765,12 +774,11 @@ func (vl *verdictList) done(s *sentinel) {
 		}
 		return 0
 	})
-	s.segs = make([]SegmentRef, len(vl.h))
+	refs := make([]SegmentRef, len(vl.h))
 	for i, pk := range vl.h {
-		s.segs[i] = pk.ref
+		refs[i] = pk.ref
 	}
-	s.more = vl.total - len(vl.h)
-	s.reportOnly, s.provisional, s.hidden = vl.total > 0, false, vl.hidden
+	return refs
 }
 
 // showVerdict makes the sentinel's verdict, judged once a listing of log/
