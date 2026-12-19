@@ -165,7 +165,7 @@ func (v *Vault) Refresh(ctx context.Context) (changed bool, err error) {
 		}
 	}
 	if v.rebuildDue() {
-		rebuilt, err := v.rebuildInSession(ctx, now, true)
+		rebuilt, _, err := v.rebuildInSession(ctx, now, true)
 		changed = changed || rebuilt
 		if err != nil {
 			return changed, err

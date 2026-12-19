@@ -111,7 +111,7 @@ const (
 	rowCounts
 	// rowHidden: accepting the folder kept the row, whose records the tree
 	// from before the acceptance held, and the tree's rebuild could not read
-	// it, so its versions left the view, named in no accepted list (finding
+	// it, so its versions left the view (finding
 	// kept-arriving-hidden-after-accept of the review of sub-step 11's
 	// landing; the main Claude session's decision J35 of 2026-12-15, its
 	// option 1). Until a merge or a rebuild reads it again (Vault.merge,
@@ -121,14 +121,20 @@ const (
 	// decision J49 of 2026-12-15 a later acceptance drops it once it is not
 	// delivered, within its grace or past it, or counts (dropsRow), and an
 	// acceptance drops every row the tree holds that is not delivered when
-	// its plan is made, so a row is hidden only when it became unreadable
-	// between the plan and the rebuild. The mark is held in memory only: a
-	// restart in that window loses it, a recorded residual (decision J49).
+	// its plan is made; a row the plan took as delivered can still be one
+	// the rebuild cannot read, as when a writer changed its bytes and kept
+	// its size and time, or it became unreadable between the plan and the
+	// rebuild. Since decision J59 of 2026-12-19 the rebuild lists each such
+	// row in accepted, as a segment of unknown versions, before it
+	// publishes its view (Vault.listUnread), so the mark, held in memory
+	// only and lost at a restart, is a second guard of the session's views.
 	rowHidden
 	// rowHeld: the tree from before an acceptance held the row's records,
 	// marked as the acceptance's step 6 begins (Vault.markHeld); the next
-	// rebuild during the session that ends makes a row it could not read
-	// rowHidden, and clears the mark (rebuildInSession).
+	// rebuild during the session that ends lists in accepted a row it could
+	// not read (Vault.listUnread; decision J59), makes it rowHidden, and
+	// clears the mark (rebuildInSession). A rebuild that fails, or whose
+	// listing fails, leaves the mark for the next.
 	rowHeld
 )
 

@@ -627,9 +627,13 @@ func (v *Vault) heldMissing() bool {
 // shard folders are also marked to be listed, for a refresh whose listing
 // leaves a folder stood in for out and is not full. A row whose records the
 // tree from before an acceptance held (rowHeld) that it could not read is
-// hidden, holding the views report-only until it is read again, and a row
-// it read is hidden no more (rowHidden; the main Claude session's decision
-// J35 of 2026-12-15). The rebuilt tree's release state is settled
+// listed in accepted as a segment of unknown versions, accepted saved again
+// before the rebuilt view is published (listUnread; the main Claude
+// session's decision J59 of 2026-12-19), and hidden, holding the views of
+// the session report-only until it is read again, a second guard, and a
+// row it read is hidden no more (rowHidden; decision J35 of 2026-12-15);
+// what it listed is returned in listed, for AcceptFolder's result. The
+// rebuilt tree's release state is settled
 // at now, the refresh's time, before it is published (Vault.settled; the
 // main Claude session's decision G1 of 2026-12-15); the bound of history
 // queries (Vault.bound) is held while it rebuilds and while it settles,
@@ -648,27 +652,32 @@ func (v *Vault) heldMissing() bool {
 // the end of the refresh's context, or any other error, the next refresh
 // tries again at once (decision G26 of 2026-12-15, finding
 // g6-cancelled-rebuild-waits-full-listing of the review of sub-step 9's
-// round 2). A time of the failure ahead of now, after the clock went back,
-// is set to now first (design 6.4). It reports whether it published a
-// view.
-func (v *Vault) rebuildInSession(ctx context.Context, now time.Time, wait bool) (published bool, err error) {
+// round 2). A listing of the rows it could not read whose load or save of
+// accepted fails drops the rebuild in the same way, the rows keeping their
+// mark, and the next refresh tries again at once, as after an error of an
+// acceptance's step 6 (decisions J59 and J34) [judgement: a save that keeps
+// failing, as on a full disk, has each refresh rebuild again, the cost
+// decision G6 avoids for the history file]. A time of the failure ahead of
+// now, after the clock went back, is set to now first (design 6.4). It
+// reports whether it published a view.
+func (v *Vault) rebuildInSession(ctx context.Context, now time.Time, wait bool) (published bool, listed AcceptResult, err error) {
 	switch {
 	case v.tree == nil:
 		if v.rebuildFailed.After(now) {
 			v.rebuildFailed = now
 		}
 		if now.Sub(v.rebuildFailed) < v.o.Limits.FullListing {
-			return false, nil
+			return false, AcceptResult{}, nil
 		}
 	case wait && v.heldMissing():
-		return false, nil
+		return false, AcceptResult{}, nil
 	default:
 		v.unpublishTree()
 		published = true
 	}
 	if err := v.rebuild(ctx); err != nil {
 		v.dropRebuild(now, err)
-		return published, err
+		return published, AcceptResult{}, err
 	}
 	// The settling merges into the rebuilt tree, under the bound of history
 	// queries as the rebuild was (Vault.bound).
@@ -677,12 +686,23 @@ func (v *Vault) rebuildInSession(ctx context.Context, now time.Time, wait bool) 
 	release()
 	if err != nil {
 		v.dropRebuild(now, err)
-		return published, err
+		return published, AcceptResult{}, err
+	}
+	// The rows the tree from before an acceptance held that the rebuild
+	// could not read are listed, and the list saved, before the rebuilt view
+	// is published (decision J59). A failure leaves the placeholder, each
+	// row keeping its mark, and the rebuild due at the next refresh, with no
+	// wait (decision J34).
+	if listed, err = v.listUnread(); err != nil {
+		v.dropRebuild(now, err)
+		v.rebuildFailed = time.Time{}
+		return published, AcceptResult{}, err
 	}
 	v.tree, v.rebuildFailed = t, time.Time{}
 	// A row the tree from before an acceptance held (rowHeld) that the
-	// rebuild could not read is hidden, and a row it read is no longer
-	// (rowHidden; the main Claude session's decision J35 of 2026-12-15).
+	// rebuild could not read, listed now, is hidden, and a row it read is no
+	// longer (rowHidden; the main Claude session's decisions J35 of
+	// 2026-12-15 and J59 of 2026-12-19).
 	v.seen.each(func(r *seenRow) {
 		held := r.flags&rowHeld != 0
 		r.flags &^= rowHeld
@@ -697,7 +717,7 @@ func (v *Vault) rebuildInSession(ctx context.Context, now time.Time, wait bool) 
 		}
 	})
 	v.publishView(v.tree)
-	return true, nil
+	return true, listed, nil
 }
 
 // unpublishTree lets go of the session's tree before it is rebuilt (the
