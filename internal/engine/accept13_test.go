@@ -38,7 +38,15 @@ import (
 //     object ids removed first, and those two a minute later: the plan
 //     lists the planListCap removed first, in object-id order, and counts
 //     the two in MissingMore, where a list taken in object-id order would
-//     name the two newest and leave out the two oldest of the highest ids.
+//     name the two newest and leave out the two oldest of the highest ids;
+//   - with the sentinel keeping one first-missing time a shard
+//     (Options.sentCaps), three of 64 segments removed a minute apart: x,
+//     of the highest object id, then y and z, which share a shard, so z
+//     keeps no time (the plan's 5.7): the plan lists x and y by their
+//     times, then z, which takes the time of the plan's listing, as the
+//     sentinel's judge gives such a row (finding
+//     oldest-dropped-past-share-untested of the review of 12.4 and 12.5;
+//     the main Claude session's decision J67 of 2026-12-19).
 //
 // F-188, by which this device keeps the time it first found a file of the
 // vault folder not delivered and reports it after Limits.Grace, is the
@@ -49,7 +57,9 @@ import (
 // Rules: F-188.
 // Break it by: list the dropped rows in object-id order, as droppedRows
 // gives them (the order before decision J28); or take the first
-// planListCap of them in object-id order and sort only those by time.
+// planListCap of them in object-id order and sort only those by time; or
+// leave a row that keeps no time at 0 (the third case fails, z listed
+// first).
 func TestAcceptPlanListsOldestMissingFirst(t *testing.T) {
 	// chain merges n segments of one chain of tag 3, a folder put each of
 	// a node of its own, and returns them in ascending object id.
@@ -126,6 +136,42 @@ func TestAcceptPlanListsOldestMissingFirst(t *testing.T) {
 		if got := listed(p); !slices.Equal(got, want) || p.MissingMore != 2 {
 			t.Errorf("the plan lists %d segments, %d more, the first %s; want the %d removed first, in object-id order, and 2 more",
 				len(got), p.MissingMore, got[:min(len(got), 2)], len(want))
+		}
+	})
+
+	t.Run("a segment past its shard's times", func(t *testing.T) {
+		a := newAcceptFixture(t, "plan lists a segment past its shard's times")
+		a.v.Close()
+		a.o.sentCaps = &sentinelCaps{rows: 1}
+		a.open()
+		segs := chain(a, 64)
+		// y and z share a shard folder of the seen set, y of the lower
+		// object id; x, of the highest object id, is in another.
+		var x, y, z []byte
+		for i := 0; i+1 < len(segs) && y == nil; i++ {
+			if wire.ObjectIDOf(segs[i])[0] == wire.ObjectIDOf(segs[i+1])[0] {
+				y, z = segs[i], segs[i+1]
+			}
+		}
+		if last := segs[len(segs)-1]; y != nil && wire.ObjectIDOf(last)[0] != wire.ObjectIDOf(y)[0] {
+			x = last
+		}
+		if x == nil || y == nil {
+			t.Fatal("setup: no two of the 64 segments share a shard, apart from the one of the highest object id")
+		}
+		for _, b := range [][]byte{x, y, z} {
+			remove(a, b)
+			a.clock.Advance(time.Minute)
+			mustRefresh(t, a.v)
+		}
+		idZ := wire.ObjectIDOf(z)
+		if at := a.v.sent.timeOf(idZ[0], a.v.seen.index(idZ)); at != 0 {
+			t.Fatalf("setup: the sentinel keeps the time %d for z, past its shard's one time; want none", at)
+		}
+		p := a.plan()
+		want := idsOf(x, y, z)
+		if got := listed(p); !slices.Equal(got, want) || p.MissingMore != 0 {
+			t.Errorf("the plan lists %s, %d more; want %s: x and y by the times they went missing, then z, which keeps no time, at the time of the plan's listing", got, p.MissingMore, want)
 		}
 	})
 }
