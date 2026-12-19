@@ -92,8 +92,9 @@ jobs:
         run: go vet ./...
 
       # Each test binary gets 30 minutes, not go test's default of 10:
-      # internal/engine took 6 to 10 minutes on a loaded builder's machine
-      # (the main Claude session's decision J63 of 2026-12-19, note
+      # internal/engine took 341 to 713 s on builders' machines, and one
+      # plain run beside other runs stopped at the default's 600 s (the
+      # main Claude session's decision J63 of 2026-12-19, note
       # ci-engine-default-timeout). A time limit, not a check; the job's
       # timeout-minutes above still bounds the whole job.
       - name: Test without cgo
