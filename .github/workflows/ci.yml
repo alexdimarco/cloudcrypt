@@ -91,11 +91,16 @@ jobs:
       - name: Vet
         run: go vet ./...
 
+      # Each test binary gets 30 minutes, not go test's default of 10:
+      # internal/engine took 6 to 10 minutes on a loaded builder's machine
+      # (the main Claude session's decision J63 of 2026-12-19, note
+      # ci-engine-default-timeout). A time limit, not a check; the job's
+      # timeout-minutes above still bounds the whole job.
       - name: Test without cgo
         id: test
         run: |
           set -o pipefail # the step fails with go test, not with tee
-          CGO_ENABLED=0 go test -json -count=1 ./... | tee test.json
+          CGO_ENABLED=0 go test -json -count=1 -timeout 30m ./... | tee test.json
 
       # Runs after failed tests too, so a skipped or missing suite is still
       # reported; the job keeps the failure of the step above.
