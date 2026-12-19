@@ -87,6 +87,31 @@ const (
 	peakPoints                    // how many places there are
 )
 
+// peakPlaces names each place where the tree calls peakHook, as
+// TestOnlyPeakHook gives it.
+var peakPlaces = [peakPoints]string{
+	peakSlowPath: "the slow path, a chain decoded and derived from",
+	peakFinish:   "Finish, the largest node derived",
+	peakMerge:    "Merge, before it returns",
+	peakSpill:    "Spill, blocks built for the Store",
+}
+
+// TestOnlyPeakHook sets peakHook, which only the tree's own tests can set,
+// for a test of a package above the tree: f is called with the name of
+// each place layout condition LR-15 names, on the goroutine that called
+// the tree, which waits for it while the transient of that place is
+// alive. The function it returns sets peakHook back to nil. As peakHook
+// is, it is set and restored while no call of the tree runs. The memory
+// benchmark of internal/engine samples there, as the slice 4 plan's 6.11
+// asks (finding lr15-tree-hook-not-sampled of the review of its parts 12.4
+// and 12.5; the main Claude session's decision J67 of 2026-12-19). Only a
+// test file may use a TestOnly name (design D2;
+// TestArchTestOnlyIdentifiers).
+func TestOnlyPeakHook(f func(place string)) (restore func()) {
+	peakHook = func(at peakPoint) { f(peakPlaces[at]) }
+	return func() { peakHook = nil }
+}
+
 // errNilSnapshot refuses Merge of no snapshot.
 var errNilSnapshot = errors.New("tree: Merge needs a snapshot; Empty gives the one of no records")
 

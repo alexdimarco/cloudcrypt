@@ -138,3 +138,80 @@ func TestPeakHookPlaces(t *testing.T) {
 		t.Fatalf("after Spill, the overlay holds %d bytes", spilled.OverlayBytes())
 	}
 }
+
+// TestPeakHookSetterNamesPlaces checks TestOnlyPeakHook, the test-only
+// setter through which internal/engine's memory benchmark samples at the
+// places of layout condition LR-15, which only this package's tests could
+// reach before (finding lr15-tree-hook-not-sampled of the review of parts
+// 12.4 and 12.5 of the slice 4 plan; the main Claude session's decision
+// J67 of 2026-12-19), so that those samples cannot stop unseen: the
+// function it is given is called where peakHook is (TestPeakHookPlaces),
+// at Finish, at the slow path and at Merge's return for a late version, at
+// Merge's return for an edit on the fast path, at the slow path and at
+// Merge's return for 1,100 versions of a new file, and at Spill, once for
+// a batch of blocks and once for a node whose blocks go one at a time,
+// each call naming its place; and the function it returns sets peakHook
+// back to nil, after which a merge calls nothing. F-201, the heads that
+// the slow path derives from the chain it reads, is the closest rule, a
+// weak citation as decision Q7 allows: no rule of the specification names
+// a test seam.
+// Rules: F-201.
+// Break it by: in TestOnlyPeakHook, leave peakHook as it was (nothing is
+// called); or give every place one name; or have the function it returns
+// leave peakHook set (peakHook is still set after it).
+func TestPeakHookSetterNamesPlaces(t *testing.T) {
+	a, b, c := nid(0x61), nid(0x62), nid(0x63)
+	year, late := autosaved(a, 3000, 10)
+	year = append(year, in(edit("b0", b, 5), 251, 0), in(edit("b1", b, 6, "b0"), 251, 1))
+	var got []string
+	restore := TestOnlyPeakHook(func(place string) { got = append(got, place) })
+	t.Cleanup(func() { peakHook = nil })
+	bld := NewBuilder(newMemStore())
+	if err := bld.Add(year); err != nil {
+		t.Fatal(err)
+	}
+	s, err := bld.Finish(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s, _, err = Merge(s, Input{Add: []Entry{late}}); err != nil {
+		t.Fatal(err)
+	}
+	if s, _, err = Merge(s, Input{Add: []Entry{in(edit("b2", b, 7, "b1"), 251, 2)}}); err != nil {
+		t.Fatal(err)
+	}
+	var cs []Entry
+	for k := range 1100 {
+		var bases []string
+		if k > 0 {
+			bases = []string{fmt.Sprint("c", k-1)}
+		}
+		cs = append(cs, in(filePut(fmt.Sprint("c", k), c, root, "c.txt", int64(100+k), inline(fmt.Sprint("c-c", k), 10), bases...), 252, k))
+	}
+	if s, _, err = Merge(s, Input{Add: cs}); err != nil {
+		t.Fatal(err)
+	}
+	if s, err = s.Spill(); err != nil {
+		t.Fatal(err)
+	}
+	const (
+		finish = "Finish, the largest node derived"
+		slow   = "the slow path, a chain decoded and derived from"
+		merge  = "Merge, before it returns"
+		spill  = "Spill, blocks built for the Store"
+	)
+	if want := []string{finish, slow, merge, merge, slow, merge, spill, spill}; !slices.Equal(got, want) {
+		t.Fatalf("the function TestOnlyPeakHook was given was called at %q, want %q", got, want)
+	}
+	restore()
+	if peakHook != nil {
+		t.Fatal("after the function TestOnlyPeakHook returned was called, peakHook is still set")
+	}
+	got = nil
+	if _, _, err = Merge(s, Input{Add: []Entry{in(edit("b3", b, 8, "b2"), 251, 3)}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("after the restore, a merge called the function at %q", got)
+	}
+}
