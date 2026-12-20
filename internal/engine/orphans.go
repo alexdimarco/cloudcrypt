@@ -294,7 +294,7 @@ func (l *lister) tickOrphansOn(t *tree.Snapshot, counted bool) {
 		return
 	}
 	// The tree the clock last read, which it reads below only while a
-	// spell lasts, the one case in which lastRead held it.
+	// spell lasts, the one case in which it is held (lastRead, startFrom).
 	last := ls.orphanLast
 	for rt, first := range ls.orphans {
 		switch {

@@ -867,27 +867,26 @@ func (v *Vault) removeOldHistory() {
 //
 // Before the Builder runs, the listing session lets go of the tree it
 // replaces (listSession.forgetTree): the tree the orphan clock last read,
-// which it holds while a spell of roots past the share lasts (decision J74
-// of 2026-12-19), and the walk of the presence checks, whose tree it names
-// by identity alone since that decision, where it held both trees at all
-// times; held, either would keep the whole old tree alive beside the
-// Builder, which LR-13's unpublishing exists to stop (the main Claude
-// session's decision G19 of 2026-12-15, findings
-// rebuild-in-session-keeps-old-tree and clock-holds-old-tree-through-rebuild
-// of the reviews of the slice 4 plan's sub-steps 8 to 10). The orphan
-// clock's first run after the rebuild then takes the rebuilt tree as the
-// one it last read (listSession.startFrom; decision G2). That tree holds
-// the old tree's seen segments' records, but
+// which it holds while a spell of roots past the share lasts, and the walk
+// of the presence checks, whose tree it names by identity alone (decision
+// J74 of 2026-12-19; before it, the session held both trees at all times). A
+// tree held so would keep the whole old tree alive beside the Builder, which
+// LR-13's unpublishing exists to stop (the main Claude session's decision
+// G19 of 2026-12-15, findings rebuild-in-session-keeps-old-tree and
+// clock-holds-old-tree-through-rebuild of the reviews of the slice 4 plan's
+// sub-steps 8 to 10). The orphan clock's first run after the rebuild then
+// takes the rebuilt tree as the one it last read (listSession.startFrom;
+// decision G2). That tree holds the old tree's seen segments' records, but
 // those it could not read, and also those of the rows the old tree held
 // back, whose merge a failure of the history file stopped (decision G4) or
 // that were held at overlayHold (decision G25), which it reads: so a new
-// orphan root in such a row counts as reported, and if it takes room in
-// the share while the spell is due it keeps the spell's time and shows
-// under Recovered at once, with no hour of its own; this is display only,
-// F-210 bringing it home with no record (the main Claude session's
-// decision G30 of 2026-12-15, finding g19-rebuilt-tree-releases-held-new-root
-// of the review of sub-steps 8 to 10, round 3, which this sentence answers:
-// it said the rebuilt tree held the old tree's records alone).
+// orphan root in such a row counts as reported, and if it takes room in the
+// share while the spell is due it keeps the spell's time and shows under
+// Recovered at once, with no hour of its own; this is display only, F-210
+// bringing it home with no record (the main Claude session's decision G30 of
+// 2026-12-15, finding g19-rebuilt-tree-releases-held-new-root of the review
+// of sub-steps 8 to 10, round 3, which this sentence answers: it said the
+// rebuilt tree held the old tree's records alone).
 //
 // The bound of history queries (Vault.bound) is held throughout, the reads
 // of the seen segments included, and the tree built is bound to it: the

@@ -350,18 +350,18 @@ type listSession struct {
 	// the one the clock's last run decided, until the tree takes it
 	// (Vault.releaseRoots, Vault.settled). orphanTree names the tree the
 	// clock last read, by identity alone: a weak pointer, which holds
-	// nothing of the tree, so that a run on that very tree changes nothing
-	// (lister.tickOrphansOn). orphanLast is the tree the clock's next run
-	// takes as the one it last read (decision G2): the one it last read
-	// (lastRead), or, until that run, the tree Open's listing started from
-	// or the one a rebuild made (startFrom); it is held only while timers
-	// holds a spell, the one case in which that run reads it (decision
-	// G20, and for the tree the clock last read the main Claude session's
-	// decision J74 of 2026-12-19, cause C2 of the memory profile of that
-	// date). A rebuild lets go of both before its Builder runs (forgetTree;
-	// decision G19). orphansDue and orphansWhole are how many roots its
-	// last run found due for release, and released by a whole full
-	// listing.
+	// nothing of the tree, by which the clock skips a run on that very
+	// tree that the listing does not count (lister.tickOrphansOn).
+	// orphanLast is the tree the clock's next run takes as the one it last
+	// read (decision G2): the one it last read (lastRead), or, until that
+	// run, the tree Open's listing started from or the one a rebuild made
+	// (startFrom); it is held only while timers holds a spell, the one case
+	// in which that run reads it (decision G20, and for the tree the clock
+	// last read the main Claude session's decision J74 of 2026-12-19, cause
+	// C2 of the memory profile of that date). A rebuild lets go of both
+	// before its Builder runs (forgetTree; decision G19). orphansDue and
+	// orphansWhole are how many roots its last run found due for release,
+	// and released by a whole full listing.
 	// A change of orphans, of lastWhole after the clock went back, or of
 	// those two counts sets listsDirty too.
 	orphans                  map[tree.Root]int64
