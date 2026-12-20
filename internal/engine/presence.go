@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"weak"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
 	"github.com/alexdimarco/cloudcrypt/internal/state"
@@ -409,13 +410,23 @@ func compareIDs(a, b wire.ObjectID) int { return bytes.Compare(a[:], b[:]) }
 // packneeds-allocs-per-listing of the review of sub-step 8's parts 6 and 7,
 // and the main Claude session's decision G17 of 2026-12-15). The slices are
 // shared and never changed, so a caller that adds to them copies them
-// first; they are clipped, so slices.Insert and append copy them too.
+// first; they are clipped, so slices.Insert and append copy them too. The
+// session names the tree walked by a weak pointer alone, so it holds none
+// of the tree's pages, which between full listings the merges copy away
+// from (listSession.objsTree; the main Claude session's decision J74 of
+// 2026-12-19): the walk is taken again for that very tree only. A weak
+// pointer made from a tree since reclaimed gives nil, never a tree made
+// later at the same address: the runtime gives each object a handle of
+// its own, sets it to nil as it sweeps the object unreached, and gives an
+// object made later a new one (the weak package's Pointer and the
+// runtime's getOrAddWeakHandle and freeSpecial, Go 1.26.0); and t is
+// never nil here.
 func (l *lister) objectsOf(t *tree.Snapshot) (packs []packNeed, segs []wire.ObjectID) {
 	ls := l.ls
 	if t == nil {
 		return nil, nil
 	}
-	if ls.objsTree != t {
+	if ls.objsTree.Value() != t {
 		packs, segs = nil, nil
 		t.Objects(func(o tree.ObjectUse) bool {
 			switch o.Location {
@@ -426,7 +437,7 @@ func (l *lister) objectsOf(t *tree.Snapshot) (packs []packNeed, segs []wire.Obje
 			}
 			return true
 		})
-		ls.objsTree, ls.objPacks, ls.objSegs = t, slices.Clip(packs), slices.Clip(segs)
+		ls.objsTree, ls.objPacks, ls.objSegs = weak.Make(t), slices.Clip(packs), slices.Clip(segs)
 	}
 	return ls.objPacks, ls.objSegs
 }

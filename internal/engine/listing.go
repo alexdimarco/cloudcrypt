@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"weak"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
 	"github.com/alexdimarco/cloudcrypt/internal/state"
@@ -317,15 +318,19 @@ type listSession struct {
 	segNeeds   []wire.ObjectID
 	segMissing map[wire.ObjectID]int64
 	segOver    [256]int
-	// objsTree is the tree whose kept heads the presence checks last
-	// walked (tree.Snapshot.Objects), and objPacks and objSegs what that
-	// walk found: the packs they name, with the end each must reach, and
-	// the segments their location-0x03 entries name, each in ascending
-	// order of object id, kept until the tree changes, shared and never
-	// changed (lister.objectsOf; the main Claude session's decision G17 of
-	// 2026-12-15), and let go as a rebuild begins (forgetTree; decision
-	// G19). segNeeds is objSegs itself while Read handed over no segment.
-	objsTree *tree.Snapshot
+	// objsTree names the tree whose kept heads the presence checks last
+	// walked (tree.Snapshot.Objects), by identity alone: a weak pointer,
+	// which holds nothing of the tree, since between full listings the
+	// merges copy the tree away from the one walked (the main Claude
+	// session's decision J74 of 2026-12-19, cause C1 of the memory profile
+	// of that date). objPacks and objSegs are what that walk found: the
+	// packs they name, with the end each must reach, and the segments
+	// their location-0x03 entries name, each in ascending order of object
+	// id, kept until the tree changes, shared and never changed
+	// (lister.objectsOf; decision G17 of 2026-12-15), and let go as a
+	// rebuild begins (forgetTree; decision G19). segNeeds is objSegs itself
+	// while Read handed over no segment.
+	objsTree weak.Pointer[tree.Snapshot]
 	objPacks []packNeed
 	objSegs  []wire.ObjectID
 	// The orphan clock (orphans.go): orphans holds the first-seen time of
@@ -343,14 +348,20 @@ type listSession struct {
 	// 2026-12-15), which every tree.Input and the rebuild's tree.Builder are
 	// given, its map shared with the tree, and releaseNext, when not nil,
 	// the one the clock's last run decided, until the tree takes it
-	// (Vault.releaseRoots, Vault.settled). orphanTree is the tree the clock
-	// last read, and orphanStart, until the clock's next run, the tree
-	// Open's listing started from or the one a rebuild made, which that run
-	// takes as the one it last read (decision G2), set only while timers
-	// holds a spell (startFrom; decision G20); a rebuild lets go of both
-	// before its Builder runs (forgetTree; decision G19). orphansDue and
-	// orphansWhole are how many roots its last run found due for release,
-	// and released by a whole full listing.
+	// (Vault.releaseRoots, Vault.settled). orphanTree names the tree the
+	// clock last read, by identity alone: a weak pointer, which holds
+	// nothing of the tree, so that a run on that very tree changes nothing
+	// (lister.tickOrphansOn). orphanLast is the tree the clock's next run
+	// takes as the one it last read (decision G2): the one it last read
+	// (lastRead), or, until that run, the tree Open's listing started from
+	// or the one a rebuild made (startFrom); it is held only while timers
+	// holds a spell, the one case in which that run reads it (decision
+	// G20, and for the tree the clock last read the main Claude session's
+	// decision J74 of 2026-12-19, cause C2 of the memory profile of that
+	// date). A rebuild lets go of both before its Builder runs (forgetTree;
+	// decision G19). orphansDue and orphansWhole are how many roots its
+	// last run found due for release, and released by a whole full
+	// listing.
 	// A change of orphans, of lastWhole after the clock went back, or of
 	// those two counts sets listsDirty too.
 	orphans                  map[tree.Root]int64
@@ -359,7 +370,8 @@ type listSession struct {
 	lastWhole, lastTried     int64
 	release                  releaseState
 	releaseNext              *releaseState
-	orphanTree, orphanStart  *tree.Snapshot
+	orphanTree               weak.Pointer[tree.Snapshot]
+	orphanLast               *tree.Snapshot
 	orphansDue, orphansWhole int
 }
 

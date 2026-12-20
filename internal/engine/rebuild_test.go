@@ -997,13 +997,17 @@ func TestFailedSpillGoesOn(t *testing.T) {
 // is the rule the second case checks.
 //
 // Rules: F-211, F-210.
-// Break it by: keep the tree the orphan clock last read through a rebuild
-// (listSession.forgetTree leaves orphanTree: the first case's old tree is
-// reachable as the Builder appends); or keep the tree the presence checks
-// last walked (forgetTree leaves objsTree: the same); or give the clock's
-// first run after a rebuild no tree as the one it last read (Vault.rebuild
-// without listSession.startFrom: C2 takes the time now, 31 minutes on, and
-// waits 69 minutes on).
+// Break it by: hold the tree the orphan clock last read whatever the
+// spell, as before the main Claude session's decision J74 of 2026-12-19,
+// and keep it through a rebuild (listSession.lastRead holding t outside a
+// spell too, and forgetTree leaving orphanLast: the first case's old tree
+// is reachable as the Builder appends); or hold the tree the presence
+// checks last walked by a strong pointer, as before decision J74, and keep
+// it through a rebuild (listSession.objsTree a *tree.Snapshot that
+// forgetTree leaves: the same); or give the clock's first run after a
+// rebuild no tree as the one it last read (Vault.rebuild without
+// listSession.startFrom: C2 takes the time now, 31 minutes on, and waits
+// 69 minutes on).
 func TestRebuildLetsGoOfOldTree(t *testing.T) {
 	t.Run("the old tree let go while the Builder runs", func(t *testing.T) {
 		cv := newCacheVault(t, "rebuild lets go")
@@ -1029,9 +1033,9 @@ func TestRebuildLetsGoOfOldTree(t *testing.T) {
 		defer v.Close()
 		clock.Advance(o.Limits.FullListing)
 		mustRefresh(t, v)
-		if v.list.orphanTree != v.tree || v.list.objsTree != v.tree {
+		if v.list.orphanTree.Value() != v.tree || v.list.objsTree.Value() != v.tree {
 			t.Fatalf("setup: after a full listing, the orphan clock last read the session's tree: %v, and the presence checks walked it: %v; want both",
-				v.list.orphanTree == v.tree, v.list.objsTree == v.tree)
+				v.list.orphanTree.Value() == v.tree, v.list.objsTree.Value() == v.tree)
 		}
 		node := format.NodeID{1, 0, 0}
 		faults.failRead(t, v.Snapshot(), node, oneHead(t, v.Snapshot(), node))

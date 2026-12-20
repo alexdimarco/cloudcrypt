@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"slices"
 	"time"
+	"weak"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
 	"github.com/alexdimarco/cloudcrypt/internal/state"
@@ -93,7 +94,10 @@ import (
 // segments held before the restart is not new]; at the first run after a
 // rebuild during the session it is the rebuilt tree, the old one let go
 // before the Builder ran (decision G19); and either is held for that run
-// only while timers holds a spell (listSession.startFrom; decision G20).
+// only while timers holds a spell (listSession.startFrom; decision G20), as
+// is the tree the clock last read, which the clock otherwise names by
+// identity alone (listSession.lastRead; the main Claude session's decision
+// J74 of 2026-12-19).
 // So a new root does not get its hour in two cases, both display only,
 // F-210 bringing it home with no record: one held back with the time now
 // when the session ends before timers is next saved, as by a crash, which
@@ -202,11 +206,36 @@ func (ls *listSession) startOrphans(now time.Time, lim Limits) {
 // before that run reads it); otherwise such a root takes the time now
 // whatever the clock last read, and t is not held through Open's listing
 // (decision G20, finding open-start-tree-held-through-listing of the
-// review of sub-step 8's round 3).
+// review of sub-step 8's round 3). The clock has read no tree since, so
+// its next run is not skipped, whatever tree it is given.
 func (ls *listSession) startFrom(t *tree.Snapshot) {
-	ls.orphanTree, ls.orphanStart = nil, nil
+	ls.orphanTree, ls.orphanLast = weak.Pointer[tree.Snapshot]{}, nil
 	if ls.orphanSpell != 0 {
-		ls.orphanStart = t
+		ls.orphanLast = t
+	}
+}
+
+// lastRead makes t the tree the orphan clock last read: by identity alone
+// (orphanTree, a weak pointer), and, while timers holds a spell of roots
+// past the share, the tree itself (orphanLast), which the clock's next run
+// reads only then, to give a root that takes room in the share the
+// spell's time when t already reported it (decision G2); otherwise such a
+// root takes the time now whatever the clock last read, so t is not held,
+// as startFrom does not hold the tree Open's listing starts from (the main
+// Claude session's decisions G20 of 2026-12-15 and J74 of 2026-12-19,
+// cause C2 of the memory profile of that date: the clock held the tree it
+// last read through the merges of the next refresh). It is called once
+// the run has set orphanSpell, and nothing else turns orphanSpell to 0 or
+// from 0 after a session's start (loadOrphans, startOrphans; a clock that
+// went back only lowers it, in the run), so the next run, which reads
+// orphanLast only while orphanSpell is not 0, finds it held then.
+// A weak pointer made from a tree since reclaimed gives nil, never a tree
+// made later at the same address (lister.objectsOf), so a run is skipped
+// only on the very tree the clock last read, as before.
+func (ls *listSession) lastRead(t *tree.Snapshot) {
+	ls.orphanTree, ls.orphanLast = weak.Make(t), nil
+	if ls.orphanSpell != 0 {
+		ls.orphanLast = t
 	}
 }
 
@@ -261,14 +290,12 @@ func (l *lister) tickOrphansOn(t *tree.Snapshot, counted bool) {
 		ls.listsDirty = true
 	}
 	ls.lastTried = min(ls.lastTried, now)
-	if t == nil || t == ls.orphanTree && !counted && !back {
+	if t == nil || t == ls.orphanTree.Value() && !counted && !back {
 		return
 	}
-	last := ls.orphanTree
-	if last == nil {
-		last = ls.orphanStart
-	}
-	ls.orphanTree, ls.orphanStart = t, nil
+	// The tree the clock last read, which it reads below only while a
+	// spell lasts, the one case in which lastRead held it.
+	last := ls.orphanLast
 	for rt, first := range ls.orphans {
 		switch {
 		case !t.IsOrphanRoot(rt):
@@ -309,6 +336,7 @@ func (l *lister) tickOrphansOn(t *tree.Snapshot, counted bool) {
 		ls.listsDirty = true
 	}
 	ls.orphanOver = over
+	ls.lastRead(t)
 	lim := l.v.o.Limits
 	var overDue, overWhole bool
 	if over > 0 {
@@ -420,7 +448,8 @@ func (v *Vault) releaseRoots(atOpen bool) (published bool, err error) {
 		return false, historyFailure(fmt.Errorf("engine: releasing orphan roots: %w", err), true)
 	}
 	ls.release, ls.releaseNext = *ls.releaseNext, nil
-	v.tree, ls.orphanTree = next, next
+	v.tree = next
+	ls.lastRead(next)
 	if !atOpen {
 		v.publishView(next)
 		published = true
@@ -430,7 +459,8 @@ func (v *Vault) releaseRoots(atOpen bool) (published bool, err error) {
 		if err != nil {
 			return published, historyFailure(fmt.Errorf("engine: spilling the tree to the history file: %w", err), false)
 		}
-		v.tree, ls.orphanTree = sp, sp
+		v.tree = sp
+		ls.lastRead(sp)
 		v.cache.spilled = true
 		if !atOpen {
 			v.publishView(sp)
@@ -475,6 +505,6 @@ func (v *Vault) settled(t *tree.Snapshot, now time.Time) (*tree.Snapshot, error)
 		return nil, historyFailure(fmt.Errorf("engine: settling the release of orphan roots: %w", err), true)
 	}
 	ls.release, ls.releaseNext = *ls.releaseNext, nil
-	ls.orphanTree = next
+	ls.lastRead(next)
 	return next, nil
 }

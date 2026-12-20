@@ -253,8 +253,10 @@ func TestAcceptWithNewerCache(t *testing.T) {
 // as the port did (the old view stays published while the Builder runs:
 // the old tree is reachable, the view as the Builder appends is no
 // placeholder and shows 2-1, and after a rebuild that fails the old view,
-// showing 2-1, stays); or let the listing session keep the old tree through
-// the rebuild (Vault.rebuild without listSession.forgetTree: the old tree is
+// showing 2-1, stays); or let the listing session hold the old tree
+// through the rebuild (the tree the orphan clock last read held whatever
+// the spell, as before the main Claude session's decision J74 of
+// 2026-12-19, and listSession.forgetTree leaving it: the old tree is
 // reachable as the Builder appends).
 func TestAcceptRebuildsUnpublishedFirst(t *testing.T) {
 	for _, fail := range []bool{false, true} {

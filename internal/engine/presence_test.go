@@ -17,6 +17,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
 	"github.com/alexdimarco/cloudcrypt/internal/store"
@@ -706,4 +707,87 @@ func TestMissingInlineSegmentReportedAfter24h(t *testing.T) {
 	bump(idX)
 	at(t1.Sub(fakeEpoch) + o.Limits.Grace + o.Limits.FullListing + 4*time.Minute)
 	want("X in the vault folder", nil)
+}
+
+// TestPresenceLetsGoOfWalkedTree checks that the presence checks hold the
+// tree whose kept heads they last walked by identity alone: the walk's
+// result is kept until the tree changes (the main Claude session's
+// decision G17 of 2026-12-15), but not the tree, which the merges since
+// have copied away from and which nothing else holds (cause C1 of the
+// memory profile of 2026-12-19 and the main Claude session's decision J74;
+// layout 2.3, which budgets one tree, and LR-22). In the presence test's
+// vault of four packs, each named by a kept head:
+//   - at a full listing ten minutes on, every pack is present, and a weak
+//     pointer names the tree that listing's checks walked;
+//   - a minute later a listing that is not full, which walks no tree,
+//     merges a segment of another device whose file names a fifth pack,
+//     not in packs/: the tree the checks walked is then let go
+//     (runtime.GC, at most gcTries times);
+//   - at the next full listing the checks walk the tree the merge made:
+//     the fifth pack is missing and takes that listing's time as its
+//     first-seen time, the other four present.
+//
+// F-023 and F-188, the rules the presence checks keep (a missing pack is
+// "not here yet", and is reported once 24 hours have passed since it was
+// first seen so), are the closest rules, a weak citation as decision Q7
+// allows: no rule covers what the engine holds in memory between full
+// listings.
+//
+// Rules: F-023, F-188.
+// Break it by: hold the walked tree by a strong pointer again
+// (listSession.objsTree a *tree.Snapshot, as before decision J74: the tree
+// the checks walked is reachable after the merge); or keep a walk once
+// made whatever the tree (lister.objectsOf walking only while the session
+// holds no walk: the fifth pack is not found missing at the next full
+// listing).
+func TestPresenceLetsGoOfWalkedTree(t *testing.T) {
+	const tagM byte = 0x21
+	x := newPackFix(t, "presence lets go of walked tree")
+	full := x.o.Limits.FullListing
+	x.at(full)
+	x.missing("at a full listing ten minutes on", nil)
+	walked := weakTree(x.v)
+	fifth := junkID("presence lets go of walked tree: pack 4")
+	seg := x.lv.tv.segmentOf(x.lv.k1, tagM, 1, [32]byte{}, packPut(tagM, 1, fifth))
+	plantFile(t, x.root, "log/"+segName(seg), seg)
+	x.packs, x.nodes = append(x.packs, fifth), append(x.nodes, format.NodeID{tagM, 1})
+	x.at(full + time.Minute)
+	x.missing("a minute later, the segment naming the fifth pack merged at a listing that is not full", nil)
+	if !letGo(walked) {
+		t.Errorf("after a listing that is not full merged a segment, the tree the last full listing's presence checks walked is reachable after %d collections; want it let go, held by identity only (decision J74)", gcTries)
+	}
+	x.at(2 * full)
+	x.missing("at the next full listing, which walks the tree the merge made", map[int]time.Time{4: fakeEpoch.Add(2 * full)})
+}
+
+// weakTree returns a weak pointer to the session's tree, so that a test
+// keeps no strong pointer to it once the session moves on.
+func weakTree(v *Vault) weak.Pointer[tree.Snapshot] { return weak.Make(v.tree) }
+
+// gcTries is how many collections letGo runs at most before it reports a
+// tree reachable. One is enough for a tree that nothing reaches:
+// runtime.GC returns only once a whole collection begun after the call has
+// marked and swept (runtime.GC), and a weak pointer's Value sweeps the
+// span of the object it names before it reads its handle, which the sweep
+// of an object found unmarked sets to nil (the runtime's
+// internal_weak_runtime_makeStrongFromWeak and freeSpecial, Go 1.26.0).
+// The other tries take in what can keep an unreachable object marked
+// through one collection: a goroutine's frame stopped asynchronously,
+// which is scanned conservatively, or a Value called during a mark, which
+// shades the object; neither should outlast the next collection, since no
+// other goroutine of these tests reads the tree or its weak pointer
+// [judgement: ten, a wide margin]. A tree that something holds stays
+// reachable through every try, so neither result depends on timing.
+const gcTries = 10
+
+// letGo reports whether the tree w names has been let go: whether, within
+// gcTries collections, w names nothing any more.
+func letGo(w weak.Pointer[tree.Snapshot]) bool {
+	for range gcTries {
+		runtime.GC()
+		if w.Value() == nil {
+			return true
+		}
+	}
+	return false
 }
