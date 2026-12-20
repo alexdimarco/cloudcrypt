@@ -46,11 +46,14 @@ func caseYear(r *caseRun) {
 
 	r.phase("a full listing, one shard folder at a time (LR-18)", benchSampleEvery, func() { r.fullListing("the full listing") })
 
-	files, names := sideSegments(r.b, filepath.Join(r.dir, yearSession))
+	// The session's segments, and the largest, are linked a batch at a
+	// time from their order on disk, so the case holds the paths of one
+	// batch only (sideOrder; decision J74).
+	session := newSideOrder(r.b, filepath.Join(r.dir, yearSession), r.cdir)
 	refreshes := 0
-	r.phase(fmt.Sprintf("a session of merges: %d segments, %d to a refresh a minute apart", len(files), benchSessionBatch), benchSampleEvery, func() {
-		for i := 0; i < len(files); i += benchSessionBatch {
-			r.linkSide(files, names, i, i+benchSessionBatch)
+	r.phase(fmt.Sprintf("a session of merges: %d segments, %d to a refresh a minute apart", session.n, benchSessionBatch), benchSampleEvery, func() {
+		for i := 0; i < session.n; i += benchSessionBatch {
+			session.link(r.b, r.root, i, i+benchSessionBatch)
 			r.clock.Advance(time.Minute)
 			r.refresh("the session")
 			refreshes++
@@ -58,9 +61,9 @@ func caseYear(r *caseRun) {
 	})
 	r.logf("the session: %d refreshes; the view's overlay holds %d bytes of rows", refreshes, r.v.Snapshot().OverlayBytes())
 
-	lf, ln := sideSegments(r.b, filepath.Join(r.dir, yearLargest))
+	largest := newSideOrder(r.b, filepath.Join(r.dir, yearLargest), r.cdir)
 	r.phase(fmt.Sprintf("one largest segment, %d bytes, merged", r.facts.LargestRead), benchSampleEvery, func() {
-		r.linkSide(lf, ln, 0, 1)
+		largest.link(r.b, r.root, 0, 1)
 		r.clock.Advance(time.Minute)
 		r.refresh("the largest segment")
 	})
@@ -563,10 +566,12 @@ func caseHistory(r *caseRun) {
 	}
 	auto := benchNodeID(r.y.folders)
 	small := func(i int) format.NodeID { return benchNodeID(r.facts.SmallNode + i) }
-	files, names := sideSegments(r.b, filepath.Join(r.dir, yearSession))
+	// The session's segments arrive a batch at a time from their order on
+	// disk, as in the year case (sideOrder; decision J74).
+	session := newSideOrder(r.b, filepath.Join(r.dir, yearSession), r.cdir)
 	next := 0
 	arrive := func(n int, advance time.Duration) {
-		r.linkSide(files, names, next, next+n)
+		session.link(r.b, r.root, next, next+n)
 		next += n
 		r.clock.Advance(advance)
 		r.refresh("the history case's arrivals")
@@ -578,7 +583,7 @@ func caseHistory(r *caseRun) {
 	// and writes the cache (more than an hour since the session began, and
 	// 2,000 segments merged since the cache was written), a batch of the
 	// session left for the refresh beside the small files' iterations.
-	first := min(2000, max(len(files)-benchSessionBatch, 0))
+	first := min(2000, max(session.n-benchSessionBatch, 0))
 	var eight []pulled
 	r.phase("eight History iterations of the autosaved file begun", benchSampleEvery, func() {
 		s := r.v.Snapshot()

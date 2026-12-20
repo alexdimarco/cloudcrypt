@@ -7,6 +7,7 @@
 package engine
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
@@ -671,11 +672,17 @@ func (g *yearGen) writeAfter(dir string, from, records int) int {
 
 // writeSide writes the segment b into the side folder dir as
 // "<n>-<name>", where name is its correct name's base, so a case links
-// the side's segments into log/ in order (sideSegments).
+// the side's segments into log/ in order (sideSegments, sideOrder).
 func writeSide(tb testing.TB, dir string, n int, b []byte) {
 	tb.Helper()
-	rel := format.SegmentPath(wire.ObjectIDOf(b))
-	writeFile(tb, dir, fmt.Sprintf("%07d-%s", n, rel[strings.LastIndexByte(rel, '/')+1:]), b)
+	writeFile(tb, dir, sideName(n, wire.ObjectIDOf(b)), b)
+}
+
+// sideName returns the name writeSide gives, in a side folder, the segment
+// of object id id that arrives n-th.
+func sideName(n int, id wire.ObjectID) string {
+	rel := format.SegmentPath(id)
+	return fmt.Sprintf("%07d-%s", n, rel[strings.LastIndexByte(rel, '/')+1:])
 }
 
 // chainFile writes, past the year, segments holding versions versions of
@@ -834,4 +841,67 @@ func sideSegments(tb testing.TB, dir string) (files, names []string) {
 		names = append(names, "log/"+n[i+1:i+3]+"/"+n[i+1:])
 	}
 	return files, names
+}
+
+// sideOrder is the order of a side folder's segments, as writeSide numbers
+// them: their object ids, kept in a file of the case's own folder, which
+// link reads a batch at a time, so that a case holds the paths and names
+// of the batch it links and not those of the whole folder, which the
+// benchmark would count as the engine's (cause C7 of the memory profile of
+// 2026-12-19, which measured about 4 MiB at the session's peak for the
+// 16,163 paths of the session of the year of 0.5 million versions; the
+// main Claude session's decision J74).
+type sideOrder struct {
+	dir string   // the side folder
+	ids *os.File // the object ids, wire.ObjectIDSize bytes each, in order
+	n   int      // how many segments
+}
+
+// newSideOrder lists the side folder dir and writes the order of its
+// segments into a new file in tmp. A case calls it before the phase that
+// links them, so that the listing, which holds every name for a moment,
+// is not sampled. The n-th file of dir, from 0, must be named as
+// writeSide names the n-th.
+func newSideOrder(tb testing.TB, dir, tmp string) *sideOrder {
+	tb.Helper()
+	files, names := sideSegments(tb, dir)
+	f, err := os.CreateTemp(tmp, "side-order-")
+	if err != nil {
+		tb.Fatal(err)
+	}
+	tb.Cleanup(func() { f.Close() })
+	w := bufio.NewWriter(f)
+	for i, name := range names {
+		id, ok := wire.ParseHash32(strings.TrimSuffix(name[strings.LastIndexByte(name, '/')+1:], ".ccj"))
+		if !ok || format.SegmentPath(id) != name || files[i] != filepath.Join(dir, sideName(i, id)) {
+			tb.Fatalf("side folder %s: its file %d is %s; want it named as writeSide names the %d-th", dir, i, files[i], i)
+		}
+		w.Write(id[:])
+	}
+	if err := w.Flush(); err != nil {
+		tb.Fatal(err)
+	}
+	return &sideOrder{dir: dir, ids: f, n: len(names)}
+}
+
+// link links the segments from to to of the order, or to its end, from
+// the side folder into the vault folder root under their names in log/,
+// in order, as caseRun.linkSide does, holding their ids alone.
+func (s *sideOrder) link(tb testing.TB, root string, from, to int) {
+	tb.Helper()
+	to = min(to, s.n)
+	if from >= to {
+		return
+	}
+	buf := make([]byte, (to-from)*wire.ObjectIDSize)
+	if _, err := s.ids.ReadAt(buf, int64(from*wire.ObjectIDSize)); err != nil {
+		tb.Fatal(err)
+	}
+	for i := from; i < to; i++ {
+		id := wire.ObjectID(buf[(i-from)*wire.ObjectIDSize:])
+		dst := filepath.Join(root, filepath.FromSlash(format.SegmentPath(id)))
+		if err := os.Link(filepath.Join(s.dir, sideName(i, id)), dst); err != nil {
+			tb.Fatal(err)
+		}
+	}
 }
