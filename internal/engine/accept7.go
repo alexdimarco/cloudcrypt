@@ -559,7 +559,10 @@ func (v *Vault) rebuildRest(d *stateDamage) error {
 }
 
 // endStop ends S4-7 once step 7 has written every durable file noted
-// damaged: none is damaged any more, none of a newer schema is durable
+// damaged, at the end of the rest of step 7 (rebuildRest), or as its key
+// half ends when only anchors and keyfiles were (keyStateRebuild; the main
+// Claude session's decision J79 of 2026-12-26): none is damaged any more,
+// none of a newer schema is durable
 // (stateRefusal refused it), anchors no longer has to be rebuilt, and Status
 // and the view take it (noteStateBad). The next listing is full (fullNext),
 // since a listing kept no record of a segment it admitted while S4-7 held

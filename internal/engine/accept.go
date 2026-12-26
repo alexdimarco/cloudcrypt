@@ -1790,7 +1790,13 @@ func rebuiltAnchors(a *state.Anchors, ks *keySession, pass *passResult, now time
 // a records, from the copies kept or else from keys/, a file found in
 // neither being lost (the table's keyfiles row); then a. Both then leave the
 // damaged list, S4-7 ends when nothing else is damaged or newer, and
-// KeyForKeychain gives a key again after the next pass (anchorsLost).
+// KeyForKeychain gives a key again after the next pass (anchorsLost). When
+// S4-7 ends here, the session takes it at once, as the rest of step 7 does
+// (endStop): Status and the view no longer show the stop, and the next
+// listing is full, so that an acceptance that stops before the rest of step
+// 7, as at a failed save of its step 5, leaves neither stale (finding
+// keystate-end-status-stale of the check of the durable mark; the main
+// Claude session's decision J79 of 2026-12-26).
 func (v *Vault) keyStateRebuild(ctx context.Context, a *state.Anchors, copies [][]byte) error {
 	have := map[[sha256.Size]byte][]byte{}
 	for _, c := range copies {
@@ -1821,7 +1827,9 @@ func (v *Vault) keyStateRebuild(ctx context.Context, a *state.Anchors, copies []
 	}
 	v.ss.damaged = slices.DeleteFunc(v.ss.damaged, func(n string) bool { return slices.Contains(keyStateFiles, n) })
 	v.ss.anchors, v.ss.anchorsLost = a, false
-	v.ss.durableBad = len(v.ss.damaged) > 0
+	if v.ss.durableBad = len(v.ss.damaged) > 0; !v.ss.durableBad {
+		v.endStop()
+	}
 	return nil
 }
 
