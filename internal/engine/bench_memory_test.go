@@ -36,13 +36,26 @@ import (
 
 // What BenchmarkMemoryAt200k counts and checks (the slice 4 plan's 6.11 and
 // its notes; the main Claude session's decisions Q3, J27 and its section
-// "Builder bench-docs" of 2026-12-15, and J64 of 2026-12-19).
+// "Builder bench-docs" of 2026-12-15, J64 of 2026-12-19, and J78 of
+// 2026-12-26).
 const (
 	// benchLimit is question Q3's limit: 106 MiB of the memory the
 	// operating system shows, with the inline-table cache full, M2's 98 MiB
 	// share and that cache's 8 MiB (the plan's decision Q3 under "Decisions
-	// by the main session"). Every case fails above it (decision J27).
+	// by the main session"). Every case fails above it (decision J27),
+	// except at the two phases that benchLimitLargest names.
 	benchLimit = 106 << 20
+	// benchLimitLargest is the limit of the two phases of the year case
+	// that take one maximum-size segment, its merge and its read
+	// (caseRun.largestStep): Q3's 106 MiB and the layout's "up to 32 MiB
+	// for a maximum-size segment (file and plaintext)", the engine's
+	// buffers for one segment, which come on top in every refresh
+	// (docs/design-m2-tree-layout.md, section 5, the paragraph that begins
+	// "So the rebuild peaks at about the steady state."). It is the owner's
+	// answer of 2026-12-26 to the main Claude session's question on that
+	// moment, "Allow up to 138 MiB (Recommended)" (decision J78). The steady
+	// points after those phases, and every other phase, keep benchLimit.
+	benchLimitLargest = 138 << 20
 	// benchSampleEvery is the sampler goroutine's period, internal/tree's,
 	// and benchPassEvery its period while a key-file pass runs (decision
 	// J27: no hook in keys.go, so the pass is sampled every 1 ms).
@@ -133,8 +146,9 @@ var memCases = []memCase{
 // layout decision L-14 and conditions LR-14 to LR-16, LR-18, LR-21, LR-23
 // and LR-24; the slice 4 plan's 6.11 with its notes and its section 7 item
 // 12; the main Claude session's decision J27 of 2026-12-15 and its section
-// "Builder bench-docs", and its decision J64 of 2026-12-19). Benchmarks
-// cite no rule (TestRuleCoverage checks Test and Fuzz functions).
+// "Builder bench-docs", its decision J64 of 2026-12-19, and its decision
+// J78 of 2026-12-26). Benchmarks cite no rule (TestRuleCoverage checks
+// Test and Fuzz functions).
 //
 // What it fails on is question Q3's limit, 106 MiB of M2's memory with the
 // inline-table cache full (the plan's decision Q3): the memory the
@@ -151,7 +165,12 @@ var memCases = []memCase{
 // segment are reported (decision D2's 40 + 8). Every case of a checked
 // year fails when M2 passes the limit at any of its steady points, or when
 // the floor of any of its phases' sampled peaks does (decision J27, finding
-// flood-cases-only-reported); the points of LR-14's curve are reported
+// flood-cases-only-reported). The floors of the year case's two phases
+// that take one maximum-size segment, its merge and its read, fail above
+// 138 MiB instead: Q3's 106 and the layout's "up to 32 MiB for a
+// maximum-size segment (file and plaintext)", by the owner's answer of
+// 2026-12-26 (benchLimitLargest; decision J78); the steady points after
+// them keep 106 MiB. The points of LR-14's curve are reported
 // only, as 6.11 has them, and so are the history case's steps that measure
 // the known limits of the bound on history queries that decision J61
 // records, batches beside holds and a derivation of large chunk lists,
@@ -202,7 +221,8 @@ var memCases = []memCase{
 // point:
 //   - year: a full listing one shard at a time (LR-18); a session of
 //     merges; one largest segment merged and read (layout section 5: up to
-//     32 MiB of buffers); and one Status() call, which counts the conflicts
+//     32 MiB of buffers), the two phases whose floors fail above
+//     benchLimitLargest; and one Status() call, which counts the conflicts
 //     of the view at its first call (decision J24), sampled every 1 ms;
 //   - keys-flood (6.11; the notes beside section 7 item 12): key
 //     replacements that fill Rule D's 2 MiB with a superseded key's 16
@@ -290,6 +310,10 @@ var memCases = []memCase{
 // a slice that lives to the end of the case (Options.published); the year
 // case then passes the limit [measured: with -short, the small year's
 // steady point after its session of merges is 294.20 MiB, darwin/arm64, Go
+// 1.26.0]. Or, for benchLimitLargest, in caseYear hold a buffer of 100 MiB,
+// every page written, through the largest segment's merge: that phase's
+// floor then passes 138 MiB [measured: with -short, 150.70 MiB, where a
+// buffer of 70 MiB gives 120.89 MiB, which passes; darwin/arm64, Go
 // 1.26.0].
 func BenchmarkMemoryAt200k(b *testing.B) {
 	// No state file is flushed while the benchmark runs, in this process
@@ -352,7 +376,7 @@ func (rep *memReport) finish(b *testing.B) {
 	}
 	b.Log("\n" + strings.Join(rep.Lines, "\n"))
 	if len(rep.Failures) > 0 {
-		b.Errorf("over question Q3's limit of 106 MiB, or a check failed:\n%s", strings.Join(rep.Failures, "\n"))
+		b.Errorf("over question Q3's limit of 106 MiB, or over 138 MiB at the merge or the read of one maximum-size segment (decision J78), or a check failed:\n%s", strings.Join(rep.Failures, "\n"))
 	}
 }
 
@@ -788,6 +812,9 @@ type caseRun struct {
 	rep     memReport
 	// known maps the phases reported only to why (knownLimit).
 	known map[string]string
+	// limits maps each phase checked against a limit other than benchLimit
+	// to that limit (largestStep).
+	limits map[string]int64
 	// cacheWrites counts the session's writes of the cache.
 	cacheWrites atomic.Int64
 }
@@ -986,6 +1013,21 @@ func (r *caseRun) knownLimit(name, why string) {
 	r.known[name] = why
 }
 
+// largestStep makes the floor of the phase name checked against
+// benchLimitLargest, not benchLimit: one of the year case's two phases that
+// take one maximum-size segment, its merge and its read, which the owner's
+// answer of 2026-12-26 lets reach 138 MiB (decision J78). The steady point
+// after the phase, and what runs between it and the next phase, keep
+// benchLimit. No other case takes that segment: the other cases' merges
+// and reads, the history case's of its own segments and the orphans case's
+// release merge among them, keep benchLimit too.
+func (r *caseRun) largestStep(name string) {
+	if r.limits == nil {
+		r.limits = map[string]int64{}
+	}
+	r.limits[name] = benchLimitLargest
+}
+
 // baseline measures the process before the case's first Open, once.
 func (r *caseRun) baseline() {
 	if r.based {
@@ -1037,14 +1079,21 @@ func (r *caseRun) m2(proc uint64) int64 { return int64(proc) - int64(r.base.proc
 // report writes what the case measured into its report, with the checks
 // that failed.
 func (r *caseRun) report() {
-	// check checks m against the limit, unless the year is a point of the
+	// check checks m against limit, unless the year is a point of the
 	// curve or the point is one of the known limits (knownLimit), which
-	// are reported only; worst and known keep the highest of each.
-	var worst, known int64
-	check := func(label string, m int64, why string) string {
+	// are reported only; worst keeps the highest of the points of
+	// benchLimit, largest that of the phases of benchLimitLargest
+	// (largestStep), and known that of the known limits. A phase checked
+	// against benchLimitLargest names it in its line.
+	var worst, largest, known int64
+	check := func(label string, m int64, why string, limit int64) string {
+		high := &worst
+		if limit != benchLimit {
+			high = &largest
+		}
 		switch {
 		case !r.y.checked:
-			worst = max(worst, m)
+			*high = max(*high, m)
 			return "reported only"
 		case why != "":
 			known = max(known, m)
@@ -1053,12 +1102,17 @@ func (r *caseRun) report() {
 			}
 			return "reported only, a known limit: " + why
 		}
-		worst = max(worst, m)
-		if m > benchLimit {
-			r.rep.Failures = append(r.rep.Failures, fmt.Sprintf("%s: M2 %s is over %s", label, smib(m), mib(benchLimit)))
-			return "OVER THE LIMIT"
+		*high = max(*high, m)
+		over, pass := "OVER THE LIMIT", "checked"
+		if limit != benchLimit {
+			of := fmt.Sprintf(" of %s for the merge and the read of one maximum-size segment (decision J78)", smib(limit))
+			over, pass = over+of, "checked against the limit"+of
 		}
-		return "checked"
+		if m > limit {
+			r.rep.Failures = append(r.rep.Failures, fmt.Sprintf("%s: M2 %s is over %s", label, smib(m), smib(limit)))
+			return over
+		}
+		return pass
 	}
 	var steady, worstLive int64
 	for _, p := range r.steady {
@@ -1068,7 +1122,7 @@ func (r *caseRun) report() {
 			steady = max(steady, m)
 		}
 		r.logf("steady, %s: M2 %s by the process's memory (%s); %s by the live heap (%s); %s",
-			p.label, smib(m), mib(p.m.proc), smib(ml), mib(p.m.live), check("steady, "+p.label, m, p.known))
+			p.label, smib(m), mib(p.m.proc), smib(ml), mib(p.m.live), check("steady, "+p.label, m, p.known, benchLimit))
 	}
 	for _, name := range r.rec.order {
 		pk := r.rec.peaks[name]
@@ -1078,9 +1132,13 @@ func (r *caseRun) report() {
 			}
 			continue
 		}
+		limit, ok := r.limits[name]
+		if !ok {
+			limit = benchLimit
+		}
 		low, high := r.m2(pk.procFloor), r.m2(pk.proc)
 		r.logf("peak of %s: M2 between %s and %s by the process's memory (floor at %s; highest at %s); heap objects between %s and %s; %d samples; %s",
-			name, smib(low), smib(high), pk.procFloorLabel, pk.procLabel, mib(pk.floor), mib(pk.live), pk.samples, check("peak of "+name, low, r.known[name]))
+			name, smib(low), smib(high), pk.procFloorLabel, pk.procLabel, mib(pk.floor), mib(pk.live), pk.samples, check("peak of "+name, low, r.known[name], limit))
 	}
 	r.logf("the case took %v", time.Since(r.started).Round(time.Millisecond))
 	r.rep.Metrics = append(r.rep.Metrics,
@@ -1089,6 +1147,12 @@ func (r *caseRun) report() {
 		memMetric{mibf(worstLive), "M2live-MiB"},
 		memMetric{mibf(benchLimit), "limit-MiB"},
 	)
+	if len(r.limits) > 0 {
+		r.rep.Metrics = append(r.rep.Metrics,
+			memMetric{mibf(largest), "M2largest-MiB"},
+			memMetric{mibf(benchLimitLargest), "limit-largest-MiB"},
+		)
+	}
 	if len(r.known) > 0 {
 		r.rep.Metrics = append(r.rep.Metrics, memMetric{mibf(known), "M2known-MiB"})
 	}

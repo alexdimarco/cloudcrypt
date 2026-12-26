@@ -37,7 +37,9 @@ var unsafeSizeofRow = reflect.TypeFor[seenRow]().Size()
 
 // caseYear is the year itself: Open with the cache and its catch-up, the
 // inline-table cache filled, a full listing, a session of merges, one
-// largest segment merged and read, and one Status() call.
+// largest segment merged and read, the floors of those two phases checked
+// against benchLimitLargest (largestStep; decision J78), and one Status()
+// call.
 func caseYear(r *caseRun) {
 	r.openAndFill()
 	bytes, rows := r.seenBytes()
@@ -61,14 +63,22 @@ func caseYear(r *caseRun) {
 	})
 	r.logf("the session: %d refreshes; the view's overlay holds %d bytes of rows", refreshes, r.v.Snapshot().OverlayBytes())
 
+	// The merge and the read of one maximum-size segment may reach 138 MiB,
+	// the layout's "up to 32 MiB for a maximum-size segment (file and
+	// plaintext)" on top of Q3's 106 (benchLimitLargest; decision J78); the
+	// steady points after them keep 106.
 	largest := newSideOrder(r.b, filepath.Join(r.dir, yearLargest), r.cdir)
-	r.phase(fmt.Sprintf("one largest segment, %d bytes, merged", r.facts.LargestRead), benchSampleEvery, func() {
+	merged := fmt.Sprintf("one largest segment, %d bytes, merged", r.facts.LargestRead)
+	r.largestStep(merged)
+	r.phase(merged, benchSampleEvery, func() {
 		largest.link(r.b, r.root, 0, 1)
 		r.clock.Advance(time.Minute)
 		r.refresh("the largest segment")
 	})
 	var n int
-	r.phase("one largest segment read (layout section 5: up to 32 MiB of buffers)", benchPassEvery, func() {
+	read := "one largest segment read (layout section 5: up to 32 MiB of buffers)"
+	r.largestStep(read)
+	r.phase(read, benchPassEvery, func() {
 		e, ok := r.headEntry(r.facts.ReadNode)
 		if !ok {
 			r.b.Fatal("the largest segment's file has no one head to read")
