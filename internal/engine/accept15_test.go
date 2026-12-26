@@ -495,7 +495,21 @@ func TestAcceptHeldRowListedAcrossCrash(t *testing.T) {
 // is made while S4-7 holds. The acceptance that ends S4-7 lists 3-1's
 // version or segment, and after it, after a reopen, at refreshes a minute,
 // an hour and 12 hours later and past the grace, 3-1 is listed, and the
-// view is report-only or shows 3-1 or 3-1 is listed at every check.
+// view is report-only or shows 3-1 or 3-1 is listed at every check. In
+// three more cases S4-7 holds of the key state alone, and the next
+// acceptance's key half of step 7 ends it before its step 5 (finding
+// mark-cleared-outside-acceptance-keystate-s47 of the check of the mark,
+// from its probe; the main Claude session's decision J79 of 2026-12-26):
+// in heldFixture's order, 3-1's bytes changed before the plan, an
+// acceptance is cut short by Close at its seen reset; anchors, or keyfiles,
+// is damaged in both copies, and after a restart StopStateDamaged holds,
+// the view is report-only and Status names 3-1; the next acceptance's save
+// of accepted at its step 5 fails once, after its key half has ended S4-7;
+// then, in two cases, a rebuild during the session after a failure of the
+// history file, after which PendingAccepted lists 3-1, and in the third
+// none; and after a restart, and at refreshes a minute, an hour and 12
+// hours later and past the grace, 3-1 is listed, the view report-only or
+// showing 3-1 or 3-1 listed at every check.
 //
 // F-018, F-188 and F-103 are the closest rules (decision Q7), as for
 // TestAcceptHeldRowListingWaitsOutS47.
@@ -506,7 +520,11 @@ func TestAcceptHeldRowListedAcrossCrash(t *testing.T) {
 // ends S4-7 keeps 3-1 as still arriving and does not list it); or, in
 // loadState, take the mark of an accepted that loads damaged as clear (the
 // two cases with accepted damaged fail); or save step 5's list without the
-// mark (the three cases with refused damaged fail).
+// mark (the three cases with refused damaged fail, and the three of the key
+// state); or, in listUnread, list no hidden row that is not marked held
+// while the mark is set, as before decision J79 (the two cases of the key
+// state with a rebuild in the session fail: 3-1 is listed nowhere after the
+// rebuild, nor after the restart).
 func TestAcceptHeldRowSurvivesRestartUnderS47(t *testing.T) {
 	for _, c := range []struct {
 		name string
@@ -624,6 +642,82 @@ func TestAcceptHeldRowSurvivesRestartUnderS47(t *testing.T) {
 			h.throughGrace()
 		})
 	}
+	// S4-7 of the key state alone at a restart, which the key half of step 7
+	// ends inside the next acceptance before its step 5 (keyStateRebuild):
+	// with that acceptance's step 5 save failing, a rebuild during the
+	// session lists the row the restart hid (finding
+	// mark-cleared-outside-acceptance-keystate-s47 of the mark's check, from
+	// its probe; decision J79).
+	for _, c := range []struct {
+		name, file string
+		rebuild    bool
+	}{
+		{name: "anchors damaged at a restart after a quit, the next acceptance failing at its step 5, a rebuild in the session", file: "anchors", rebuild: true},
+		{name: "keyfiles damaged at a restart after a quit, the next acceptance failing at its step 5, a rebuild in the session", file: "keyfiles", rebuild: true},
+		{name: "anchors damaged at a restart after a quit, the next acceptance failing at its step 5, no rebuild before the next restart", file: "anchors"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHeldFixture(t, "held row survives a restart under S4-7 of the key state", true)
+			a := h.a
+			quit := false
+			h.fd.failCalls(func(call string) error {
+				if call == "SaveSeenShard" && !quit {
+					quit = true
+					a.v.end()
+				}
+				return nil
+			})
+			_, err := a.v.AcceptFolder(t.Context(), a.pw(a.p1), h.plan)
+			h.fd.failCalls(nil)
+			if !quit || err == nil {
+				t.Fatalf("setup: the first acceptance gives %v, cut short %v; want it cut short by Close at its seen reset", err, quit)
+			}
+			a.v.Close()
+			plantFile(t, h.dir, c.file, []byte("damaged"))
+			plantFile(t, h.dir, c.file+".2", []byte("damaged too"))
+			fd := a.faultOpen()
+			when := "after a restart with " + c.file + " damaged"
+			if !hasStop(a.v.Status(), StopStateDamaged) || !a.v.Snapshot().ReportOnly() || !h.named() {
+				t.Errorf("%s: StopStateDamaged %v, report-only %v, Status names 3-1 %v; want S4-7 holding, the view report-only and 3-1 named (decision J78)",
+					when, hasStop(a.v.Status(), StopStateDamaged), a.v.Snapshot().ReportOnly(), h.named())
+			}
+			h.check(when)
+			p2 := a.plan()
+			failed := false
+			fd.failCalls(func(call string) error {
+				if call == "SaveAccepted" && !failed {
+					failed = true
+					return errInjected
+				}
+				return nil
+			})
+			_, err = a.v.AcceptFolder(t.Context(), a.pw(a.p1), p2)
+			fd.failCalls(nil)
+			if !failed || !errors.Is(err, errInjected) {
+				t.Fatalf("setup: the next acceptance gives %v, its save of accepted failed %v; want that failure", err, failed)
+			}
+			h.check("after the next acceptance, which failed at its step 5")
+			if c.rebuild {
+				a.v.hist.failed.Store(true)
+				a.clock.Advance(time.Minute)
+				if _, err := a.v.Refresh(t.Context()); err != nil {
+					t.Fatalf("setup: the refresh that rebuilds after a failure of the history file: %v", err)
+				}
+				if !h.listed() {
+					t.Error("after the rebuild during the session, PendingAccepted does not list 3-1, which the restart hid; want it listed by the save that clears the mark (decision J79)")
+				}
+				h.check("after the rebuild during the session")
+			}
+			a.v.Close()
+			a.o.openDir = nil
+			a.open()
+			h.check("after the next restart")
+			if !h.listed() {
+				t.Error("after the next restart, 3-1 is listed nowhere")
+			}
+			h.throughGrace()
+		})
+	}
 }
 
 // TestAcceptListsHiddenRowItKeeps checks that a row an earlier rebuild left
@@ -635,46 +729,76 @@ func TestAcceptHeldRowSurvivesRestartUnderS47(t *testing.T) {
 // row that a plan finds present stays unmerged only when it opens under no
 // key the session holds (decision J57's M7 item) or when a failure of the
 // history file stopped its merge, so the test makes that state by hand: in
-// heldFixture's order, 3-1's bytes changed before the plan, as step 5 saves
-// its list 3-1's row is marked hidden and unmerged, as an Open under S4-7
-// leaves a row it cannot read (relistAtOpen), the plan having found it
-// present. The acceptance lists 3-1's segment, and after a Close and a
-// reopen, at refreshes a minute, an hour and 12 hours later and past the
-// grace, 3-1 is listed, or the view is report-only or shows 3-1.
+// heldFixture's order, 3-1's bytes changed before the plan, its row is
+// marked hidden and unmerged, as an Open under S4-7 leaves a row it cannot
+// read (relistAtOpen), the plan having found it present. In two cases: as
+// step 5 saves its list, beside rows the tree holds; and as the acceptance
+// saves anchors, before its step 5, with 2-1's row, which the plan drops,
+// marked unmerged too, so that the hidden row is the only one by which step
+// 5 sets the mark (anyHeld) [judgement: since decision J79 the listing also
+// lists a hidden row while the mark is set (listUnread), so only the second
+// case finds the hidden row counted as held]. The acceptance lists 3-1's
+// segment, and after a Close and a reopen, at refreshes a minute, an hour
+// and 12 hours later and past the grace, 3-1 is listed, or the view is
+// report-only or shows 3-1.
 //
 // F-018, F-188 and F-103 are the closest rules (decision Q7), as for
 // TestAcceptListsHeldRowItsRebuildCannotRead.
 //
 // Rules: F-018, F-188, F-103.
 // Break it by: in heldRow, count no hidden row, as markHeld did before
-// decision J78 (3-1 is listed nowhere after the reopen).
+// decision J78 (the second case fails: 3-1 is listed nowhere after the
+// reopen); or do that and, in listUnread, list no hidden row that is not
+// marked held while the mark is set, as before decision J79 (both cases
+// fail).
 func TestAcceptListsHiddenRowItKeeps(t *testing.T) {
-	h := newHeldFixture(t, "accept lists a hidden row it keeps", true)
-	a := h.a
-	hid := false
-	h.fd.failCalls(func(call string) error {
-		if call == "SaveAccepted" && !hid {
-			hid = true
-			if r := a.v.seen.row(h.want.ObjectID); r != nil {
-				r.flags |= rowUnmerged | rowHidden
+	for _, c := range []struct {
+		name string
+		// alone: 3-1 is hidden as the acceptance saves anchors, before step
+		// 5, and 2-1 made unmerged then too; else 3-1 is hidden as step 5
+		// saves its list.
+		alone bool
+	}{
+		{name: "hidden as step 5 saves its list, beside rows the tree holds"},
+		{name: "hidden before step 5, the only row by which step 5 sets the mark", alone: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHeldFixture(t, "accept lists a hidden row it keeps", true)
+			a := h.a
+			hid, loaded := false, false
+			h.fd.failCalls(func(call string) error {
+				switch {
+				case call == "LoadAccepted":
+					// Step 5's list is loaded before the key state is saved
+					// (acceptedList).
+					loaded = true
+				case !hid && (c.alone && loaded && call == "SaveAnchors" || !c.alone && call == "SaveAccepted"):
+					hid = true
+					if r := a.v.seen.row(h.want.ObjectID); r != nil {
+						r.flags |= rowUnmerged | rowHidden
+					}
+					if r := a.v.seen.row(h.id2); c.alone && r != nil {
+						r.flags |= rowUnmerged
+					}
+				}
+				return nil
+			})
+			r, err := a.v.AcceptFolder(t.Context(), a.pw(a.p1), h.plan)
+			h.fd.failCalls(nil)
+			if err != nil || !hid {
+				t.Fatalf("setup: AcceptFolder gives %v, 3-1 hidden %v", err, hid)
 			}
-		}
-		return nil
-	})
-	r, err := a.v.AcceptFolder(t.Context(), a.pw(a.p1), h.plan)
-	h.fd.failCalls(nil)
-	if err != nil || !hid {
-		t.Fatalf("setup: AcceptFolder gives %v, 3-1 hidden %v", err, hid)
+			if !slices.Contains(r.Unknown, h.want) {
+				t.Errorf("the acceptance lists %+v in Unknown; want 3-1's segment, a hidden row it kept and could not read (decision J78)", r.Unknown)
+			}
+			a.v.Close()
+			a.o.openDir = nil
+			a.open()
+			h.check("after the reopen")
+			if !h.listed() {
+				t.Error("after the reopen, 3-1 is listed nowhere")
+			}
+			h.throughGrace()
+		})
 	}
-	if !slices.Contains(r.Unknown, h.want) {
-		t.Errorf("the acceptance lists %+v in Unknown; want 3-1's segment, a hidden row it kept and could not read (decision J78)", r.Unknown)
-	}
-	a.v.Close()
-	a.o.openDir = nil
-	a.open()
-	h.check("after the reopen")
-	if !h.listed() {
-		t.Error("after the reopen, 3-1 is listed nowhere")
-	}
-	h.throughGrace()
 }

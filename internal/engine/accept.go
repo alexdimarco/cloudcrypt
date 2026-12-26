@@ -1295,9 +1295,10 @@ func (v *Vault) AcceptFolder(ctx context.Context, u Unlocker, p AcceptPlan) (res
 	// mark is on disk before the seen set changes, and an Open after a quit,
 	// a cancel or a crash before the rebuild has listed such rows lists
 	// each row it cannot read (relistAtOpen). The mark is set early and
-	// cleared late: only the save that lists the rows the rebuild could not
-	// read clears it (listUnread; the main Claude session's decision J78 of
-	// 2026-12-26).
+	// cleared late: only a save that lists the rows a rebuild during the
+	// session could not read, held or hidden, clears it (listUnread), or the
+	// next Open's (relistAtOpen; the main Claude session's decisions J78 and
+	// J79 of 2026-12-26).
 	anyHeld := v.anyHeld()
 	mark := anyHeld && !acc.HeldUnlisted
 	acc.HeldUnlisted = acc.HeldUnlisted || anyHeld
@@ -2595,7 +2596,17 @@ func (v *Vault) markHeld() bool {
 // J59 of 2026-12-19). The same save clears accepted's HeldUnlisted mark,
 // every row the acceptance held being read or listed now, and a save is
 // made for that alone when the mark is set and no row is to be listed
-// (the main Claude session's decision J78 of 2026-12-26). Each such row
+// (the main Claude session's decision J78 of 2026-12-26). While the mark
+// is set, the rows it lists are also those hidden (rowHidden) that it
+// could not read, rowHeld or not: an Open that found the mark while S4-7
+// held hid each row its tree did not hold without marking it held, and
+// S4-7 can end inside the next acceptance before its step 6 marks it, in
+// the key half of step 7 (keyStateRebuild), so that a rebuild during the
+// session after that acceptance stopped, which is not an acceptance's,
+// would otherwise clear the mark without listing such a row (finding
+// mark-cleared-outside-acceptance-keystate-s47 of the mark's check;
+// decision J79 of 2026-12-26). Any rebuild during the session that ends
+// clears the mark so, the acceptance's own or a later one. Each such row
 // stays, not gone, so its segment merges again once a listing finds it
 // delivered, and its entry stays until the caller confirms it
 // (AckAccepted). J35's in-memory mark (rowHidden), which holds the
@@ -2637,7 +2648,14 @@ func (v *Vault) listUnread() (AcceptResult, error) {
 	if v.ss.durableBad {
 		return AcceptResult{}, nil
 	}
-	unread := func(r *seenRow) bool { return r.flags&rowHeld != 0 && r.unmerged() }
+	// While the mark is set, a hidden row not merged is owed too, as an
+	// Open under S4-7 leaves it without rowHeld (relistAtOpen), so that the
+	// save that clears the mark lists it (finding
+	// mark-cleared-outside-acceptance-keystate-s47 of the mark's check; the
+	// main Claude session's decision J79 of 2026-12-26).
+	unread := func(r *seenRow) bool {
+		return r.unmerged() && (r.flags&rowHeld != 0 || v.ss.heldUnlisted && r.flags&rowHidden != 0)
+	}
 	if !v.anyRow(unread) && !v.ss.heldUnlisted {
 		return AcceptResult{}, nil
 	}
