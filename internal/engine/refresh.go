@@ -132,7 +132,12 @@ import (
 // lists and merges nothing, the placeholder staying the view
 // (rebuildInSession; the main Claude session's decision G6 of 2026-12-15),
 // and after the end of the refresh's context, or any other error, the next
-// refresh tries again (decision G26).
+// refresh tries again (decision G26). A failed save of that
+// rebuild's listing that would only have cleared accepted's HeldUnlisted
+// mark stops nothing: it is recorded as LastStateWriteFailure, the rebuilt
+// view stays published, and the refresh lists as after any rebuild, giving
+// no error for it (keptMark; the main Claude session's decision J79 of
+// 2026-12-26).
 //
 // A refresh that ends without error, and that Close did not end, then
 // writes the tree's cache when its write policy says so, the last of its
@@ -177,7 +182,10 @@ func (v *Vault) Refresh(ctx context.Context) (changed bool, err error) {
 	if v.rebuildDue() {
 		rebuilt, _, err := v.rebuildInSession(ctx, now, true)
 		changed = changed || rebuilt
-		if err != nil {
+		// A failed save that would only have cleared accepted's HeldUnlisted
+		// mark is recorded, and the refresh goes on from the rebuilt view
+		// (keptMark; decision J79).
+		if err := v.keptMark(err); err != nil {
 			return changed, err
 		}
 		if v.tree == nil {

@@ -813,3 +813,94 @@ func TestAcceptListsHiddenRowItKeeps(t *testing.T) {
 		})
 	}
 }
+
+// TestRefreshAndPlanGoOnWhenMarkKept checks that a refresh, and a plan of
+// accepting the folder, whose rebuild during the session meets a failed
+// save that would only have cleared accepted's HeldUnlisted mark go on
+// from the rebuilt view, recording the failure as
+// Status.LastStateWriteFailure and giving no error for it, as AcceptFolder
+// goes on past it to its closing key-file pass: the refresh lists and
+// merges what arrived, and the plan is made (finding
+// kept-mark-error-from-refresh-and-plan of the check of the durable mark;
+// the main Claude session's decision J79 of 2026-12-26) [judgement: as a
+// failed write of the cache stops no refresh; the mark, still set, can only
+// have the next Open list more]. In heldFixture's order, 3-1 readable, the
+// acceptance's save that only clears the mark fails once, the mark staying
+// set; then 4-1's segment arrives, a failure of the history file asks for a
+// rebuild, and every save of accepted fails: in two cases, a refresh a
+// minute later gives no error and shows 4-1, or PlanAcceptFolder gives a
+// plan and no error. Status records the failure at that time, the view is
+// the rebuilt one and shows 3-1, and after a reopen, whose saves work, the
+// view shows 3-1 and 4-1 and is not report-only.
+//
+// F-018, F-188 and F-103 are the closest rules (decision Q7), as for
+// TestAcceptListsHeldRowAfterQuit.
+//
+// Rules: F-018, F-188, F-103.
+// Break it by: in Refresh, give that failure as the refresh's error, as
+// before decision J79 (the refresh case fails: the refresh gives it, and
+// 4-1 is not merged); or, in planNow, give it as the plan's error (the plan
+// case fails: PlanAcceptFolder gives it).
+func TestRefreshAndPlanGoOnWhenMarkKept(t *testing.T) {
+	for _, plan := range []bool{false, true} {
+		name := "a refresh"
+		if plan {
+			name = "PlanAcceptFolder"
+		}
+		t.Run(name, func(t *testing.T) {
+			h := newHeldFixture(t, "refresh and plan go on when the mark is kept", false)
+			a := h.a
+			saves := 0
+			h.fd.failCalls(func(call string) error {
+				if call == "SaveAccepted" {
+					if saves++; saves == 2 {
+						return errInjected
+					}
+				}
+				return nil
+			})
+			_, err := a.v.AcceptFolder(t.Context(), a.pw(a.p1), h.plan)
+			h.fd.failCalls(nil)
+			if saves != 2 || !errors.Is(err, errInjected) {
+				t.Fatalf("setup: the acceptance gives %v after %d saves of accepted; want its save that only clears the mark failing (decision J78)", err, saves)
+			}
+			s4 := a.tv.segmentOf(a.k1, 4, 1, [32]byte{}, folderPut(4, 1, 1))
+			plantFile(t, a.f.Root(), "log/"+segName(s4), s4)
+			failures := 0
+			h.fd.failCalls(func(call string) error {
+				if call == "SaveAccepted" {
+					failures++
+					return errInjected
+				}
+				return nil
+			})
+			a.v.hist.failed.Store(true)
+			a.clock.Advance(time.Minute)
+			at := a.clock.Now()
+			if plan {
+				p, err := a.v.PlanAcceptFolder(t.Context())
+				if err != nil || p.Digest == ([32]byte{}) || failures == 0 {
+					t.Errorf("PlanAcceptFolder, whose rebuild's save that only clears the mark fails, gives %v and a plan %v after %d failed saves; want the plan and no error (decision J79)", err, p.Digest != ([32]byte{}), failures)
+				}
+			} else {
+				_, err := a.v.Refresh(t.Context())
+				if err != nil || failures == 0 || !inView(a.v, format.NodeID{4, 1}) {
+					t.Errorf("the refresh whose rebuild's save that only clears the mark fails gives %v after %d failed saves, 4-1 shown %v; want no error, and 4-1 merged by its listing (decision J79)", err, failures, inView(a.v, format.NodeID{4, 1}))
+				}
+			}
+			h.fd.failCalls(nil)
+			if f := a.v.Status().LastStateWriteFailure; f == nil || !f.Time.Equal(at) || f.Class != StateWriteFailed {
+				t.Errorf("Status.LastStateWriteFailure is %+v; want the failed save of %v, a failed write (decision J79)", f, at)
+			}
+			if a.v.Snapshot().Rebuilding() || !inView(a.v, format.NodeID{3, 1}) {
+				t.Errorf("after it, the view is the placeholder %v, shows 3-1 %v; want the rebuilt view, showing 3-1", a.v.Snapshot().Rebuilding(), inView(a.v, format.NodeID{3, 1}))
+			}
+			a.v.Close()
+			a.o.openDir = nil
+			a.open()
+			if a.v.Snapshot().ReportOnly() || !inView(a.v, format.NodeID{3, 1}) || !inView(a.v, format.NodeID{4, 1}) {
+				t.Errorf("after a reopen: report-only %v, 3-1 shown %v, 4-1 shown %v; want both shown, not report-only", a.v.Snapshot().ReportOnly(), inView(a.v, format.NodeID{3, 1}), inView(a.v, format.NodeID{4, 1}))
+			}
+		})
+	}
+}

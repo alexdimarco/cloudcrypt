@@ -306,7 +306,10 @@ type planned struct {
 // folder holds another vault (M2R-26); and it gives an error of class
 // wire.Waiting while a rebuild of the tree that a failure of the history
 // file ended waits out its time, as a refresh then lists nothing (planNow;
-// the main Claude session's decisions G6 and J32 of 2026-12-15).
+// the main Claude session's decisions G6 and J32 of 2026-12-15). A failed
+// save of that rebuild that would only have cleared accepted's HeldUnlisted
+// mark gives the plan no error: it is recorded, and the plan is made
+// (keptMark; decision J79 of 2026-12-26).
 func (v *Vault) PlanAcceptFolder(ctx context.Context) (p AcceptPlan, err error) {
 	v.gate.Lock()
 	defer v.gate.Unlock()
@@ -364,7 +367,8 @@ func (v *Vault) planNow(ctx context.Context) (pl *planned, err error) {
 	// G6 and G26); a refresh then lists nothing, and the plan, which needs
 	// its listing, waits too.
 	if v.rebuildDue() {
-		if _, _, err := v.rebuildInSession(ctx, now, true); err != nil {
+		_, _, err := v.rebuildInSession(ctx, now, true)
+		if err := v.keptMark(err); err != nil {
 			return nil, err
 		}
 		if v.tree == nil {
@@ -2691,8 +2695,28 @@ func (v *Vault) listUnread() (AcceptResult, error) {
 // error after it, as AcceptFolder does once its closing pass has run; the
 // mark stays set, and the next Open lists each row its tree does not hold,
 // a superset [judgement: no rebuild again for a mark that can only list
-// more] (the main Claude session's decision J78 of 2026-12-26).
+// more] (the main Claude session's decision J78 of 2026-12-26). Refresh and
+// PlanAcceptFolder record it and go on (keptMark).
 var errHeldMarkKept = errors.New("engine: the mark of the rows an acceptance held could not be cleared")
+
+// keptMark records err when it is a failed save that would only have
+// cleared accepted's HeldUnlisted mark (errHeldMarkKept) as Status's
+// LastStateWriteFailure, and returns nil, so that the refresh or the plan
+// whose rebuild during the session met it goes on from the rebuilt view,
+// published already, the mark staying set; any other error it returns as
+// it is (finding kept-mark-error-from-refresh-and-plan of the mark's check;
+// the main Claude session's decision J79 of 2026-12-26) [judgement: as a
+// failed write of the cache stops no refresh, giving it no error (Refresh),
+// since nothing rests on the save; given as the error, it would leave the
+// caller no plan, and a refresh Status.Merged false after its listing
+// ended].
+func (v *Vault) keptMark(err error) error {
+	if errors.Is(err, errHeldMarkKept) {
+		v.noteFailure(err)
+		return nil
+	}
+	return err
+}
 
 // anyRow reports whether a row of the seen set is one pick reports.
 func (v *Vault) anyRow(pick func(r *seenRow) bool) bool {
