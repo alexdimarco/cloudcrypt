@@ -812,9 +812,11 @@ type caseRun struct {
 	rep     memReport
 	// known maps the phases reported only to why (knownLimit).
 	known map[string]string
-	// limits maps each phase checked against a limit other than benchLimit
-	// to that limit (largestStep).
-	limits map[string]int64
+	// largest names the phases checked against benchLimitLargest, not
+	// benchLimit (largestStep): a set, since that is the one other limit
+	// (the review of the build of decision J78, its NOTE
+	// limits-map-generality-unused; decision J79).
+	largest map[string]bool
 	// cacheWrites counts the session's writes of the cache.
 	cacheWrites atomic.Int64
 }
@@ -1022,10 +1024,10 @@ func (r *caseRun) knownLimit(name, why string) {
 // and reads, the history case's of its own segments and the orphans case's
 // release merge among them, keep benchLimit too.
 func (r *caseRun) largestStep(name string) {
-	if r.limits == nil {
-		r.limits = map[string]int64{}
+	if r.largest == nil {
+		r.largest = map[string]bool{}
 	}
-	r.limits[name] = benchLimitLargest
+	r.largest[name] = true
 }
 
 // baseline measures the process before the case's first Open, once.
@@ -1079,21 +1081,25 @@ func (r *caseRun) m2(proc uint64) int64 { return int64(proc) - int64(r.base.proc
 // report writes what the case measured into its report, with the checks
 // that failed.
 func (r *caseRun) report() {
-	// check checks m against limit, unless the year is a point of the
-	// curve or the point is one of the known limits (knownLimit), which
-	// are reported only; worst keeps the highest of the points of
-	// benchLimit, largest that of the phases of benchLimitLargest
-	// (largestStep), and known that of the known limits. A phase checked
-	// against benchLimitLargest names it in its line.
+	// check checks m against benchLimit, or against benchLimitLargest when
+	// big, a phase of largestStep, unless the year is a point of the curve
+	// or the point is one of the known limits (knownLimit), which are
+	// reported only. worst keeps the highest of every point but the known
+	// limits, the phases of benchLimitLargest among them, as it did before
+	// decision J78, whose answer has those phases "Reported as before"
+	// (M2peak-MiB); largest keeps the highest of those phases alone
+	// (M2largest-MiB), beside it; and known that of the known limits
+	// (decision J79, after the NOTE m2peak-metric-changed-beyond-j78 of the
+	// review of the build of J78). A phase checked against benchLimitLargest
+	// names it in its line.
 	var worst, largest, known int64
-	check := func(label string, m int64, why string, limit int64) string {
-		high := &worst
-		if limit != benchLimit {
-			high = &largest
+	check := func(label string, m int64, why string, big bool) string {
+		if big {
+			largest = max(largest, m)
 		}
 		switch {
 		case !r.y.checked:
-			*high = max(*high, m)
+			worst = max(worst, m)
 			return "reported only"
 		case why != "":
 			known = max(known, m)
@@ -1102,9 +1108,10 @@ func (r *caseRun) report() {
 			}
 			return "reported only, a known limit: " + why
 		}
-		*high = max(*high, m)
-		over, pass := "OVER THE LIMIT", "checked"
-		if limit != benchLimit {
+		worst = max(worst, m)
+		limit, over, pass := int64(benchLimit), "OVER THE LIMIT", "checked"
+		if big {
+			limit = benchLimitLargest
 			of := fmt.Sprintf(" of %s for the merge and the read of one maximum-size segment (decision J78)", smib(limit))
 			over, pass = over+of, "checked against the limit"+of
 		}
@@ -1122,7 +1129,7 @@ func (r *caseRun) report() {
 			steady = max(steady, m)
 		}
 		r.logf("steady, %s: M2 %s by the process's memory (%s); %s by the live heap (%s); %s",
-			p.label, smib(m), mib(p.m.proc), smib(ml), mib(p.m.live), check("steady, "+p.label, m, p.known, benchLimit))
+			p.label, smib(m), mib(p.m.proc), smib(ml), mib(p.m.live), check("steady, "+p.label, m, p.known, false))
 	}
 	for _, name := range r.rec.order {
 		pk := r.rec.peaks[name]
@@ -1132,13 +1139,9 @@ func (r *caseRun) report() {
 			}
 			continue
 		}
-		limit, ok := r.limits[name]
-		if !ok {
-			limit = benchLimit
-		}
 		low, high := r.m2(pk.procFloor), r.m2(pk.proc)
 		r.logf("peak of %s: M2 between %s and %s by the process's memory (floor at %s; highest at %s); heap objects between %s and %s; %d samples; %s",
-			name, smib(low), smib(high), pk.procFloorLabel, pk.procLabel, mib(pk.floor), mib(pk.live), pk.samples, check("peak of "+name, low, r.known[name], limit))
+			name, smib(low), smib(high), pk.procFloorLabel, pk.procLabel, mib(pk.floor), mib(pk.live), pk.samples, check("peak of "+name, low, r.known[name], r.largest[name]))
 	}
 	r.logf("the case took %v", time.Since(r.started).Round(time.Millisecond))
 	r.rep.Metrics = append(r.rep.Metrics,
@@ -1147,7 +1150,7 @@ func (r *caseRun) report() {
 		memMetric{mibf(worstLive), "M2live-MiB"},
 		memMetric{mibf(benchLimit), "limit-MiB"},
 	)
-	if len(r.limits) > 0 {
+	if len(r.largest) > 0 {
 		r.rep.Metrics = append(r.rep.Metrics,
 			memMetric{mibf(largest), "M2largest-MiB"},
 			memMetric{mibf(benchLimitLargest), "limit-largest-MiB"},
