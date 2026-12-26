@@ -179,11 +179,14 @@ func (u *Unlocker) check() error {
 //     its step 5 and its rebuild's listing leaves it, or accepted loaded
 //     damaged or newer, which takes the mark as set: each row of the seen
 //     set the tree does not hold is listed in accepted as a segment of
-//     unknown versions and the mark cleared, in one save, a failed save
-//     stopping Open as its other saves do (design 6.3); or, while S4-7
+//     unknown versions and the mark cleared, in one save; or, while S4-7
 //     holds, each such row is hidden, nothing being saved, so that the view
 //     Open publishes is report-only and Status names it (relistAtOpen; the
-//     main Claude session's decision J78 of 2026-12-26).
+//     main Claude session's decision J78 of 2026-12-26). A failed save of
+//     the list hides each such row too, the mark staying set, and is
+//     recorded as Status.LastStateWriteFailure; Open goes on, so that a
+//     state folder where accepted cannot be saved still opens, report-only
+//     (decision J79 of 2026-12-26).
 //
 // A failure of the history file that the catch-up of step 7 or the merges
 // of step 8 meet is recorded as Status.LastStateWriteFailure, and holds back
@@ -1202,7 +1205,8 @@ func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha
 	// is listed in accepted before the view is published, or, while S4-7
 	// holds, hidden until the acceptance that ends it (relistAtOpen; the
 	// main Claude session's decision J78 of 2026-12-26). A failed save of
-	// the list stops Open, as Open's other saves do (design 6.3).
+	// the list hides each such row too, recorded, and Open goes on (decision
+	// J79); a failed load of it stops Open, as loadState's do (design 6.3).
 	if err := v.relistAtOpen(op.now); err != nil {
 		v.abandon()
 		return nil, err

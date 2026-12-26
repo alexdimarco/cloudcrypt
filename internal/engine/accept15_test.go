@@ -180,9 +180,12 @@ func isWrite(call string) bool { return len(writeCalls([]string{call})) == 1 }
 // context ended at the seen reset; 3-1's bytes changed, Close begun as
 // seen/tags is saved; the caller's context ended at the seen reset, then
 // the acceptance made again after the reopen, within the grace; and Close
-// begun at the seen reset, the reopen's save of the list failing once,
-// which fails that Open with nothing published, the next Open listing the
-// row. The acceptance gives the end of its context. After the reopen
+// begun at the seen reset, the reopen's save of the list failing once, an
+// Open that goes on all the same, its view report-only with Status naming
+// 3-1 and the failure, the mark kept, and the next Open lists the row
+// (finding open-fails-while-accepted-unsaveable of the check of the mark;
+// the main Claude session's decision J79 of 2026-12-26). The acceptance
+// gives the end of its context. After the reopen
 // PendingAccepted lists 3-1's segment, with its tag and sequence number,
 // and at the reopen, after the second acceptance, and at refreshes a
 // minute, an hour and 12 hours later and past the grace, the view is
@@ -214,7 +217,8 @@ func isWrite(call string) bool { return len(writeCalls([]string{call})) == 1 }
 // fails: the later Open lists 3-1 again); or, in rebuildInSession, drop
 // the rebuild when the save that only clears the mark fails, as for a
 // failed save that lists a row (the eighth case fails: the placeholder
-// stays the view).
+// stays the view); or, in relistAtOpen, give a failed save as Open's
+// error, as before decision J79 (the sixth case fails: that Open fails).
 func TestAcceptListsHeldRowAfterQuit(t *testing.T) {
 	for _, c := range []struct {
 		name string
@@ -337,12 +341,19 @@ func TestAcceptListsHeldRowAfterQuit(t *testing.T) {
 					})
 					return fd, nil
 				}
+				// The Open goes on, report-only, the mark kept, the failure
+				// noted (decision J79).
 				v, err := Open(t.Context(), a.s, a.pw(a.p1), a.o)
-				if err == nil {
+				if err != nil {
+					t.Errorf("the reopen whose save of the list fails gives %v, its save failed %v; want it to open, report-only (decision J79)", err, failed)
+				} else {
+					a.v = v
+					if !failed || !v.Snapshot().ReportOnly() || !h.named() || v.Status().LastStateWriteFailure == nil {
+						t.Errorf("the reopen whose save of the list fails: its save failed %v, report-only %v, Status names 3-1 %v, the failure noted %v; want the view report-only, 3-1 named in Status and the failure noted (decision J79)",
+							failed, v.Snapshot().ReportOnly(), h.named(), v.Status().LastStateWriteFailure != nil)
+					}
+					h.check("after the reopen whose save of the list fails")
 					v.Close()
-				}
-				if !failed || !errors.Is(err, errInjected) {
-					t.Errorf("the reopen whose save of the list fails gives %v, its save failed %v; want the failed save, with nothing published (decision J78)", err, failed)
 				}
 				a.o.openDir = nil
 			}

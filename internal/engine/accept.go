@@ -2757,28 +2757,28 @@ func (v *Vault) listRows(acc *state.Accepted, pick func(r *seenRow) bool) Accept
 // cannot read it (markHeld, listUnread). Otherwise each such row is listed
 // in accepted as a segment of unknown versions, with its tag and sequence
 // number, within the list's budget (listRows), and the mark cleared, in
-// one save, two copies, before Open publishes its view; a failed save is
-// returned, and Open fails, as for its other saves (design 6.3), the mark
-// staying for the next Open. A row listed so stays, not gone: it merges
-// again once a listing finds its segment delivered, and its entry stays
-// until the caller confirms it (the main Claude session's decision J78 of
-// 2026-12-26; findings j59-mark-lost-on-cancel-or-close,
-// j59-quit-during-accept-rebuild-unlisted and j65-s47-restart-unlisted).
+// one save, two copies, before Open publishes its view. A failed save does
+// not stop Open, where it would keep the vault from opening at all for as
+// long as accepted cannot be saved, as on a full disk: each such row is
+// hidden then, as while S4-7 holds, the mark staying set, and the failure
+// is recorded (Status.LastStateWriteFailure), so that Open publishes its
+// view report-only, Status naming each such row; the listing of the next
+// rebuild during the session, which lists a hidden row while the mark is
+// set (listUnread), or the next Open whose save succeeds, lists them
+// (finding open-fails-while-accepted-unsaveable of the mark's check; the
+// main Claude session's decision J79 of 2026-12-26). A load of the list
+// that fails stops Open, as loadState's loads do (design 6.3). A row listed
+// so stays, not gone: it merges again once a listing finds its segment
+// delivered, and its entry stays until the caller confirms it (the main
+// Claude session's decision J78 of 2026-12-26; findings
+// j59-mark-lost-on-cancel-or-close, j59-quit-during-accept-rebuild-unlisted
+// and j65-s47-restart-unlisted).
 func (v *Vault) relistAtOpen(now time.Time) error {
 	if !v.ss.heldUnlisted {
 		return nil
 	}
 	if v.ss.durableBad {
-		hid := false
-		v.seen.each(func(r *seenRow) {
-			if r.unmerged() {
-				r.flags |= rowHidden
-				hid = true
-			}
-		})
-		if hid {
-			v.rejudge(now)
-		}
+		v.hideUnmerged(now)
 		return nil
 	}
 	defer v.holdBound()()
@@ -2789,10 +2789,29 @@ func (v *Vault) relistAtOpen(now time.Time) error {
 	v.listRows(acc, (*seenRow).unmerged)
 	acc.HeldUnlisted = false
 	if err := v.ss.dir.SaveAccepted(acc); err != nil {
-		return failed(fmt.Errorf("engine: saving accepted: %w", err), false)
+		v.noteFailure(failed(fmt.Errorf("engine: saving accepted: %w", err), false))
+		v.hideUnmerged(now)
+		return nil
 	}
 	v.ss.heldUnlisted = false
 	return nil
+}
+
+// hideUnmerged marks hidden (rowHidden) each row of the seen set, not gone,
+// whose records the tree does not hold, and judges the verdict again when it
+// hid one, so that the views are report-only and Status names each such row
+// (relistAtOpen).
+func (v *Vault) hideUnmerged(now time.Time) {
+	hid := false
+	v.seen.each(func(r *seenRow) {
+		if r.unmerged() {
+			r.flags |= rowHidden
+			hid = true
+		}
+	})
+	if hid {
+		v.rejudge(now)
+	}
 }
 
 // heldIn returns the object ids of the rows of shard b of the seen set
