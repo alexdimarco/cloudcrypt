@@ -425,6 +425,17 @@ type Accepted struct {
 	// once the caller confirms the whole list (the main Claude session's
 	// decisions J17 and J43 of 2026-12-15, for M2's slice 4).
 	Incomplete bool
+	// HeldUnlisted marks that an acceptance has begun to reset the seen
+	// set, and rows whose records the tree from before it held may have
+	// left the view without being listed here yet: the engine sets it with
+	// the acceptance's first save of this list, before the seen set
+	// changes, and clears it only with a save that also lists each such
+	// row it cannot read, made by a rebuild during the session or by the
+	// next Open, so that the knowledge outlives a quit, a cancel or a
+	// crash (the main Claude session's decisions J78 and J79 of
+	// 2026-12-26, for M2's slice 4). A later schema of accepted keeps the
+	// mark's meaning, or migrates it (design 6.1, "Versions").
+	HeldUnlisted bool
 }
 
 // AcceptedVersion is one version that left the view when the person

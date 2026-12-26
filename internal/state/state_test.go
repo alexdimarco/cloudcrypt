@@ -237,6 +237,9 @@ func sampleAccepted() *Accepted {
 		// Incomplete came with the main Claude session's decision J17 of
 		// 2026-12-15, set so the sample still has every field set.
 		Incomplete: true,
+		// HeldUnlisted came with the main Claude session's decision J78 of
+		// 2026-12-26, set for the same reason.
+		HeldUnlisted: true,
 	}
 }
 

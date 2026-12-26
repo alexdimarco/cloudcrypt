@@ -585,8 +585,13 @@ func encodeAccepted(a *Accepted) ([]byte, error) {
 	// The Incomplete mark ends the body (the main Claude session's decision
 	// J17 of 2026-12-15). It came into schema 1's body of accepted before
 	// any build that writes accepted left development, so no file without
-	// it is read [judgement].
+	// it is read [judgement]. The HeldUnlisted mark follows it (the main
+	// Claude session's decision J78 of 2026-12-26), on the same ground: no
+	// build that writes accepted has left development, so schema 1's body
+	// gains it, and a body without it reads as damaged [judgement]; a later
+	// schema keeps the mark's meaning or migrates it.
 	e.flag(a.Incomplete)
+	e.flag(a.HeldUnlisted)
 	return e.finish()
 }
 
@@ -596,6 +601,7 @@ func decodeAccepted(body []byte) (*Accepted, error) {
 	a.Versions = readList(r, maxAcceptedVersions, acceptedVerSize, "versions", readAcceptedVersion)
 	a.Unknown = readList(r, maxAcceptedSegments, acceptedSegSize, "segments with versions unknown", readAcceptedSegment)
 	a.Incomplete = r.flag()
+	a.HeldUnlisted = r.flag()
 	if err := r.done(); err != nil {
 		return nil, err
 	}
@@ -676,9 +682,13 @@ func writeAcceptedBody(w io.Writer, a *Accepted) error {
 		}
 	}
 	e.flag(a.Incomplete)
+	e.flag(a.HeldUnlisted)
 	return put(func(r *reader) {
 		if got := r.flag(); r.err == nil && got != a.Incomplete {
 			r.fail("the Incomplete mark reads back otherwise")
+		}
+		if got := r.flag(); r.err == nil && got != a.HeldUnlisted {
+			r.fail("the HeldUnlisted mark reads back otherwise")
 		}
 	})
 }
