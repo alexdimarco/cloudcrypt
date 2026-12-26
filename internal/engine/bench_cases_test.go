@@ -372,6 +372,7 @@ func caseAcceptFlood(r *caseRun) {
 	r.logf("the plan drops %d segments listed and %d more, %d nodes listed and %d more versions, %d still arriving",
 		len(p.Missing), p.MissingMore, len(p.Nodes), p.NodesMore, p.StillArriving)
 	var res AcceptResult
+	loads, saves := r.acceptedLoads.Load(), r.acceptedSaves.Load()
 	r.phase("AcceptFolder: the seen reset, the accepted list within the owner's cap, the rebuild during the session", benchSampleEvery, func() {
 		var err error
 		if res, err = r.v.AcceptFolder(r.b.Context(), r.u, p); err != nil {
@@ -380,6 +381,10 @@ func caseAcceptFlood(r *caseRun) {
 	})
 	r.logf("AcceptResult: %d versions, %d segments of unknown versions, incomplete %v; the view report-only %v",
 		len(res.Versions), len(res.Unknown), res.Incomplete, r.v.Snapshot().ReportOnly())
+	// The acceptance's saves of accepted carry the mark of the rows it held
+	// and clear it (decisions J78 and J79), each sampled (sampleDir).
+	r.logf("the acceptance loaded accepted %d times and saved it %d times, each sampled; the mark of the rows it held set %v after it",
+		r.acceptedLoads.Load()-loads, r.acceptedSaves.Load()-saves, r.v.ss.heldUnlisted)
 	r.phase("a refresh after the acceptance", benchSampleEvery, func() { r.fullListing("the refresh after the acceptance") })
 	if r.v.Snapshot().ReportOnly() {
 		r.fail("after the acceptance and a full listing, the view is report-only")
@@ -727,7 +732,18 @@ func caseHistory(r *caseRun) {
 // the plan's 6.11): what one save allocates, the smallest of
 // benchSaveRuns runs, each measured alone, with no sampler running, on the
 // state folder itself (the engine starts no goroutine), which fails above
-// benchSaveAccepted; then one more save, sampled.
+// benchSaveAccepted; then one more save, sampled. Then the mark of the rows
+// an acceptance held at that cap (decisions J78 and J79; finding
+// mark-cost-not-measured-beside-tree of the check of the mark), each a
+// phase checked against benchLimit, as every phase but the two of
+// largestStep: the listing that clears the mark, as a rebuild during the
+// session makes it once it has read every row an acceptance held, one load
+// and one save of the full list beside the session's tree (Vault.listUnread,
+// called as rebuildInSession calls it, under the gate); then an Open that
+// finds the mark set, which lists each row its tree does not hold, none
+// here, the list holding all the segments of unknown versions it may, and
+// clears it, one load and one save of the full list beside Open's tree
+// (Vault.relistAtOpen).
 func caseSaveAccepted(r *caseRun) {
 	r.openAndFill()
 	b := r.v.o.acceptBudget()
@@ -738,18 +754,7 @@ func caseSaveAccepted(r *caseRun) {
 	for i := range a.Unknown {
 		a.Unknown[i] = state.AcceptedSegment{ObjectID: benchNodeID(1<<20 + i), Tag: [16]byte{0x54, 1}, Seq: uint64(i + 1)}
 	}
-	// The session's state folder is the engine's heldDir over the
-	// benchmark's sampleDir over the state package's own.
-	dir := r.v.ss.dir
-	if hd, ok := dir.(heldDir); ok {
-		dir = hd.stateDir
-	}
-	if sd, ok := dir.(*sampleDir); ok {
-		dir = sd.stateDir
-	}
-	if _, ok := dir.(*state.Dir); !ok {
-		r.b.Fatalf("the session's state folder is %T, not the state package's", dir)
-	}
+	dir := r.rawDir()
 	var runs []uint64
 	for range benchSaveRuns {
 		runtime.GC()
@@ -774,6 +779,63 @@ func caseSaveAccepted(r *caseRun) {
 			r.b.Fatalf("SaveAccepted: %v", err)
 		}
 	})
+	// cleared fails the case unless accepted on disk, and the session,
+	// hold the mark cleared.
+	cleared := func(when string) {
+		acc, err := r.rawDir().LoadAccepted()
+		if err != nil {
+			r.b.Fatalf("%s: LoadAccepted: %v", when, err)
+		}
+		r.logf("%s: accepted holds %d versions and %d segments of unknown versions, incomplete %v, the mark set %v",
+			when, len(acc.Versions), len(acc.Unknown), acc.Incomplete, acc.HeldUnlisted)
+		if acc.HeldUnlisted || r.v.ss.heldUnlisted {
+			r.fail("%s: the mark of the rows an acceptance held is still set", when)
+		}
+	}
+	marked := *a
+	marked.HeldUnlisted = true
+	if err := dir.SaveAccepted(&marked); err != nil {
+		r.b.Fatalf("SaveAccepted: %v", err)
+	}
+	r.v.ss.heldUnlisted = true
+	loads, saves := r.acceptedLoads.Load(), r.acceptedSaves.Load()
+	r.phase("the listing that clears the mark of the rows an acceptance held, at the owner's cap: one load and one save of the full list", benchPassEvery, func() {
+		r.v.gate.Lock()
+		defer r.v.gate.Unlock()
+		res, err := r.v.listUnread()
+		if err != nil {
+			r.b.Fatalf("the listing that clears the mark: %v", err)
+		}
+		if len(res.Unknown) > 0 {
+			r.fail("the listing that clears the mark listed %d segments; want none, every row being merged", len(res.Unknown))
+		}
+	})
+	r.logf("the listing that clears the mark loaded accepted %d times and saved it %d times", r.acceptedLoads.Load()-loads, r.acceptedSaves.Load()-saves)
+	cleared("after the listing that clears the mark")
+	if err := dir.SaveAccepted(&marked); err != nil {
+		r.b.Fatalf("SaveAccepted: %v", err)
+	}
+	r.closeAs("a Close before the Open that finds the mark set")
+	loads, saves = r.acceptedLoads.Load(), r.acceptedSaves.Load()
+	r.open("an Open that finds the mark of the rows an acceptance held set, at the owner's cap of 32,768 versions and 8,192 segments of unknown versions, and clears it")
+	r.logf("that Open loaded accepted %d times and saved it %d times", r.acceptedLoads.Load()-loads, r.acceptedSaves.Load()-saves)
+	cleared("after the Open that finds the mark set")
+}
+
+// rawDir returns the state package's own folder of the session: its state
+// folder is the engine's heldDir over the benchmark's sampleDir over it.
+func (r *caseRun) rawDir() stateDir {
+	dir := r.v.ss.dir
+	if hd, ok := dir.(heldDir); ok {
+		dir = hd.stateDir
+	}
+	if sd, ok := dir.(*sampleDir); ok {
+		dir = sd.stateDir
+	}
+	if _, ok := dir.(*state.Dir); !ok {
+		r.b.Fatalf("the session's state folder is %T, not the state package's", dir)
+	}
+	return dir
 }
 
 // caseRefusedCache is an Open whose cache is refused (decision G8): written

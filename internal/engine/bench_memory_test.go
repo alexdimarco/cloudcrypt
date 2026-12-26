@@ -247,7 +247,9 @@ var memCases = []memCase{
 //   - accept-flood (decisions J14 and J27): every segment of the year but
 //     the imports removed, then PlanAcceptFolder and AcceptFolder, which
 //     drop about 99% of the seen rows, list their versions within the
-//     owner's cap and rebuild the tree during the session;
+//     owner's cap and rebuild the tree during the session, the saves of
+//     accepted that carry and clear the mark of the rows the acceptance
+//     held among them (decisions J78 and J79), each sampled;
 //   - orphans (decisions G1, G20 and G29; the note of 2026-12-15 beside
 //     6.11): a first sync whose folders arrive late, so the year's 200,000
 //     files are orphan roots, past S4-10's share of 4,096; the release
@@ -274,6 +276,13 @@ var memCases = []memCase{
 //     a full accepted list at the owner's cap, 32,768 versions and 8,192
 //     segments, allocates, the smallest of 8 runs, each measured alone,
 //     which fails above 256 KiB [judgement], and one more save, sampled;
+//     then, at that cap, the listing that clears the mark of the rows an
+//     acceptance held, one load and one save of the full list beside the
+//     session's tree, and an Open that finds the mark set, which lists
+//     each row its tree does not hold and clears it, one load and one save
+//     beside Open's tree, each a phase checked against 106 MiB (decisions
+//     J78 and J79; finding mark-cost-not-measured-beside-tree of the
+//     check of the mark);
 //   - refused-cache (decision G8): an Open whose cache was written under
 //     other Unicode tables, refused from its key before the tree is
 //     decoded, and the rebuild at Open that follows.
@@ -285,11 +294,12 @@ var memCases = []memCase{
 // (Options.published), each listing's batch as it is saved (countBatch),
 // each listing of a shard folder as it ends (countFolders), each read and
 // append of the history file (histFault), and inside the state folder's
-// cache read and write and the saves of seen/xx, sentinel/xx, timers and
-// accepted (openDir, a wrapping state folder); and inside the tree's own
-// calls at the places LR-15 names, through tree.TestOnlyPeakHook: the slow
-// path at every 8th call of a phase, and Finish, Merge before it returns
-// and Spill at every call (caseRun.treeHook; decision J67). A sample hands
+// cache read and write, the saves of seen/xx, sentinel/xx and timers, and
+// each save and each load of accepted (openDir, a wrapping state folder);
+// and inside the tree's own calls at the places LR-15 names, through
+// tree.TestOnlyPeakHook: the slow path at every 8th call of a phase, and
+// Finish, Merge before it returns and Spill at every call
+// (caseRun.treeHook; decision J67). A sample hands
 // memory back first and brackets the process's memory between a floor,
 // what the benchmark fails on, and its highest value, as internal/tree's
 // benchmark's samples do. What runs between two phases is sampled under a
@@ -817,8 +827,9 @@ type caseRun struct {
 	// (the review of the build of decision J78, its NOTE
 	// limits-map-generality-unused; decision J79).
 	largest map[string]bool
-	// cacheWrites counts the session's writes of the cache.
-	cacheWrites atomic.Int64
+	// cacheWrites counts the session's writes of the cache, and
+	// acceptedSaves and acceptedLoads its saves and loads of accepted.
+	cacheWrites, acceptedSaves, acceptedLoads atomic.Int64
 }
 
 // runCase runs case c of year y, prepared in dir, in this process.
@@ -920,18 +931,21 @@ func (r *caseRun) hooked(o Options) Options {
 		if err != nil {
 			return nil, err
 		}
-		return &sampleDir{stateDir: d, rec: r.rec, cacheWrites: &r.cacheWrites}, nil
+		return &sampleDir{stateDir: d, rec: r.rec, cacheWrites: &r.cacheWrites, acceptedSaves: &r.acceptedSaves, acceptedLoads: &r.acceptedLoads}, nil
 	}
 	return o
 }
 
 // sampleDir is a state folder that samples inside the cache's read and
-// write, at every 4 MiB, and as each save of seen/xx, sentinel/xx, timers
-// and accepted begins and ends; and counts the cache's writes.
+// write, at every 4 MiB, as each save of seen/xx, sentinel/xx and timers
+// begins and ends, and as each save of accepted begins and ends and each
+// load of it ends; and counts the cache's writes and accepted's saves and
+// loads.
 type sampleDir struct {
 	stateDir
-	rec         *peakRecorder
-	cacheWrites *atomic.Int64
+	rec                          *peakRecorder
+	cacheWrites                  *atomic.Int64
+	acceptedSaves, acceptedLoads *atomic.Int64
 }
 
 // sampleIO samples at the first call and at every 4 MiB through it.
@@ -996,8 +1010,28 @@ func (d *sampleDir) SaveTimers(t *state.Timers) error {
 	return d.around("timers", func() error { return d.stateDir.SaveTimers(t) })
 }
 
+// SaveAccepted samples as each save of accepted begins and ends, every one
+// and not at a rate: an acceptance makes a few, among them those that carry
+// and clear the mark of the rows it held, and an Open that finds the mark
+// one, each of the whole list (decision J78), whose cost is measured beside
+// the tree so (finding mark-cost-not-measured-beside-tree of the check of
+// the mark; decision J79).
 func (d *sampleDir) SaveAccepted(a *state.Accepted) error {
-	return d.around("accepted", func() error { return d.stateDir.SaveAccepted(a) })
+	d.acceptedSaves.Add(1)
+	d.rec.hit("a save of accepted begins", 1)
+	err := d.stateDir.SaveAccepted(a)
+	d.rec.hit("a save of accepted ends", 1)
+	return err
+}
+
+// LoadAccepted samples as each load of accepted ends, every one, the list
+// it gives alive: the listing that clears the mark, and an Open that finds
+// it set, load the whole list (Vault.listUnread, Vault.relistAtOpen).
+func (d *sampleDir) LoadAccepted() (*state.Accepted, error) {
+	d.acceptedLoads.Add(1)
+	a, err := d.stateDir.LoadAccepted()
+	d.rec.hit("a load of accepted ends", 1)
+	return a, err
 }
 
 // knownLimit makes the phase name, and the steady point after it, reported
