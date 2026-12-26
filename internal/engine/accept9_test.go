@@ -520,7 +520,7 @@ func TestAcceptKeptUnreadRowStaysReportOnly(t *testing.T) {
 // Break it by: in resetSeen, write a damaged seen/xx file again without
 // listing the candidates restoreShard could not restore, as before
 // decision J36 (sb's version is named nowhere, and no save of accepted
-// comes before a seen/xx file's write).
+// that lists it comes before a seen/xx file's write).
 func TestAcceptListsCandidateStep6CannotRestore(t *testing.T) {
 	for _, crash := range []bool{false, true} {
 		name := "no crash"
@@ -546,6 +546,15 @@ func TestAcceptListsCandidateStep6CannotRestore(t *testing.T) {
 			}
 			var mu sync.Mutex
 			removed, saved, failedWrite := false, false, false
+			// listsSB reports whether accepted, as last saved, lists sb's
+			// version: the crash comes at the seen/xx write that follows
+			// that save, an acceptance's first save of accepted, at step
+			// 5, holding the HeldUnlisted mark without sb's version (the
+			// main Claude session's decision J78 of 2026-12-26).
+			listsSB := func() bool {
+				acc, err := fd.inner.LoadAccepted()
+				return err == nil && acc != nil && slices.ContainsFunc(acc.Versions, func(x state.AcceptedVersion) bool { return x.Version == vb })
+			}
 			fd.failCalls(func(call string) error {
 				mu.Lock()
 				defer mu.Unlock()
@@ -557,7 +566,7 @@ func TestAcceptListsCandidateStep6CannotRestore(t *testing.T) {
 					}
 				case call == "SaveAccepted":
 					saved = true
-				case crash && saved && !failedWrite && call == "SaveSeenShard":
+				case crash && saved && !failedWrite && call == "SaveSeenShard" && listsSB():
 					failedWrite = true
 					return fmt.Errorf("%w: a crash at the seen/xx write", errInjected)
 				}
@@ -570,7 +579,7 @@ func TestAcceptListsCandidateStep6CannotRestore(t *testing.T) {
 			}
 			switch {
 			case crash && !failedWrite:
-				t.Fatalf("no save of accepted came before a seen/xx file's write (AcceptFolder gives %v)", err)
+				t.Fatalf("no seen/xx file's write came after a save of accepted that lists sb's version (AcceptFolder gives %v)", err)
 			case crash && !errors.Is(err, errInjected):
 				t.Fatalf("AcceptFolder with the crash gives %v, want the failed write", err)
 			case !crash && err != nil:

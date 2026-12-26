@@ -62,7 +62,16 @@ package engine
 // decisions J65 and J66 of 2026-12-19, while S4-7 holds that listing saves
 // nothing and the rebuilt view is published all the same, report-only, the
 // row keeping J35's mark until the acceptance that ends S4-7 drops it and
-// lists its versions.
+// lists its versions. Since decision J78 of 2026-12-26 (the owner's answer
+// of that day), what a restart lost of those marks, held in memory only,
+// accepted keeps on disk: step 5 saves its HeldUnlisted mark before the
+// seen set changes whenever the tree holds a row or a row is hidden
+// (anyHeld); the listing of a rebuild during the session clears it in the
+// save that lists the rows, or in a save of its own, whose failure is given
+// after the rebuilt view is published (listUnread, errHeldMarkKept); and an
+// Open that finds it set lists each row of the seen set its tree does not
+// hold before it publishes, or, while S4-7 holds, hides each such row and
+// saves nothing (relistAtOpen).
 
 import (
 	"bytes"
@@ -879,9 +888,11 @@ func (v *Vault) oldestDropped(at int64) []SegmentRef {
 // of 2026-12-15), that rebuild having listed its segment in accepted
 // (listUnread; decision J59 of 2026-12-19), or, while S4-7 held, listed
 // nothing, so that the acceptance that ends S4-7 lists its versions here
-// (decisions J65 and J66 of 2026-12-19) [judgement: a hidden row counts as
-// held, so a later acceptance lists its versions within its grace too,
-// rather than keep the view report-only until it counts].
+// (decisions J65 and J66 of 2026-12-19); or an Open that found accepted's
+// HeldUnlisted mark while S4-7 held hid it, as a row its tree does not
+// hold (relistAtOpen; decision J78 of 2026-12-26) [judgement: a hidden
+// row counts as held, so a later acceptance lists its versions within its
+// grace too, rather than keep the view report-only until it counts].
 func heldByTree(r *seenRow) bool {
 	return r.flags&rowUnmerged == 0 || r.flags&rowHidden != 0
 }
@@ -1048,6 +1059,12 @@ func (v *Vault) noteLoad(name string, err error) error {
 	if name == "anchors" && errors.Is(err, state.ErrDamaged) {
 		v.ss.anchorsLost = true
 	}
+	// accepted's HeldUnlisted mark cannot be read now, so it is taken as set
+	// (sessionState.heldUnlisted; the main Claude session's decision J78 of
+	// 2026-12-26).
+	if name == "accepted" {
+		v.ss.heldUnlisted = true
+	}
 	v.noteStateBad(false)
 	return nil
 }
@@ -1114,7 +1131,16 @@ func (v *Vault) stateRefusal() error {
 // S4-7 drops it and lists its versions (decisions J65 and J66 of
 // 2026-12-19); a rebuild that fails, or whose listing fails, gives its
 // error, what was saved staying, and the placeholder stays the view until
-// a refresh rebuilds. Last, the
+// a refresh rebuilds. Step 5's save carries accepted's HeldUnlisted mark
+// whenever the tree from before the acceptance holds a row, or a row is
+// hidden, and is made for the mark alone when the acceptance adds nothing
+// to the list, so that the mark is on disk before the seen set changes;
+// the rebuild's listing clears it, and an Open after a Close, the end of
+// the caller's context or a crash before that lists each row its tree does
+// not hold (relistAtOpen; the main Claude session's decision J78 of
+// 2026-12-26). A failed save that would only have cleared the mark leaves
+// the rebuilt view published, and is given once the closing key-file pass
+// has run (errHeldMarkKept). Last, the
 // session's own key-file pass on the anchors accepted (refreshKeys), after
 // the rebuild (decision J34).
 //
@@ -1260,15 +1286,27 @@ func (v *Vault) AcceptFolder(ctx context.Context, u Unlocker, p AcceptPlan) (res
 	// finding keyfiles-copies-held-through-rebuild).
 	pl.copies = nil
 	ap.res, pass = nil, nil
-	// accepted, two copies, before the seen set changes; written only when
-	// this acceptance adds to it [judgement: no empty durable file], or when
-	// it loaded damaged, which step 7 rebuilds from this acceptance's
-	// entries alone (the plan's 4.8 steps 5 and 7).
-	if acc.added || dmg.accepted {
+	// accepted, two copies, before the seen set changes; written when this
+	// acceptance adds to it [judgement: no empty durable file], when it
+	// loaded damaged, which step 7 rebuilds from this acceptance's entries
+	// alone (the plan's 4.8 steps 5 and 7), or when it sets the HeldUnlisted
+	// mark: the tree from before the acceptance holds a row, or a row is
+	// hidden (heldRow), which the rebuild of step 6 may not read, so the
+	// mark is on disk before the seen set changes, and an Open after a quit,
+	// a cancel or a crash before the rebuild has listed such rows lists
+	// each row it cannot read (relistAtOpen). The mark is set early and
+	// cleared late: only the save that lists the rows the rebuild could not
+	// read clears it (listUnread; the main Claude session's decision J78 of
+	// 2026-12-26).
+	anyHeld := v.anyHeld()
+	mark := anyHeld && !acc.HeldUnlisted
+	acc.HeldUnlisted = acc.HeldUnlisted || anyHeld
+	if acc.added || dmg.accepted || mark {
 		if err := v.ss.dir.SaveAccepted(&acc.Accepted); err != nil {
 			return AcceptResult{}, failed(fmt.Errorf("engine: saving accepted: %w", err), false)
 		}
 	}
+	v.ss.heldUnlisted = acc.HeldUnlisted
 	// From here on, the list is saved, and an error comes with it, as
 	// PendingAccepted gives it (the main Claude session's decision J38 of
 	// 2026-12-15).
@@ -1356,6 +1394,13 @@ func (v *Vault) AcceptFolder(ctx context.Context, u Unlocker, p AcceptPlan) (res
 	// history file (decisions G6, G26 and J59), its rebuild listing and
 	// hiding the held rows it cannot read.
 	_, listed, err := v.rebuildInSession(live, now, false)
+	// A failed save that would only have cleared the HeldUnlisted mark left
+	// the rebuilt view published; the acceptance goes on, and gives that
+	// error once its closing pass has run (errHeldMarkKept; decision J78).
+	var kept error
+	if errors.Is(err, errHeldMarkKept) {
+		kept, err = err, nil
+	}
 	if err != nil {
 		return result, err
 	}
@@ -1375,7 +1420,7 @@ func (v *Vault) AcceptFolder(ctx context.Context, u Unlocker, p AcceptPlan) (res
 	if _, err := v.refreshKeys(live, now); err != nil {
 		return result, err
 	}
-	return result, nil
+	return result, kept
 }
 
 // acceptPass is step 1's result: the pass, on a key session and a ring of
@@ -1948,9 +1993,13 @@ func (v *Vault) acceptedList(ctx context.Context, dropped []wire.ObjectID, now t
 		res.Versions = slices.Clone(pending.Versions)
 		res.Unknown = slices.Clone(pending.Unknown)
 		res.Incomplete = pending.Incomplete
+		res.HeldUnlisted = pending.HeldUnlisted
 	}
 	if dmg.accepted {
 		res.Incomplete, res.added = true, true
+		// The mark the damaged list held cannot be read, so it is taken as
+		// set (sessionState.heldUnlisted; decision J78).
+		res.HeldUnlisted = v.ss.heldUnlisted
 	}
 	ad := v.newAdder(res)
 	addFacts := ad.add
@@ -2465,39 +2514,65 @@ func (v *Vault) rejudge(now time.Time) {
 	v.provisional.Store(false)
 }
 
-// markHeld marks rowHeld on each row of the seen set, not gone, whose
-// records the tree from before the acceptance holds, merged, as step 6
-// begins, so that the acceptance's rebuild lists in accepted each of them
-// it cannot read (listUnread; the main Claude session's decision J59 of
-// 2026-12-19) and leaves it rowHidden (rebuildInSession; decision J35 of
-// 2026-12-15); a row step 7 restores in a damaged seen/xx file takes the
-// mark of the row it replaces, or of a segment of the loaded cache that the
-// seen set lacked (resetSeen). It reports whether the tree held any row
-// or such a segment. The rows of the plan that were not delivered when it
-// was made are dropped by step 6 (droppedRows; the main Claude session's
-// decision J49 of 2026-12-15), which clears their mark, so the rows left
-// marked were taken as present then, which a file whose bytes a writer
-// changed while keeping its size and time also is (F-222; finding
+// heldRow reports whether row r is one whose versions the view showed and
+// an acceptance's rebuild could leave out: not gone, and its records held by
+// the session's tree, merged, or hidden by an earlier acceptance's rebuild
+// or by an Open that found the HeldUnlisted mark while S4-7 held, its
+// versions out of the view (rowHidden; heldByTree).
+func heldRow(r *seenRow) bool {
+	return r.flags&rowGone == 0 && heldByTree(r)
+}
+
+// anyHeld reports whether the session's tree holds a row of the seen set or
+// a segment of the loaded cache that the seen set lacks (cacheState.only),
+// or a row is hidden (heldRow): what markHeld would mark, without marking
+// it, so that step 5 knows before its save whether to set the HeldUnlisted
+// mark (the main Claude session's decision J78 of 2026-12-26).
+func (v *Vault) anyHeld() bool {
+	held := len(v.cache.only) > 0
+	v.seen.each(func(r *seenRow) {
+		held = held || heldRow(r)
+	})
+	return held
+}
+
+// markHeld marks rowHeld on each row of the seen set that heldRow reports,
+// not gone, whose records the tree from before the acceptance holds,
+// merged, or that is hidden, as step 6 begins, so that the acceptance's
+// rebuild lists in accepted each of them it cannot read (listUnread; the
+// main Claude session's decision J59 of 2026-12-19) and leaves it rowHidden
+// (rebuildInSession; decision J35 of 2026-12-15); a row step 7 restores in
+// a damaged seen/xx file takes the mark of the row it replaces, or of a
+// segment of the loaded cache that the seen set lacked (resetSeen). A
+// hidden row counts, as heldByTree counts it, so that a row an earlier
+// rebuild could not read, or that an Open hid while S4-7 held, and that this
+// acceptance keeps, is listed if this rebuild cannot read it either (the
+// main Claude session's decision J78 of 2026-12-26) [judgement: it holds no
+// records, but its versions left the view all the same]. It reports
+// whether the tree held any row or such a segment, or a row was hidden.
+// The rows of the plan that were not delivered when it was made are
+// dropped by step 6 (droppedRows; the main Claude session's decision J49 of
+// 2026-12-15), which clears their mark, so the rows left marked were taken
+// as present then, which a file whose bytes a writer changed while keeping
+// its size and time also is (F-222; finding
 // j49-same-size-time-change-hidden-lost-at-restart), and a row may become
 // unreadable between the plan and the rebuild, as after a passing read
-// error. The mark is held in memory only, until a rebuild during the
-// session ends; one that fails, or whose listing fails, leaves it for the
-// next, and one under S4-7 lists nothing, the row keeping J35's mark
-// instead, in memory too (decisions J65 and J66 of 2026-12-19). A restart
-// before a rebuild lists a row loses both marks, a recorded residual that
-// the main Claude session holds for the owner: after a failed rebuild or
-// listing, a Close or the end of the acceptance's context before its
-// rebuild ends, a crash, or while S4-7 holds (findings
-// j59-mark-lost-on-cancel-or-close of the review of the fix6 round and
-// j59-quit-during-accept-rebuild-unlisted of the fitness review of
-// 2026-12-19). The row then waits its grace as any seen segment not
-// delivered (F-222), an acceptance within it keeping the row as still
-// arriving and listing nothing, and an acceptance past it drops the row
-// and lists its versions [the reviews' probes, run by go test -overlay].
+// error. The mark is held in memory until a rebuild during the session
+// ends; one that fails, or whose listing fails, leaves it for the next, and
+// one under S4-7 lists nothing, the row keeping J35's mark instead, in
+// memory too (decisions J65 and J66 of 2026-12-19). What a restart loses of
+// both marks, accepted's HeldUnlisted mark keeps: step 5 saves it before
+// the seen set changes, and the Open after a Close or the end of the
+// acceptance's context before its rebuild ends, a crash, or a restart while
+// S4-7 holds, lists each row its tree does not hold, or hides it while S4-7
+// holds (relistAtOpen; findings j59-mark-lost-on-cancel-or-close of the
+// review of the fix6 round, j59-quit-during-accept-rebuild-unlisted of the
+// fitness review of 2026-12-19 and j65-s47-restart-unlisted of the review
+// of the fix7 round; decision J78).
 func (v *Vault) markHeld() bool {
 	held := len(v.cache.only) > 0
 	v.seen.each(func(r *seenRow) {
-		if r.flags&(rowGone|rowUnmerged) == 0 {
+		if heldRow(r) {
 			r.flags |= rowHeld
 			held = true
 		}
@@ -2517,78 +2592,189 @@ func (v *Vault) markHeld() bool {
 // not report-only without being named somewhere, after a restart too
 // (finding j49-same-size-time-change-hidden-lost-at-restart of the review
 // of the accept fixes of 2026-12-15; the main Claude session's decision
-// J59 of 2026-12-19). Each such row stays, not gone, so its segment merges
-// again once a listing finds it delivered, and its entry stays until the
-// caller confirms it (AckAccepted). J35's in-memory mark (rowHidden),
-// which holds the session's views report-only meanwhile, is kept as a
-// second guard [judgement: it holds writes back while a passing read error
-// lasts, and the list names the row from the first view without it]. A
-// segment the list holds already is not added again, and one that finds no
-// room within the list's budget marks it Incomplete (decision J17). It
-// returns what it added, with that mark when it set it. While S4-7 holds
-// it saves nothing, accepted included, as question Q17 has it, and adds
-// nothing, with no error, and so when the list loads damaged or newer,
-// which starts S4-7 (noteLoad): rebuildInSession then publishes its view,
-// report-only through S4-7, and each such row keeps J35's mark, which
-// holds the views report-only once S4-7 ends too, until a later
-// acceptance, the one that ends S4-7 among them, drops the row and lists
-// its versions (dropsRow) or a merge reads it, so the session never locks
-// on the placeholder (findings listunread-damaged-accepted-locks-session
-// and listunread-saves-accepted-under-s4-7 of the review of the fix6
-// round; the main Claude session's decisions J65 and J66 of 2026-12-19).
-// Any other failed load, and a failed save, is returned with nothing
-// added; rebuildInSession then leaves the placeholder, and the rebuild is
-// due at the next refresh. The list is loaded whole while it is changed,
-// under the bound of history queries (holdBound), and only when such a row
-// is found: at the owner's cap one call allocated 6.22 MiB, 5.64 MiB of it
-// the load [measured: a scratch probe, not kept, darwin/arm64, Go 1.26.0],
-// the decoded list holding about 1.9 MiB (acceptBudget).
+// J59 of 2026-12-19). The same save clears accepted's HeldUnlisted mark,
+// every row the acceptance held being read or listed now, and a save is
+// made for that alone when the mark is set and no row is to be listed
+// (the main Claude session's decision J78 of 2026-12-26). Each such row
+// stays, not gone, so its segment merges again once a listing finds it
+// delivered, and its entry stays until the caller confirms it
+// (AckAccepted). J35's in-memory mark (rowHidden), which holds the
+// session's views report-only meanwhile, is kept as a second guard
+// [judgement: it holds writes back while a passing read error lasts, and
+// the list names the row from the first view without it]. A segment the
+// list holds already is not added again, and one that finds no room within
+// the list's budget marks it Incomplete (decision J17). It returns what it
+// added, with that mark when it set it. While S4-7 holds it saves nothing,
+// accepted included, as question Q17 has it, and adds nothing, with no
+// error, the HeldUnlisted mark staying as saved, and so when the list loads
+// damaged or newer, which starts S4-7 (noteLoad) and takes the mark as set:
+// rebuildInSession then publishes its view, report-only through S4-7, and
+// each such row keeps J35's mark, which holds the views report-only once
+// S4-7 ends too, until a later acceptance, the one that ends S4-7 among
+// them, drops the row and lists its versions (dropsRow) or a merge reads
+// it, so the session never locks on the placeholder (findings
+// listunread-damaged-accepted-locks-session and
+// listunread-saves-accepted-under-s4-7 of the review of the fix6 round; the
+// main Claude session's decisions J65 and J66 of 2026-12-19); after a
+// restart, the mark has the Open hide the row again (relistAtOpen;
+// decision J78). Any other failed load, and a failed save that would have
+// listed a row, is returned with nothing added; rebuildInSession then
+// leaves the placeholder, and the rebuild is due at the next refresh. A
+// failed save that only clears the mark is given wrapped in
+// errHeldMarkKept: every row the acceptance held was read, so the rebuilt
+// view leaves none out, rebuildInSession publishes it, and the mark, still
+// set, has the next Open list each row it cannot read, a superset
+// [judgement: no rebuild again for a mark that can only list more]. The
+// list is loaded whole while it is changed, under the bound of history
+// queries (holdBound), and only when such a row is found or the mark is
+// set: at the owner's cap one call allocated 6.22 MiB, 5.64 MiB of it the
+// load [measured: a scratch probe, not kept, darwin/arm64, Go 1.26.0], and
+// one that only clears the mark 6.10 MiB, the smallest of five runs
+// [measured: the mark design's probe zz_cost_cap_test.go, not kept,
+// darwin/arm64, Go 1.26.0], the decoded list holding about 1.9 MiB
+// (acceptBudget).
 func (v *Vault) listUnread() (AcceptResult, error) {
 	if v.ss.durableBad {
 		return AcceptResult{}, nil
 	}
-	var unread []state.AcceptedSegment
-	v.seen.each(func(r *seenRow) {
-		if r.flags&rowHeld != 0 && r.unmerged() {
-			unread = append(unread, state.AcceptedSegment{ObjectID: r.id, Tag: v.seen.tag(r), Seq: r.seq})
-		}
-	})
-	if len(unread) == 0 {
+	unread := func(r *seenRow) bool { return r.flags&rowHeld != 0 && r.unmerged() }
+	if !v.anyRow(unread) && !v.ss.heldUnlisted {
 		return AcceptResult{}, nil
 	}
 	defer v.holdBound()()
 	acc, err := v.ss.dir.LoadAccepted()
 	if err != nil {
 		// A list damaged or newer starts S4-7, and noteLoad gives no error
-		// then: nothing is saved, as above.
+		// then, taking the mark as set: nothing is saved, as above.
 		return AcceptResult{}, v.noteLoad("accepted", err)
 	}
-	add := make(map[[16]byte]bool, len(unread))
-	for _, u := range unread {
-		add[u.ObjectID] = true
+	res := v.listRows(acc, unread)
+	if len(res.Unknown) == 0 && !res.Incomplete && !acc.HeldUnlisted {
+		v.ss.heldUnlisted = false
+		return AcceptResult{}, nil
 	}
+	acc.HeldUnlisted = false
+	if err := v.ss.dir.SaveAccepted(acc); err != nil {
+		err = failed(fmt.Errorf("engine: saving accepted: %w", err), false)
+		if len(res.Unknown) == 0 && !res.Incomplete {
+			// Only the mark failed to clear (decision J78) [judgement].
+			return AcceptResult{}, fmt.Errorf("%w: %w", errHeldMarkKept, err)
+		}
+		return AcceptResult{}, err
+	}
+	v.ss.heldUnlisted = false
+	return res, nil
+}
+
+// errHeldMarkKept wraps a failed save of accepted that would only have
+// cleared its HeldUnlisted mark (listUnread): every row the acceptance held
+// was read, or is listed already, so the rebuilt view leaves none out
+// unlisted, and rebuildInSession publishes it all the same, giving the
+// error after it, as AcceptFolder does once its closing pass has run; the
+// mark stays set, and the next Open lists each row its tree does not hold,
+// a superset [judgement: no rebuild again for a mark that can only list
+// more] (the main Claude session's decision J78 of 2026-12-26).
+var errHeldMarkKept = errors.New("engine: the mark of the rows an acceptance held could not be cleared")
+
+// anyRow reports whether a row of the seen set is one pick reports.
+func (v *Vault) anyRow(pick func(r *seenRow) bool) bool {
+	found := false
+	v.seen.each(func(r *seenRow) {
+		found = found || pick(r)
+	})
+	return found
+}
+
+// listRows adds to acc, as segments of unknown versions with their tags
+// and sequence numbers, the rows of the seen set that pick reports and acc
+// does not list yet, in the seen set's order, within the list's budget of
+// segments, past which it marks acc Incomplete (decision J17), and returns
+// what it added, with that mark when it set it (listUnread, relistAtOpen).
+// It walks the seen set, holding no list of every such row: what it holds
+// beside acc is a set of the segments acc lists, at most the budget's 8,192
+// and those it adds, and what it adds [judgement: so an Open whose tree
+// holds none of the seen set's rows holds no more than the budget].
+func (v *Vault) listRows(acc *state.Accepted, pick func(r *seenRow) bool) AcceptResult {
+	listed := make(map[[16]byte]bool, len(acc.Unknown))
 	for _, x := range acc.Unknown {
-		delete(add, x.ObjectID)
+		listed[x.ObjectID] = true
 	}
 	var res AcceptResult
 	budget := v.o.acceptBudget()
-	for _, u := range unread {
+	v.seen.each(func(r *seenRow) {
+		if !pick(r) || listed[r.id] {
+			return
+		}
 		switch {
-		case !add[u.ObjectID]:
 		case len(acc.Unknown) < budget.unknown:
+			listed[r.id] = true
+			u := state.AcceptedSegment{ObjectID: r.id, Tag: v.seen.tag(r), Seq: r.seq}
 			acc.Unknown = append(acc.Unknown, u)
-			res.Unknown = append(res.Unknown, AcceptedSegment{ObjectID: wire.ObjectID(u.ObjectID), Tag: u.Tag, Seq: u.Seq})
+			res.Unknown = append(res.Unknown, AcceptedSegment{ObjectID: r.id, Tag: u.Tag, Seq: u.Seq})
 		case !acc.Incomplete:
 			acc.Incomplete, res.Incomplete = true, true
 		}
+	})
+	return res
+}
+
+// relistAtOpen is what Open does, once its tree is made and its listing
+// has merged what it could, when accepted's HeldUnlisted mark is set, or
+// accepted cannot be read, damaged or newer, which takes the mark as set
+// (sessionState.heldUnlisted): an acceptance began to reset the seen set
+// and no rebuild has listed the rows its tree held that it could not read,
+// because a Close or the end of the acceptance's context cut it short, the
+// process stopped, or S4-7 held. Open knows no longer which rows the tree
+// from before the acceptance held, so it takes every row of the seen set,
+// not gone, that its own tree does not hold (seenRow.unmerged), a
+// superset: besides the rows the acceptance held, it takes the rows that a
+// rebuild or a merge could not read before it, which a rebuild leaves out
+// of the view as question Q26's residual has it [judgement: listing those
+// too names segments whose versions are out of the view, and loses
+// nothing]. While S4-7 holds, nothing is saved (question Q17): each such
+// row is hidden (rowHidden), so that the verdict holds every view
+// report-only and Status names it, the mark staying set, and the
+// acceptance that ends S4-7 drops each hidden row not delivered and lists
+// its versions (dropsRow), or marks it held and lists it if its rebuild
+// cannot read it (markHeld, listUnread). Otherwise each such row is listed
+// in accepted as a segment of unknown versions, with its tag and sequence
+// number, within the list's budget (listRows), and the mark cleared, in
+// one save, two copies, before Open publishes its view; a failed save is
+// returned, and Open fails, as for its other saves (design 6.3), the mark
+// staying for the next Open. A row listed so stays, not gone: it merges
+// again once a listing finds its segment delivered, and its entry stays
+// until the caller confirms it (the main Claude session's decision J78 of
+// 2026-12-26; findings j59-mark-lost-on-cancel-or-close,
+// j59-quit-during-accept-rebuild-unlisted and j65-s47-restart-unlisted).
+func (v *Vault) relistAtOpen(now time.Time) error {
+	if !v.ss.heldUnlisted {
+		return nil
 	}
-	if len(res.Unknown) == 0 && !res.Incomplete {
-		return AcceptResult{}, nil
+	if v.ss.durableBad {
+		hid := false
+		v.seen.each(func(r *seenRow) {
+			if r.unmerged() {
+				r.flags |= rowHidden
+				hid = true
+			}
+		})
+		if hid {
+			v.rejudge(now)
+		}
+		return nil
 	}
+	defer v.holdBound()()
+	acc, err := v.ss.dir.LoadAccepted()
+	if err != nil {
+		return failed(fmt.Errorf("engine: loading accepted: %w", err), true)
+	}
+	v.listRows(acc, (*seenRow).unmerged)
+	acc.HeldUnlisted = false
 	if err := v.ss.dir.SaveAccepted(acc); err != nil {
-		return AcceptResult{}, failed(fmt.Errorf("engine: saving accepted: %w", err), false)
+		return failed(fmt.Errorf("engine: saving accepted: %w", err), false)
 	}
-	return res, nil
+	v.ss.heldUnlisted = false
+	return nil
 }
 
 // heldIn returns the object ids of the rows of shard b of the seen set

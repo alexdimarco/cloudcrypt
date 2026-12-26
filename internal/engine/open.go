@@ -174,6 +174,16 @@ func (u *Unlocker) check() error {
 //     release state that the last whole full listing gave, its set and its
 //     mode (the main Claude session's decision G1 of 2026-12-15), and a
 //     tree from the cache is merged with it (catchUp).
+//  9. When accepted's HeldUnlisted mark is set, as an acceptance that a
+//     Close, the end of its caller's context or a crash cut short between
+//     its step 5 and its rebuild's listing leaves it, or accepted loaded
+//     damaged or newer, which takes the mark as set: each row of the seen
+//     set the tree does not hold is listed in accepted as a segment of
+//     unknown versions and the mark cleared, in one save, a failed save
+//     stopping Open as its other saves do (design 6.3); or, while S4-7
+//     holds, each such row is hidden, nothing being saved, so that the view
+//     Open publishes is report-only and Status names it (relistAtOpen; the
+//     main Claude session's decision J78 of 2026-12-26).
 //
 // A failure of the history file that the catch-up of step 7 or the merges
 // of step 8 meet is recorded as Status.LastStateWriteFailure, and holds back
@@ -1128,7 +1138,10 @@ func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha
 	// (step 7); the clean-up of facts files (step 8); then a full listing
 	// of log/ and packs/, which
 	// classifies what it reads by the keys this pass found current, and
-	// merges what it admits (step 9). Open publishes once, at its end.
+	// merges what it admits (step 9); and, when accepted's HeldUnlisted mark
+	// is set, the listing, or under S4-7 the hiding, of each row the tree
+	// does not hold (relistAtOpen; decision J78). Open publishes once, at
+	// its end.
 	v.anchors = res.anchors
 	v.seen = ss.seen
 	v.stopped = map[wire.ObjectID]string{}
@@ -1184,6 +1197,16 @@ func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha
 		return nil, err
 	}
 	v.tree = t
+	// An acceptance that a quit, a cancel or a crash cut short left
+	// accepted's HeldUnlisted mark: each row this Open's tree does not hold
+	// is listed in accepted before the view is published, or, while S4-7
+	// holds, hidden until the acceptance that ends it (relistAtOpen; the
+	// main Claude session's decision J78 of 2026-12-26). A failed save of
+	// the list stops Open, as Open's other saves do (design 6.3).
+	if err := v.relistAtOpen(op.now); err != nil {
+		v.abandon()
+		return nil, err
+	}
 	v.publishView(v.tree)
 	v.publishKeys(res)
 	return v, nil
@@ -1239,6 +1262,14 @@ type sessionState struct {
 	// session's decision on finding damaged-anchors-old-key-keychain of the
 	// third fix round of the review of slice 4's part A).
 	anchorsLost bool
+	// heldUnlisted is accepted's HeldUnlisted mark as this session last
+	// read or saved it: an acceptance has begun to reset the seen set, and
+	// rows whose records the tree from before it held may have left the
+	// view unlisted (state.Accepted.HeldUnlisted). An accepted that loaded
+	// damaged or of a newer schema gives no mark to read, so the mark is
+	// taken as set, failing closed (the main Claude session's decision J78
+	// of 2026-12-26).
+	heldUnlisted bool
 	// seen is the seen set as the 256 seen/xx files loaded, each row
 	// unmerged until the tree holds its records, and seenTags seen/tags as
 	// loaded, then as last saved (the plan's 2.3 and 2.5). A shard that
@@ -1399,7 +1430,10 @@ func loadState(d stateDir) (*sessionState, error) {
 	if err := note("refused", true, err); err != nil {
 		return nil, err
 	}
-	_, err = d.LoadAccepted()
+	acc, err := d.LoadAccepted()
+	// Only the mark is kept of the list (relistAtOpen); one that cannot be
+	// read, damaged or newer, is taken as set (decision J78).
+	ss.heldUnlisted = acc != nil && acc.HeldUnlisted || errors.Is(err, state.ErrDamaged) || errors.Is(err, state.ErrNewer)
 	if err := note("accepted", true, err); err != nil {
 		return nil, err
 	}

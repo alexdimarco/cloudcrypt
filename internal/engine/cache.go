@@ -665,7 +665,14 @@ func (v *Vault) heldMissing() bool {
 // refresh tries again at once, as after an error of an acceptance's step 6
 // (decisions J59 and J34) [judgement: a save that keeps failing, as on a
 // full disk, has each refresh rebuild again, the cost decision G6 avoids
-// for the history file]. A time of the failure ahead of
+// for the history file]. The listing's save also clears accepted's
+// HeldUnlisted mark, which an acceptance's step 5 saved, and the listing
+// makes a save for that alone when the mark is set and no row is to be
+// listed; a failed save that only clears the mark keeps the rebuilt view,
+// which leaves out no row the acceptance held unlisted, and is given after
+// it is published, wrapped in errHeldMarkKept, the mark staying set for
+// the next Open (listUnread; the main Claude session's decision J78 of
+// 2026-12-26). A time of the failure ahead of
 // now, after the clock went back, is set to now first (design 6.4). It
 // reports whether it published a view.
 func (v *Vault) rebuildInSession(ctx context.Context, now time.Time, wait bool) (published bool, listed AcceptResult, err error) {
@@ -702,7 +709,16 @@ func (v *Vault) rebuildInSession(ctx context.Context, now time.Time, wait bool) 
 	// nothing and publishes (decisions J65 and J66). A failure leaves the
 	// placeholder, each row keeping its mark, and the rebuild due at the
 	// next refresh, with no wait (decision J34).
-	if listed, err = v.listUnread(); err != nil {
+	listed, err = v.listUnread()
+	// A failed save that would only have cleared accepted's HeldUnlisted
+	// mark keeps the rebuilt view, and is given after it is published
+	// (errHeldMarkKept; the main Claude session's decision J78 of
+	// 2026-12-26).
+	var kept error
+	if errors.Is(err, errHeldMarkKept) {
+		kept, err = err, nil
+	}
+	if err != nil {
 		v.dropRebuild(now, err)
 		v.rebuildFailed = time.Time{}
 		return published, AcceptResult{}, err
@@ -726,7 +742,7 @@ func (v *Vault) rebuildInSession(ctx context.Context, now time.Time, wait bool) 
 		}
 	})
 	v.publishView(v.tree)
-	return true, listed, nil
+	return true, listed, kept
 }
 
 // unpublishTree lets go of the session's tree before it is rebuilt (the
