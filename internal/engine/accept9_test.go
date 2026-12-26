@@ -512,22 +512,40 @@ func TestAcceptKeptUnreadRowStaysReportOnly(t *testing.T) {
 // version, PendingAccepted gives it, after a reopen too, and past the grace
 // the plan drops nothing and the version is still pending. When the write
 // of a seen/xx file that follows that save of accepted fails, as a crash
-// there, sb's version is pending after a reopen all the same. F-129 (the
-// version ids listed) is the closest rule; F-226, accepting the folder,
-// stays in ci/rules-later.txt until slice 6 (decision Q7).
+// there, sb's version is pending after a reopen all the same. A third case
+// crashes at the first seen/xx write after the acceptance's first save of
+// accepted, step 5's, which since decision J78 holds the HeldUnlisted mark
+// and not sb's version, a point the second case reached before that
+// decision and no longer reaches (finding j36-test-change-drops-crash-point
+// of the check of the durable mark; decision J79 of 2026-12-26): sb's
+// seen/xx file is still damaged then, so after a reopen S4-7 holds, the view
+// is report-only, and the next acceptance lists sb's version, which past
+// the grace is still pending. F-129 (the version ids listed) is the
+// closest rule; F-226, accepting the folder, stays in ci/rules-later.txt
+// until slice 6 (decision Q7).
 //
 // Rules: F-129.
 // Break it by: in resetSeen, write a damaged seen/xx file again without
 // listing the candidates restoreShard could not restore, as before
-// decision J36 (sb's version is named nowhere, and no save of accepted
-// that lists it comes before a seen/xx file's write).
+// decision J36 (the first two cases fail: sb's version is named nowhere,
+// and no save of accepted that lists it comes before a seen/xx file's
+// write); or, in acceptedList, leave unlisted a candidate of a damaged
+// seen/xx file that is not present (the third case fails: the next
+// acceptance, whose step 5 finds sb gone, does not list its version).
 func TestAcceptListsCandidateStep6CannotRestore(t *testing.T) {
-	for _, crash := range []bool{false, true} {
-		name := "no crash"
-		if crash {
-			name = "a crash at the seen/xx write after accepted"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		// crash fails the first seen/xx write after accepted is saved
+		// listing sb's version, or, with early, after the acceptance's
+		// first save of accepted, whatever it lists.
+		crash, early bool
+	}{
+		{name: "no crash"},
+		{name: "a crash at the seen/xx write after accepted", crash: true},
+		{name: "a crash at the first seen/xx write after step 5's save of accepted", crash: true, early: true},
+	} {
+		crash := c.crash
+		t.Run(c.name, func(t *testing.T) {
 			a := newAcceptFixture(t, "accept lists a candidate step 6 cannot restore")
 			sa := a.tv.segmentOf(a.k1, 2, 1, [32]byte{}, folderPut(2, 1, 1))
 			sb := a.tv.segmentOf(a.k1, 2, 2, sha256Of(sa), folderPut(2, 2, 2))
@@ -545,7 +563,7 @@ func TestAcceptListsCandidateStep6CannotRestore(t *testing.T) {
 				t.Fatalf("setup: the plan drops %+v and lists damaged %+v; want nothing dropped and sb's seen/xx damaged", p.Missing, p.Damaged)
 			}
 			var mu sync.Mutex
-			removed, saved, failedWrite := false, false, false
+			removed, saved, failedWrite, before := false, false, false, false
 			// listsSB reports whether accepted, as last saved, lists sb's
 			// version: the crash comes at the seen/xx write that follows
 			// that save, an acceptance's first save of accepted, at step
@@ -566,8 +584,8 @@ func TestAcceptListsCandidateStep6CannotRestore(t *testing.T) {
 					}
 				case call == "SaveAccepted":
 					saved = true
-				case crash && saved && !failedWrite && call == "SaveSeenShard" && listsSB():
-					failedWrite = true
+				case crash && saved && !failedWrite && call == "SaveSeenShard" && (c.early || listsSB()):
+					failedWrite, before = true, !listsSB()
 					return fmt.Errorf("%w: a crash at the seen/xx write", errInjected)
 				}
 				return nil
@@ -582,6 +600,8 @@ func TestAcceptListsCandidateStep6CannotRestore(t *testing.T) {
 				t.Fatalf("no seen/xx file's write came after a save of accepted that lists sb's version (AcceptFolder gives %v)", err)
 			case crash && !errors.Is(err, errInjected):
 				t.Fatalf("AcceptFolder with the crash gives %v, want the failed write", err)
+			case c.early && !before:
+				t.Fatal("the crash came after a save of accepted that lists sb's version, not before it, so this case does not hold")
 			case !crash && err != nil:
 				t.Fatalf("AcceptFolder: %v", err)
 			case !crash && !listsVersion(r, vb):
@@ -593,13 +613,27 @@ func TestAcceptListsCandidateStep6CannotRestore(t *testing.T) {
 					t.Errorf("%s: PendingAccepted gives %+v (%v), without sb's version", when, pend.Versions, err)
 				}
 			}
-			pending("after the acceptance")
-			a.v.Close()
-			a.o.openDir = nil
-			a.open()
-			pending("after a reopen")
-			if crash {
-				a.acceptOK(a.plan())
+			if c.early {
+				// sb's seen/xx file is still damaged: S4-7 holds after a reopen,
+				// and the acceptance that ends it lists sb's version.
+				a.v.Close()
+				a.o.openDir = nil
+				a.open()
+				if !a.v.Snapshot().ReportOnly() || !hasStop(a.v.Status(), StopStateDamaged) {
+					t.Errorf("after a reopen: report-only %v, StopStateDamaged %v; want both, sb's seen/xx file being still damaged", a.v.Snapshot().ReportOnly(), hasStop(a.v.Status(), StopStateDamaged))
+				}
+				if r := a.acceptOK(a.plan()); !listsVersion(r, vb) {
+					t.Errorf("the next acceptance lists %+v, without sb's version, whose segment left the folder", r.Versions)
+				}
+			} else {
+				pending("after the acceptance")
+				a.v.Close()
+				a.o.openDir = nil
+				a.open()
+				pending("after a reopen")
+				if crash {
+					a.acceptOK(a.plan())
+				}
 			}
 			a.clock.Advance(a.o.Limits.Grace + time.Hour)
 			mustRefresh(t, a.v)
