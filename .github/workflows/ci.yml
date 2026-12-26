@@ -44,12 +44,22 @@ jobs:
   test:
     name: ${{ matrix.os }}, Go ${{ matrix.go }}
     runs-on: ${{ matrix.os }}
-    # Estimated [judgement]: about 16 minutes with the newest Go, the fuzz
-    # smoke of 25 targets about 14 of them, and about 2 with the oldest. At
-    # 21 targets the newest Go's jobs took 12 to 13 minutes on all three
+    # Estimated [judgement]: 39 to 55 minutes with the newest Go, the fuzz
+    # smoke of 25 targets about 14 of them, and 25 to 41 with the oldest,
+    # the tests now taking most of it. On 2026-12-19, on an Apple M4 Max
+    # with -p 2, go test ./... took 437 s (commit 9c8a1c5), and the race
+    # detector's runs of internal/engine and internal/tree 473 s and 508 s.
+    # Under the race detector this workflow ran M1's engine and format
+    # tests 3.2 and 5.4 times slower than that Mac (the race job's comment
+    # below); at those ratios, taken for runs without it too, the test step
+    # takes 23 to 39 minutes here, and at the higher one internal/engine
+    # alone, 341 to 713 s on builders' machines (the test step's comment
+    # below), would pass the step's 30 minutes per test binary. At 21
+    # targets the newest Go's jobs took 12 to 13 minutes on all three
     # systems, the fuzz smoke 11 to 12 of them (CI run 48384035456, commit
-    # aad2637).
-    timeout-minutes: 30
+    # aad2637). The limit of 60 minutes is the owner's answer of 2026-12-26
+    # (the main Claude session's decision J78), above the step's 30.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
