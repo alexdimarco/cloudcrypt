@@ -420,11 +420,14 @@ func caseRefusedCopies(r *caseRun) {
 // versions, on 6423297 and on J82's design alike [127.06 and 127.83 MiB].
 // The root cause, many one-batch merges into a tree of the year's scale,
 // of which the long session's leftovers (cause S1 of round 2's analysis)
-// are another case, is the owner's to decide (decision J83); a later
-// change that removes it makes the case checked, by taking out the marks
-// below.
+// are another case, was put to the owner (decision J83): asked whether
+// slice 4 should ship with this path and the others of that cause listed
+// as known gaps past Q3, their root cause left to the design round before
+// M3, the owner answered "ship" on 2026-12-27 (the main Claude session's
+// decision J85). A later change that removes the root cause makes the case
+// checked, by taking out the marks below.
 func caseRebuildCopies(r *caseRun) {
-	why := "the rebuild-copies case, reported only until the owner decides the root cause of finding in-session-rebuild-merges-renamed-one-at-a-time (decision J83)"
+	why := "the rebuild-copies case, reported only: a known gap past Q3 that the owner accepted for slice 4, the root cause of finding in-session-rebuild-merges-renamed-one-at-a-time left to the design round before M3 (decisions J83 and J85)"
 	for _, name := range []string{
 		"Open with the cache, and its catch-up",
 		"filling the inline-table cache to 8 MiB",
