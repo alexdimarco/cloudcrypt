@@ -269,9 +269,12 @@ var memCases = []memCase{
 //     refresh saves, merges and writes the cache; 64 iterations of the
 //     small files in progress beside a refresh's holds, and decision J50's
 //     mixed order, the 64 begun before the autosaved file's, both reported
-//     only; the history of 125,000 versions, read whole (decision J51's
-//     case); the churn of two files' iterations read in turn, and of one
-//     beside a lookup that derives another file's chain every 64 versions;
+//     only; the eight and the 64 following the M2 design's rule for M3
+//     (decision J80): each stopped as the refresh publishes its first
+//     view, and begun again on the newest view once it returns; the
+//     history of 125,000 versions, read whole (decision J51's case); the
+//     churn of two files' iterations read in turn, and of one beside a
+//     lookup that derives another file's chain every 64 versions;
 //     and one Version of the first version of the file of 500 chunks a
 //     version, which derives its chain, reported only;
 //   - save-accepted (decisions J48, J55 and J64): what one SaveAccepted of
@@ -839,6 +842,11 @@ type caseRun struct {
 	// cacheWrites counts the session's writes of the cache, and
 	// acceptedSaves and acceptedLoads its saves and loads of accepted.
 	cacheWrites, acceptedSaves, acceptedLoads atomic.Int64
+	// onPublish, when set, is called as each view is published, under the
+	// gate, on the goroutine that publishes it, before the sample there
+	// (hooked): the history case stops its History iterations through it
+	// as a refresh publishes its first view (caseHistory, restartAtView).
+	onPublish func()
 }
 
 // runCase runs case c of year y, prepared in dir, in this process.
@@ -921,7 +929,12 @@ func (r *caseRun) fail(format string, args ...any) {
 
 // hooked returns o with the engine's test seams sampling on r's recorder.
 func (r *caseRun) hooked(o Options) Options {
-	o.published = func(*Snapshot) { r.rec.hit("a view published", 4) }
+	o.published = func(*Snapshot) {
+		if f := r.onPublish; f != nil {
+			f()
+		}
+		r.rec.hit("a view published", 4)
+	}
 	o.countBatch = func(batchCounts) { r.rec.hit("a listing's batch, as it is saved", 4) }
 	o.countFolders = func(folderCounts) { r.rec.hit("a listing of the shard folders, as it ends", 1) }
 	o.histFault = func(gen [16]byte, write bool) error {

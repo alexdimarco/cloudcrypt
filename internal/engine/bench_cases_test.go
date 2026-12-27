@@ -531,7 +531,15 @@ func caseRebuild(r *caseRun) {
 // queries as built, with its own counts (tree.DeriveFacts) after each step.
 // The steps that measure the known limits decision J61 records, batches
 // beside holds and the derivation of large chunk lists, are reported only
-// (knownLimit); every other step is checked.
+// (knownLimit); every other step is checked. Its two steps that hold
+// History iterations through a refresh follow the M2 design's rule for M3,
+// which takes the snapshot again whenever a newer one is published (the
+// design's 1.4; the layout's LR-22): the iterations are stopped as the
+// refresh publishes its first view and begun again on the newest view once
+// it returns (restartAtView; the main Claude session's decision J80 of
+// 2026-12-26, on cause H1 of the analysis of this case at 1.2 million
+// versions: held through the refresh, the view the eight began on kept
+// 43.80 MiB of pages the refresh had copied [measured there]).
 func caseHistory(r *caseRun) {
 	if sc := r.y.scaled; sc != nil {
 		pol := defaultCachePolicy()
@@ -572,6 +580,33 @@ func caseHistory(r *caseRun) {
 		p.stop()
 		return n
 	}
+	// restartAtView has the History iterations *ps follow the M2 design's
+	// rule for M3 through the next refresh: it stops each as the refresh
+	// publishes its first view (onPublish), which comes after the
+	// refresh's first holds; the func it returns, called once the refresh
+	// has returned, begins them again on the newest view, as begin makes
+	// them, and reports whether a view was published. A refresh that
+	// publishes no view leaves them on the view they began on, still the
+	// newest. Each begun again starts at its first version: History cannot
+	// go on from a version on a newer view [repo: its API].
+	restartAtView := func(ps *[]pulled, begin func(s *Snapshot) []pulled) func() bool {
+		stopped := false
+		r.onPublish = func() {
+			r.onPublish = nil
+			r.logf("the bound as the refresh publishes its first view, before %d History iterations stop: %+v", len(*ps), r.v.bound.Facts())
+			for _, p := range *ps {
+				p.stop()
+			}
+			*ps, stopped = nil, true
+		}
+		return func() bool {
+			r.onPublish = nil
+			if stopped {
+				*ps = begin(r.v.Snapshot())
+			}
+			return stopped
+		}
+	}
 	merge := func(folder, what string) {
 		files, names := sideSegments(r.b, filepath.Join(r.dir, folder))
 		r.phase(fmt.Sprintf("merging %s, %d segments", what, len(files)), benchSampleEvery, func() {
@@ -598,18 +633,33 @@ func caseHistory(r *caseRun) {
 	// its first version, while a refresh saves a batch, merges its steps
 	// and writes the cache (more than an hour since the session began, and
 	// 2,000 segments merged since the cache was written), a batch of the
-	// session left for the refresh beside the small files' iterations.
+	// session left for the refresh beside the small files' iterations. The
+	// eight follow the M2 design's rule for M3 through the refresh: stopped
+	// as it publishes its first view, eight begun again on the newest view
+	// once it returns, within the phase (restartAtView).
 	first := min(2000, max(session.n-benchSessionBatch, 0))
 	var eight []pulled
-	r.phase("eight History iterations of the autosaved file begun", benchSampleEvery, func() {
-		s := r.v.Snapshot()
+	beginEight := func(s *Snapshot) []pulled {
+		var ps []pulled
 		for range 8 {
-			eight = append(eight, start(s, auto))
+			ps = append(ps, start(s, auto))
 		}
+		return ps
+	}
+	r.phase("eight History iterations of the autosaved file begun", benchSampleEvery, func() {
+		eight = beginEight(r.v.Snapshot())
 	})
 	facts("eight Histories begun")
 	written := r.cacheWrites.Load()
-	r.phase(fmt.Sprintf("a refresh merging %d segments an hour on, beside the eight", first), benchSampleEvery, func() { arrive(first, 61*time.Minute) })
+	r.phase(fmt.Sprintf("a refresh merging %d segments an hour on, beside the eight", first), benchSampleEvery, func() {
+		again := restartAtView(&eight, beginEight)
+		arrive(first, 61*time.Minute)
+		if again() {
+			r.logf("the eight begun again on the newest view: %+v", r.v.bound.Facts())
+		} else {
+			r.logf("that refresh published no view: the eight kept the view they began on")
+		}
+	})
 	pol := r.o.cachePolicy()
 	r.logf("that refresh wrote the cache: %v (the write policy: %d segments merged since the last write, not within %v of it)", r.cacheWrites.Load() > written, pol.afterRefresh, pol.within)
 	facts("after that refresh")
@@ -619,20 +669,30 @@ func caseHistory(r *caseRun) {
 	eight = nil
 
 	// 64 History iterations of small files in progress beside a refresh's
-	// holds, each then read to its end: their batches stand beside every
-	// hold of the refresh, up to the whole limit (decision J61 (a)).
+	// holds, each then read to its end: their batches stand beside the
+	// holds the refresh makes before it publishes its first view, up to
+	// the whole limit (decision J61 (a)); then, by the M2 design's rule for
+	// M3, they are stopped and begun again on the newest view
+	// (restartAtView).
 	merge(yearSmall, fmt.Sprintf("%d small files of %d versions each", benchSmallHistories, r.y.smallHistory))
 	beside := fmt.Sprintf("%d History iterations of small files begun, then a refresh's holds beside their batches, then each read whole", benchSmallHistories)
 	r.knownLimit(beside, "batches beside holds (decision J61 (a))")
-	r.phase(beside, benchSampleEvery, func() {
-		s := r.v.Snapshot()
+	beginSmall := func(s *Snapshot) []pulled {
 		var ps []pulled
 		for i := range benchSmallHistories {
 			ps = append(ps, start(s, small(i)))
 		}
+		return ps
+	}
+	r.phase(beside, benchSampleEvery, func() {
+		ps := beginSmall(r.v.Snapshot())
 		r.logf("the bound, the %d begun: %+v", benchSmallHistories, r.v.bound.Facts())
+		again := restartAtView(&ps, beginSmall)
 		arrive(benchSessionBatch, time.Minute)
 		r.logf("the bound, after the refresh beside them: %+v", r.v.bound.Facts())
+		if again() {
+			r.logf("the bound, the %d begun again on the newest view: %+v", benchSmallHistories, r.v.bound.Facts())
+		}
 		total := 0
 		for _, p := range ps {
 			total += drain(p)
