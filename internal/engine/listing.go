@@ -687,8 +687,9 @@ type listFacts struct {
 // buildFirst), which is finished once log/ is listed, before the sentinel
 // judges, so that the presence checks of packs/ and the orphan clock read
 // the tree it builds (finishFirst; the main Claude session's decision J80
-// of 2026-12-26); a listing of log/ that stops leaves every row unmerged
-// (dropFirst).
+// of 2026-12-26), as do an Open's whose step 7 took no cache and kept its
+// rebuild's Builder open (buildAtOpen; decision J82 of 2026-12-27); a
+// listing of log/ that stops leaves every row unmerged (dropFirst).
 //
 // Once log/ is listed, before packs/ is, the sentinel judges the seen set
 // (lister.judge; the plan's 3.2 step 3, built in its sub-step 8), and its
@@ -762,9 +763,15 @@ func (v *Vault) listFolder(ctx context.Context, now time.Time, atOpen bool, asid
 			// A first sync's tree is built once the listing of log/ ends,
 			// before the sentinel, the presence checks and the orphan
 			// clock read the tree (finishFirst; the main Claude session's
-			// decision J80 of 2026-12-26).
+			// decision J80 of 2026-12-26), and so is the tree of an Open
+			// that took no cache (decision J82 of 2026-12-27); the
+			// segments of location-0x03 entries that its kept heads name
+			// are then the ones to check, their times kept (needSegs).
 			if err == nil {
-				err = l.v.finishFirst()
+				start := l.v.tree
+				if err = l.v.finishFirst(); err == nil && l.v.tree != start {
+					l.needSegs(l.v.tree)
+				}
 			}
 		}
 		if err != nil {

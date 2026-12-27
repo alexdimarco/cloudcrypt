@@ -158,10 +158,14 @@ func (u *Unlocker) check() error {
 //     the seen set not dropped, with the history file cut back to the
 //     length the cache names, and the rows it lacks merged (loadCache,
 //     catchUp); or else rebuilt, each segment of the seen set read again
-//     (rebuild; the plan's 3.1 step 7 and 3.4); then the other generations
-//     of the history file are removed (treeAtOpen). The facts files that no
-//     row of the seen set names, and that are not own, are removed
-//     (cleanFacts; the plan's 3.1 step 8).
+//     (the plan's 3.1 step 7 and 3.4): by a tree.Builder that step 8's
+//     listing keeps open (buildAtOpen; the main Claude session's decision
+//     J82 of 2026-12-27), or, while timers holds a spell of roots past the
+//     share over a seen set that holds a row, by a rebuild finished here
+//     (rebuild); then the other generations of the history file are
+//     removed (treeAtOpen). The facts files that no row of the seen set
+//     names, and that are not own, are removed (cleanFacts; the plan's 3.1
+//     step 8).
 //  8. A full listing of log/ and packs/, one shard folder at a time, which
 //     reads, identifies and classifies each file of log/, and merges the
 //     segments admitted under a current key, saved in the seen set first
@@ -183,7 +187,13 @@ func (u *Unlocker) check() error {
 //     the tree (firstsync.go; the main Claude session's decision J80 of
 //     2026-12-26); a failure of the history file that the Builder meets is
 //     recorded, the tree the listing started from kept and every row left
-//     unmerged, so that the first refresh rebuilds, as below.
+//     unmerged, so that the first refresh rebuilds, as below. When step 7
+//     takes no cache, its rebuild's Builder is that Builder, kept open
+//     through the listing, but while timers holds a spell of roots past the
+//     share over a seen set that holds a row (buildAtOpen; the main Claude
+//     session's decision J82 of 2026-12-27); over a seen set that held a row
+//     as step 7 began, a failure of the history file that it meets fails
+//     Open, as a failed rebuild at step 7 does.
 //  9. When accepted's HeldUnlisted mark is set, as an acceptance that a
 //     Close, the end of its caller's context or a crash cut short between
 //     its step 5 and its rebuild's listing leaves it, or accepted loaded
@@ -206,7 +216,11 @@ func (u *Unlocker) check() error {
 // main Claude session's decision G7 of 2026-12-15). Only when settling the
 // release state of the view Open publishes fails to read the history file
 // does Open rebuild the tree into a new generation before it publishes
-// (rebuildAtOpen) [judgement].
+// (rebuildAtOpen) [judgement]. With no cache to use there is no cached tree
+// to publish: a failure of the history file that step 7's Builder meets
+// over a seen set that held a row, at step 7, in step 8's listing or as it
+// is finished, fails Open (errBuildAtOpen; decision J82), and only a first
+// sync's is recorded, as step 8 says.
 //
 // Open publishes one view, at its end. Status lists the stops that hold.
 func Open(ctx context.Context, s store.Store, u Unlocker, o Options) (*Vault, error) {
@@ -1187,10 +1201,16 @@ func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha
 	}
 	// A first sync, whose seen set is empty, builds its tree in one pass
 	// from what the listing admits (firstsync.go; the main Claude session's
-	// decision J80 of 2026-12-26).
+	// decision J80 of 2026-12-26), and so does an Open whose step 7 took no
+	// cache, with the Builder that step 7 kept open (buildAtOpen; decision
+	// J82 of 2026-12-27); startFirst makes one for a first sync over a
+	// cache of no segment.
 	v.startFirst()
 	if _, err := v.refreshFolder(op.ctx, op.now, true, nil); err != nil {
-		if !errors.Is(err, tree.ErrStore) {
+		// A tree built in one pass over a seen set that held a row, which
+		// met a failure of the history file, fails Open, as a failed rebuild
+		// at step 7 does (errBuildAtOpen; decision J82 of 2026-12-27).
+		if !errors.Is(err, tree.ErrStore) || errors.Is(err, errBuildAtOpen) {
 			v.abandon()
 			return nil, err
 		}

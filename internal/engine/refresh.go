@@ -475,7 +475,9 @@ var errOverlayHeld = errors.New("engine: the tree's overlay is held at its bound
 //     publishes once at its end. When a step brings the tree's overlay to
 //     tree.OverlayCap, the tree spills it to the history file and the
 //     spilled tree is published too (layout 2.2, LR-4). At Open during a
-//     first sync, whose seen set was empty as the listing began, the
+//     first sync, whose seen set was empty as the listing began, or at an
+//     Open whose step 7 took no cache and kept its Builder open (decision
+//     J82 of 2026-12-27), the
 //     segments go to the first sync's Builder instead, and no step is
 //     merged (buildFirst; the main Claude session's decision J80 of
 //     2026-12-26).

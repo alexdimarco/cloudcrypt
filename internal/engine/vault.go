@@ -328,8 +328,29 @@ type Vault struct {
 	hist    *sessionStore
 	// first is the first sync's Builder while Open's listing of log/ runs
 	// over a seen set that was empty as it began, nil otherwise
-	// (firstsync.go; the main Claude session's decision J80 of 2026-12-26).
+	// (firstsync.go; the main Claude session's decision J80 of 2026-12-26),
+	// and, since its decision J82 of 2026-12-27, the Builder of step 7 kept
+	// open through that listing when no cache could be used (buildAtOpen).
 	first *firstBuild
+	// unbuilt is set once a first sync's build met a failure of the history
+	// file (buildFirst, finishFirst): the tree is the one Open's listing
+	// started from, which holds none of the seen set's rows, so the orphan
+	// clock does not read it (lister.tickOrphans, Vault.settled), keeping
+	// the times timers gave, until a rebuild makes the tree of the seen set
+	// (Vault.rebuild; decision J82, on finding failed-build-resets-orphan-times
+	// of the review of J80's build). Only a rebuild clears it, so it rests on
+	// a precondition: the session's first refresh rebuilds only while
+	// rebuildDue holds, the current generation of the history file marked
+	// failed (sessionStore.failed). The store marks it at every failed read
+	// or append it gives the Builder (sessionStore.note); the failures that
+	// it would not mark, which only a Builder's own checks of what the store
+	// gave back or a block that passed state.Log's CRC-32C and does not
+	// decode could give, a bug or damage the check missed, are marked where
+	// unbuilt is set, so that the precondition holds by construction, a line
+	// that changes nothing where the store marked the failure (finding
+	// unbuilt-cleared-only-by-rebuild of the adversarial check of J82's
+	// design, its optional line).
+	unbuilt bool
 	// bound bounds the chain derivations of the history queries of every
 	// view of the session, older ones included, and the batches of views
 	// History makes from them (tree.DeriveBound; the slice 4 plan's note of

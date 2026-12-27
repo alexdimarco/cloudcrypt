@@ -588,6 +588,20 @@ func missingPackRenamed(t *testing.T) {
 // full listing on, the segments to check being taken from the tree as each
 // full listing begins [judgement].
 //
+// *(Note beside the original, 2026-12-27, by an agent for the main Claude
+// session: beside the paragraph above, after the main Claude session's
+// decision J82 of 2026-12-27 and note inline-presence-delay-confirmed of
+// the adversarial check of its design. A first sync's own tree now gives
+// the segments to check once its listing of log/ ends (needSegs), so they
+// are checked from the listing after that Open, as it lists their shard
+// folders, sooner than the next full listing; and the segments of the
+// tree of an Open whose cache is refused, which that Open builds in one
+// pass, are checked so too, from the next listing that lists their shard
+// folders, not at that Open, their times kept
+// (TestInlineTimesKeptAtOpenThatBuilds). No step of this test rests on
+// when the first check comes, and it passes as it was; only this comment
+// changed, for the owner's list of changed tests.)*
+//
 // Rules: F-023, F-188.
 // Break it by: check the segments of location-0x03 entries only when Read
 // finds one missing (the steps before the Read fail); or keep the time of a

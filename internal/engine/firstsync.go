@@ -14,6 +14,7 @@ import (
 	"maps"
 	"slices"
 
+	"github.com/alexdimarco/cloudcrypt/internal/format"
 	"github.com/alexdimarco/cloudcrypt/internal/tree"
 	"github.com/alexdimarco/cloudcrypt/internal/wire"
 )
@@ -65,26 +66,127 @@ import (
 // older cache, and removes the generation of the history file the Builder
 // wrote (removeOldHistory).
 
-// firstBuild is what Open keeps of a first sync while its listing of log/
-// runs: the Builder, made as the first segment is given to it, how many
-// segments it took, and whether an Add failed to write the history file,
-// after which it is let go and takes no segment.
+// The same one pass at an Open that rebuilds (the main Claude session's
+// decision J82 of 2026-12-27, finding cut-first-sync-resumes-one-at-a-time
+// of the review of J80's build): when step 7 can use no cache, its rebuild's
+// Builder is kept open through Open's listing rather than finished before it
+// (buildAtOpen), so a first sync cut short after its first batch was saved,
+// and an Open whose cache was refused or lost, build their tree in one pass
+// too, the segments of the seen set first and then those the listing
+// admits. Not while timers holds a spell of roots past the share over a seen
+// set that holds a row: the orphan clock's first run then reads the record
+// of the roots of the tree the listing starts from (decisions G2 and G20, as
+// J80 changes G20), which only a finished rebuild gives, so step 7 rebuilds
+// as before and the listing merges one batch at a time. A seen set that held
+// a row as step 7 began is a device that held a tree, or whose first sync
+// was cut: a failure of the history file that its Builder meets, at step 7,
+// in the listing or at Finish, fails Open, as a failed rebuild at step 7
+// does, with step 7's own error, or after step 7 wrapped in errBuildAtOpen,
+// rather than publish a view that holds none of the vault or a part of it;
+// the next Open builds again. The tree the listing starts from holds no
+// segment, as a first sync's, and the orphan clock does not read it after a
+// first sync's build failed (Vault.unbuilt).
+
+// firstBuild is what Open keeps of a tree it builds in one pass while its
+// listing of log/ runs: the Builder, made as the first segment is given to
+// it, at step 7 or in the listing; how many segments the listing gave it;
+// whether the seen set held a row as step 7 began (held); and whether an
+// Add failed to write the history file, after which it is let go and takes
+// no segment.
 type firstBuild struct {
 	b      *tree.Builder
 	added  int
+	held   bool
 	failed bool
 }
 
-// startFirst makes Open's listing a first sync's (Vault.first) when the
-// seen set is empty as it begins, after step 7's tree (treeAtOpen), and the
-// tree holds no segment: none that the loaded cache's key lists and the seen
-// set lacks while S4-7 holds (cacheState.only), which a Builder would lose.
-// The tree the listing starts from is then the rebuild's of no segment, or
-// the cache's of none, with the release state the clock gave (startOrphans).
+// errBuildAtOpen: the tree Open builds in one pass over a seen set that held
+// a row met a failure of the history file, so Open fails, as a rebuild at
+// step 7 that meets one does (buildFirst, finishFirst; the main Claude
+// session's decision J82 of 2026-12-27).
+var errBuildAtOpen = errors.New("engine: the tree of the seen set could not be built at Open")
+
+// startFirst makes Open's listing a first sync's (Vault.first) when step 7
+// took the cache (treeAtOpen) and the seen set is empty as the listing
+// begins, and the tree holds no segment: none that the loaded cache's key
+// lists and the seen set lacks while S4-7 holds (cacheState.only), which a
+// Builder would lose. The tree the listing starts from is then the cache's
+// of none, with the release state the clock gave (startOrphans). A step 7
+// that took no cache made its Builder already (buildAtOpen), or rebuilt
+// under a spell.
 func (v *Vault) startFirst() {
-	if v.seen.empty() && len(v.cache.only) == 0 {
+	if v.first == nil && v.seen.empty() && len(v.cache.only) == 0 {
 		v.first = &firstBuild{}
 	}
+}
+
+// buildAtOpen is Open's step 7 when no cache can be used (treeAtOpen; the
+// main Claude session's decision J82 of 2026-12-27): the rebuild's Builder,
+// over the session's history store, is given the records of every row of
+// the seen set, each segment read again at its correct name and opened under
+// its row's key, as the rebuild reads it (Vault.rebuild), a row it cannot
+// read now staying unmerged for Open's listing, which is full, to find under
+// any name (LR-10), and gone rows not merged (M2R-8); and it is kept open,
+// as the first sync's (Vault.first), for that listing's batches (buildFirst)
+// and finished once log/ is listed (finishFirst), with the release state
+// every merge's step is given, the one the last whole full listing gave
+// (startOrphans; decision G1). The tree the listing starts from is the
+// rebuild's of no segment, as a first sync's, which the orphan clock takes
+// as the one it last read (startFrom: outside a spell it keeps nothing of
+// it), and the rebuild forces the next write of the cache and makes the next
+// listing full, as a rebuild does (LR-10; decision G5). A failure of the
+// history file that an Add meets here is returned, as the rebuild's is, so
+// Open fails; so does the end of ctx. The bound of history queries is held
+// throughout, as for the rebuild.
+func (v *Vault) buildAtOpen(ctx context.Context) error {
+	defer v.holdBound()()
+	v.list.forgetTree()
+	fb := &firstBuild{held: !v.seen.empty()}
+	var err error
+	v.seen.each(func(r *seenRow) {
+		if err != nil {
+			return
+		}
+		// The tree holds no row's records until the Builder has them, and
+		// never a gone row's (heldSegments).
+		r.flags |= rowUnmerged
+		if r.flags&rowGone != 0 {
+			return
+		}
+		if err = ctx.Err(); err != nil {
+			return
+		}
+		p := &pendingSeg{id: r.id, rel: format.SegmentPath(r.id), key: v.seen.keyID(r), size: r.size}
+		ents, ok, lerr := v.loadEntries(ctx, p)
+		switch {
+		case lerr != nil:
+			err = lerr
+			return
+		case !ok:
+			return
+		}
+		if fb.b == nil {
+			fb.b = tree.NewBuilder(v.hist)
+		}
+		if aerr := fb.b.Add(ents); aerr != nil {
+			err = historyFailure(fmt.Errorf("engine: rebuilding the tree: %w", aerr), false)
+			return
+		}
+		r.flags &^= rowUnmerged
+	})
+	if err != nil {
+		return err
+	}
+	t, err := v.list.release.finish(tree.NewBuilder(v.hist))
+	if err != nil {
+		return historyFailure(fmt.Errorf("engine: rebuilding the tree: %w", err), false)
+	}
+	v.tree = v.bound.Bind(t)
+	v.list.startFrom(v.tree)
+	v.cache.forced, v.cache.keyed, v.cache.only = true, v.inputs(), nil
+	v.list.fullNext = true
+	v.first = fb
+	return nil
 }
 
 // buildFirst gives the segments of pend, a batch of Open's listing during a
@@ -96,12 +198,15 @@ func (v *Vault) startFirst() {
 // Add meets is recorded, the Builder let go, and every row of the seen set
 // left unmerged (unmergeFirst), and the batch's other segments, and those of
 // the batches after it, go to no merge; it gives no error for it, so the
-// listing goes on, as merge gives none (decision G4). The end of ctx or of
-// the session, between two segments, is an error, as is any other error of
-// the Builder. The bound of history queries (Vault.bound) is held
-// throughout, the reads of segments the listing kept no records of
-// included, as a rebuild holds it (Vault.rebuild): the Builder's memory
-// grows with each segment it takes, and no view is published yet.
+// listing goes on, as merge gives none (decision G4); but when the seen set
+// held a row as step 7 began (firstBuild.held), the failure is returned,
+// wrapped in errBuildAtOpen, and Open fails (the main Claude session's
+// decision J82 of 2026-12-27). The end of ctx or of the session, between
+// two segments, is an error, as is any other error of the Builder. The
+// bound of history queries (Vault.bound) is held throughout, the reads of
+// segments the listing kept no records of included, as a rebuild holds it
+// (Vault.rebuild): the Builder's memory grows with each segment it takes,
+// and no view is published yet.
 func (v *Vault) buildFirst(ctx context.Context, pend map[wire.ObjectID]*pendingSeg) error {
 	fb := v.first
 	all := slices.SortedFunc(maps.Values(pend), func(a, b *pendingSeg) int { return bytes.Compare(a.id[:], b.id[:]) })
@@ -134,9 +239,17 @@ func (v *Vault) buildFirst(ctx context.Context, pend map[wire.ObjectID]*pendingS
 			if !errors.Is(err, tree.ErrStore) {
 				return err
 			}
-			v.noteFailure(err)
 			fb.b, fb.failed = nil, true
 			v.unmergeFirst()
+			if fb.held {
+				// A seen set that held a row: Open fails (decision J82).
+				return fmt.Errorf("%w: %w", errBuildAtOpen, err)
+			}
+			v.noteFailure(err)
+			// The first refresh rebuilds, which clears unbuilt, only while
+			// the history file is marked failed (Vault.unbuilt).
+			v.unbuilt = true
+			v.hist.failed.Store(true)
 			continue
 		}
 		if r := v.seen.row(p.id); r != nil {
@@ -155,9 +268,11 @@ func (v *Vault) buildFirst(ctx context.Context, pend map[wire.ObjectID]*pendingS
 // becomes the session's; the segments it took count toward the write
 // policy of the cache as merged (cacheState.merged). A failure of the
 // history file that Finish meets is recorded and leaves every row of the
-// seen set unmerged, the tree the one the listing started from; any other
-// error does so too and is returned. The bound of history queries is held
-// while it finishes, as a rebuild's Finish is.
+// seen set unmerged, the tree the one the listing started from, or, when
+// the seen set held a row as step 7 began, is returned wrapped in
+// errBuildAtOpen, so that Open fails (decision J82); any other error
+// leaves every row unmerged too and is returned. The bound of history
+// queries is held while it finishes, as a rebuild's Finish is.
 func (v *Vault) finishFirst() error {
 	fb := v.first
 	if fb == nil {
@@ -175,33 +290,47 @@ func (v *Vault) finishFirst() error {
 		if !errors.Is(err, tree.ErrStore) {
 			return err
 		}
+		if fb.held {
+			// A seen set that held a row: Open fails (decision J82).
+			return fmt.Errorf("%w: %w", errBuildAtOpen, err)
+		}
 		v.noteFailure(err)
+		v.unbuilt = true
+		v.hist.failed.Store(true)
 		return nil
 	}
 	v.tree = v.bound.Bind(t)
+	// The segments the listing gave it count toward the write policy as
+	// merged, as a merge counts them; those of step 7 are a rebuild's, which
+	// forced the next write (buildAtOpen).
 	v.cache.merged += fb.added
 	return nil
 }
 
 // dropFirst lets go of a first sync whose listing of log/ did not end, or
 // that a listing which listed no log/ left (listFolder): what its Builder
-// took is in no tree, so every row of the seen set is left unmerged.
+// took, at step 7 or in the listing, is in no tree, so every row of the seen
+// set is left unmerged.
 func (v *Vault) dropFirst() {
 	fb := v.first
 	if fb == nil {
 		return
 	}
 	v.first = nil
-	if fb.added > 0 && !fb.failed {
+	if fb.b != nil && !fb.failed {
 		v.unmergeFirst()
 	}
 }
 
-// unmergeFirst marks every row of the seen set unmerged, as it was before a
-// first sync's Builder took it: each row of the set is then one that the
-// first sync's listing admitted, given to the Builder or not read, since the
-// set was empty as the listing began, so none is a row that a tree holds.
-// No row is gone at a first sync; one would be left as it is.
+// unmergeFirst marks every row of the seen set unmerged, as it was before
+// the Builder took it: no tree holds a row of the set while Vault.first is
+// set, since the tree the listing starts from holds no segment, the
+// rebuild's of none (buildAtOpen) or the cache's of none with no segment
+// kept under S4-7 (startFirst), so each row is one the Builder took, at step
+// 7 or in the listing, or one not read (the main Claude session's decision
+// J82 of 2026-12-27 widens J80's reason, an empty seen set as the listing
+// began, to this). A gone row is left as it is: step 7 marked it unmerged,
+// and no Builder takes it while it is gone.
 func (v *Vault) unmergeFirst() {
 	v.seen.each(func(r *seenRow) {
 		if r.flags&rowGone == 0 {

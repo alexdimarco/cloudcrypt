@@ -332,8 +332,19 @@ func (l *lister) countListing(counted bool) {
 }
 
 // tickOrphans runs the orphan clock once a listing of log/ and packs/
-// ended (listFolder), on the tree it merged into (tickOrphansOn).
-func (l *lister) tickOrphans(counted bool) { l.tickOrphansOn(l.v.tree, counted) }
+// ended (listFolder), on the tree it merged into (tickOrphansOn); but not
+// on the tree a first sync whose build failed kept (Vault.unbuilt), which
+// holds none of the seen set's rows: read, it would drop every root's
+// first-seen time and end a spell that timers holds, so that the roots
+// shown under Recovered wait their hour again once the tree is rebuilt
+// (the main Claude session's decision J82 of 2026-12-27, on finding
+// failed-build-resets-orphan-times of the review of J80's build).
+func (l *lister) tickOrphans(counted bool) {
+	if l.v.unbuilt {
+		return
+	}
+	l.tickOrphansOn(l.v.tree, counted)
+}
 
 // tickOrphansOn runs the orphan clock on tree t, when t is not the one the
 // clock last read or the listing counted (countListing), within S4-10's
@@ -569,7 +580,9 @@ func (v *Vault) releaseRoots(atOpen bool) (published bool, err error) {
 // file returns its error, t not to be published.
 func (v *Vault) settled(t *tree.Snapshot, now time.Time) (*tree.Snapshot, error) {
 	ls := v.list
-	if !ls.release.allBut || t == nil {
+	// The tree a first sync whose build failed kept holds no root, and the
+	// clock does not read it (Vault.unbuilt; decision J82).
+	if !ls.release.allBut || t == nil || v.unbuilt {
 		return t, nil
 	}
 	(&lister{v: v, ls: ls, now: now}).tickOrphansOn(t, false)

@@ -80,6 +80,27 @@ import (
 // until Read finds it missing again [judgement]. Packs and segments share
 // S4-10's share of timers.DataMissing, and Status counts and lists both
 // (Status.Waiting.DataMissing, Status.MissingData).
+//
+// *(Note beside the original, 2026-12-27, by an agent for the main Claude
+// session: beside the paragraph above, its "so a segment that only a
+// version merged since names is checked from the next full listing on
+// [judgement: up to Limits.FullListing late, against the grace of 24
+// hours]", after the main Claude session's decision J82 of 2026-12-27 and
+// note inline-presence-delay-confirmed of the adversarial check of its
+// design. An Open whose step 7 takes no cache now lists log/ from a tree
+// that holds no segment, its tree being built once that listing ends
+// (buildAtOpen, finishFirst), so the segments that its kept heads name are
+// taken from the built tree then (needSegs), with the first-missing times
+// that timers held for them kept, and are checked from the next listing
+// that lists their shard folders, at the latest the next full one, not at
+// that Open: a check up to Limits.FullListing, 10 minutes, late, against
+// the grace of 24 hours, as the same judgement has it. The check confirmed
+// it, 25 hours after the segments went missing: one that came back while
+// the device was off stays in Status.MissingData until the full listing
+// ten minutes on; and their times are kept, never started again
+// (TestInlineTimesKeptAtOpenThatBuilds). A first sync's segments, which the
+// same call takes, are checked from the listing after it, sooner than the
+// next full listing.)*
 
 // packNeed is a pack that a kept head names, and the end of the last frame
 // its entries name, which the pack's length must reach (tree.ObjectUse).
@@ -453,31 +474,52 @@ func (l *lister) objectsOf(t *tree.Snapshot) (packs []packNeed, segs []wire.Obje
 func (l *lister) startSegs() {
 	ls := l.ls
 	if l.full {
-		_, segs := l.objectsOf(l.v.tree)
-		var read []wire.ObjectID
-		for id, rn := range ls.readNeeds {
-			if rn.seg {
-				read = append(read, id)
-			}
-		}
-		ls.segNeeds = segs
-		if len(read) > 0 {
-			need := append(slices.Clone(segs), read...)
-			slices.SortFunc(need, compareIDs)
-			ls.segNeeds = slices.Compact(need)
-		}
-		for _, id := range ls.segNeeds {
-			if first, ok := ls.missing[id]; ok {
-				delete(ls.missing, id)
-				if _, ok := ls.segMissing[id]; !ok {
-					ls.segMissing[id] = first
-				}
-			}
-		}
+		l.needSegs(l.v.tree)
 	}
 	l.segFound = nil
 	if len(ls.segNeeds) > 0 {
 		l.segFound = make([]bool, len(ls.segNeeds))
+	}
+}
+
+// needSegs makes the segments that location-0x03 entries of t's kept heads
+// name, from the walk objectsOf keeps until the tree changes, with those
+// Read handed over, the ones to check (listSession.segNeeds), in ascending
+// order, each such segment's first-seen time that timers held among the
+// packs', as at Open, moving to the segments' times (startSegs). It is
+// called too once Open's Builder is finished after the listing of log/
+// (listFolder; firstsync.go): the tree that listing started from held no
+// segment, so its kept heads named none, and the times timers held for the
+// built tree's segments would stay among the packs', where the end of the
+// listing of packs/ drops each that no kept head names as a pack, and the
+// next full listing would start their 24 hours again; taken so, they are
+// kept, and checked from the next listing that lists their shard folders,
+// at the latest the next full one, Limits.FullListing on, not at this
+// Open's, whose log/ is listed (the main Claude session's decision J82 of
+// 2026-12-27) [judgement: a check up to 10 minutes late against a grace of
+// 24 hours, as for a first sync before it].
+func (l *lister) needSegs(t *tree.Snapshot) {
+	ls := l.ls
+	_, segs := l.objectsOf(t)
+	var read []wire.ObjectID
+	for id, rn := range ls.readNeeds {
+		if rn.seg {
+			read = append(read, id)
+		}
+	}
+	ls.segNeeds = segs
+	if len(read) > 0 {
+		need := append(slices.Clone(segs), read...)
+		slices.SortFunc(need, compareIDs)
+		ls.segNeeds = slices.Compact(need)
+	}
+	for _, id := range ls.segNeeds {
+		if first, ok := ls.missing[id]; ok {
+			delete(ls.missing, id)
+			if _, ok := ls.segMissing[id]; !ok {
+				ls.segMissing[id] = first
+			}
+		}
 	}
 }
 

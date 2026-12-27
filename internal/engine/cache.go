@@ -529,12 +529,18 @@ func (v *Vault) catchUp(ctx context.Context, release [32]byte) error {
 // Claude session's decision G27 of 2026-12-15, finding
 // g7-catchup-release-failure-publishes-cache-release of the review of
 // sub-step 9's round 2). Then every generation of the history file but
-// the session's is removed (removeOldHistory).
+// the session's is removed (removeOldHistory). With no cache it can use,
+// step 7's Builder is kept open through Open's listing (buildAtOpen;
+// firstsync.go; the main Claude session's decision J82 of 2026-12-27),
+// but while timers holds a spell of roots past the share and the seen set
+// holds a row, when the rebuild is finished first, as before.
 func (v *Vault) treeAtOpen(ctx context.Context) error {
 	loaded, release, err := v.loadCache(ctx)
 	switch {
 	case err != nil:
 		return err
+	case !loaded && (v.list.orphanSpell == 0 || v.seen.empty()):
+		err = v.buildAtOpen(ctx)
 	case !loaded:
 		err = v.rebuild(ctx)
 	default:
@@ -852,9 +858,13 @@ func (v *Vault) removeOldHistory() {
 
 // rebuild builds the tree of the seen set's segments (the slice 4 plan's
 // 3.1 step 7 and 3.4, "Rebuild"; layout section 5 and L-9): at Open, with no
-// usable cache, after a catch-up that met a failure of the history file, or
-// after Open's listing met one (rebuildAtOpen); and during a session, at a
-// refresh, before its listing (rebuildInSession). A tree.Builder over the
+// usable cache while timers holds a spell of roots past the share over a
+// seen set that holds a row (treeAtOpen; otherwise step 7's Builder is kept
+// open through Open's listing, buildAtOpen, the main Claude session's
+// decision J82 of 2026-12-27), after a catch-up that met a failure of the
+// history file, or after Open's listing met one (rebuildAtOpen); and during
+// a session, at a refresh, before its listing (rebuildInSession). A
+// tree.Builder over the
 // session's history store, which makes a new generation of the history
 // file at its first append (sessionStore), is given the records of every
 // row of the seen set, each segment read again at its correct name, which
@@ -962,8 +972,10 @@ func (v *Vault) rebuild(ctx context.Context) error {
 	// The rebuild forces the next write of the cache, so that the next Open
 	// does not rebuild again from the old cache (LR-10), and makes the next
 	// listing full, which finds the segments it could not read at their
-	// correct names (decision G5).
+	// correct names (decision G5). The tree is the seen set's again, so the
+	// orphan clock reads it (Vault.unbuilt; decision J82).
 	v.cache.forced, v.cache.keyed, v.cache.only = true, v.inputs(), nil
 	v.list.fullNext = true
+	v.unbuilt = false
 	return nil
 }
