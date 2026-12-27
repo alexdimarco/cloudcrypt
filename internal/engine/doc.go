@@ -29,9 +29,11 @@
 // newer schema, and while a rebuild of the tree during the session shows
 // its placeholder (Snapshot.Rebuilding). The tree is cached at Close and
 // after enough merges, and rebuilt from the vault folder when the cache
-// cannot be used or the history file fails. History queries are bounded in
-// bytes (tree.DeriveBound), with known limits until the bound's redesign
-// before M3, the first milestone that calls History.
+// cannot be used or the history file fails; a first sync, an Open whose
+// seen set is empty, builds it in one pass from what its listing admits,
+// rather than one merge at a time (firstsync.go). History queries are
+// bounded in bytes (tree.DeriveBound), with known limits until the bound's
+// redesign before M3, the first milestone that calls History.
 //
 // A key file is recorded only once it is authenticated, under the key its
 // key id is bound to (anchors and keyfiles, within the budget of the
