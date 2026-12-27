@@ -249,8 +249,9 @@ func (x *manyRoots) record(when string, want int) *rootRecord {
 // (keepRecord reusing any: after the merge 20 minutes on the record is not
 // of the session's tree and misses the new root); or keep it after the
 // spell (keepRecord keeping the record outside a spell: the clock keeps one
-// at the end); or size it by the tree's node rows (room for more
-// fingerprints than roots).
+// at the end); or make it with room for more roots than the tree holds
+// (keepRecord making room for twice n: room for more fingerprints than
+// roots, at every check).
 func TestOrphanClockRecordReusedWhileTreeUnchanged(t *testing.T) {
 	x := newManyRoots(t, "orphan clock record reused", nil)
 	if st := x.v.Status(); st.Overflow.Timers != manyRootsN-manyShare {
