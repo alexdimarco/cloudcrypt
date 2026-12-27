@@ -283,11 +283,12 @@ var memCases = []memCase{
 //     which fails above 256 KiB [judgement], and one more save, sampled;
 //     then, at that cap, the listing that clears the mark of the rows an
 //     acceptance held, one load and one save of the full list beside the
-//     session's tree, and an Open that finds the mark set, which lists
-//     each row its tree does not hold and clears it, one load and one save
-//     beside Open's tree, each a phase checked against 106 MiB (decisions
-//     J78 and J79; finding mark-cost-not-measured-beside-tree of the
-//     check of the mark);
+//     session's tree, the Close before the Open that finds the mark set
+//     (closeAs), and that Open, which lists each row its tree does not
+//     hold and clears it, one load and one save beside Open's tree, each
+//     of the three a phase checked against 106 MiB (decisions J78 and J79;
+//     finding mark-cost-not-measured-beside-tree of the check of the
+//     mark);
 //   - refused-cache (decision G8): an Open whose cache was written under
 //     other Unicode tables, refused from its key before the tree is
 //     decoded, and the rebuild at Open that follows;

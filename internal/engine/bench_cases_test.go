@@ -803,11 +803,11 @@ func caseHistory(r *caseRun) {
 // largestStep: the listing that clears the mark, as a rebuild during the
 // session makes it once it has read every row an acceptance held, one load
 // and one save of the full list beside the session's tree (Vault.listUnread,
-// called as rebuildInSession calls it, under the gate); then an Open that
-// finds the mark set, which lists each row its tree does not hold, none
-// here, the list holding all the segments of unknown versions it may, and
-// clears it, one load and one save of the full list beside Open's tree
-// (Vault.relistAtOpen).
+// called as rebuildInSession calls it, under the gate); then the Close
+// before the Open that finds the mark set (closeAs); then that Open, which
+// lists each row its tree does not hold, none here, the list holding all
+// the segments of unknown versions it may, and clears it, one load and one
+// save of the full list beside Open's tree (Vault.relistAtOpen).
 func caseSaveAccepted(r *caseRun) {
 	r.openAndFill()
 	b := r.v.o.acceptBudget()
