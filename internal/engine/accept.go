@@ -2768,43 +2768,49 @@ func (v *Vault) listRows(acc *state.Accepted, pick func(r *seenRow) bool) Accept
 	return res
 }
 
-// relistAtOpen is what Open does, once its tree is made and its listing
-// has merged what it could, when accepted's HeldUnlisted mark is set, or
+// relistAtOpen is what Open does, once its tree is made and its listing has
+// merged what it could, when accepted's HeldUnlisted mark is set, or
 // accepted cannot be read, damaged or newer, which takes the mark as set
 // (sessionState.heldUnlisted): an acceptance began to reset the seen set
 // and no rebuild has listed the rows its tree held that it could not read,
 // because a Close or the end of the acceptance's context cut it short, the
-// process stopped, or S4-7 held. Open knows no longer which rows the tree
+// process stopped, or S4-7 held; or a save that would only have cleared the
+// mark failed (errHeldMarkKept; note superset-after-failed-clear-unnoted of
+// the review of the mark's build). Open knows no longer which rows the tree
 // from before the acceptance held, so it takes every row of the seen set,
-// not gone, that its own tree does not hold (seenRow.unmerged), a
-// superset: besides the rows the acceptance held, it takes the rows that a
-// rebuild or a merge could not read before it, which a rebuild leaves out
-// of the view as question Q26's residual has it [judgement: listing those
-// too names segments whose versions are out of the view, and loses
-// nothing]. While S4-7 holds, nothing is saved (question Q17): each such
-// row is hidden (rowHidden), so that the verdict holds every view
-// report-only and Status names it, the mark staying set, and the
-// acceptance that ends S4-7 drops each hidden row not delivered and lists
-// its versions (dropsRow), or marks it held and lists it if its rebuild
-// cannot read it (markHeld, listUnread). Otherwise each such row is listed
-// in accepted as a segment of unknown versions, with its tag and sequence
-// number, within the list's budget (listRows), and the mark cleared, in
-// one save, two copies, before Open publishes its view. A failed save does
-// not stop Open, where it would keep the vault from opening at all for as
-// long as accepted cannot be saved, as on a full disk: each such row is
-// hidden then, as while S4-7 holds, the mark staying set, and the failure
-// is recorded (Status.LastStateWriteFailure), so that Open publishes its
-// view report-only, Status naming each such row; the listing of the next
-// rebuild during the session, which lists a hidden row while the mark is
-// set (listUnread), or the next Open whose save succeeds, lists them
-// (finding open-fails-while-accepted-unsaveable of the mark's check; the
-// main Claude session's decision J79 of 2026-12-26). A load of the list
-// that fails stops Open, as loadState's loads do (design 6.3). A row listed
-// so stays, not gone: it merges again once a listing finds its segment
-// delivered, and its entry stays until the caller confirms it (the main
-// Claude session's decision J78 of 2026-12-26; findings
-// j59-mark-lost-on-cancel-or-close, j59-quit-during-accept-rebuild-unlisted
-// and j65-s47-restart-unlisted).
+// not gone, that its own tree does not hold (seenRow.unmerged), a superset:
+// besides the rows the acceptance held, it takes the rows that a rebuild or
+// a merge could not read before it, which a rebuild leaves out of the view
+// as question Q26's residual has it [judgement: listing those too names
+// segments whose versions are out of the view, and loses nothing]. While
+// S4-7 holds, nothing is saved (question Q17): each such row is hidden
+// (rowHidden), so that the verdict holds every view report-only and Status
+// names it, the mark staying set, and the acceptance that ends S4-7 drops
+// each hidden row not delivered and lists its versions (dropsRow), or marks
+// it held and lists it if its rebuild cannot read it (markHeld,
+// listUnread). Otherwise each such row is listed in accepted as a segment
+// of unknown versions, with its tag and sequence number, within the list's
+// budget (listRows), and the mark cleared, in one save, two copies, before
+// Open publishes its view. A failed save does not stop Open, where it would
+// keep the vault from opening at all for as long as accepted cannot be
+// saved, as when accepted alone cannot be written, or a volume nearly full
+// takes small files but not accepted's two copies [judgement]; on a full
+// volume, an Open whose rebuild leaves a row unmerged fails before this, at
+// its save of the sentinel, as it did before the mark (finding
+// fix2-full-volume-claim-overstated of the review of the mark's build;
+// decision J80). Each such row is hidden then, as while S4-7 holds, the
+// mark staying set, and the failure is recorded
+// (Status.LastStateWriteFailure), so that Open publishes its view
+// report-only, Status naming each such row; the listing of the next rebuild
+// during the session, which lists a hidden row while the mark is set
+// (listUnread), or the next Open whose save succeeds, lists them (finding
+// open-fails-while-accepted-unsaveable of the mark's check; the main Claude
+// session's decision J79 of 2026-12-26). A load of the list that fails
+// stops Open, as loadState's loads do (design 6.3). A row listed so stays,
+// not gone: it merges again once a listing finds its segment delivered, and
+// its entry stays until the caller confirms it (the main Claude session's
+// decision J78 of 2026-12-26; findings j59-mark-lost-on-cancel-or-close,
+// j59-quit-during-accept-rebuild-unlisted and j65-s47-restart-unlisted).
 func (v *Vault) relistAtOpen(now time.Time) error {
 	if !v.ss.heldUnlisted {
 		return nil
