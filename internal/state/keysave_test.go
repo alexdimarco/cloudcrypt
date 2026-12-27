@@ -11,8 +11,10 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"math/rand/v2"
 	"os"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 )
@@ -417,4 +419,189 @@ func TestSaveKeyFilesRefusesAsBefore(t *testing.T) {
 			t.Errorf("%s: the refused save wrote %v (%v)", c.what, entries, err)
 		}
 	}
+}
+
+// bigKeyFileBytes returns the bytes that keyFilesOf takes its key files of
+// about 4 MiB from, made once: maxKeyFileSize+256 bytes of a fixed
+// pseudo-random stream, so that two key files taken from two offsets
+// differ, whatever their lengths.
+var bigKeyFileBytes = sync.OnceValue(func() []byte {
+	b := make([]byte, maxKeyFileSize+256)
+	rand.NewChaCha8([32]byte{'k', 'e', 'y', 'f', 'i', 'l', 'e', 's'}).Read(b)
+	return b
+})
+
+// manyKeyFiles returns maxKeyFiles+1 key files, made once, each the two
+// bytes of its number, so no two have one object id.
+var manyKeyFiles = sync.OnceValue(func() [][]byte {
+	files := make([][]byte, maxKeyFiles+1)
+	for i := range files {
+		files[i] = binary.BigEndian.AppendUint16(nil, uint16(i))
+	}
+	return files
+})
+
+// keyFilesOf builds from b the keyfiles value that FuzzKeyFilesStream
+// checks. b's first byte c gives the number of key files: c%18 while c is
+// below 0xf0; from 0xf0 to 0xfd, 16 or 17 by c's parity, key files of about
+// 4 MiB being allowed, enough to pass the cap of keyfiles; at 0xfe,
+// maxKeyFiles of manyKeyFiles, and at 0xff, maxKeyFiles+1 of them, one over
+// the cap, the rest of b being unread. Otherwise the rest of b, read over
+// and over, from its start again past its end (zeros if it is empty),
+// gives each key file in turn, by its next byte s:
+//   - 255, after a key file: the one of those before it that the next
+//     byte picks, so that two key files have one object id;
+//   - 254: an empty key file;
+//   - 253: maxKeyFileSize+1 bytes of bigKeyFileBytes, one over the cap of
+//     a key file, from the offset the next byte gives;
+//   - 252, from 0xf0 to 0xfd: maxKeyFileSize bytes less the next byte's
+//     value, of bigKeyFileBytes from the offset the byte after it gives;
+//   - otherwise s bytes, the next ones.
+//
+// Key files taken from bigKeyFileBytes or manyKeyFiles share their bytes,
+// which nothing writes.
+func keyFilesOf(b []byte) *KeyFiles {
+	k := &KeyFiles{}
+	if len(b) == 0 {
+		return k
+	}
+	c, b := b[0], b[1:]
+	switch c {
+	case 0xfe:
+		k.Files = manyKeyFiles()[:maxKeyFiles:maxKeyFiles]
+		return k
+	case 0xff:
+		k.Files = manyKeyFiles()
+		return k
+	}
+	n, large := int(c)%18, c >= 0xf0
+	if large {
+		n = 16 + int(c)%2
+	}
+	pos := 0
+	next := func() int {
+		if len(b) == 0 {
+			return 0
+		}
+		v := b[pos%len(b)]
+		pos++
+		return int(v)
+	}
+	for range n {
+		switch s := next(); {
+		case s == 255 && len(k.Files) > 0:
+			k.Files = append(k.Files, k.Files[next()%len(k.Files)])
+		case s == 254:
+			k.Files = append(k.Files, nil)
+		case s == 253:
+			off := next()
+			k.Files = append(k.Files, bigKeyFileBytes()[off:off+maxKeyFileSize+1])
+		case s == 252 && large:
+			short, off := next(), next()
+			k.Files = append(k.Files, bigKeyFileBytes()[off:off+maxKeyFileSize-short])
+		default:
+			f := make([]byte, s)
+			for i := range f {
+				f[i] = byte(next())
+			}
+			k.Files = append(k.Files, f)
+		}
+	}
+	return k
+}
+
+// keyFilesAtCap returns the input of keyFilesOf for 16 key files of about
+// 4 MiB, from 16 offsets of bigKeyFileBytes, the first short bytes short
+// of maxKeyFileSize and the others of maxKeyFileSize, and one more, which
+// extra gives, when extra is not empty. Sixteen key files of
+// maxKeyFileSize, with their lengths and their count, pass the cap of
+// keyfiles by 68 bytes, so the 16 make a body at the cap when short is 68,
+// and one byte over it when short is 67.
+func keyFilesAtCap(short byte, extra ...byte) []byte {
+	b := []byte{0xf0}
+	if len(extra) > 0 {
+		b[0] = 0xf1 // 17 key files
+	}
+	for i := range 16 {
+		s := byte(0)
+		if i == 0 {
+			s = short
+		}
+		b = append(b, 252, s, byte(i))
+	}
+	return append(b, extra...)
+}
+
+// FuzzKeyFilesStream checks the body that SaveKeyFiles streams, a key file
+// at a time (keyFilesBody, writeKeyFilesBody; the main Claude session's
+// decision J80 of 2026-12-26), against the whole-file encoder, on keyfiles
+// values built from arbitrary bytes (keyFilesOf): the stream refuses
+// exactly what encoding the file whole and reading it back with
+// decodeKeyFiles refused (wholeKeyFilesRefusal), with the same error, and
+// what it accepts, framed, is byte for byte the file encodeKeyFiles gives,
+// of the length keyFilesBody gave. The streamed save no longer decodes
+// what it writes, so this ties its checks, written by hand, to the
+// decoder's (NOTE streamed-keyfiles-save-no-longer-tracks-decoder of round
+// 3's review of the key files; the main Claude session's decision J82 of
+// 2026-12-27). The seeds reach each refusal: a count over maxKeyFiles; an
+// empty key file; one over maxKeyFileSize; a body one byte over the cap of
+// keyfiles; two key files of one object id, at the start and after others;
+// and, for the order of the refusals, an empty key file after two of one
+// object id, one over 4 MiB before an empty one and after it, two of one
+// object id and one over 4 MiB each in a body over the cap. Two more are
+// accepted at the caps: maxKeyFiles key files, and a body of exactly the
+// cap. TestSaveKeyFilesRefusesAsBefore and
+// TestSaveKeyFilesWritesWhatEncodeGives check the save itself on fixed
+// values.
+// Break it by: in writeKeyFilesBody, write a key file whose object id an
+// earlier one has (drop the seen check).
+func FuzzKeyFilesStream(f *testing.F) {
+	for _, b := range [][]byte{
+		{},                       // no key file
+		{2, 1, 7, 255, 0},        // two of one object id
+		{1, 254},                 // an empty key file
+		{12, 0},                  // twelve of 0 bytes
+		{1, 253, 0},              // one over maxKeyFileSize
+		{3, 1, 'a', 255, 0, 254}, // an empty one after two of one object id
+		{3, 1, 'a', 253, 0, 254}, // one over 4 MiB before an empty one
+		{3, 1, 'a', 254, 253, 0}, // and after it
+		{0xfe},                   // maxKeyFiles
+		{0xff},                   // maxKeyFiles+1
+		keyFilesAtCap(68),        // a body at the cap
+		keyFilesAtCap(67),        // one byte over it
+		keyFilesAtCap(0, 255, 0), // two of one object id in a body over it
+		keyFilesAtCap(0, 253, 0), // one over 4 MiB in a body over it
+		// three key files
+		{3, 5, 1, 2, 3, 4, 5, 7, 9, 9, 9, 9, 9, 9, 9, 2, 1, 1},
+		// two of one object id after others
+		{5, 3, 'b', 'b', 'b', 1, 1, 2, 'a', 'a', 1, 2, 255, 2},
+	} {
+		f.Add(b)
+	}
+	f.Fuzz(func(t *testing.T, b []byte) {
+		k := keyFilesOf(b)
+		var body bytes.Buffer
+		n, stream := keyFilesBody(k)
+		if stream == nil {
+			body.Grow(int(n))
+			stream = writeKeyFilesBody(&body, k)
+		}
+		// As wholeKeyFilesRefusal, the file kept.
+		want, whole := encodeKeyFiles(k)
+		if whole == nil {
+			whole = checkWritten(kindKeyFiles, want, decodeKeyFiles)
+		}
+		if !sameRefusal(stream, whole) || errors.Is(stream, ErrOverCap) != errors.Is(whole, ErrOverCap) {
+			t.Fatalf("%d key files: streamed, %v; whole, %v", len(k.Files), stream, whole)
+		}
+		if stream != nil {
+			return
+		}
+		if int64(body.Len()) != n {
+			t.Fatalf("%d key files: keyFilesBody gives a body of %d bytes; writeKeyFilesBody wrote %d", len(k.Files), n, body.Len())
+		}
+		if got := frameBody(kindKeyFiles, body.Bytes()); !bytes.Equal(got, want) {
+			t.Fatalf("%d key files: the streamed body framed, %d bytes of SHA-256 %x, is not the file encodeKeyFiles gives, %d bytes of SHA-256 %x", len(k.Files), len(got), sha256.Sum256(got), len(want), sha256.Sum256(want))
+		}
+	})
 }

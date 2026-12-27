@@ -35,3 +35,4 @@
 ./internal/state FuzzDecode
 ./internal/tree FuzzMergeAfterDecode
 ./internal/state FuzzCheckAnchors
+./internal/state FuzzKeyFilesStream
