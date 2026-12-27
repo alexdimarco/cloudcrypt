@@ -116,13 +116,16 @@ type incPlacer struct {
 	// showed in Recovered, by the parent row their placement names, for
 	// childrenPrev; waitsIn indexes the waiting rows that are not orphan
 	// roots by the row they wait in, for statuses. Each is built when
-	// first needed, reading its list once, so that a call reads each list
-	// once however many rows it asks about (findings
+	// first needed, reading its list once, so that a call reads prev.waits
+	// at most twice, once for each of its two indexes, and the rows shown
+	// in Recovered once, however many rows it asks about (findings
 	// equivalence/waits-multi-scan-quadratic and
 	// hostile/placement-scans-waits), and builds no index it does not read:
-	// one function built both indexes of the waiting rows, and the release
-	// merge of the orphans case held 1.67 MiB of waitsPlaced, which nothing
-	// read (finding D4; decision J79).
+	// one function built both indexes of the waiting rows in one reading,
+	// and the release merge of the orphans case held 1.67 MiB of
+	// waitsPlaced, which nothing read (finding D4; decision J79; note
+	// waits-index-comment-reads-twice of the review of the orphans
+	// placement, decision J80).
 	waitsPlaced, waitsIn, recPlaced      keyedRows
 	placedIndexed, inIndexed, recIndexed bool
 	// near indexes the nodes of prev.multi that the call did not derive

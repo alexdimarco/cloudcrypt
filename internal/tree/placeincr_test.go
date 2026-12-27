@@ -242,10 +242,42 @@ type placementChecker struct {
 	t *testing.T
 	// what names the merge going on, for the messages.
 	what string
-	// placed is the fork the last merge's placement ran on, count the
-	// placements checked and most the most rows one of them wrote.
-	placed      *Snapshot
+	// placed is what the last merge's placement gave on a fork, copied by
+	// value, since the fork shares with the merge's snapshot every page
+	// the fork's placement did not copy, which the merge's own placement
+	// then writes in place (note difftest-fork-shares-merge-pages of the
+	// review of the orphans placement; decision J80); count the placements
+	// checked and most the most rows one of them wrote.
+	placed      *forkPlacement
 	count, most int
+}
+
+// forkPlacement is what a placement gave on a fork, copied by value: every
+// node row, the folder index's entries, recShown, Recovered's name, and
+// the lists of waiting rows and of rows with two or more heads.
+type forkPlacement struct {
+	nodes        []nodeRow
+	folders      []folderEntry
+	recShown     bool
+	recName      string
+	waits, multi []uint32
+}
+
+// copyPlacement copies what s holds of its placement by value.
+func copyPlacement(s *Snapshot) *forkPlacement {
+	f := &forkPlacement{
+		nodes:    make([]nodeRow, s.nodes.len()),
+		folders:  make([]folderEntry, s.folders.len()),
+		recShown: s.recShown, recName: s.recName,
+		waits: slices.Clone(s.waits), multi: slices.Clone(s.multi),
+	}
+	for r := range f.nodes {
+		f.nodes[r] = *s.nodes.at(uint32(r))
+	}
+	for i := range f.folders {
+		f.folders[i] = *s.folders.at(uint32(i))
+	}
+	return f
 }
 
 // check runs the placement on a fork of s, which a merge made from prev by
@@ -253,10 +285,10 @@ type placementChecker struct {
 // ascending and each once, exactly the node rows whose placement fields it
 // changed, changes no other field, and gives what the full placement gives,
 // with every waiting row's missing parent id the same with a memo as
-// without (wantMemoAnswers).
+// without (wantMemoAnswers). It is no test helper: Merge calls it, so
+// its failures name its own lines, not merge.go's.
 func (c *placementChecker) check(prev, s *Snapshot, derived map[uint32]bool) {
 	t := c.t
-	t.Helper()
 	a := s.fork()
 	written := a.placeIncremental(prev, derived)
 	if a.nodes.len() != s.nodes.len() {
@@ -277,27 +309,28 @@ func (c *placementChecker) check(prev, s *Snapshot, derived map[uint32]bool) {
 	}
 	wantPlacedAsFull(t, c.what+", placed on a fork", a)
 	wantMemoAnswers(t, c.what, a)
-	c.placed, c.count, c.most = a, c.count+1, max(c.most, len(written))
+	c.placed, c.count, c.most = copyPlacement(a), c.count+1, max(c.most, len(written))
 }
 
 // wantSamePlacement fails the test unless s, which a merge returned, holds
-// what the placement on a fork of its snapshot before it gave: every node
-// row, the folder index's entries, recShown, Recovered's name, and the
-// lists of waiting rows and of rows with two or more heads.
+// what the placement on a fork of its snapshot before it gave, as check
+// copied it: every node row, the folder index's entries, recShown,
+// Recovered's name, and the lists of waiting rows and of rows with two or
+// more heads.
 func (c *placementChecker) wantSamePlacement(s *Snapshot) {
 	t := c.t
 	t.Helper()
 	a := c.placed
-	if a == nil || a.nodes.len() != s.nodes.len() || a.folders.len() != s.folders.len() {
+	if a == nil || len(a.nodes) != int(s.nodes.len()) || len(a.folders) != int(s.folders.len()) {
 		t.Fatalf("%s: the merge's snapshot is not the one its placement gave on a fork", c.what)
 	}
 	for r := range s.nodes.len() {
-		if got, want := *s.nodes.at(r), *a.nodes.at(r); got != want {
+		if got, want := *s.nodes.at(r), a.nodes[r]; got != want {
 			t.Fatalf("%s: node row %d: the merge gives %+v, its placement on a fork %+v", c.what, r, got, want)
 		}
 	}
 	for i := range s.folders.len() {
-		if got, want := *s.folders.at(i), *a.folders.at(i); got != want {
+		if got, want := *s.folders.at(i), a.folders[i]; got != want {
 			t.Fatalf("%s: folder entry %d: the merge gives %+v, its placement on a fork %+v", c.what, i, got, want)
 		}
 	}
