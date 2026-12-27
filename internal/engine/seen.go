@@ -322,6 +322,17 @@ func (s *seenSet) each(fn func(r *seenRow)) {
 	}
 }
 
+// empty reports whether the set holds no row, as at a first sync
+// (Vault.startFirst).
+func (s *seenSet) empty() bool {
+	for b := range s.shards {
+		if len(s.shards[b].rows) > 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // anyUnmerged reports whether a row of the set holds records that belong in
 // the tree and are not there (seenRow.unmerged), so that the tree may not
 // hold every version that names a pack.

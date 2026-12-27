@@ -680,6 +680,14 @@ type listFacts struct {
 // [judgement: a listing during which a folder was stood in for is not a
 // full listing, the plan's 3.2 step 0 says].
 //
+// At Open, when the seen set was empty as the listing began, a first sync's
+// segments go to its Builder as each batch is saved (Vault.merge,
+// buildFirst), which is finished once log/ is listed, before the sentinel
+// judges, so that the presence checks of packs/ and the orphan clock read
+// the tree it builds (finishFirst; the main Claude session's decision J80
+// of 2026-12-26); a listing of log/ that stops leaves every row unmerged
+// (dropFirst).
+//
 // Once log/ is listed, before packs/ is, the sentinel judges the seen set
 // (lister.judge; the plan's 3.2 step 3, built in its sub-step 8), and its
 // verdict is saved and shown at once (Vault.showVerdict): each shard folder
@@ -736,6 +744,9 @@ func (v *Vault) listFolder(ctx context.Context, now time.Time, atOpen bool, asid
 		marks |= rowCopyNow | rowOverNow
 	}
 	v.seen.each(func(r *seenRow) { r.flags &^= marks })
+	// No first sync's Builder outlives Open's listing, whichever way it
+	// ends (dropFirst; firstsync.go).
+	defer v.dropFirst()
 	for _, kind := range listedKinds {
 		if aside[kind] {
 			continue
@@ -746,6 +757,13 @@ func (v *Vault) listFolder(ctx context.Context, now time.Time, atOpen bool, asid
 			// Read's from now, also when the listing stopped part way
 			// (publishCopies).
 			l.v.publishCopies()
+			// A first sync's tree is built once the listing of log/ ends,
+			// before the sentinel, the presence checks and the orphan
+			// clock read the tree (finishFirst; the main Claude session's
+			// decision J80 of 2026-12-26).
+			if err == nil {
+				err = l.v.finishFirst()
+			}
 		}
 		if err != nil {
 			return l.published, err

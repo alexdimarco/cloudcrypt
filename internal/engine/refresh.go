@@ -474,7 +474,11 @@ var errOverlayHeld = errors.New("engine: the tree's overlay is held at its bound
 //  2. Each step is published, as a view of its own, but at Open, which
 //     publishes once at its end. When a step brings the tree's overlay to
 //     tree.OverlayCap, the tree spills it to the history file and the
-//     spilled tree is published too (layout 2.2, LR-4).
+//     spilled tree is published too (layout 2.2, LR-4). At Open during a
+//     first sync, whose seen set was empty as the listing began, the
+//     segments go to the first sync's Builder instead, and no step is
+//     merged (buildFirst; the main Claude session's decision J80 of
+//     2026-12-26).
 //  3. Between steps, the merge stops once the refresh's context or the
 //     session has ended (Close): the segments of the batch not merged stay
 //     in the seen set, marked stopped, and the next refresh merges them, or
@@ -529,6 +533,12 @@ var errOverlayHeld = errors.New("engine: the tree's overlay is held at its bound
 func (v *Vault) merge(ctx context.Context, pend map[wire.ObjectID]*pendingSeg, now time.Time, atOpen bool) (published bool, err error) {
 	if len(pend) == 0 {
 		return false, nil
+	}
+	if atOpen && v.first != nil {
+		// A first sync's segments go to its Builder, which publishes
+		// nothing (firstsync.go; the main Claude session's decision J80 of
+		// 2026-12-26).
+		return false, v.buildFirst(ctx, pend)
 	}
 	all := slices.SortedFunc(maps.Values(pend), func(a, b *pendingSeg) int { return bytes.Compare(a.id[:], b.id[:]) })
 	unread := map[wire.ObjectID]bool{}

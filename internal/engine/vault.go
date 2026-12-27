@@ -318,6 +318,10 @@ type Vault struct {
 	stopped map[wire.ObjectID]string
 	tree    *tree.Snapshot
 	hist    *sessionStore
+	// first is the first sync's Builder while Open's listing of log/ runs
+	// over a seen set that was empty as it began, nil otherwise
+	// (firstsync.go; the main Claude session's decision J80 of 2026-12-26).
+	first *firstBuild
 	// bound bounds the chain derivations of the history queries of every
 	// view of the session, older ones included, and the batches of views
 	// History makes from them (tree.DeriveBound; the slice 4 plan's note of

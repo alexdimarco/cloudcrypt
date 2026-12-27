@@ -173,7 +173,16 @@ func (u *Unlocker) check() error {
 //     (orphans.go; its 3.2 step 8). The rebuild of step 7 is given the
 //     release state that the last whole full listing gave, its set and its
 //     mode (the main Claude session's decision G1 of 2026-12-15), and a
-//     tree from the cache is merged with it (catchUp).
+//     tree from the cache is merged with it (catchUp). At a first sync,
+//     when the seen set is empty as the listing begins, the segments it
+//     admits, each batch saved first as before, go to a tree.Builder
+//     rather than to the tree one merge at a time, and the Builder is
+//     finished with that release state once log/ is listed, before the
+//     sentinel's verdict, the presence checks and the orphan clock read
+//     the tree (firstsync.go; the main Claude session's decision J80 of
+//     2026-12-26); a failure of the history file that the Builder meets is
+//     recorded, the tree the listing started from kept and every row left
+//     unmerged, so that the first refresh rebuilds, as below.
 //  9. When accepted's HeldUnlisted mark is set, as an acceptance that a
 //     Close, the end of its caller's context or a crash cut short between
 //     its step 5 and its rebuild's listing leaves it, or accepted loaded
@@ -1170,6 +1179,10 @@ func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha
 		v.abandon()
 		return nil, err
 	}
+	// A first sync, whose seen set is empty, builds its tree in one pass
+	// from what the listing admits (firstsync.go; the main Claude session's
+	// decision J80 of 2026-12-26).
+	v.startFirst()
 	if _, err := v.refreshFolder(op.ctx, op.now, true, nil); err != nil {
 		if !errors.Is(err, tree.ErrStore) {
 			v.abandon()
