@@ -536,13 +536,15 @@ func (p *incPlacer) indexRecovered() {
 
 // The blocks of the region's results (incPlacer.spots): the first two hold
 // spotFirst results each, each block after them twice as many as the one
-// before, up to spotBlock, and every later block spotBlock. So the blocks
-// have room for at most twice the region's rows, or spotBlock more, and a
-// merge whose region holds a few rows allocates spotFirst results, not a
-// block of spotBlock, as finding E1's fix asks: with blocks of 1,024
-// results from the first, the placement of a merge that releases one root
-// allocated 62,272 bytes, against 38,080 with these blocks and 37,888 with
-// a result allocated for each row (TestReleaseModeSwitchAllocation).
+// before, up to spotBlock, and every later block spotBlock. So the room
+// they keep past the region's rows is less than spotFirst results while
+// the region holds fewer rows, less than the region's rows while the
+// blocks grow, and less than spotBlock results after; and a merge whose
+// region holds a few rows allocates spotFirst results, not a block of
+// spotBlock, as finding E1's fix asks: with blocks of 1,024 results from
+// the first, the placement of a merge that releases one root allocated
+// 62,272 bytes, against 38,080 with these blocks and 37,888 with a result
+// allocated for each row (TestReleaseModeSwitchAllocation).
 const (
 	spotFirstLog = 4  // spotFirst is 1 << spotFirstLog
 	spotBlockLog = 10 // spotBlock is 1 << spotBlockLog
