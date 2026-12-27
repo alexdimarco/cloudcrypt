@@ -1490,9 +1490,10 @@ func loadState(d stateDir) (*sessionState, error) {
 // copy; when entries were trimmed (Rule D), anchors, then keyfiles without
 // their copies, so a crash leaves at worst a copy with no entry, which the
 // next save drops, as it drops one left by a crash of either order.
-// keyfiles is loaded for it when the session does not hold it. While S4-7
-// holds, no durable file is saved, and a keyfiles that loads damaged or
-// newer here starts it. A failed save stops the operation before it acts
+// keyfiles is loaded for it when the session does not hold it, and saved
+// with the new copies, in a call of its own (addCopies). While S4-7 holds,
+// no durable file is saved, and a keyfiles that loads damaged or newer
+// here starts it. A failed save stops the operation before it acts
 // (design 6.3).
 func (ss *sessionState) saveKeys(ks *keySession, res *passResult) error {
 	if ss.durableBad {
@@ -1509,23 +1510,9 @@ func (ss *sessionState) saveKeys(ks *keySession, res *passResult) error {
 	if len(res.newCopies) == 0 && !stale {
 		return ss.saveAnchors(res)
 	}
-	kf := ss.keyFiles
-	if kf == nil {
-		loaded, err := ss.dir.LoadKeyFiles()
-		if err := ss.note("keyfiles", true, err); err != nil {
-			return err
-		}
-		if ss.durableBad {
-			return nil
-		}
-		kf = loaded
-	}
-	files := kf.Files
-	if len(res.newCopies) > 0 {
-		files = append(slices.Clone(files), res.newCopies...)
-		if err := ss.saveKeyFiles(ks, files); err != nil {
-			return err
-		}
+	files, err := ss.addCopies(ks, res, stale)
+	if err != nil || ss.durableBad {
+		return err
 	}
 	if err := ss.saveAnchors(res); err != nil {
 		return err
@@ -1537,6 +1524,46 @@ func (ss *sessionState) saveKeys(ks *keySession, res *passResult) error {
 		}
 	}
 	return nil
+}
+
+// addCopies is the first half of saveKeys: it loads keyfiles when the
+// session does not hold it, saves it with the new copies of the pass res
+// when there are any, and then lets res hold none. It returns the copies
+// keyfiles holds now when stale, for saveKeys' trim after anchors, and
+// none otherwise; a load that starts S4-7 saves nothing (durableBad). It
+// is a call of its own so that, once it returns, no copy, loaded or new, is
+// reachable through the save of anchors unless the trim needs them: the
+// copies are needed by this save alone, and the locals of saveKeys that
+// held them stayed reachable through that save even when set to nil (the
+// main Claude session's decision J80 of 2026-12-26, cause C2 of round 2's
+// analysis of the keys/ flood, 5.82 MiB at the flood's size;
+// TestKeyPassLetsGoOfCopiesBeforeAnchors). At Open the session holds
+// keyfiles until saveKeys returns (opener.start), so there the copies stay
+// reachable through it.
+func (ss *sessionState) addCopies(ks *keySession, res *passResult, stale bool) ([][]byte, error) {
+	kf := ss.keyFiles
+	if kf == nil {
+		loaded, err := ss.dir.LoadKeyFiles()
+		if err := ss.note("keyfiles", true, err); err != nil {
+			return nil, err
+		}
+		if ss.durableBad {
+			return nil, nil
+		}
+		kf = loaded
+	}
+	files := kf.Files
+	if len(res.newCopies) > 0 {
+		files = append(slices.Clone(files), res.newCopies...)
+		if err := ss.saveKeyFiles(ks, files); err != nil {
+			return nil, err
+		}
+		res.newCopies = nil
+	}
+	if !stale {
+		return nil, nil
+	}
+	return files, nil
 }
 
 // saveAnchors saves the anchors a pass changed.
