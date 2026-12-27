@@ -603,7 +603,10 @@ func (c *chainRows) reserve(n int) int {
 // neither can pass again once it fails, a row not kept in full adding no
 // entry: so the rows in full stay the set's first rows, across the chain's
 // blocks, as fullIndex needs, and a row the result needs whole is read
-// again (need, peek). It reports whether the row decoded.
+// again (need, peek). Both come before the row is decoded, so the last row
+// kept in full can take the set past eagerChunks by its own chunk list, by
+// at most one block's worth of entries (eagerChunks). It reports whether
+// the row decoded.
 func (c *chainRows) add(rd *blockReader, rs *rowSet, h *blockHead, segs uint32) bool {
 	ws := c.ws
 	keep := ws.len() < c.full && len(rs.chunks) < eagerChunks

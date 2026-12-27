@@ -101,8 +101,16 @@ var eagerRows = 1024
 // 2026-12-26; the main Claude session's decision J80 of that date)
 // [judgement: the number, far above the 1,024 entries of the newest
 // eagerRows rows of a chain of one-chunk versions, so that only a chain of
-// large chunk lists keeps fewer rows in full]. It is a variable only so
-// that tests can set it low.
+// large chunk lists keeps fewer rows in full]. It is a threshold, tested
+// before each row is decoded, not a bound on what the set holds: the last
+// row kept in full can take the set past it by its own chunk list, by at
+// most what one block holds, 61,680 entries, about 2.8 MiB at chunkBytes
+// each, since an entry takes at least 34 bytes of a block of MaxBlock
+// bytes (decodeRow's chunk count) [arithmetic]; a row that Merge or the
+// Builder writes holds at most 32,765, about 1.5 MiB, since checkEntry
+// bounds a row at 64 bytes an entry (rowMax) [measured: checkEntry passes
+// a file put of 32,765 inline chunks and refuses one of 32,766]. It is a
+// variable only so that tests can set it low.
 var eagerChunks = 1 << 16
 
 // rowPages holds rows in pages, which no growth copies.
