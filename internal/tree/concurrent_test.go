@@ -11,6 +11,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"hash/maphash"
 	"iter"
 	"maps"
 	"math/rand/v2"
@@ -27,13 +28,14 @@ import (
 // concurrentQueries names every query of the Snapshot's API: each exported
 // method of *Snapshot but Spill, which makes a snapshot. readEvery runs
 // them all: answers (wideset_test.go), through everything and summary,
-// runs each but Encode, OverlayBytes and the Context forms of the queries
-// that derive a chain, and readEvery runs those (contextAnswers).
+// runs each but Encode, OverlayBytes, the Context forms of the queries
+// that derive a chain and OrphanRootFingerprints, and readEvery runs those
+// (contextAnswers, fingerprintAnswers).
 var concurrentQueries = []string{
 	"Canonical", "Chunk", "Collides", "CollidesRecovered", "ConflictCounts", "Conflicts", "Descends", "DescendsContext",
 	"Encode", "Group", "HeadSetDigest", "HeadSetDigestContext", "Heads", "HeadsContext", "History",
 	"HistoryContext", "IsOrphanRoot", "List", "ListRecovered", "LosingFolders", "MaxRaiseLevel",
-	"Node", "Objects", "OrphanRootsAfter", "Orphans", "OverlayBytes", "Present", "PresentContext",
+	"Node", "Objects", "OrphanRootFingerprints", "OrphanRootsAfter", "Orphans", "OverlayBytes", "Present", "PresentContext",
 	"RecoveredName", "Stat", "Using", "Version", "VersionContext",
 }
 
@@ -59,8 +61,34 @@ type reading struct {
 // beside the merges and spills.
 func readEvery(t *testing.T, s *Snapshot, qs querySet) reading {
 	t.Helper()
-	a := answersBy(t, s, qs.entries, qs.refused, qs.nodes, descendsEach) + fmt.Sprintf("overlay %d bytes\n", s.OverlayBytes()) + contextAnswers(t, s, qs)
+	a := answersBy(t, s, qs.entries, qs.refused, qs.nodes, descendsEach) + fmt.Sprintf("overlay %d bytes\n", s.OverlayBytes()) + contextAnswers(t, s, qs) + fingerprintAnswers(t, s)
 	return reading{a, cacheOf(t, s)}
+}
+
+// fingerprintAnswers asks OrphanRootFingerprints of s under a seed of its
+// own, failing the test unless it gives the fingerprint of each root that
+// Orphans lists, once, in ascending order (the main Claude session's
+// decision J80 of 2026-12-26), and renders how many it gave, which does not
+// depend on the seed.
+func fingerprintAnswers(t *testing.T, s *Snapshot) string {
+	t.Helper()
+	var roots []Root
+	for _, o := range s.Orphans() {
+		roots = append(roots, o.Root())
+	}
+	slices.SortFunc(roots, compareRoots)
+	roots = slices.Compact(roots)
+	seed := maphash.MakeSeed()
+	want := make([]uint64, 0, len(roots))
+	for _, rt := range roots {
+		want = append(want, rt.Fingerprint(seed))
+	}
+	slices.Sort(want)
+	got := s.OrphanRootFingerprints(seed, nil)
+	if !slices.Equal(got, want) {
+		t.Errorf("OrphanRootFingerprints gives %d fingerprints %x; want those of the %d roots Orphans lists, in order, %x", len(got), got, len(want), want)
+	}
+	return fmt.Sprintf("orphan root fingerprints %d\n", len(got))
 }
 
 // contextAnswers asks the Context form of each query that derives a chain
