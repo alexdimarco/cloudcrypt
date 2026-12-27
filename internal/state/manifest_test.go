@@ -26,14 +26,15 @@ var (
 )
 
 // faultyWriter replaces writeFileAtomic, and writeFileAtomicFunc, which
-// writes the copies of a durable file whose body is streamed (accepted),
-// until restore or the test's end, with writers that ask fault about each
-// call. name is the file's name relative to the state folder under root,
-// with "/" separators, and n counts the writes of that name since
-// faultyWriter was called, from 1. fault says whether to write the file and
-// what to return: an error after a write is a rename that reached the disk
-// before the folder flush failed, which platform.WriteFileAtomic can
-// return.
+// writes the copies of a durable file whose body is streamed (accepted
+// since the main Claude session's decision J55 of 2026-12-15, and keyfiles
+// since its decision J80 of 2026-12-26), until restore or the test's end,
+// with writers that ask fault about each call. name is the file's name
+// relative to the state folder under root, with "/" separators, and n
+// counts the writes of that name since faultyWriter was called, from 1.
+// fault says whether to write the file and what to return: an error after
+// a write is a rename that reached the disk before the folder flush
+// failed, which platform.WriteFileAtomic can return.
 func faultyWriter(t *testing.T, root string, fault func(name string, n int) (write bool, err error)) (restore func()) {
 	t.Helper()
 	orig, origFunc := writeFileAtomic, writeFileAtomicFunc
@@ -116,12 +117,13 @@ func sortedManifest(t *testing.T, root string) []string {
 // the crash that found nothing stays empty after the loss. Each first save
 // makes six writes, so each crashes at six points, each copy of the file
 // among them, whether it is written whole or its body is streamed, as
-// accepted's is (writeFileAtomicFunc; the main Claude session's decision
-// J55 of 2026-12-15).
+// accepted's and keyfiles' are (writeFileAtomicFunc; the main Claude
+// session's decisions J55 of 2026-12-15 and J80 of 2026-12-26).
 // Break it by: in loadDurable, return a value it found without marking the
 // file written in the manifest; or, in saveDurableStream, write each copy
 // with platform.WriteFileAtomicFunc rather than writeFileAtomicFunc
-// (accepted's first save then finishes after four crash points).
+// (keyfiles' first save, the first streamed one the test makes, then
+// finishes after four crash points, and the test stops there).
 func TestCrashInFirstSaveKeepsTheFileKnown(t *testing.T) {
 	for _, c := range durableCases() {
 		crashed := 0
@@ -158,7 +160,8 @@ func TestCrashInFirstSaveKeepsTheFileKnown(t *testing.T) {
 		// A first save writes both copies of the manifest, to list the file
 		// as being written, both copies of the file, and both copies of the
 		// manifest again, to list it as written, so six crash points were
-		// tried (decision J55: the copies of a streamed body among them).
+		// tried (decisions J55 and J80: the copies of a streamed body among
+		// them).
 		if crashed < 6 {
 			t.Fatalf("%s: the first save finished after %d writes", c.name, crashed)
 		}
