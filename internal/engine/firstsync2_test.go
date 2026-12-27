@@ -331,17 +331,30 @@ func TestOpenWithNoUsableCacheBuildsInOnePass(t *testing.T) {
 
 // faultHist is a seam of the history file (Options.histFault) that counts
 // its appends and its reads, each from 1, and fails those that failAppend
-// and failRead pick, until off; and, through Options.startTree, which Open
-// calls as its step 7 ends, notes whether the first failure came before
-// then (inStep7).
+// and failRead pick, until off; through Options.startTree, which Open
+// calls as its step 7 ends, it notes whether the first failure came before
+// then (inStep7), and, with Options.countFolders, which the listing calls
+// as its listing of log/ ends, before the Builder is finished, the part of
+// Open each append came in (phases).
 type faultHist struct {
 	mu                   sync.Mutex
 	appends, reads       int
 	failAppend, failRead func(n int) bool
 	failed               int
 	step7Ended, inStep7  bool
+	logListed            bool
+	phases               []appendPhase
 	off                  bool
 }
+
+// appendPhase is the part of Open an append to the history file came in.
+type appendPhase int
+
+const (
+	inStep7   appendPhase = iota // step 7's Builder, given the seen set
+	inListing                    // the listing's batches, given to it
+	atFinish                     // its Finish, once log/ is listed
+)
 
 func (h *faultHist) edit(o *Options) {
 	o.histFault = func(_ [16]byte, write bool) error {
@@ -354,6 +367,14 @@ func (h *faultHist) edit(o *Options) {
 		if write {
 			h.appends++
 			n, pick = h.appends, h.failAppend
+			ph := inStep7
+			switch {
+			case h.logListed:
+				ph = atFinish
+			case h.step7Ended:
+				ph = inListing
+			}
+			h.phases = append(h.phases, ph)
 		} else {
 			h.reads++
 			n = h.reads
@@ -372,6 +393,13 @@ func (h *faultHist) edit(o *Options) {
 		defer h.mu.Unlock()
 		h.step7Ended = true
 	}
+	o.countFolders = func(c folderCounts) {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if c.kind == store.KindSegment {
+			h.logListed = true
+		}
+	}
 }
 
 // stop makes the seam fail nothing more.
@@ -388,20 +416,25 @@ func (h *faultHist) stop() {
 // for its key, with files to admit that the session before did not have,
 // and the next Open after a first sync cut once half its year was saved,
 // each over a small year and over a year of puts of thousands of chunks
-// each, whose Builder flushes its buffer of 16 MiB to the history file in
-// the middle of step 7 and of the listing. The failures: at each of that
-// Open's appends to the history file, and at five of its reads, the first
-// three, the middle one and the last; and from the first append on and
-// from the first read on, as a full disk or a history file that cannot be
-// read gives them (every failure ends that Open at once, so that a failure
-// from a later call on runs as one at that call alone). After each, Open
-// fails, rather than publish a view that holds none of the year or only
-// part of it, with an error that is a failure of this device's state
-// (stateFailure) and that wraps errBuildAtOpen when the failure came after
-// step 7, in the listing or at the Builder's Finish, as a failed rebuild at
-// step 7 fails Open with its own; the cache on disk is the one before that
-// Open, or none; and the next Open, with no failure, gives the tree a clean
-// first sync of the year builds, its state consistent (the plan's 3.5).
+// each, whose Builder flushes its buffer of 16 MiB to the history file
+// during step 7 at the Open whose cache is refused and during the listing
+// at the Open after the cut first sync, which the test checks, and at
+// Finish at both. The failures: at each of that Open's
+// appends to the history file, and at five of its reads, the first three,
+// the middle one and the last; and from the first append on and from the
+// first read on, as a full disk or a history file that cannot be read
+// gives them (every failure ends that Open at once, so that a failure from
+// a later call on runs as one at that call alone). With the race detector,
+// the year of large puts fails only the first append of each part of Open
+// that appends, step 7, the listing and Finish, and every read from the
+// first on (raceBuild). After each failure, Open fails, rather than
+// publish a view that holds none of the year or only part of it, with an
+// error that is a failure of this device's state (stateFailure) and that
+// wraps errBuildAtOpen when the failure came after step 7, in the listing
+// or at the Builder's Finish, as a failed rebuild at step 7 fails Open with
+// its own; the cache on disk is the one before that Open, or none; and the
+// next Open, with no failure, gives the tree a clean first sync of the year
+// builds, its state consistent (the plan's 3.5).
 // Rules: F-211.
 // Break it by: in Vault.buildFirst or Vault.finishFirst, take a failure
 // that a Builder over a seen set that held a row meets as a first sync's,
@@ -410,15 +443,16 @@ func (h *faultHist) stop() {
 func TestOpenThatBuildsFailsOnHistoryFailure(t *testing.T) {
 	defer platform.TestOnlySkipFlushes()()
 	years := []struct {
-		name string
-		sh   fsShape
-		seed uint64
+		name  string
+		sh    fsShape
+		seed  uint64
+		large bool
 	}{
-		{"a small year", fsShape{records: 160, chunks: 4, extras: true}, 301},
+		{"a small year", fsShape{records: 160, chunks: 4, extras: true}, 301, false},
 		// About 7,000 chunks a put, so that the Builder's buffer fills
 		// before step 7 ends and again during the listing, as in
-		// TestFirstSyncHistoryFailure.
-		{"a year of large puts", fsShape{records: 120, chunks: 14000}, 302},
+		// TestFirstSyncHistoryFailure; the test checks that it does.
+		{"a year of large puts", fsShape{records: 120, chunks: 14000}, 302, true},
 	}
 	for _, yy := range years {
 		y := newFSYear(t, yy.seed, yy.sh)
@@ -461,19 +495,40 @@ func TestOpenThatBuildsFailsOnHistoryFailure(t *testing.T) {
 				clock.Advance(time.Minute)
 				return f, o, clock
 			}
-			// The calls of the Open under test with no failure.
+			// The calls of the Open under test with no failure, and the
+			// part of Open each append comes in.
 			var appends, reads int
+			var phases []appendPhase
 			{
 				f, o, _ := prepare(t)
 				h := &faultHist{}
 				h.edit(&o)
 				w := mustOpen(t, f, y.u, o)
 				h.stop()
-				appends, reads = h.appends, h.reads
+				appends, reads, phases = h.appends, h.reads, h.phases
 				w.Close()
 			}
 			if appends < 1 || reads < 1 {
 				t.Fatalf("%s, %s: with no failure the Open appends %d times and reads %d times; want both", yy.name, open, appends, reads)
+			}
+			// The first append of each part of Open, by its number.
+			first := map[appendPhase]int{}
+			for i, ph := range phases {
+				if _, ok := first[ph]; !ok {
+					first[ph] = i + 1
+				}
+			}
+			t.Logf("%s, %s: with no failure the Open appends %d times, from append %d in step 7, %d in the listing and %d at Finish (0: none), and reads %d times", yy.name, open, appends, first[inStep7], first[inListing], first[atFinish], reads)
+			// The premise of the year of large puts: its Builder flushes
+			// during step 7 at the Open whose cache is refused, which gives
+			// step 7 three quarters of the year, and during the listing at
+			// the Open after the cut first sync, whose listing gives it half.
+			premise := inStep7
+			if open == "the next Open after a cut first sync" {
+				premise = inListing
+			}
+			if yy.large && first[premise] == 0 {
+				t.Fatalf("%s, %s: with no failure the Open appends from append %d in step 7 and %d in the listing (0: none); want appends in %s", yy.name, open, first[inStep7], first[inListing], map[appendPhase]string{inStep7: "step 7", inListing: "the listing"}[premise])
 			}
 			type fault struct {
 				write bool
@@ -486,14 +541,26 @@ func TestOpenThatBuildsFailsOnHistoryFailure(t *testing.T) {
 			// from the first read on run, as a full disk or a history file
 			// that cannot be read gives them from the start.
 			faults := []fault{{true, 1, true}, {false, 1, true}}
-			for n := 1; n <= appends; n++ {
-				faults = append(faults, fault{true, n, false})
-			}
-			sampled := []int{1, 2, 3, (reads + 1) / 2, reads}
-			slices.Sort(sampled)
-			for _, n := range slices.Compact(sampled) {
-				if n <= reads {
-					faults = append(faults, fault{false, n, false})
+			if raceBuild && yy.large {
+				// With the race detector, the year of large puts fails the
+				// first append of each part of Open that appends, and from
+				// the first read on (raceBuild).
+				faults = faults[1:]
+				for _, ph := range []appendPhase{inStep7, inListing, atFinish} {
+					if n, ok := first[ph]; ok {
+						faults = append(faults, fault{true, n, false})
+					}
+				}
+			} else {
+				for n := 1; n <= appends; n++ {
+					faults = append(faults, fault{true, n, false})
+				}
+				sampled := []int{1, 2, 3, (reads + 1) / 2, reads}
+				slices.Sort(sampled)
+				for _, n := range slices.Compact(sampled) {
+					if n <= reads {
+						faults = append(faults, fault{false, n, false})
+					}
 				}
 			}
 			for _, fl := range faults {
