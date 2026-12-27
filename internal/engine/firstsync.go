@@ -235,7 +235,7 @@ func (v *Vault) buildFirst(ctx context.Context, pend map[wire.ObjectID]*pendingS
 			fb.b = tree.NewBuilder(v.hist)
 		}
 		if err := fb.b.Add(ents); err != nil {
-			err = historyFailure(fmt.Errorf("engine: building the first sync's tree: %w", err), false)
+			err = historyFailure(fmt.Errorf("engine: building the tree in one pass: %w", err), false)
 			if !errors.Is(err, tree.ErrStore) {
 				return err
 			}
@@ -286,7 +286,7 @@ func (v *Vault) finishFirst() error {
 	t, err := v.list.release.finish(fb.b)
 	if err != nil {
 		v.unmergeFirst()
-		err = historyFailure(fmt.Errorf("engine: finishing the first sync's tree: %w", err), false)
+		err = historyFailure(fmt.Errorf("engine: finishing the tree built in one pass: %w", err), false)
 		if !errors.Is(err, tree.ErrStore) {
 			return err
 		}
