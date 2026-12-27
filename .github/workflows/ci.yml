@@ -45,7 +45,7 @@ jobs:
     name: ${{ matrix.os }}, Go ${{ matrix.go }}
     runs-on: ${{ matrix.os }}
     # Estimated [judgement]: 39 to 55 minutes with the newest Go, the fuzz
-    # smoke of 25 targets about 14 of them, and 25 to 41 with the oldest,
+    # smoke of 26 targets about 14 of them, and 25 to 41 with the oldest,
     # the tests now taking most of it. On 2026-12-19, on an Apple M4 Max
     # with -p 2, go test ./... took 437 s (commit 9c8a1c5), and the race
     # detector's runs of internal/engine and internal/tree 473 s and 508 s.
@@ -232,13 +232,13 @@ jobs:
         run: CGO_ENABLED=1 go test -race -count=1 -timeout 45m ./...
 
   # Ten minutes per fuzz target, nightly (design 11.2, [judgement] there), on
-  # Linux with the newest Go [judgement]. One job would need about 251
-  # minutes for 25 targets, so the list is split into shards, each a job of
+  # Linux with the newest Go [judgement]. One job would need about 261
+  # minutes for 26 targets, so the list is split into shards, each a job of
   # its own, that run side by side (M2 design 9.6, condition M2R-40).
   # ci/fuzz.sh puts target k of ci/fuzz-targets.txt, counting from 0, in
   # shard k % n + 1 of n, and runs each shard's targets newest first.
-  # Estimated time per shard [judgement]: shard 1 holds 9 targets, about 91
-  # minutes, and shards 2 and 3 hold 8, about 81: 10 minutes of fuzzing per
+  # Estimated time per shard [judgement]: shards 1 and 2 hold 9 targets,
+  # about 91 minutes, and shard 3 holds 8, about 81: 10 minutes of fuzzing per
   # target, about 2 seconds more to build and list it (as in the per-change
   # smoke), and a minute to set up. Add a shard to the list below before a
   # shard would hold more than 10 targets, about 101 minutes. The

@@ -773,7 +773,11 @@ func (d *Dir) LoadAnchors() (*Anchors, error) {
 }
 
 // SaveAnchors writes both copies of anchors (6.1). a.VaultID must be the
-// Dir's vault id.
+// Dir's vault id. The file is encoded whole, and checkAnchors reads it
+// back before it is written: every check decodeAnchors makes, and no
+// decoded copy kept (the main Claude session's decision J80 of 2026-12-26).
+// At the keys/ flood's size, Rules C and D of the slice 4 plan's 5.4 full,
+// that copy was about 6.2 MiB beside the file.
 func (d *Dir) SaveAnchors(a *Anchors) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -786,7 +790,7 @@ func (d *Dir) SaveAnchors(a *Anchors) error {
 	if a.VaultID != d.vaultID {
 		return errors.New("state: anchors of another vault id; nothing is written")
 	}
-	return saveDurableValue(d, anchorsName, kindAnchors, func() ([]byte, error) { return encodeAnchors(a) }, decodeAnchors)
+	return saveDurableValue(d, anchorsName, kindAnchors, func() ([]byte, error) { return encodeAnchors(a) }, checkAnchors)
 }
 
 // saveDurableValue encodes a value, checks it decodes, and writes it.

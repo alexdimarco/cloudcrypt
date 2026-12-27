@@ -234,8 +234,26 @@ func encodeAnchors(a *Anchors) ([]byte, error) {
 	return e.finish()
 }
 
-func decodeAnchors(body []byte) (*Anchors, error) {
-	r := newReader(kindAnchors, body)
+func decodeAnchors(body []byte) (*Anchors, error) { return readAnchors(newReader(kindAnchors, body)) }
+
+// checkAnchors reads body back as decodeAnchors does, with a check reader
+// (newCheckReader): every read and every check that decodeAnchors makes,
+// so it refuses exactly the bodies decodeAnchors refuses, with the same
+// error, while it keeps none of the lists, and anchors has no field of
+// bytes or text to copy. It is the check SaveAnchors makes of the file it
+// is about to write (checkWritten), which therefore holds no decoded copy
+// beside the file (the main Claude session's decision J80 of 2026-12-26;
+// cause C1 of round 2's analysis of the keys/ flood: 6.23 MiB at the
+// flood's size). It gives no value.
+func checkAnchors(body []byte) (struct{}, error) {
+	_, err := readAnchors(newCheckReader(kindAnchors, body))
+	return struct{}{}, err
+}
+
+// readAnchors is decodeAnchors and checkAnchors. None of its checks reads a
+// list readList gives, which is nil from a check reader: they read the
+// fields of one item, and the map of the SHA-256s read so far.
+func readAnchors(r *reader) (*Anchors, error) {
 	a := &Anchors{VaultID: r.id16(), MarkFileGen: r.u64(), MarkKeyGen: r.u32()}
 	seen := map[[32]byte]bool{}
 	a.Entries = readList(r, maxKeyFileEntries, minKeyFileEntry, "key file entries", func(r *reader) KeyFileEntry {

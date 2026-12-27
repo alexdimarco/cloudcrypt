@@ -405,9 +405,21 @@ type reader struct {
 	b   []byte
 	off int
 	err error
+	// check: a check reader (newCheckReader), whose readList reads and
+	// checks every item and keeps none.
+	check bool
 }
 
 func newReader(k fileKind, body []byte) *reader { return &reader{k: k, b: body} }
+
+// newCheckReader returns a reader of body that makes every read and every
+// check a reader made by newReader makes, at the same offsets, so it
+// refuses the same bodies with the same errors, but whose readList keeps no
+// list: each list it reads is nil. A decoder may be given one only when
+// none of its checks reads a list readList gave, and then reads a body back
+// without holding a decoded copy of it (checkAnchors; the main Claude
+// session's decision J80 of 2026-12-26).
+func newCheckReader(k fileKind, body []byte) *reader { return &reader{k: k, b: body, check: true} }
 
 // fail keeps a refusal at the current offset of the file (the body starts
 // after the header).
@@ -535,10 +547,21 @@ func (r *reader) done() error {
 
 // readList reads a list's count, allocates the list once the count has
 // passed both checks, and reads each item. It returns nil for an empty list
-// and on a refusal.
+// and on a refusal. A check reader reads and checks each item as the list
+// would, stopping at the same refusal, and allocates no list: it returns
+// nil.
 func readList[T any](r *reader, max, minSize int, what string, item func(*reader) T) []T {
 	c := r.count(max, minSize, what)
 	if c == 0 {
+		return nil
+	}
+	if r.check {
+		for range c {
+			item(r)
+			if r.err != nil {
+				break
+			}
+		}
 		return nil
 	}
 	out := make([]T, c)
