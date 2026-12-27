@@ -316,23 +316,27 @@ func waitingRoots(t *testing.T, n int) (*Snapshot, []Entry) {
 // nothing reads. Over 20,000 orphan roots that wait under 100 folders that
 // have no version, the switch to the mode "every orphan root but these"
 // with an empty set, which releases every root, places them allocating at
-// most 256 bytes a root (runtime.MemStats.TotalAlloc); and the same switch
-// over one root places it allocating at most the copy of one page of node
-// rows, 32 KiB, and 16 KiB more, so that the region's results, kept in
-// blocks, cost a small merge no large block [judgement: the bounds; at
-// commit 5e12f67 the 20,000 roots' placement allocated 377 bytes a root and
-// the one root's 37,888 bytes; with these changes 207 and 38,080; with
+// most switchRootBytes a root (runtime.MemStats.TotalAlloc), 256, or 296
+// in a build with the race detector, which allocates more (decision J80);
+// and the same switch over one root places it allocating at most the copy
+// of one page of node rows, 32 KiB, and 16 KiB more, so that the region's
+// results, kept in blocks, cost a small merge no large block [judgement:
+// the bounds; at commit 5e12f67 the 20,000 roots' placement allocated 377
+// bytes a root and the one root's 37,888 bytes; with these changes 207 and
+// 37,792, and 38,080 with a first block of 16 results (decision J80); with
 // blocks of 1,024 results from the first, 62,272 for the one root]. The
 // placement runs as Merge runs it for a call with no records, on a fork of
 // the snapshot with the new release state and no row derived again; it
-// gives what Merge gives, and what the full placement gives.
+// gives what Merge gives, and what the full placement gives, in every
+// build.
 // Break it by: in Snapshot.folderEntries, append the entries to a nil
 // slice, and in incPlacer.indexWaitsIn build waitsPlaced too (the 20,000
-// roots' placement allocates 303 bytes a root); or keep each row's result
-// in the region on its own, in a map of pointers, as commit 5e12f67 did,
-// and append Snapshot.folderEntries' entries to a nil slice (298); or, in
-// incPlacer.join, make every block of results spotBlock long (the one
-// root's placement allocates 62,272 bytes).
+// roots' placement allocates 303 bytes a root, 335 with the race
+// detector); or keep each row's result in the region on its own, in a map
+// of pointers, as commit 5e12f67 did, and append Snapshot.folderEntries'
+// entries to a nil slice (298; 330); or, in incPlacer.join, make every
+// block of results spotBlock long (the one root's placement allocates
+// 62,272 bytes; 62,400).
 func TestReleaseModeSwitchAllocation(t *testing.T) {
 	// place runs the switch's placement on a fork of prev, as Merge does,
 	// and returns the snapshot it placed and what it allocated.
@@ -346,7 +350,7 @@ func TestReleaseModeSwitchAllocation(t *testing.T) {
 		n     int
 		bound uint64 // bytes a root for 20,000 roots, bytes in all for one
 	}{
-		{n: 20_000, bound: 256},
+		{n: 20_000, bound: switchRootBytes},
 		{n: 1, bound: pageRows*uint64(unsafe.Sizeof(nodeRow{})) + 16<<10},
 	} {
 		prev, _ := waitingRoots(t, c.n)

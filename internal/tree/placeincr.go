@@ -543,10 +543,19 @@ func (p *incPlacer) indexRecovered() {
 // region holds a few rows allocates spotFirst results, not a block of
 // spotBlock, as finding E1's fix asks: with blocks of 1,024 results from
 // the first, the placement of a merge that releases one root allocated
-// 62,272 bytes, against 38,080 with these blocks and 37,888 with a result
-// allocated for each row (TestReleaseModeSwitchAllocation).
+// 62,272 bytes, against 37,792 with these blocks and 37,888 with a result
+// allocated for each row (TestReleaseModeSwitchAllocation). A first block
+// of 16 results allocated 38,080 there, and 176 to 384 bytes more than a
+// result for each row in seven of the nine merges of one record of the
+// review's probe; with a first block of 4 those merges allocate no more
+// than a result for each row did, but a file put into the root beside
+// 2,000 orphan roots, up to 64 bytes more in the highest of three runs
+// (finding small-merges-allocate-more of the review of the orphans
+// placement; the main Claude session's decision J80 of 2026-12-26)
+// [measured: the probe on 5e12f67 and on this code, the least of 20
+// merges a run, three runs each, darwin/arm64, Go 1.26.0].
 const (
-	spotFirstLog = 4  // spotFirst is 1 << spotFirstLog
+	spotFirstLog = 2  // spotFirst is 1 << spotFirstLog
 	spotBlockLog = 10 // spotBlock is 1 << spotBlockLog
 	spotFirst    = 1 << spotFirstLog
 	spotBlock    = 1 << spotBlockLog
