@@ -787,10 +787,13 @@ func orphanFolderStoodIn(t *testing.T, name string, kind store.Kind) {
 //     after the refresh both roots wait, and timers keeps both first-seen
 //     times and no spell;
 //   - during a spell, the share lowered to one, so C2 is past it: the same,
-//     that tree let go at that moment too; after the refresh the clock
-//     keeps the record of the tree it last read, the session's, which holds
-//     C1 and C2, and both roots wait, timers keeping C1's time and the
-//     spell's;
+//     that tree let go at that moment too, while the clock keeps the record
+//     of its roots, which the clock's next run, as that refresh's listing
+//     ends, reads (decision G2): the record of that very tree, since weak
+//     pointers made from one tree compare equal, even once it is reclaimed;
+//     after the refresh the clock keeps the record of the tree it last
+//     read, the session's, which holds C1 and C2, and both roots wait,
+//     timers keeping C1's time and the spell's;
 //   - during a spell, the share lowered to one, after a restart made to
 //     rebuild the tree, which puts the roots' versions in the history file:
 //     after a failed read of the history file, the refresh a minute on
@@ -812,9 +815,12 @@ func orphanFolderStoodIn(t *testing.T, name string, kind store.Kind) {
 // spell (listSession.keepRecord keeping none: the second case finds none
 // after the refresh, and the case of roots past the share of
 // TestOrphanReleasedAfterHourAndFullListing fails, C2 taking the time now
-// once it takes C1's room); or keep the record through a rebuild
-// (listSession.forgetTree leaving orphanRec: the third case finds it kept
-// as the Builder first appends).
+// once it takes C1's room); or drop the record as a step is published
+// (Vault.merge clearing listSession.orphanRec before publishView: the
+// second case finds no record of the tree read a minute on as the step is
+// published); or keep the record through a rebuild (listSession.forgetTree
+// leaving orphanRec: the third case finds it kept as the Builder first
+// appends).
 func TestOrphanClockLetsGoOfReadTree(t *testing.T) {
 	t.Run("outside a spell, let go as the next step is published", func(t *testing.T) { orphanReadTreeAtStep(t, false) })
 	t.Run("during a spell, let go as the next step is published, its record kept", func(t *testing.T) { orphanReadTreeAtStep(t, true) })
@@ -828,7 +834,8 @@ func orphanReadTreeAtStep(t *testing.T, spell bool) {
 	const tagV, tagW byte = 0x21, 0x22
 	var mu sync.Mutex
 	var read weak.Pointer[tree.Snapshot]
-	var armed, stepped, held bool
+	var armed, stepped, held, kept bool
+	var fix *orphanFix
 	name := "orphan clock lets go"
 	if spell {
 		name += " during a spell"
@@ -843,9 +850,13 @@ func orphanReadTreeAtStep(t *testing.T, spell bool) {
 			if !armed || stepped || read.Value() == s.Snapshot {
 				return
 			}
-			stepped, held = true, !letGo(read)
+			// The record the clock's next run reads, which must be of the
+			// tree read a minute on, by identity.
+			rec := fix.v.list.orphanRec
+			stepped, held, kept = true, !letGo(read), rec != nil && rec.of == read
 		}
 	})
+	fix = x
 	t0 := fakeEpoch
 	for i, tag := range []byte{tagV, tagW} {
 		seg := x.lv.tv.segmentOf(x.lv.k1, tag, 1, [32]byte{}, folderPut(tag, 1, 1))
@@ -861,7 +872,7 @@ func orphanReadTreeAtStep(t *testing.T, spell bool) {
 		}
 	}
 	mu.Lock()
-	didStep, wasHeld := stepped, held
+	didStep, wasHeld, wasKept := stepped, held, kept
 	mu.Unlock()
 	switch {
 	case !didStep:
@@ -870,6 +881,9 @@ func orphanReadTreeAtStep(t *testing.T, spell bool) {
 		t.Errorf("during a spell of roots past the share, the tree the clock read a minute on is reachable after %d collections as the next refresh publishes its merge's step; want it let go, the clock keeping the record of its roots in its place (decision J80)", gcTries)
 	case !spell && wasHeld:
 		t.Errorf("outside a spell, the tree the clock read a minute on is reachable after %d collections as the next refresh publishes its merge's step; want it let go, held by identity only (decision J74)", gcTries)
+	}
+	if spell && !wasKept {
+		t.Error("during a spell of roots past the share, as the next refresh published its merge's step, the clock kept no record of the tree it read a minute on; want that record kept until the clock's next run, which reads it (decision G2)")
 	}
 	if spell {
 		c1 := tree.Root{Node: format.NodeID{tagO, orphanC1}, Missing: format.NodeID{tagO, orphanP1}}
