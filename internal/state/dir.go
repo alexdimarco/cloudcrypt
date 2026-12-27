@@ -7,6 +7,7 @@
 package state
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
@@ -63,9 +64,10 @@ const (
 var writeFileAtomic = platform.WriteFileAtomic
 
 // writeFileAtomicFunc writes each copy of a durable file whose body is
-// streamed, never held whole: accepted (saveDurableStream; the main Claude
-// session's decision J55 of 2026-12-15). It is a package var for the same
-// tests' faults as writeFileAtomic (faultyWriter).
+// streamed, never held whole: accepted and keyfiles (saveDurableStream; the
+// main Claude session's decisions J55 of 2026-12-15 and J80 of
+// 2026-12-26). It is a package var for the same tests' faults as
+// writeFileAtomic (faultyWriter).
 var writeFileAtomicFunc = platform.WriteFileAtomicFunc
 
 // tempPrefix begins the name of each temporary file that
@@ -487,11 +489,12 @@ func (d *Dir) writeTwoWith(name string, k fileKind, write func(p string) error) 
 // J55 of 2026-12-15): body runs once into a counter, which gives the
 // body's length for the header and refuses a body over the cap of its
 // kind, before anything is written, body checking each piece as
-// checkWritten checks a file held whole (writeAcceptedBody); then once for
-// each copy, written through writeFileAtomicFunc between the header and the
-// SHA-256 it hashes as it goes, as writeTwo writes a copy. A run that
-// writes another number of bytes fails that copy's write, which leaves the
-// file at its name as it was. body must write the same bytes each time.
+// checkWritten checks a file held whole (writeAcceptedBody,
+// writeKeyFilesBody); then once for each copy, written through
+// writeFileAtomicFunc between the header and the SHA-256 it hashes as it
+// goes, as writeTwo writes a copy. A run that writes another number of
+// bytes fails that copy's write, which leaves the file at its name as it
+// was. body must write the same bytes each time.
 func (d *Dir) saveDurableStream(name string, k fileKind, body func(io.Writer) error) error {
 	first := &countingWriter{max: k.maxBody(), what: name + "'s body"}
 	if err := body(first); err != nil {
@@ -815,7 +818,17 @@ func (d *Dir) LoadKeyFiles() (*KeyFiles, error) {
 	return loadDurable(d, keyFilesName, kindKeyFiles, decodeKeyFiles)
 }
 
-// SaveKeyFiles writes both copies of keyfiles (6.1).
+// SaveKeyFiles writes both copies of keyfiles (6.1), its body streamed a
+// key file at a time and never held whole, the count and each length read
+// back and each key file checked before it is written (writeKeyFilesBody,
+// saveDurableStream; the main Claude session's decision J80 of 2026-12-26,
+// as SaveAccepted since its decision J55): with Rules C and D of the slice
+// 4 plan's 5.4 full, 6 MiB of copies, one encoding held the file whole and
+// decoded it again whole to check it, a copy of every key file made, and a
+// save allocated about 37 MiB. The bytes go to each copy through one buffer
+// of at most keyFilesBuffer. The file is byte for byte what encodeKeyFiles
+// gives, and a value is refused with the error that encoding it whole and
+// reading it back gave.
 func (d *Dir) SaveKeyFiles(k *KeyFiles) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -825,8 +838,26 @@ func (d *Dir) SaveKeyFiles(k *KeyFiles) error {
 	if k == nil {
 		return errNotValue
 	}
-	return saveDurableValue(d, keyFilesName, kindKeyFiles, func() ([]byte, error) { return encodeKeyFiles(k) }, decodeKeyFiles)
+	n, err := keyFilesBody(k)
+	if err != nil {
+		return err
+	}
+	bw := bufio.NewWriterSize(nil, int(min(n, keyFilesBuffer)))
+	return d.saveDurableStream(keyFilesName, kindKeyFiles, func(w io.Writer) error {
+		bw.Reset(w)
+		if err := writeKeyFilesBody(bw, k); err != nil {
+			return err
+		}
+		return bw.Flush()
+	})
 }
+
+// keyFilesBuffer is the most bytes SaveKeyFiles' buffer holds
+// [judgement]: a body with Rules C and D full, about 6 MiB, goes to each
+// copy in about 24 writes, where 6 MiB written 4 KiB at a time took 1,536
+// writes and 1.9 s on the builder's Mac, beside other work, and in one write
+// 5 ms [measured, darwin/arm64, Go 1.26.0, 2026-12-27].
+const keyFilesBuffer = 256 << 10
 
 // LoadSeenShard loads seen/xx, the shard of the seen set whose object ids
 // begin with b (6.1 "Sharding", 6.2). A copy that holds another shard is

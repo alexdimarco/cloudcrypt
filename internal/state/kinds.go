@@ -300,6 +300,12 @@ func readAnchors(r *reader) (*Anchors, error) {
 // errEmptyKeyFile refuses a key file of no bytes, which no vault holds.
 var errEmptyKeyFile = errors.New("state: keyfiles: a key file of 0 bytes")
 
+// keyFilesOneID is decodeKeyFiles' refusal of a key file whose object id
+// an earlier one has, which writeKeyFilesBody gives too.
+const keyFilesOneID = "two key files have one object id"
+
+// encodeKeyFiles returns the whole file of keyfiles k, as SaveKeyFiles
+// streams it (writeKeyFilesBody) between the header and the hash.
 func encodeKeyFiles(k *KeyFiles) ([]byte, error) {
 	e := newEncoder(kindKeyFiles)
 	writeList(e, k.Files, maxKeyFiles, "key files", func(e *encoder, f []byte) {
@@ -309,6 +315,90 @@ func encodeKeyFiles(k *KeyFiles) ([]byte, error) {
 		e.bytes(f, maxKeyFileSize, "key file")
 	})
 	return e.finish()
+}
+
+// keyFilesBody returns the length of the body that encodeKeyFiles writes
+// for k, or the error it gives for k, making its checks in its order
+// without encoding anything: a count over maxKeyFiles; then the first key
+// file, in order, that is empty or over maxKeyFileSize; then a body over the
+// cap of keyfiles.
+func keyFilesBody(k *KeyFiles) (int64, error) {
+	e := &encoder{k: kindKeyFiles}
+	if n := len(k.Files); n > maxKeyFiles {
+		e.overCap("key files", n, maxKeyFiles)
+		return 0, e.err
+	}
+	body := int64(4)
+	for _, f := range k.Files {
+		if len(f) == 0 {
+			e.refuse(errEmptyKeyFile)
+		}
+		if len(f) > maxKeyFileSize {
+			e.overCap("key file length", len(f), maxKeyFileSize)
+		}
+		body += 4 + int64(len(f))
+	}
+	if e.err != nil {
+		return 0, e.err
+	}
+	return body, overBody(kindKeyFiles, body)
+}
+
+// writeKeyFilesBody writes to w the body of keyfiles k, the bytes
+// encodeKeyFiles puts between the header and the hash, a key file at a time,
+// so that the body is never held whole and no key file is copied to be
+// checked (the main Claude session's decision J80 of 2026-12-26, as
+// writeAcceptedBody writes accepted's since its decision J55 of 2026-12-15).
+// Before anything is written it refuses what encodeKeyFiles refuses, with
+// the same error (keyFilesBody). Then the count and each key file's length
+// are encoded, read back with decodeKeyFiles' reader and written, and each
+// key file is written from k itself once it passes the checks decodeKeyFiles
+// makes of it: not empty and within maxKeyFileSize, which keyFilesBody
+// checked, and of an object id no earlier key file has, refused with the
+// error that checkWritten gives a file held whole. So no file this build
+// could not read back is written, and a value is refused as encoding it
+// whole and reading it back refused it.
+func writeKeyFilesBody(w io.Writer, k *KeyFiles) error {
+	if _, err := keyFilesBody(k); err != nil {
+		return err
+	}
+	e := &encoder{k: kindKeyFiles, b: make([]byte, 0, 4)}
+	// put writes n, a u32 the reader reads back first.
+	put := func(n int, what string) error {
+		e.u32(uint32(n))
+		r := reader{k: kindKeyFiles, b: e.b}
+		if c := r.u32(); r.err == nil && int64(c) != int64(n) {
+			r.fail(fmt.Sprintf("%s: %d reads back as %d", what, n, c))
+		}
+		if err := r.done(); err != nil {
+			return fmt.Errorf("state: refusing to write a file this build could not read back: %w", err)
+		}
+		_, err := w.Write(e.b)
+		e.b = e.b[:0]
+		return err
+	}
+	if err := put(len(k.Files), "the count of key files"); err != nil {
+		return err
+	}
+	seen := make(map[[16]byte]bool, len(k.Files))
+	// off is where decodeKeyFiles stands once it has read a key file.
+	off := 4
+	for _, f := range k.Files {
+		off += 4 + len(f)
+		id := objectIDOf(sha256.Sum256(f))
+		if seen[id] {
+			return fmt.Errorf("state: refusing to write a file this build could not read back: %w",
+				&DecodeError{Kind: kindKeyFiles.name(), Offset: int64(headerSize + off), Reason: keyFilesOneID})
+		}
+		seen[id] = true
+		if err := put(len(f), "a key file's length"); err != nil {
+			return err
+		}
+		if _, err := w.Write(f); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func decodeKeyFiles(body []byte) (*KeyFiles, error) {
@@ -325,7 +415,7 @@ func decodeKeyFiles(body []byte) (*KeyFiles, error) {
 		}
 		id := objectIDOf(sha256.Sum256(f))
 		if seen[id] {
-			r.fail("two key files have one object id")
+			r.fail(keyFilesOneID)
 		}
 		seen[id] = true
 		return f

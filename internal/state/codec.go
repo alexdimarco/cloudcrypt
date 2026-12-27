@@ -377,12 +377,22 @@ func (e *encoder) finish() ([]byte, error) {
 		return nil, e.err
 	}
 	n := len(e.b) - headerSize
-	if int64(n) > e.k.maxBody() {
-		return nil, fmt.Errorf("%w: %s: a body of %d bytes, cap %d", ErrOverCap, e.k.name(), n, e.k.maxBody())
+	if err := overBody(e.k, int64(n)); err != nil {
+		return nil, err
 	}
 	putHeader(e.b[:headerSize], e.k, schemaVersion, uint64(n))
 	sum := sha256.Sum256(e.b)
 	return append(e.b, sum[:]...), nil
+}
+
+// overBody refuses a body of n bytes over the cap of file kind k, as
+// finish does and as a body streamed a piece at a time is refused before
+// any of it is written (keyFilesBody).
+func overBody(k fileKind, n int64) error {
+	if n > k.maxBody() {
+		return fmt.Errorf("%w: %s: a body of %d bytes, cap %d", ErrOverCap, k.name(), n, k.maxBody())
+	}
+	return nil
 }
 
 // writeList writes a list's count and then each item.

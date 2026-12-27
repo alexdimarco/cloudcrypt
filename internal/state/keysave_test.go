@@ -11,8 +11,10 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"os"
 	"slices"
 	"testing"
+	"time"
 )
 
 // The saves of anchors and keyfiles at the size a holder of the current
@@ -249,4 +251,170 @@ func FuzzCheckAnchors(f *testing.F) {
 	}
 	f.Add([]byte{})
 	f.Fuzz(func(t *testing.T, body []byte) { checkAgreesOnAnchors(t, body) })
+}
+
+// rulesCDKeyFiles returns keyfiles with Rules C and D full: K1's 16 copies
+// of 128 KiB and K2's 1,024 of 4 KiB, 6 MiB of copies, each of other bytes.
+func rulesCDKeyFiles() *KeyFiles {
+	k := &KeyFiles{}
+	add := func(i, size int) {
+		f := bytes.Repeat([]byte{0x5a}, size)
+		binary.BigEndian.PutUint32(f, uint32(i))
+		k.Files = append(k.Files, f)
+	}
+	for i := range ruleDFiles {
+		add(i, ruleDFileSize)
+	}
+	for i := ruleDFiles; i < ruleDFiles+ruleCFiles; i++ {
+		add(i, ruleCFileSize)
+	}
+	return k
+}
+
+// TestSaveKeyFilesStreamed checks what one SaveKeyFiles allocates with
+// Rules C and D of the slice 4 plan's 5.4 full (rulesCDKeyFiles, 6 MiB of
+// copies): at most 1 MiB [judgement], the smallest of five runs. The save
+// writes the file a key file at a time (writeKeyFilesBody,
+// saveDurableStream), so it neither holds the file whole nor copies a key
+// file to check it (the main Claude session's decision J80 of 2026-12-26;
+// cause C1b of round 2's analysis of the keys/ flood: the file held whole,
+// 6.08 MiB, beside the copy of every key file that reading it back made,
+// 5.95 MiB).
+// Break it by: in SaveKeyFiles, encode the file whole and check it with
+// decodeKeyFiles (saveDurableValue).
+func TestSaveKeyFilesStreamed(t *testing.T) {
+	d, _ := openTest(t)
+	k := rulesCDKeyFiles()
+	// The first save lists keyfiles in the manifest; the ones measured do not.
+	if err := d.SaveKeyFiles(k); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	start := time.Now()
+	save := leastAllocated(func() { err = d.SaveKeyFiles(k) })
+	took := time.Since(start) / 5
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("keyfiles with Rules C and D full: %d copies of %d bytes; one SaveKeyFiles allocates %d bytes and takes about %v", len(k.Files), copyBytes(k), save, took)
+	if save > 1<<20 {
+		t.Errorf("one SaveKeyFiles allocates %d bytes, over 1 MiB", save)
+	}
+}
+
+// copyBytes returns the bytes of k's copies.
+func copyBytes(k *KeyFiles) (n int) {
+	for _, f := range k.Files {
+		n += len(f)
+	}
+	return n
+}
+
+// TestSaveKeyFilesWritesWhatEncodeGives saves keyfiles of no key file, of
+// one of 1 byte, of one of 4 MiB (F-086's largest), the sample's, and with
+// Rules C and D of the slice 4 plan's 5.4 full, each in a state folder of
+// its own: both copies on disk are byte for byte what encodeKeyFiles gives,
+// and the file loads back as saved. The save writes the file a key file at
+// a time (writeKeyFilesBody; the main Claude session's decision J80 of
+// 2026-12-26), so its bytes must be the encoder's, whose agreement with the
+// decoder FuzzDecode checks.
+// Break it by: in writeKeyFilesBody, write each key file's bytes before
+// its length.
+func TestSaveKeyFilesWritesWhatEncodeGives(t *testing.T) {
+	largest := bytes.Repeat([]byte{0xa5}, maxKeyFileSize)
+	for _, c := range []struct {
+		what string
+		k    *KeyFiles
+	}{
+		{"no key file", &KeyFiles{}},
+		{"one key file of 1 byte", &KeyFiles{Files: [][]byte{{0x01}}}},
+		{"one key file of 4 MiB", &KeyFiles{Files: [][]byte{largest}}},
+		{"the sample", sampleKeyFiles()},
+		{"Rules C and D full", rulesCDKeyFiles()},
+	} {
+		d, root := openTest(t)
+		if err := d.SaveKeyFiles(c.k); err != nil {
+			t.Fatalf("%s: SaveKeyFiles: %v", c.what, err)
+		}
+		want, err := encodeKeyFiles(c.k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range []string{"", secondSuffix} {
+			if got := readFile(t, statePath(root, keyFilesName)+s); !bytes.Equal(got, want) {
+				t.Errorf("%s: the copy %q holds %d bytes, of SHA-256 %x; encodeKeyFiles gives %d, of SHA-256 %x", c.what, keyFilesName+s, len(got), sha256.Sum256(got), len(want), sha256.Sum256(want))
+			}
+		}
+		back, err := reopen(t, root).LoadKeyFiles()
+		switch {
+		case err != nil:
+			t.Errorf("%s: LoadKeyFiles: %v", c.what, err)
+		case !slices.EqualFunc(back.Files, c.k.Files, bytes.Equal):
+			t.Errorf("%s: LoadKeyFiles gives %d key files; want the %d saved", c.what, len(back.Files), len(c.k.Files))
+		}
+	}
+}
+
+// wholeKeyFilesRefusal is what SaveKeyFiles refused a value with before it
+// wrote keyfiles a key file at a time: the error of encoding the file
+// whole, or of reading it back with decodeKeyFiles (checkWritten).
+func wholeKeyFilesRefusal(k *KeyFiles) error {
+	data, err := encodeKeyFiles(k)
+	if err != nil {
+		return err
+	}
+	return checkWritten(kindKeyFiles, data, decodeKeyFiles)
+}
+
+// TestSaveKeyFilesRefusesAsBefore checks that SaveKeyFiles refuses each
+// value it cannot write with exactly the error it gave when it encoded the
+// file whole and read it back (wholeKeyFilesRefusal; the main Claude
+// session's decision J80 of 2026-12-26), and writes nothing: 4,097 key
+// files, over the cap; an empty key file; one over 4 MiB; sixteen of 4 MiB,
+// a body over 64 MiB; two of one object id, once at the start and once
+// after other key files; and, for the order of the refusals, an empty key
+// file after two of one object id, one over 4 MiB before an empty one and
+// after it, and two of one object id in a body over 64 MiB.
+// TestSaveRefusesWhatItCannotWrite checks three of these as refusals.
+// Break it by: in writeKeyFilesBody, give a repeated object id's refusal
+// the offset at which its key file begins; or, in keyFilesBody, let an
+// empty key file's refusal replace an earlier one (e.err =
+// errEmptyKeyFile in place of e.refuse).
+func TestSaveKeyFilesRefusesAsBefore(t *testing.T) {
+	a, b := []byte("a key file"), []byte("another key file")
+	over := make([]byte, maxKeyFileSize+1)
+	largest := make([]byte, maxKeyFileSize)
+	many := &KeyFiles{}
+	for i := range maxKeyFiles + 1 {
+		many.Files = append(many.Files, binary.BigEndian.AppendUint32(nil, uint32(i)))
+	}
+	sixteen := &KeyFiles{}
+	for range 16 {
+		sixteen.Files = append(sixteen.Files, largest)
+	}
+	for _, c := range []struct {
+		what string
+		k    *KeyFiles
+	}{
+		{"4,097 key files", many},
+		{"an empty key file", &KeyFiles{Files: [][]byte{nil}}},
+		{"a key file over 4 MiB", &KeyFiles{Files: [][]byte{over}}},
+		{"sixteen key files of 4 MiB", sixteen},
+		{"two key files of one object id", &KeyFiles{Files: [][]byte{a, a}}},
+		{"two of one object id after others", &KeyFiles{Files: [][]byte{b, {1}, a, {2}, a}}},
+		{"an empty key file after two of one object id", &KeyFiles{Files: [][]byte{a, a, nil}}},
+		{"a key file over 4 MiB before an empty one", &KeyFiles{Files: [][]byte{a, over, nil}}},
+		{"a key file over 4 MiB after an empty one", &KeyFiles{Files: [][]byte{a, nil, over}}},
+		{"two of one object id in a body over 64 MiB", &KeyFiles{Files: append([][]byte{a, a}, sixteen.Files...)}},
+	} {
+		d, root := openTest(t)
+		want := wholeKeyFilesRefusal(c.k)
+		got := d.SaveKeyFiles(c.k)
+		if want == nil || !sameRefusal(got, want) || errors.Is(got, ErrOverCap) != errors.Is(want, ErrOverCap) {
+			t.Errorf("%s: SaveKeyFiles gives %v; before, it gave %v", c.what, got, want)
+		}
+		if entries, err := os.ReadDir(vaultPath(root)); err != nil || len(entries) != 0 {
+			t.Errorf("%s: the refused save wrote %v (%v)", c.what, entries, err)
+		}
+	}
 }
