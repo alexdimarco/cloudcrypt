@@ -446,6 +446,7 @@ func (y *fsYear) oneAtATime(t *testing.T, name string) (*Vault, *store.Folder, O
 // tree.Builder; while the same year merged one segment at a time leaves
 // many such head rows, so the year is out of order enough for the check to
 // mean something, and the two trees are the same tree.
+// Rules: F-199, F-211.
 // Break it by: in Vault.merge, drop the branch that gives a first sync's
 // segments to buildFirst, so that Open merges them one at a time.
 func TestFirstSyncBuildsCompactTree(t *testing.T) {
@@ -485,6 +486,7 @@ func TestFirstSyncBuildsCompactTree(t *testing.T) {
 // Open takes without a rebuild. The first sync's Open finishes one Builder
 // and merges at most two steps, the release state's and its settling, not
 // one for each segment, so the path is the Builder's.
+// Rules: F-199, F-211, F-019, F-021.
 // Break it by: in Vault.buildFirst, mark the row of a batch's last segment
 // merged without giving its records to the Builder.
 func TestFirstSyncEqualsOneAtATime(t *testing.T) {
@@ -572,6 +574,7 @@ func (ff *fsFailing) edit(o *Options) {
 // then rebuilds the tree from the seen set, with no wait, and its view is
 // a clean first sync's, Merged; and a session closed before its first
 // refresh writes no cache, and the next Open shows the whole year.
+// Rules: F-211.
 // Break it by: in Vault.finishFirst, leave out unmergeFirst, so that
 // Status.Merged says the tree holds the rows its Builder took; or record
 // nothing (leave out v.noteFailure).
@@ -744,6 +747,7 @@ func (c *fsCut) edit(o *Options, atWrite, atBatch int, atAppend bool) {
 // closes one whose build failed, before its first refresh. The control,
 // with no cut, checks that the year's first sync takes the Builder's path:
 // one Builder finished, at most two merges.
+// Rules: F-211.
 // Break it by: in Vault.merge, drop the branch that gives a first sync's
 // segments to buildFirst (the control then merges every segment, and
 // Finish's append never comes); or, in Vault.abandon, write the cache when
