@@ -301,8 +301,9 @@ var memCases = []memCase{
 // (Options.published), each listing's batch as it is saved (countBatch),
 // each listing of a shard folder as it ends (countFolders), each read and
 // append of the history file (histFault), and inside the state folder's
-// cache read and write, the saves of seen/xx, sentinel/xx and timers, and
-// each save and each load of accepted (openDir, a wrapping state folder);
+// cache read and write, the saves of seen/xx, sentinel/xx and timers, each
+// save and each load of accepted, and each save of keyfiles and of anchors
+// (openDir, a wrapping state folder);
 // and inside the tree's own calls at the places LR-15 names, through
 // tree.TestOnlyPeakHook: the slow path at every 8th call of a phase, and
 // Finish, Merge before it returns and Spill at every call
@@ -946,9 +947,9 @@ func (r *caseRun) hooked(o Options) Options {
 
 // sampleDir is a state folder that samples inside the cache's read and
 // write, at every 4 MiB, as each save of seen/xx, sentinel/xx and timers
-// begins and ends, and as each save of accepted begins and ends and each
-// load of it ends; and counts the cache's writes and accepted's saves and
-// loads.
+// begins and ends, and as each save of accepted, of keyfiles and of
+// anchors begins and ends and each load of accepted ends; and counts the
+// cache's writes and accepted's saves and loads.
 type sampleDir struct {
 	stateDir
 	rec                          *peakRecorder
@@ -1040,6 +1041,29 @@ func (d *sampleDir) LoadAccepted() (*state.Accepted, error) {
 	a, err := d.stateDir.LoadAccepted()
 	d.rec.hit("a load of accepted ends", 1)
 	return a, err
+}
+
+// SaveKeyFiles and SaveAnchors sample as each save of keyfiles and of
+// anchors begins and ends, every one and not at a rate: a key-file pass
+// makes at most three, keyfiles with its new copies, anchors, then
+// keyfiles trimmed (sessionState.saveKeys), and the highest point of a
+// pass that records key files lies inside them, which the sampler
+// goroutine alone can miss (cause C3 of round 2's analysis of the keys/
+// flood: at 0.5 million versions its floors were 104.4 to 105.63 MiB
+// where checkpoints inside the saves read 106.10; the main Claude
+// session's decision J80 of 2026-12-26).
+func (d *sampleDir) SaveKeyFiles(k *state.KeyFiles) error {
+	d.rec.hit("a save of keyfiles begins", 1)
+	err := d.stateDir.SaveKeyFiles(k)
+	d.rec.hit("a save of keyfiles ends", 1)
+	return err
+}
+
+func (d *sampleDir) SaveAnchors(a *state.Anchors) error {
+	d.rec.hit("a save of anchors begins", 1)
+	err := d.stateDir.SaveAnchors(a)
+	d.rec.hit("a save of anchors ends", 1)
+	return err
 }
 
 // knownLimit makes the phase name, and the steady point after it, reported
