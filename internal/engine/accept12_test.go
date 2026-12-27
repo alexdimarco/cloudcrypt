@@ -72,10 +72,14 @@ import (
 // Rules: F-018, F-188, F-103.
 // Break it by: in rebuildInSession, publish the rebuilt view without
 // listing the held rows it could not read (drop listUnread: every order
-// fails, 3-1's segment listed nowhere after the reopen); or, when the save
-// of that list fails, keep decision G6's wait before the next rebuild
-// (leave rebuildFailed set: the last order fails, the refresh a minute
-// later not rebuilding); or publish the rebuilt view all the same when
+// fails, no save listing 3-1's segment: in the first three a view that is
+// not report-only lacks 3-1 before it is listed, and in the last the
+// acceptance gives no failure, its save of the list never made; since the
+// main Claude session's decision J78 of 2026-12-26 the reopen lists it,
+// accepted's HeldUnlisted mark staying set); or, when the save of that
+// list fails, keep decision G6's wait before the next rebuild (leave
+// rebuildFailed set: the last order fails, the refresh a minute later not
+// rebuilding); or publish the rebuilt view all the same when
 // that save fails, giving its error (the last order fails: the view after
 // the failed acceptance is not the placeholder, and no later rebuild lists
 // 3-1).
@@ -276,9 +280,9 @@ func TestAcceptListsHeldRowItsRebuildCannotRead(t *testing.T) {
 // (decision Q7).
 //
 // Rules: F-129.
-// Break it by: in listUnread, leave the list as it was when a segment
-// finds no room (neither the result nor the list after the reopen carries
-// the mark).
+// Break it by: in listRows, which listUnread calls, leave the list as it
+// was when a segment finds no room (neither the result nor the list after
+// the reopen carries the mark).
 func TestAcceptMarksIncompleteWhenHeldRowFindsNoRoom(t *testing.T) {
 	a := newAcceptFixture(t, "accept marks incomplete when a held row finds no room")
 	s2 := a.tv.segmentOf(a.k1, 2, 1, [32]byte{}, folderPut(2, 1, 1))
