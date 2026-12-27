@@ -768,16 +768,18 @@ func orphanFolderStoodIn(t *testing.T, name string, kind store.Kind) {
 }
 
 // TestOrphanClockLetsGoOfReadTree checks that the orphan clock holds the
-// tree it last read by identity alone, and the tree itself only while a
-// spell of roots past the share lasts, the one case in which its next run
-// reads that tree, to give a root that takes room in the share the spell's
-// time (the main Claude session's decision G2 of 2026-12-15), as the tree
-// Open's listing starts from is held (listSession.startFrom; decision
-// G20): cause C2 of the memory profile of 2026-12-19 and the main Claude
-// session's decision J74 (layout 2.3, which budgets one tree, and LR-22).
-// In the orphan clock's vault of the roots C1 and C2, a refresh a minute on
-// merges a segment of another device, and the clock reads the tree that
-// merge made; a weak pointer names it; then:
+// tree it last read by identity alone, whatever the spell of roots past
+// the share: while a spell lasts, the one case in which its next run reads
+// what that tree reported, to give a root that takes room in the share the
+// spell's time (the main Claude session's decision G2 of 2026-12-15), it
+// keeps instead the record of the tree's roots (rootRecord), as it does of
+// the tree Open's listing starts from (listSession.startFrom; decision G20):
+// cause C2 of the memory profile of 2026-12-19 and the main Claude
+// session's decision J74 (layout 2.3, which budgets one tree, and LR-22),
+// and its decision J80 of 2026-12-26, which put the record in place of the
+// tree held during a spell. In the orphan clock's vault of the roots C1
+// and C2, a refresh a minute on merges a segment of another device, and the
+// clock reads the tree that merge made; a weak pointer names it; then:
 //   - outside a spell, S4-10's share of the kind at its default: at a
 //     refresh two minutes on, which merges a segment of a third device, as
 //     the session publishes the view of the merge's step, before the clock
@@ -785,36 +787,37 @@ func orphanFolderStoodIn(t *testing.T, name string, kind store.Kind) {
 //     after the refresh both roots wait, and timers keeps both first-seen
 //     times and no spell;
 //   - during a spell, the share lowered to one, so C2 is past it: the same,
-//     but that tree is held at that moment, and after the refresh both
-//     roots wait, timers keeping C1's time and the spell's; a guard, green
-//     before decision J74 too, when the clock held the tree it last read at
-//     all times;
+//     that tree let go at that moment too; after the refresh the clock
+//     keeps the record of the tree it last read, the session's, which holds
+//     C1 and C2, and both roots wait, timers keeping C1's time and the
+//     spell's;
 //   - during a spell, the share lowered to one, after a restart made to
 //     rebuild the tree, which puts the roots' versions in the history file:
 //     after a failed read of the history file, the refresh a minute on
 //     rebuilds the tree, and as its Builder first appends to the new
-//     generation of the history file, the tree the clock last read, which
-//     the spell had it hold, is let go (listSession.forgetTree; decision
-//     G19); a guard, green before decision J74 too, when forgetTree let go
-//     of the trees the clock held.
+//     generation of the history file, the tree the clock last read is let
+//     go, and the clock keeps no record of it (listSession.forgetTree;
+//     decision G19); after the rebuild both roots wait and the spell lasts.
 //
 // F-210 and F-023 are cited as TestOrphanReleasedAfterHourAndFullListing
 // cites them, a weak citation as decision Q7 allows: no rule covers what
 // the engine holds in memory between two runs of the orphan clock.
 //
 // Rules: F-210, F-023.
-// Break it by: hold the tree the clock last read whatever the spell
-// (listSession.lastRead holding t outside a spell too, as before decision
-// J74: the first case's tree is reachable as the step is published); or
-// hold it by identity only during a spell too (lastRead never holding t:
-// the second case's tree is let go, and the case of roots past the share
-// of TestOrphanReleasedAfterHourAndFullListing fails, C2 taking the time
-// now once it takes C1's room); or keep it through a rebuild
-// (listSession.forgetTree leaving orphanLast: the third case's tree is
-// reachable as the Builder first appends).
+// Break it by: hold the tree the clock last read outside a spell, as
+// before decision J74 (listSession.lastRead keeping t whatever the spell:
+// the first case's tree is reachable as the step is published); or during
+// a spell, as before decision J80 (lastRead keeping t while a spell lasts:
+// the second case's tree is reachable then); or keep no record during a
+// spell (listSession.keepRecord keeping none: the second case finds none
+// after the refresh, and the case of roots past the share of
+// TestOrphanReleasedAfterHourAndFullListing fails, C2 taking the time now
+// once it takes C1's room); or keep the record through a rebuild
+// (listSession.forgetTree leaving orphanRec: the third case finds it kept
+// as the Builder first appends).
 func TestOrphanClockLetsGoOfReadTree(t *testing.T) {
 	t.Run("outside a spell, let go as the next step is published", func(t *testing.T) { orphanReadTreeAtStep(t, false) })
-	t.Run("during a spell, held as the next step is published", func(t *testing.T) { orphanReadTreeAtStep(t, true) })
+	t.Run("during a spell, let go as the next step is published, its record kept", func(t *testing.T) { orphanReadTreeAtStep(t, true) })
 	t.Run("during a spell, let go as a rebuild's Builder runs", orphanReadTreeRebuild)
 }
 
@@ -863,10 +866,17 @@ func orphanReadTreeAtStep(t *testing.T, spell bool) {
 	switch {
 	case !didStep:
 		t.Fatal("two minutes on, the refresh published no view of a tree other than the one the clock read a minute on; want the view of its merge's step")
-	case spell && !wasHeld:
-		t.Error("during a spell of roots past the share, the tree the clock read a minute on was let go as the next refresh published its merge's step; want it held until the clock's next run, which reads it (decision G2)")
+	case spell && wasHeld:
+		t.Errorf("during a spell of roots past the share, the tree the clock read a minute on is reachable after %d collections as the next refresh publishes its merge's step; want it let go, the clock keeping the record of its roots in its place (decision J80)", gcTries)
 	case !spell && wasHeld:
 		t.Errorf("outside a spell, the tree the clock read a minute on is reachable after %d collections as the next refresh publishes its merge's step; want it let go, held by identity only (decision J74)", gcTries)
+	}
+	if spell {
+		c1 := tree.Root{Node: format.NodeID{tagO, orphanC1}, Missing: format.NodeID{tagO, orphanP1}}
+		c2 := tree.Root{Node: format.NodeID{tagO, orphanC2}, Missing: format.NodeID{tagO, orphanP2}}
+		if rec := x.v.list.orphanRec; rec == nil || rec.of.Value() != x.v.tree || !rec.has(c1) || !rec.has(c2) {
+			t.Errorf("during a spell, after the refresh two minutes on, the clock keeps the record %v, of the session's tree %v, holding C1 %v and C2 %v; want the record of the tree it last read, the session's, holding both", rec != nil, rec != nil && rec.of.Value() == x.v.tree, rec.has(c1), rec.has(c2))
+		}
 	}
 	x.waits("two minutes on", orphanC1, orphanC2)
 	if spell {
@@ -880,25 +890,27 @@ func orphanReadTreeAtStep(t *testing.T, spell bool) {
 
 // orphanReadTreeRebuild is the case of a rebuild of the tree during a
 // session while a spell of roots past the share lasts: the tree the clock
-// last read, which the spell has it hold, is let go before the rebuild's
-// Builder runs.
+// last read, and the record of its roots that the spell has it keep, are
+// let go before the rebuild's Builder runs.
 func orphanReadTreeRebuild(t *testing.T) {
 	faults := &histFaults{}
 	var mu sync.Mutex
 	var old weak.Pointer[tree.Snapshot]
 	var oldGen [16]byte
-	var armed, appended, held bool
+	var armed, appended, held, recKept bool
+	var fix *orphanFix
 	x := newOrphanFix(t, "orphan clock lets go at a rebuild", func(o *Options) {
 		o.shares = lowShares(o, func(sh *timerShares) { sh.orphanRoots = 1 })
 		o.histFault = func(gen [16]byte, write bool) error {
 			mu.Lock()
 			if armed && write && !appended && gen != oldGen {
-				appended, held = true, !letGo(old)
+				appended, held, recKept = true, !letGo(old), fix.v.list.orphanRec != nil
 			}
 			mu.Unlock()
 			return faults.fault(gen, write)
 		}
 	})
+	fix = x
 	t0 := fakeEpoch
 	// A restart made to rebuild the tree puts the roots' versions in the
 	// history file, which the failed read below reads.
@@ -913,10 +925,13 @@ func orphanReadTreeRebuild(t *testing.T) {
 	mu.Unlock()
 	x.at(time.Minute)
 	mu.Lock()
-	didAppend, wasHeld := appended, held
+	didAppend, wasHeld, wasKept := appended, held, recKept
 	mu.Unlock()
 	if !didAppend || wasHeld {
 		t.Errorf("during a spell of roots past the share, as the rebuild's Builder first appended to a new generation of the history file (appended %v), the tree the clock last read was reachable: %v; want it let go (decision G19)", didAppend, wasHeld)
+	}
+	if wasKept {
+		t.Error("during a spell of roots past the share, as the rebuild's Builder first appended, the clock kept the record of the tree it last read; want it let go with that tree (listSession.forgetTree; decisions G19 and J80)")
 	}
 	if x.v.Snapshot().Rebuilding() {
 		t.Fatal("a minute on, the view is the placeholder of the rebuild; want the rebuilt view")

@@ -464,8 +464,9 @@ func caseOrphans(r *caseRun) {
 	roots("after the parents came home")
 
 	// An Open whose listing brings the rest home while timers holds a
-	// spell, the tree it started from held until the orphan clock's first
-	// run (decision G20).
+	// spell, the orphan clock keeping the record of the roots the tree it
+	// started from reported, not that tree, until its first run (decision
+	// G20, as the main Claude session's decision J80 changes it).
 	r.closeAs("Close before the last Open")
 	r.linkSide(lateFiles, lateNames, 1, len(lateFiles))
 	r.clock.Advance(time.Minute)

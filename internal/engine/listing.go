@@ -352,14 +352,16 @@ type listSession struct {
 	// clock last read, by identity alone: a weak pointer, which holds
 	// nothing of the tree, by which the clock skips a run on that very
 	// tree that the listing does not count (lister.tickOrphansOn).
-	// orphanLast is the tree the clock's next run takes as the one it last
-	// read (decision G2): the one it last read (lastRead), or, until that
-	// run, the tree Open's listing started from or the one a rebuild made
-	// (startFrom); it is held only while timers holds a spell, the one case
-	// in which that run reads it (decision G20, and for the tree the clock
-	// last read the main Claude session's decision J74 of 2026-12-19, cause
-	// C2 of the memory profile of that date). A rebuild lets go of both
-	// before its Builder runs (forgetTree; decision G19). orphansDue and
+	// orphanRec is the record of the roots reported by the tree the clock's
+	// next run takes as the one it last read (decision G2): the one it last
+	// read (lastRead), or, until that run, the tree Open's listing started
+	// from or the one a rebuild made (startFrom); it is kept only while
+	// timers holds a spell, the one case in which that run reads it, and
+	// holds no tree (rootRecord; decision G20, the main Claude session's
+	// decision J74 of 2026-12-19, cause C2 of the memory profile of that
+	// date, and its decision J80 of 2026-12-26, which put the record in
+	// place of the tree). A rebuild lets go of both before its Builder runs
+	// (forgetTree; decision G19). orphansDue and
 	// orphansWhole are how many roots its last run found due for release,
 	// and released by a whole full listing.
 	// A change of orphans, of lastWhole after the clock went back, or of
@@ -371,7 +373,7 @@ type listSession struct {
 	release                  releaseState
 	releaseNext              *releaseState
 	orphanTree               weak.Pointer[tree.Snapshot]
-	orphanLast               *tree.Snapshot
+	orphanRec                *rootRecord
 	orphansDue, orphansWhole int
 }
 

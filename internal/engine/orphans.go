@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"cmp"
 	"fmt"
+	"hash/maphash"
 	"slices"
 	"time"
 	"weak"
@@ -72,9 +73,10 @@ import (
 // tries every shard folder, the rest.
 //
 // The roots that keep a time of their own are at most S4-10's share of the
-// kind (timerShares.orphanRoots), and the clock holds memory for them alone:
-// it asks the tree whether each is still a root (tree.Snapshot.IsOrphanRoot)
-// and counts the others, and finds the least of them in one bounded page
+// kind (timerShares.orphanRoots), and the clock holds memory for them alone,
+// but for the record below while a spell lasts: it asks the tree whether
+// each is still a root (tree.Snapshot.IsOrphanRoot) and counts the others,
+// and finds the least of them in one bounded page
 // (tree.Snapshot.OrphanRootsAfter), never holding a list of every root. A
 // root past the share keeps no time of its own: the roots past it share one
 // first-seen time, when the current spell of roots past the share began
@@ -93,13 +95,22 @@ import (
 // cache's or the rebuilt one [judgement: a root that the device's seen
 // segments held before the restart is not new]; at the first run after a
 // rebuild during the session it is the rebuilt tree, the old one let go
-// before the Builder ran (decision G19); and either is held for that run
-// only while timers holds a spell (listSession.startFrom; decision G20), as
-// is the tree the clock last read, which the clock otherwise names by
-// identity alone (listSession.lastRead; the main Claude session's decision
-// J74 of 2026-12-19).
+// before the Builder ran (decision G19). The clock names the tree it last
+// read by identity alone (listSession.lastRead; the main Claude session's
+// decision J74 of 2026-12-19) and holds none of these trees: while timers
+// holds a spell, the one case in which G2's check runs, it keeps instead a
+// record of the roots the tree reported, 8 bytes a root, which that check
+// reads and nothing else (rootRecord; listSession.startFrom; decision G20,
+// as the main Claude session's decision J80 of 2026-12-26 changes it, and
+// so S4-10's memory for the share alone is bent by 8 bytes a root, never
+// more than the tree's own count of roots, 1.6 MB at 200,000). The record
+// is read again only from another tree, so a run on the very tree the clock
+// last read allocates within the share, as before.
 // So a new root does not get its hour in two cases, both display only,
-// F-210 bringing it home with no record: one held back with the time now
+// besides a collision of fingerprints, which makes the record report a
+// root the tree did not, never the other way, about once in 10^14 for each
+// new root at 200,000 roots (rootRecord.has), and F-210 brings each home
+// with no record: one held back with the time now
 // when the session ends before timers is next saved, as by a crash, which
 // takes the spell's time at the next Open (decision G21; Vault.settled);
 // and, after a rebuild during the session, one in a row the old tree held
@@ -199,44 +210,108 @@ func (ls *listSession) startOrphans(now time.Time, lim Limits) {
 // startFrom makes t, the tree Open's listing starts from (Open) or the one
 // a rebuild made (Vault.rebuild), the tree the orphan clock's next run
 // takes as the one it last read (the main Claude session's decisions G2
-// and, for a rebuild, G19 of 2026-12-15). That run reads it only to give a
-// root that takes room in the share the spell's time, which it does only
-// while a spell of roots past the share lasts, so t is held only while
+// and, for a rebuild, G19 of 2026-12-15). That run reads what t reported
+// only to give a root that takes room in the share the spell's time, which
+// it does only while a spell of roots past the share lasts, so while
 // timers holds one (orphanSpell, which only a run of the clock changes
-// before that run reads it); otherwise such a root takes the time now
-// whatever the clock last read, and t is not held through Open's listing
-// (decision G20, finding open-start-tree-held-through-listing of the
-// review of sub-step 8's round 3). The clock has read no tree since, so
-// its next run is not skipped, whatever tree it is given.
+// before that run reads it) the session keeps the record of t's roots
+// (keepRecord), and never t itself: Open's listing does not hold the tree
+// it started from (decision G20, finding
+// open-start-tree-held-through-listing of the review of sub-step 8's round
+// 3; the main Claude session's decision J80 of 2026-12-26, cause G1 of the
+// analysis of the orphans case at 1.2 million versions of that date:
+// G20's hold kept 16.8 MiB of that tree through that Open's merges).
+// Otherwise such a root takes the time now whatever the clock last read,
+// and nothing of t is kept. The clock has read no tree since, so its next
+// run is not skipped, whatever tree it is given.
 func (ls *listSession) startFrom(t *tree.Snapshot) {
-	ls.orphanTree, ls.orphanLast = weak.Pointer[tree.Snapshot]{}, nil
-	if ls.orphanSpell != 0 {
-		ls.orphanLast = t
-	}
+	ls.orphanTree = weak.Pointer[tree.Snapshot]{}
+	ls.keepRecord(t, -1)
 }
 
 // lastRead makes t the tree the orphan clock last read: by identity alone
 // (orphanTree, a weak pointer), and, while timers holds a spell of roots
-// past the share, the tree itself (orphanLast), which the clock's next run
-// reads only then, to give a root that takes room in the share the
-// spell's time when t already reported it (decision G2); otherwise such a
-// root takes the time now whatever the clock last read, so t is not held,
-// as startFrom does not hold the tree Open's listing starts from (the main
-// Claude session's decisions G20 of 2026-12-15 and J74 of 2026-12-19,
-// cause C2 of the memory profile of that date: the clock held the tree it
-// last read through the merges of the next refresh). It is called once
-// the run has set orphanSpell, and nothing else turns orphanSpell to 0 or
-// from 0 after a session's start (loadOrphans, startOrphans; a clock that
-// went back only lowers it, in the run), so the next run, which reads
-// orphanLast only while orphanSpell is not 0, finds it held then.
+// past the share, by the record of the roots t reported (keepRecord),
+// which the clock's next run reads only then, to give a root that takes
+// room in the share the spell's time when t already reported it (decision
+// G2); otherwise such a root takes the time now whatever the clock last
+// read, and nothing of t is kept. Neither holds t (the main Claude
+// session's decisions G20 of 2026-12-15, J74 of 2026-12-19, cause C2 of
+// the memory profile of that date: the clock held the tree it last read
+// through the merges of the next refresh, and J80 of 2026-12-26, which
+// replaced the hold during a spell by the record). It is called once the
+// run has set orphanSpell, and nothing else turns orphanSpell to 0 or from
+// 0 after a session's start (loadOrphans, startOrphans; a clock that went
+// back only lowers it, in the run), so the next run, which reads the record
+// only while orphanSpell is not 0, finds it kept then. The record is sized
+// for the roots the clock's last run counted, which are t's when the run
+// calls it, and also when a merge of the release state alone or a spill
+// made t (Vault.releaseRoots, Vault.settled), neither of which changes
+// which nodes are roots [judgement: a size, not what the record holds].
 // A weak pointer made from a tree since reclaimed gives nil, never a tree
-// made later at the same address (lister.objectsOf), so a run is skipped
-// only on the very tree the clock last read, as before.
+// made later at the same address (lister.objectsOf), so a run is skipped,
+// and a record reused, only on the very tree the clock last read.
 func (ls *listSession) lastRead(t *tree.Snapshot) {
-	ls.orphanTree, ls.orphanLast = weak.Make(t), nil
-	if ls.orphanSpell != 0 {
-		ls.orphanLast = t
+	ls.orphanTree = weak.Make(t)
+	ls.keepRecord(t, len(ls.orphans)+ls.orphanOver)
+}
+
+// rootRecord is what the orphan clock keeps, while a spell of roots past
+// the share lasts, of the tree it last read, or of the one Open's listing
+// or a rebuild starts from, in place of that tree (the main Claude
+// session's decision J80 of 2026-12-26): the fingerprint of each orphan
+// root the tree reported, released or not, 8 bytes a root under a seed of
+// its own, in ascending order (tree.Snapshot.OrphanRootFingerprints), and
+// the tree it was read from, by identity alone, so that it is reused while
+// the clock reads that very tree again and read anew from any other
+// (listSession.keepRecord). It holds as many fingerprints as the tree
+// holds roots and no more: 1.6 MB at 200,000 roots, against 16.8 MiB for
+// the tree at the year's scale [measured by the analysis of the orphans
+// case of 2026-12-26: that tree's pages].
+type rootRecord struct {
+	of   weak.Pointer[tree.Snapshot]
+	seed maphash.Seed
+	fp   []uint64
+}
+
+// has reports whether the record holds rt's fingerprint: whether the tree
+// it was read from reported rt as an orphan root, or, by a collision of
+// fingerprints, one that tree reported shares rt's (tree.Root.Fingerprint).
+// So it never misses a root that tree reported, and a nil record holds
+// none. A collision is display only: a new root that takes room in the
+// share while the spell is due keeps the spell's time, and shows under
+// Recovered at once rather than an hour on, F-210 bringing it home with no
+// record, as a root that a rebuilt tree reports does (decision G30); its
+// chance is at most the record's size over 2^64 for each such root, about
+// 1 in 10^14 at 200,000 roots [arithmetic, from maphash's spread].
+func (r *rootRecord) has(rt tree.Root) bool {
+	if r == nil {
+		return false
 	}
+	_, ok := slices.BinarySearch(r.fp, rt.Fingerprint(r.seed))
+	return ok
+}
+
+// keepRecord keeps, while timers holds a spell of roots past the share,
+// the record of t's orphan roots as the one the clock's next run reads
+// (rootRecord): the record kept already when it was read from that very
+// tree, which the clock read again; otherwise one read anew from t, in one
+// walk of its node rows, sized for n roots, or for the roots t holds when n
+// is less than 0, which are then counted first. The record it replaces is
+// let go before the walk. Outside a spell it keeps none.
+func (ls *listSession) keepRecord(t *tree.Snapshot, n int) {
+	if rec := ls.orphanRec; ls.orphanSpell != 0 && t != nil && rec != nil && rec.of.Value() == t {
+		return
+	}
+	ls.orphanRec = nil
+	if ls.orphanSpell == 0 || t == nil {
+		return
+	}
+	if n < 0 {
+		_, n = t.OrphanRootsAfter(nil, 0)
+	}
+	seed := maphash.MakeSeed()
+	ls.orphanRec = &rootRecord{of: weak.Make(t), seed: seed, fp: t.OrphanRootFingerprints(seed, make([]uint64, 0, n))}
 }
 
 // countListing notes, once a listing of log/ and packs/ ended, what it was
@@ -293,9 +368,10 @@ func (l *lister) tickOrphansOn(t *tree.Snapshot, counted bool) {
 	if t == nil || t == ls.orphanTree.Value() && !counted && !back {
 		return
 	}
-	// The tree the clock last read, which it reads below only while a
-	// spell lasts, the one case in which it is held (lastRead, startFrom).
-	last := ls.orphanLast
+	// The record of the roots the tree the clock last read reported, which
+	// it reads below only while a spell lasts, the one case in which it is
+	// kept (lastRead, startFrom; decision J80).
+	rec := ls.orphanRec
 	for rt, first := range ls.orphans {
 		switch {
 		case !t.IsOrphanRoot(rt):
@@ -317,7 +393,7 @@ func (l *lister) tickOrphansOn(t *tree.Snapshot, counted bool) {
 		for _, rt := range page {
 			if _, ok := ls.orphans[rt]; !ok && room > 0 {
 				first := now
-				if ls.orphanSpell != 0 && last != nil && last.IsOrphanRoot(rt) {
+				if ls.orphanSpell != 0 && rec.has(rt) {
 					first = ls.orphanSpell
 				}
 				ls.orphans[rt] = first

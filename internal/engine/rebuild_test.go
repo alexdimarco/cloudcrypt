@@ -999,9 +999,9 @@ func TestFailedSpillGoesOn(t *testing.T) {
 // Rules: F-211, F-210.
 // Break it by: hold the tree the orphan clock last read whatever the
 // spell, as before the main Claude session's decision J74 of 2026-12-19,
-// and keep it through a rebuild (listSession.lastRead holding t outside a
-// spell too, and forgetTree leaving orphanLast: the first case's old tree
-// is reachable as the Builder appends); or hold the tree the presence
+// and keep it through a rebuild (listSession.lastRead holding t whatever
+// the spell, and forgetTree leaving it: the first case's old tree is
+// reachable as the Builder appends); or hold the tree the presence
 // checks last walked by a strong pointer, as before decision J74, and keep
 // it through a rebuild (listSession.objsTree a *tree.Snapshot that
 // forgetTree leaves: the same); or give the clock's first run after a

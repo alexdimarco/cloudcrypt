@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"weak"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
 	"github.com/alexdimarco/cloudcrypt/internal/names"
@@ -49,7 +50,7 @@ type Options struct {
 
 	// budget, openDir, countPass, published, caps, tagBudget, batchBytes,
 	// countBatch, countFolders, lateLiving, sentCaps, shares, unicode,
-	// cachePol and histFault are seams for the engine's own tests,
+	// cachePol, histFault and startTree are seams for the engine's own tests,
 	// unexported so that no
 	// caller sets them (the slice 4 plan's 2.1 and 2.2). budget lowers the budgets of key files of
 	// the plan's section 5, so a test reaches them with a few files; nil gives
@@ -123,6 +124,13 @@ type Options struct {
 	// gives fails the call, so a test makes a failure of the history file
 	// that asks for a rebuild (the plan's 2.4 and 3.3).
 	histFault func(gen [16]byte, write bool) error
+	// startTree, when set, is given at Open, by identity alone, the tree
+	// Open's listing starts from, which the orphan clock's first run takes
+	// as the one it last read (listSession.startFrom), so that a test sees
+	// whether anything holds that tree while the listing merges (the main
+	// Claude session's decision J80 of 2026-12-26); a weak pointer, so
+	// that the seam itself holds nothing.
+	startTree func(weak.Pointer[tree.Snapshot])
 	// acceptCaps lowers the budget of the accepted list (acceptedBudget), so
 	// a test reaches it with a few versions; nil gives the default (the
 	// revision of sub-step 11).

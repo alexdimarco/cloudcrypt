@@ -17,6 +17,7 @@ import (
 	"slices"
 	"sync/atomic"
 	"time"
+	"weak"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
 	"github.com/alexdimarco/cloudcrypt/internal/seal"
@@ -1172,9 +1173,14 @@ func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha
 	}
 	// The orphan clock's first run takes the tree Open's listing starts
 	// from as the one it last read (orphans.go; the main Claude session's
-	// decision G2 of 2026-12-15), held through the listing only while
-	// timers holds a spell of roots past the share (decision G20).
+	// decision G2 of 2026-12-15), of which the session keeps through the
+	// listing, while timers holds a spell of roots past the share, the
+	// record of its roots, and never the tree (decision G20, as the main
+	// Claude session's decision J80 of 2026-12-26 changes it).
 	v.list.startFrom(v.tree)
+	if v.o.startTree != nil {
+		v.o.startTree(weak.Make(v.tree))
+	}
 	if err := v.cleanFacts(op.ctx); err != nil {
 		v.abandon()
 		return nil, err

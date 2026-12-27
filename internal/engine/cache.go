@@ -803,13 +803,16 @@ func (v *Vault) dropRebuild(now time.Time, err error) {
 // last read or was to start from (lister.tickOrphansOn), so that nothing
 // of the session holds the tree a rebuild replaces while its Builder runs
 // (layout LR-13; the main Claude session's decision G19 of 2026-12-15).
-// Of those trees the session names all by identity alone but the clock's,
-// which it holds while a spell of roots past the share lasts (decision
-// J74 of 2026-12-19). The next listing walks the tree it is given again,
-// and the orphan clock's next run reads its tree whatever it last read.
+// The session names those trees by identity alone (decision J74 of
+// 2026-12-19), and keeps of the clock's, while a spell of roots past the
+// share lasts, the record of its roots, which holds no tree (rootRecord;
+// decision J80 of 2026-12-26) and goes too, so that the Builder runs
+// beside none of it. The next listing walks the tree it is given again,
+// and the orphan clock's next run reads its tree whatever it last read,
+// with the record of the rebuilt tree (Vault.rebuild's startFrom).
 func (ls *listSession) forgetTree() {
 	ls.objsTree, ls.objPacks, ls.objSegs = weak.Pointer[tree.Snapshot]{}, nil, nil
-	ls.orphanTree, ls.orphanLast = weak.Pointer[tree.Snapshot]{}, nil
+	ls.orphanTree, ls.orphanRec = weak.Pointer[tree.Snapshot]{}, nil
 }
 
 // placeholderStore is the tree.Store of the placeholder that a rebuild
@@ -881,11 +884,13 @@ func (v *Vault) removeOldHistory() {
 // cache (cacheDue; LR-10). Only the context's end and a failure of the
 // history file stop it.
 //
-// Before the Builder runs, the listing session lets go of the tree it
-// replaces (listSession.forgetTree): the tree the orphan clock last read,
-// which it holds while a spell of roots past the share lasts, and the walk
-// of the presence checks, whose tree it names by identity alone (decision
-// J74 of 2026-12-19; before it, the session held both trees at all times). A
+// Before the Builder runs, the listing session lets go of what it keeps of
+// the tree it replaces (listSession.forgetTree): the record of the roots
+// the orphan clock last read, kept while a spell of roots past the share
+// lasts, and the walk of the presence checks, the session naming both
+// trees by identity alone (decisions J74 of 2026-12-19 and J80 of
+// 2026-12-26; before J74, the session held both trees at all times, and
+// before J80 the clock's while a spell lasted). A
 // tree held so would keep the whole old tree alive beside the Builder, which
 // LR-13's unpublishing exists to stop (the main Claude session's decision
 // G19 of 2026-12-15, findings rebuild-in-session-keeps-old-tree and
