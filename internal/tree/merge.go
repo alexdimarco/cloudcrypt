@@ -50,6 +50,14 @@ var skipRefusedNames bool
 // cache/fuzzmergeafterdecode-slow-path-only).
 var pathsTaken func(fast, slow int)
 
+// beforePlacement, when not nil, is called by each Merge just before its
+// incremental placement, with the snapshot the merge came from, the new
+// snapshot as steps 1 to 6 left it, and the node rows they derived again,
+// none of which it may change. Only tests set it, to run the placement on
+// forks of that snapshot and check what it gives
+// (TestPlaceIncrementalWritesWhatChanged).
+var beforePlacement func(prev, s *Snapshot, derived map[uint32]bool)
+
 // plantTreeBug plants FuzzMerge's bug (M2 design 11.5): the fast path
 // then drops the pending names and waiting discards a node had,
 // keeping only its new rows'. Only a test file built with the tag
@@ -181,8 +189,11 @@ type merger struct {
 	// refusedChanged holds the nodes whose refused versions changed.
 	refusedChanged map[format.NodeID]bool
 	// derived holds the node rows derived again in this call, and written
-	// the rows whose placement the incremental placement changed.
-	derived, written map[uint32]bool
+	// the rows whose placement the incremental placement changed, in
+	// ascending order (finding D2 of the orphans profile; the main Claude
+	// session's decision J79 of 2026-12-26).
+	derived map[uint32]bool
+	written []uint32
 	// fast and slow count the nodes each path derived, for tests.
 	fast, slow int
 	// enc encodes the new rows of each node in turn, keeping its memory.
@@ -314,6 +325,9 @@ func (m *merger) run(in *Input) error {
 		}
 	}
 	s.small.release, s.small.releaseAllBut = in.Release, in.ReleaseAllBut
+	if beforePlacement != nil {
+		beforePlacement(m.prev, s, m.derived)
+	}
 	m.written = s.placeIncremental(m.prev, m.derived)
 	return nil
 }
@@ -807,7 +821,8 @@ func (m *merger) changes() Changes {
 		}
 		return false
 	}
-	dirty := func(r uint32) bool { return r >= prev.nodes.len() || m.derived[r] || m.written[r] || relChanged(r) }
+	wrote := func(r uint32) bool { _, ok := slices.BinarySearch(m.written, r); return ok }
+	dirty := func(r uint32) bool { return r >= prev.nodes.len() || m.derived[r] || wrote(r) || relChanged(r) }
 	// up says whether a row, or a row on the way up that its missing
 	// parent id reads, is dirty.
 	up := make(map[uint32]bool)
@@ -837,10 +852,13 @@ func (m *merger) changes() Changes {
 	// The largest of the sets the candidates join is the least they can
 	// be, and in a merge of new nodes about all of them.
 	cands := make(map[uint32]bool, max(len(m.derived), len(m.written), len(released), int(s.nodes.len()-prev.nodes.len())))
-	for _, set := range []map[uint32]bool{m.derived, m.written, released} {
+	for _, set := range []map[uint32]bool{m.derived, released} {
 		for r := range set {
 			cands[r] = true
 		}
+	}
+	for _, r := range m.written {
+		cands[r] = true
 	}
 	for r := prev.nodes.len(); r < s.nodes.len(); r++ {
 		cands[r] = true

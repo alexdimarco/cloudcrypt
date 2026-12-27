@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+	"unsafe"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
 )
@@ -304,6 +305,77 @@ func waitingRoots(t *testing.T, n int) (*Snapshot, []Entry) {
 		entries = append(entries, in(folderPut(fmt.Sprint("root ", i), id, parent, fmt.Sprintf("f%05d", i), 1), byte(2+i/1000), i%1000))
 	}
 	return fresh(t, entries, nil, map[Root]bool{}), entries
+}
+
+// TestReleaseModeSwitchAllocation checks what the incremental placement of
+// a merge that switches the release set's mode allocates over many orphan
+// roots, as the release merge of the memory benchmark's orphans case does
+// (decision G1; the main Claude session's decision J79 of 2026-12-26, on
+// the orphans profile's findings D1 to D7 and E1): what placing the roots
+// again needs, and no map, copy or index of an entry for each root that
+// nothing reads. Over 20,000 orphan roots that wait under 100 folders that
+// have no version, the switch to the mode "every orphan root but these"
+// with an empty set, which releases every root, places them allocating at
+// most 256 bytes a root (runtime.MemStats.TotalAlloc); and the same switch
+// over one root places it allocating at most the copy of one page of node
+// rows, 32 KiB, and 16 KiB more, so that the region's results, kept in
+// blocks, cost a small merge no large block [judgement: the bounds; at
+// commit 5e12f67 the 20,000 roots' placement allocated 377 bytes a root and
+// the one root's 37,888 bytes; with these changes 207 and 38,080; with
+// blocks of 1,024 results from the first, 62,272 for the one root]. The
+// placement runs as Merge runs it for a call with no records, on a fork of
+// the snapshot with the new release state and no row derived again; it
+// gives what Merge gives, and what the full placement gives.
+// Break it by: in Snapshot.folderEntries, append the entries to a nil
+// slice, and in incPlacer.indexWaitsIn build waitsPlaced too (the 20,000
+// roots' placement allocates 303 bytes a root); or keep each row's result
+// in the region on its own, in a map of pointers, as commit 5e12f67 did,
+// and append Snapshot.folderEntries' entries to a nil slice (298); or, in
+// incPlacer.join, make every block of results spotBlock long (the one
+// root's placement allocates 62,272 bytes).
+func TestReleaseModeSwitchAllocation(t *testing.T) {
+	// place runs the switch's placement on a fork of prev, as Merge does,
+	// and returns the snapshot it placed and what it allocated.
+	place := func(prev *Snapshot) (*Snapshot, uint64) {
+		s := prev.fork()
+		s.small.release, s.small.releaseAllBut = map[Root]bool{}, true
+		got := allocatedBy(func() { s.placeIncremental(prev, map[uint32]bool{}) })
+		return s, got
+	}
+	for _, c := range []struct {
+		n     int
+		bound uint64 // bytes a root for 20,000 roots, bytes in all for one
+	}{
+		{n: 20_000, bound: 256},
+		{n: 1, bound: pageRows*uint64(unsafe.Sizeof(nodeRow{})) + 16<<10},
+	} {
+		prev, _ := waitingRoots(t, c.n)
+		s, placed := place(prev)
+		var merged *Snapshot
+		var err error
+		all := allocatedBy(func() { merged, _, err = Merge(prev, Input{Release: map[Root]bool{}, ReleaseAllBut: true}) })
+		if err != nil {
+			t.Fatalf("%d roots: Merge: %v", c.n, err)
+		}
+		what := fmt.Sprintf("the switch over %d orphan roots", c.n)
+		wantPlacedAsFull(t, what+", placed on a fork", s)
+		wantPlacedAsFull(t, what+", merged", merged)
+		for r := range merged.nodes.len() {
+			if got, want := *s.nodes.at(r), *merged.nodes.at(r); got != want {
+				t.Fatalf("%s: node row %d placed on a fork %+v; Merge gives %+v", what, r, got, want)
+			}
+		}
+		if o := merged.Orphans(); len(o) != c.n || !o[0].Released || !o[c.n-1].Released {
+			t.Fatalf("%s: %d orphan roots after the switch, the first and last released %v; want %d, all released", what, len(o), len(o) > 0 && o[0].Released && o[len(o)-1].Released, c.n)
+		}
+		t.Logf("%s: the placement allocated %d bytes (%.1f a root); the whole Merge, Changes included, %d (%.1f a root)", what, placed, float64(placed)/float64(c.n), all, float64(all)/float64(c.n))
+		switch {
+		case c.n == 1 && placed > c.bound:
+			t.Errorf("%s: the placement allocated %d bytes; want at most %d, one page of node rows and 16 KiB", what, placed, c.bound)
+		case c.n > 1 && placed > c.bound*uint64(c.n):
+			t.Errorf("%s: the placement allocated %d bytes, %.1f a root; want at most %d a root", what, placed, float64(placed)/float64(c.n), c.bound)
+		}
+	}
 }
 
 // TestRootMemoSkipsOrphanRoots checks that the memo of missingOf (rootMemo),

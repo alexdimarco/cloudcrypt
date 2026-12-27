@@ -256,8 +256,12 @@ func (s *Snapshot) idSpan(f uint32, h uint64, prefix []byte) (lo, hi uint32) {
 	return lo, hi
 }
 
-// folderEntries returns folder row f's entries, in order.
+// folderEntries returns folder row f's entries, in order, in a slice made
+// with room for them all: grown as it filled, the slice of Recovered's
+// 197,500 entries was alive in two copies, 6.35 MiB, at a step of the
+// memory benchmark's orphans case (the orphans profile's finding D7; the
+// main Claude session's decision J79 of 2026-12-26).
 func (s *Snapshot) folderEntries(f uint32) []folderEntry {
 	lo, hi := s.folderSpan(f)
-	return s.folders.appendRange(nil, lo, hi)
+	return s.folders.appendRange(make([]folderEntry, 0, hi-lo), lo, hi)
 }
