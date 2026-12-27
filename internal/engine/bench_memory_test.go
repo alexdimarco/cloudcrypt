@@ -127,13 +127,19 @@ type memCase struct {
 
 // memCases are the cases of decision J27, as the section "Builder
 // bench-docs" of the main Claude session's decisions of 2026-12-15 lists
-// them, and the year's first sync of its decision J80 of 2026-12-26; each
-// runs on both checked years, and the year case on the curve's points too.
+// them, the year's first sync of its decision J80 of 2026-12-26, and the
+// cases of its decision J83 of 2026-12-27: a refused cache and a rebuild
+// during the session over renamed shard folders, beside copies-flood, the
+// second reported only (caseRebuildCopies), and the first sync cut short
+// of its decision J82, beside first-sync; each runs on both checked years,
+// and the year case on the curve's points too.
 var memCases = []memCase{
 	{"year", caseYear, true},
 	{"keys-flood", caseKeysFlood, false},
 	{"sentinel-flood", caseSentinelFlood, false},
 	{"copies-flood", caseCopiesFlood, false},
+	{"refused-copies", caseRefusedCopies, false},
+	{"rebuild-copies", caseRebuildCopies, false},
 	{"accept-flood", caseAcceptFlood, false},
 	{"orphans", caseOrphans, false},
 	{"rebuild", caseRebuild, false},
@@ -141,6 +147,7 @@ var memCases = []memCase{
 	{"save-accepted", caseSaveAccepted, false},
 	{"refused-cache", caseRefusedCache, false},
 	{"first-sync", caseFirstSync, false},
+	{"first-sync-cut", caseFirstSyncCut, false},
 }
 
 // BenchmarkMemoryAt200k is the engine's memory benchmark (M2 design 9.5;
@@ -178,7 +185,10 @@ var memCases = []memCase{
 // with the steady points after them: decision J64 has them measured and
 // reported, not asserted under the limit, since this slice keeps them open
 // until the bound's redesign before M3, the first milestone that calls
-// History (knownLimit; the note of 2026-12-19 beside the plan's 6.11).
+// History (knownLimit; the note of 2026-12-19 beside the plan's 6.11). So
+// is every point of the rebuild-copies case, which the main Claude
+// session's decision J83 of 2026-12-27 has reported until the owner
+// decides its root cause (caseRebuildCopies).
 //
 // The years are internal/tree's (bench_gen_test.go): 200,000 files in
 // 20,000 folders with a year of 100,000 segments from three devices at 0.5
@@ -246,6 +256,16 @@ var memCases = []memCase{
 //     fill S4-11's 2 MiB; what each full listing reads again; and how long
 //     a new segment of another device waits in a shard folder in which one
 //     file cannot merge;
+//   - refused-copies (decision J83 of 2026-12-27): copies-flood's renames
+//     of 24 shard folders, the session closed, then an Open whose cache is
+//     refused, whose listing finds the segments step 7 could not read at
+//     their correct names and gives them to step 7's Builder, kept open
+//     through it (decision J82); the inline-table cache is not filled
+//     after it, content homes in the renamed folders waiting (F-023);
+//   - rebuild-copies (decision J83), reported only, every point of it: the
+//     same renames, then a rebuild during the session after a failed read
+//     of the history file, whose refresh's listing merges the renamed
+//     folders' segments one batch at a time into the rebuilt tree;
 //   - accept-flood (decisions J14 and J27): every segment of the year but
 //     the imports removed, then PlanAcceptFolder and AcceptFolder, which
 //     drop about 99% of the seen rows, list their versions within the
@@ -296,7 +316,12 @@ var memCases = []memCase{
 //     its folders present, as every new device runs it: an Open with a
 //     state folder of its own and no cache, which builds the tree in one
 //     pass from what its listing admits, then the inline-table cache
-//     filled; its Open's time is reported.
+//     filled; its Open's time is reported;
+//   - first-sync-cut (decision J82 of 2026-12-27): the year's first sync
+//     cut by the end of its context as its first batch is saved, then the
+//     next Open, which keeps step 7's Builder open through its listing and
+//     builds the tree in one pass, and the inline-table cache filled; its
+//     Open's time is reported.
 //
 // Peaks are sampled while their transients are alive (LR-15): by a
 // goroutine every 10 ms, and every 1 ms during key-file passes and the
@@ -1087,7 +1112,10 @@ func (d *sampleDir) SaveAnchors(a *state.Anchors) error {
 // derivation of large chunk lists, which decision J64 has this benchmark
 // measure and report but not assert under 106 MiB, since this slice keeps
 // them open until the bound's redesign before M3, the first milestone that
-// calls History (the note of 2026-12-19 beside the plan's 6.11).
+// calls History (the note of 2026-12-19 beside the plan's 6.11); or a
+// phase of the rebuild-copies case, every one of whose points, the samples
+// between its phases included, the main Claude session's decision J83 of
+// 2026-12-27 has reported only (caseRebuildCopies).
 func (r *caseRun) knownLimit(name, why string) {
 	if r.known == nil {
 		r.known = map[string]string{}

@@ -7,6 +7,7 @@
 package engine
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -324,6 +325,144 @@ func caseCopiesFlood(r *caseRun) {
 		r.fail("the new segment did not merge within 30 minutes")
 	}
 }
+
+// renamedCopies is the start of the two cases of renamed shard folders
+// after copies-flood (caseRefusedCopies, caseRebuildCopies): the small
+// year's budget of S4-11 lowered as copies-flood lowers it (benchScaled),
+// every case's start (openAndFill), then the first 24 shard folders of
+// log/ renamed "<xx> (1)", as copies-flood renames them, about 9,400 of the
+// year's segments sitting under them.
+func renamedCopies(r *caseRun) {
+	if sc := r.y.scaled; sc != nil {
+		caps := defaultTableCaps()
+		caps.segBytes = sc.logBytes
+		r.o.caps = &caps
+		r.logf("the small year lowers S4-11's budget of log/'s rows of files that cannot merge to %d bytes (benchScaled)", caps.segBytes)
+	}
+	r.openAndFill()
+	const renamed = 24
+	copies := 0
+	for b := range renamed {
+		from := filepath.Join(r.root, "log", fmt.Sprintf("%02x", b))
+		ents, err := os.ReadDir(from)
+		if err != nil {
+			r.b.Fatal(err)
+		}
+		copies += len(ents)
+		if err := os.Rename(from, from+" (1)"); err != nil {
+			r.b.Fatal(err)
+		}
+	}
+	r.logf("%d shard folders of log/ renamed \"<xx> (1)\", holding %d segments", renamed, copies)
+}
+
+// logTree logs, after the phase when, what shows the path the session's
+// tree took: the seen set's rows and those unmerged, Status.Merged, the
+// stops, the view's overlay and whether it is report-only, and the tree's
+// rows that no head uses and deleted nodes kept (tree.TestOnlyRows; the
+// main Claude session's decision J80 of 2026-12-26), which one-at-a-time
+// merges of out-of-order versions leave and a Builder does not.
+func (r *caseRun) logTree(when string) {
+	st := r.v.Status()
+	_, rows := r.seenBytes()
+	unmerged := 0
+	r.v.seen.each(func(rw *seenRow) {
+		if rw.unmerged() {
+			unmerged++
+		}
+	})
+	snap := r.v.Snapshot()
+	h, c, d := tree.TestOnlyRows(snap.Snapshot)
+	r.logf("%s: %d rows in the seen set, %d unmerged, merged %v, %d stops, the view's overlay %d bytes, report-only %v, rebuilding %v; free head rows %d, free chunk rows %d, deleted nodes kept %d",
+		when, rows, unmerged, st.Merged, len(st.Stops), snap.OverlayBytes(), snap.ReportOnly(), snap.Rebuilding(), h, c, d)
+}
+
+// caseRefusedCopies is an Open whose cache is refused while 24 shard
+// folders of log/ sit renamed "<xx> (1)" (renamedCopies; finding
+// j82-cures-refused-cache-over-renamed-folders of the adversarial check of
+// the design of the main Claude session's decision J82 of 2026-12-27, which
+// its decision J83 has checked here): the session closed, writing the
+// cache, then an Open whose cache is refused for its key (forceRebuild).
+// Its step 7 cannot read the renamed folders' segments at their correct
+// names, so Open's listing, full after a rebuild (decision G5), finds them
+// in the renamed folders and merges them (LR-10): since decision J82 into
+// step 7's Builder, kept open through the listing (buildAtOpen;
+// firstsync.go), before it one batch at a time into step 7's finished
+// tree, which went over Q3's 106 MiB at 1.2 million versions [the check's
+// run on 6423297: 118.77 MiB]. The Close and the Open are phases checked
+// against benchLimit, as every phase is, and the Open's time is reported.
+// No fill of the inline-table cache follows the Open, as the check's case
+// has it: content homes in the renamed folders past S4-11's budget of
+// identified copies wait (F-023), Read giving an error of class waiting
+// that readWhole takes as a failure, on the builds before and after J82
+// alike, as copies-flood's residual has it; so the steady point after the
+// Open holds no inline table, up to 8 MiB below Q3's steady state.
+func caseRefusedCopies(r *caseRun) {
+	renamedCopies(r)
+	r.closeAs("Close after the renames, writing the cache")
+	r.o = forceRebuild(r.o)
+	r.open("an Open whose cache is refused, 24 shard folders of log/ renamed \"<xx> (1)\"")
+	r.logTree("after that Open")
+}
+
+// caseRebuildCopies is a rebuild during the session over the same renamed
+// shard folders, reported only: every point of the case is reported and
+// none fails the run (knownLimit), by the main Claude session's decision
+// J83 of 2026-12-27 on finding in-session-rebuild-merges-renamed-one-at-a-time
+// (MAJOR) of the adversarial check of the design of its decision J82. After
+// the renames (renamedCopies), a failed read of the history file, made as
+// the rebuild case makes one, asks for a rebuild, which the next refresh
+// makes before its listing (rebuildInSession): the rebuild cannot read the
+// renamed folders' segments at their correct names, and the same refresh's
+// listing, full after a rebuild (decision G5), finds them and merges them
+// one batch at a time into the rebuilt tree, which decision J82 leaves as
+// it is. The check measured that refresh over Q3's 106 MiB at 1.2 million
+// versions, on 6423297 and on J82's design alike [127.06 and 127.83 MiB].
+// The root cause, many one-batch merges into a tree of the year's scale,
+// of which the long session's leftovers (cause S1 of round 2's analysis)
+// are another case, is the owner's to decide (decision J83); a later
+// change that removes it makes the case checked, by taking out the marks
+// below.
+func caseRebuildCopies(r *caseRun) {
+	why := "the rebuild-copies case, reported only until the owner decides the root cause of finding in-session-rebuild-merges-renamed-one-at-a-time (decision J83)"
+	for _, name := range []string{
+		"Open with the cache, and its catch-up",
+		"filling the inline-table cache to 8 MiB",
+		rebuildCopiesPhase,
+		"the last Close",
+	} {
+		r.knownLimit(name, why)
+		r.knownLimit(benchBetween+name, why)
+	}
+	renamedCopies(r)
+	failing := false
+	r.fault = func(gen [16]byte, write bool) error {
+		if failing && !write {
+			return fmt.Errorf("%w: a block of the history file cannot be read", errInjected)
+		}
+		return nil
+	}
+	node := benchNodeID(r.y.folders + 1)
+	s := r.v.Snapshot()
+	heads, err := s.Heads(node)
+	if err != nil || len(heads) == 0 {
+		r.b.Fatalf("the file to read has no head: %v", err)
+	}
+	failing = true
+	_, _, err = s.Version(node, heads[0].ID)
+	failing = false
+	s = nil
+	r.logf("the read with the history file failing gave %v", err)
+	r.phase(rebuildCopiesPhase, benchSampleEvery, func() {
+		r.clock.Advance(time.Minute)
+		r.refresh("the rebuild")
+	})
+	r.logTree("after that refresh")
+}
+
+// rebuildCopiesPhase is the phase of caseRebuildCopies that the check
+// measured over Q3.
+const rebuildCopiesPhase = "a refresh that rebuilds the tree, then lists the renamed folders' segments and merges them"
 
 // caseAcceptFlood is the accept flood (decisions J14 and J27; the findings
 // per-row-maps-break-q3 and accept-holds-every-dropped-seen-entry of the
@@ -933,5 +1072,48 @@ func caseFirstSync(r *caseRun) {
 	if rows < r.facts.Segments {
 		r.fail("the first sync's seen set holds %d rows; want the year's %d segments and its catch-up", rows, r.facts.Segments)
 	}
+	r.fillInline()
+}
+
+// caseFirstSyncCut is the year's first sync cut short, then the next Open
+// (the main Claude session's decision J82 of 2026-12-27, finding
+// cut-first-sync-resumes-one-at-a-time of the review of the build of its
+// decision J80): a first sync with a state folder of its own, cut by the end
+// of its context as its listing's first batch is saved, as a quit cuts it,
+// so that the seen set holds that batch's rows; then the next Open, whose
+// step 7 finds no cache and keeps its rebuild's Builder open through the
+// listing, which admits the rest of the year (buildAtOpen; firstsync.go).
+// Before decision J82 that Open merged the rest one batch at a time, and at
+// 1.2 million versions it took more than an hour and went over Q3's 106 MiB
+// at five points [the adversarial check of J82's design, on 6423297:
+// 1h20m15s, its floor 152.35 MiB]. The cut first sync is the case's
+// preparation, unsampled, after the baseline, so whatever it leaves counts
+// in M2; the next Open, the inline-table cache filled, and the last Close
+// are phases checked against benchLimit, as every phase but the two of
+// decision J78 is, and the Open's time is reported.
+func caseFirstSyncCut(r *caseRun) {
+	r.o.StateRoot = filepath.Join(r.cdir, "first sync cut")
+	r.baseline()
+	o := r.o
+	ctx, cancel := context.WithCancel(r.b.Context())
+	batches, saved := 0, 0
+	o.countBatch = func(c batchCounts) {
+		batches++
+		saved += c.segments
+		if batches == 1 {
+			cancel()
+		}
+	}
+	r.rec.off.Store(true)
+	cut, err := Open(ctx, r.f, r.u, o)
+	r.rec.off.Store(false)
+	cancel()
+	if err == nil {
+		cut.Close()
+		r.b.Fatalf("the first sync was not cut (%d batches, %d segments saved)", batches, saved)
+	}
+	r.logf("the year's first sync cut by the end of its context as its first batch was saved (%d batches, %d segments saved): Open gave %v", batches, saved, err)
+	r.open("the next Open after the year's first sync was cut as its first batch was saved")
+	r.logTree("after that Open")
 	r.fillInline()
 }
