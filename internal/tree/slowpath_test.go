@@ -236,6 +236,109 @@ func TestMergeLetsTheWorkingFormGo(t *testing.T) {
 	}
 }
 
+// chunkHeavy returns the versions of a file of large chunk lists, as the
+// memory benchmark's file of 500 chunks a version is: n puts of node a in
+// the root, each naming the one before, each of chunks entries in packs,
+// read from 250 segments in turn; version gap is left out, to arrive late.
+func chunkHeavy(a format.NodeID, n, chunks, gap int) (year []Entry, late Entry) {
+	for k := range n {
+		var bases []string
+		if k > 0 {
+			bases = []string{fmt.Sprint("ch", k-1)}
+		}
+		var c content
+		for i := range chunks {
+			c.chunks = append(c.chunks, format.ChunkRef{
+				Location: format.InPack, ChunkID: cid(fmt.Sprint("ch", k, "-", i)), Object: sid(byte(1 + i%200)),
+				Offset: 42, SealedLen: 50, PlainLen: 10,
+			})
+			c.size += 10
+		}
+		e := in(filePut(fmt.Sprint("ch", k), a, root, "chunky.bin", int64(10+k), c, bases...), byte(1+k%250), k/250)
+		if k == gap {
+			late = e
+			continue
+		}
+		year = append(year, e)
+	}
+	return year, late
+}
+
+// chunkCapSlack is what TestChainReadCapsChunkEntries allows the slow path
+// to hold beside the chunk-list entries of the cap [judgement: the working
+// form of the chain, about 60 bytes a row, the rows in full beside their
+// entries, the room their slice grows into, the pages the merge copies and
+// its block reads; 3.45 MiB in all was measured with the cap, by the
+// analysis's probe, against the cap's 3 MiB].
+const chunkCapSlack = 2 << 20
+
+// TestChainReadCapsChunkEntries checks the cap on the chunk-list entries a
+// chain read keeps in full (eagerChunks; cause H4 of the analysis of the
+// history case at 1.2 million versions of 2026-12-26, the main Claude
+// session's decision J80 of that date): with a file's 1,200 versions of 500
+// chunks each in the Store (chunkHeavy), each naming the one before, a
+// version that arrives late sends the node down the slow path, and the
+// live heap there, sampled through peakHook at the slow path's place
+// (condition LR-15), stands at most the cap's entries, at chunkBytes each,
+// and chunkCapSlack above the live heap before the merge, where the newest
+// eagerRows rows kept whole held about 25 MiB [measured: the analysis's
+// probe, 24.99 MiB]; and the node's heads, with their chunk lists, and the
+// version that came late are the fresh merge's.
+// Break it by: in chainRows.add, keep a row in full whatever the set's
+// chunk-list entries.
+func TestChainReadCapsChunkEntries(t *testing.T) {
+	const n, chunks, gap = 1200, 500, 10
+	a := nid(0x62)
+	year, late := chunkHeavy(a, n, chunks, gap)
+	b := NewBuilder(newMemStore())
+	if err := b.Add(year); err != nil {
+		t.Fatal(err)
+	}
+	s, err := b.Finish(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	year = nil
+	var at uint64
+	calls := 0
+	peakHook = func(p peakPoint) {
+		if p == peakSlowPath {
+			calls++
+			at = liveAfterGC()
+		}
+	}
+	defer func() { peakHook = nil }()
+	base := liveAfterGC()
+	next, _, err := Merge(s, Input{Add: []Entry{late}})
+	peakHook = nil
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("the slow path's place was reached %d times; want once", calls)
+	}
+	runtime.KeepAlive(s)
+	held, bound := at-min(at, base), uint64(eagerChunks*chunkBytes+chunkCapSlack)
+	t.Logf("a file of %d versions of %d chunks each: the slow path held %d bytes (%.2f MiB) above the heap before the merge; bound %d (%.2f MiB)",
+		n, chunks, held, float64(held)/(1<<20), bound, float64(bound)/(1<<20))
+	if held > bound {
+		t.Errorf("the slow path on a file of %d versions of %d chunks each held %.2f MiB above the heap before the merge; want at most %.2f MiB, the cap's %d entries and %.2f MiB",
+			n, chunks, float64(held)/(1<<20), float64(bound)/(1<<20), eagerChunks, float64(chunkCapSlack)/(1<<20))
+	}
+	all, _ := chunkHeavy(a, n, chunks, -1)
+	want := fresh(t, all, nil, nil)
+	gh, err1 := next.Heads(a)
+	wh, err2 := want.Heads(a)
+	if err1 != nil || err2 != nil || len(gh) != 1 || len(gh[0].Chunks) != chunks || fmt.Sprint(gh) != fmt.Sprint(wh) {
+		t.Fatalf("heads after the late version: %+v, %v; the fresh merge's %+v, %v", gh, err1, wh, err2)
+	}
+	got, ok1, err1 := next.Version(a, late.Version)
+	w, ok2, err2 := want.Version(a, late.Version)
+	if err1 != nil || err2 != nil || !ok1 || !ok2 || fmt.Sprint(got) != fmt.Sprint(w) {
+		t.Fatalf("Version of the late version: %+v %v %v; the fresh merge's %+v %v %v", got, ok1, err1, w, ok2, err2)
+	}
+}
+
 // TestLazyChunkListsChangeNothing checks that reading a chain with no row
 // kept in full, only in its working form (layout condition LR-17), so that
 // every row the result needs whole, with its Home, size, modified time and
@@ -254,15 +357,60 @@ func TestMergeLetsTheWorkingFormGo(t *testing.T) {
 func TestLazyChunkListsChangeNothing(t *testing.T) {
 	saved := eagerRows
 	t.Cleanup(func() { eagerRows = saved })
-	// eagerly runs fn, which makes and asks the reference, with every row
-	// of every chain read kept in full.
-	eagerly := func(fn func() string) string {
-		was := eagerRows
-		eagerRows = 1 << 30
-		defer func() { eagerRows = was }()
-		return fn()
-	}
 	eagerRows = 0
+	readsAnswerAsInFull(t)
+	// Chains past the default eagerRows, read as Merge reads them.
+	eagerRows = saved
+	largeReadsAnswerAsInFull(t)
+}
+
+// TestChunkCapChangesNothing checks that the cap on the chunk-list entries
+// a chain read keeps in full (eagerChunks; cause H4 of the analysis of the
+// history case at 1.2 million versions of 2026-12-26, the main Claude
+// session's decision J80 of that date) changes no answer, the rows in full
+// staying the set's first rows across a chain's blocks: with the cap at one
+// entry, so that a chain read keeps in full the rows before the first chunk
+// list it meets and that row, or none when the rows in full before it hold
+// one, and the default eagerRows, the property tests' record sets, merged
+// in random steps the three ways of layout 3.5 and with some segments then
+// removed, steps written from each node's heads, FuzzMerge's seeds, each
+// set given to the Builder, and a set of 3,000 records over a few nodes
+// answer every query, chunk lists included, as the fresh merge read with
+// every row in full does (readsAnswerAsInFull, largeReadsAnswerAsInFull).
+// The cap's first trial, which tested it on the chainRows readChainFrom
+// makes for each block, passed the tree's tests at the default cap and
+// panicked, in workSet.refID, in the memory benchmark's merge of a file of
+// 500 chunks a version [the analysis's runs].
+// Break it by: in chainRows.add, test the cap on c, not on the set: keep a
+// row in full while ws.len() < c.full, and once a row in full brings the
+// set's chunk-list entries to eagerChunks, set c.full to ws.len().
+func TestChunkCapChangesNothing(t *testing.T) {
+	saved := eagerChunks
+	t.Cleanup(func() { eagerChunks = saved })
+	eagerChunks = 1
+	readsAnswerAsInFull(t)
+	largeReadsAnswerAsInFull(t)
+}
+
+// inFull runs fn, which makes and asks the reference, with every row of
+// every chain read kept in full: eagerRows and eagerChunks as high as no
+// chain reaches.
+func inFull(fn func() string) string {
+	rows, chunks := eagerRows, eagerChunks
+	eagerRows, eagerChunks = 1<<30, 1<<30
+	defer func() { eagerRows, eagerChunks = rows, chunks }()
+	return fn()
+}
+
+// readsAnswerAsInFull fails the test unless, with chains read as eagerRows
+// and eagerChunks say, the property tests' record sets (propertySets),
+// merged in random steps the three ways of layout 3.5 and with some
+// segments then removed, steps written from each node's heads (liveSteps),
+// FuzzMerge's seeds, and each set given to the Builder, answer every query,
+// chunk lists included, as the fresh merge read with every row in full
+// does (inFull).
+func readsAnswerAsInFull(t *testing.T) {
+	t.Helper()
 	for mode, name := range modeNames {
 		t.Run(name, func(t *testing.T) {
 			for _, gen := range propertySets {
@@ -281,7 +429,7 @@ func TestLazyChunkListsChangeNothing(t *testing.T) {
 						}
 					}
 					u.merge(step{remove: gone, refused: refused, release: release})
-					want := eagerly(func() string { return answers(t, fresh(t, u.m.entries, refused, release), u.all, refused, nodes) })
+					want := inFull(func() string { return answers(t, fresh(t, u.m.entries, refused, release), u.all, refused, nodes) })
 					if got := answers(t, u.s, u.all, refused, nodes); got != want {
 						t.Fatalf("%s %d, merged: %s", gen.name, seed, firstDiff(got, want))
 					}
@@ -296,7 +444,7 @@ func TestLazyChunkListsChangeNothing(t *testing.T) {
 					u.merge(st)
 				}
 				nodes := []format.NodeID{nid(1), nid(2), nid(3), nid(4), nid(5), nid(6)}
-				want := eagerly(func() string { return everything(t, fresh(t, u.m.entries, nil, nil), u.all, nodes) })
+				want := inFull(func() string { return everything(t, fresh(t, u.m.entries, nil, nil), u.all, nodes) })
 				if got := everything(t, u.s, u.all, nodes); got != want {
 					t.Fatalf("live steps %d: %s", seed, firstDiff(got, want))
 				}
@@ -307,7 +455,7 @@ func TestLazyChunkListsChangeNothing(t *testing.T) {
 				for _, in := range fs.steps {
 					u.merge(step{add: in.Add, remove: in.Remove, refused: in.Refused, release: in.Release})
 				}
-				want := eagerly(func() string {
+				want := inFull(func() string {
 					return answers(t, fresh(t, fs.kept, fs.refused, fs.release), fs.all, fs.refused, fs.nodes)
 				})
 				if got := answers(t, u.s, fs.all, fs.refused, fs.nodes); got != want {
@@ -316,8 +464,15 @@ func TestLazyChunkListsChangeNothing(t *testing.T) {
 			}
 		})
 	}
-	// Chains past the default eagerRows, read as Merge reads them.
-	eagerRows = saved
+}
+
+// largeReadsAnswerAsInFull fails the test unless, with chains read as
+// eagerRows and eagerChunks say, a set of 3,000 records over a few nodes
+// (largeFuzzSet), merged as FuzzMerge's steps give it and spilled after
+// each merge, answers as the fresh merge read with every row in full does:
+// its tree listing, and each node's heads and History with chunk lists.
+func largeReadsAnswerAsInFull(t *testing.T) {
+	t.Helper()
 	fs := largeFuzzSet(4, 3000)
 	u := newRunner(t, spillEach, 4)
 	for _, in := range fs.steps {
@@ -335,7 +490,7 @@ func TestLazyChunkListsChangeNothing(t *testing.T) {
 		}
 		return out
 	}
-	want := eagerly(func() string { return tell(fresh(t, fs.kept, fs.refused, fs.release)) })
+	want := inFull(func() string { return tell(fresh(t, fs.kept, fs.refused, fs.release)) })
 	if got := tell(u.s); got != want {
 		t.Fatalf("a set of 3,000 records: %s", firstDiff(got, want))
 	}

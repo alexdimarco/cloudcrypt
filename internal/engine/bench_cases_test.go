@@ -716,7 +716,10 @@ func caseHistory(r *caseRun) {
 
 	// One derivation of a file with large chunk lists (decision J61 (c)):
 	// a Version of its first version, which derives its chain, whose
-	// newest rows the set keeps whole, chunk lists included.
+	// newest rows the set keeps whole, chunk lists included, while they
+	// hold fewer than the tree's cap of 65,536 chunk-list entries (cause
+	// H4 of the analysis of the history case at 1.2 million versions of
+	// 2026-12-26; decision J80).
 	merge(yearChunky, fmt.Sprintf("a file of %d versions of %d chunks each", r.y.chunky, benchChunkyChunks))
 	chunky := fmt.Sprintf("one Version of the first version of a file of %d versions of %d chunks each, which derives its chain", r.y.chunky, benchChunkyChunks)
 	r.knownLimit(chunky, "a derivation of large chunk lists (decision J61 (c))")
