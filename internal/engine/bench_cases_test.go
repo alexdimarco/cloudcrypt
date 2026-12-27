@@ -846,3 +846,28 @@ func caseRefusedCache(r *caseRun) {
 	r.open("an Open whose cache is refused from its key, and the rebuild at Open that follows")
 	r.fillInline()
 }
+
+// caseFirstSync is the year's own first sync, its folders present: the path
+// every new device runs, which no other case checks (the main Claude
+// session's decision J80 of 2026-12-26; the analysis of the orphans case
+// at 1.2 million versions of that date, its cause B1). An Open with a state
+// folder of its own and no cache, whose full listing admits every segment of
+// the year and of its catch-up, saves each batch and gives it to the
+// Builder, which it finishes once the listing of log/ ends (firstsync.go);
+// then the inline-table cache filled, so the steady point after it is
+// Q3's; and the last Close, which writes the cache that the Open's rebuild
+// of an empty seen set forces (LR-10). Each phase, and the steady point
+// after it, is checked against benchLimit, as every phase but the two of
+// decision J78 is; the Open's time is reported.
+func caseFirstSync(r *caseRun) {
+	r.o.StateRoot = filepath.Join(r.cdir, "first sync")
+	r.open("the year's first sync, its folders present: a state folder of its own, no cache, the tree built in one pass (decision J80)")
+	st := r.v.Status()
+	_, rows := r.seenBytes()
+	r.logf("after the first sync: %d rows in the seen set, merged %v, the view report-only %v, %d stops; the view's overlay holds %d bytes of rows",
+		rows, st.Merged, r.v.Snapshot().ReportOnly(), len(st.Stops), r.v.Snapshot().OverlayBytes())
+	if rows < r.facts.Segments {
+		r.fail("the first sync's seen set holds %d rows; want the year's %d segments and its catch-up", rows, r.facts.Segments)
+	}
+	r.fillInline()
+}

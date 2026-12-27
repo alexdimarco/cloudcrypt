@@ -127,8 +127,8 @@ type memCase struct {
 
 // memCases are the cases of decision J27, as the section "Builder
 // bench-docs" of the main Claude session's decisions of 2026-12-15 lists
-// them; each runs on both checked years, and the year case on the curve's
-// points too.
+// them, and the year's first sync of its decision J80 of 2026-12-26; each
+// runs on both checked years, and the year case on the curve's points too.
 var memCases = []memCase{
 	{"year", caseYear, true},
 	{"keys-flood", caseKeysFlood, false},
@@ -140,6 +140,7 @@ var memCases = []memCase{
 	{"history", caseHistory, false},
 	{"save-accepted", caseSaveAccepted, false},
 	{"refused-cache", caseRefusedCache, false},
+	{"first-sync", caseFirstSync, false},
 }
 
 // BenchmarkMemoryAt200k is the engine's memory benchmark (M2 design 9.5;
@@ -184,8 +185,9 @@ var memCases = []memCase{
 // and 1.2 million versions, checked, and the 1.2 million year's records
 // over 120,000, 200,000 and 360,000 segments, reported only. For each year
 // the process that runs the benchmark writes the vault once, packs and
-// segments sealed under the vault's key, opens it without a cache, which
-// rebuilds the tree and writes the cache at Close, and then writes past the
+// segments sealed under the vault's key, opens it without a cache, a first
+// sync, which builds the tree in one pass (decision J80 of 2026-12-26) and
+// writes the cache at Close, and then writes past the
 // year the catch-up of every case's Open, 10,000 records, into log/, and
 // beside the vault the segments the cases add: a session of 30,000
 // records, one largest segment of about 16 MiB, a history of 125,000
@@ -285,7 +287,12 @@ var memCases = []memCase{
 //     check of the mark);
 //   - refused-cache (decision G8): an Open whose cache was written under
 //     other Unicode tables, refused from its key before the tree is
-//     decoded, and the rebuild at Open that follows.
+//     decoded, and the rebuild at Open that follows;
+//   - first-sync (decision J80 of 2026-12-26): the year's own first sync,
+//     its folders present, as every new device runs it: an Open with a
+//     state folder of its own and no cache, which builds the tree in one
+//     pass from what its listing admits, then the inline-table cache
+//     filled; its Open's time is reported.
 //
 // Peaks are sampled while their transients are alive (LR-15): by a
 // goroutine every 10 ms, and every 1 ms during key-file passes and the
@@ -503,8 +510,9 @@ func prepareYear(b *testing.B, y benchYear, dir string) string {
 	g.writeYear()
 	facts := yearFacts{Imports: g.imports, Segments: int(g.segFiles), SegBytes: g.segBytes, InlineBytes: g.inlineBytes, Largest: g.largest, Write: time.Since(start)}
 
-	// The first Open, with no cache, rebuilds the tree; Close writes the
-	// cache, which the rebuild forces (LR-10).
+	// The first Open, with no cache, is a first sync, which builds the tree
+	// in one pass (decision J80); Close writes the cache, which the Open's
+	// rebuild of an empty seen set forces (LR-10).
 	clock := newFakeClock()
 	clock.Set(benchEpoch)
 	o := benchOptions(filepath.Join(dir, yearState), y.name+" preparation", clock)
@@ -551,7 +559,7 @@ func prepareYear(b *testing.B, y benchYear, dir string) string {
 		b.Fatal(err)
 	}
 	writeFile(b, dir, yearFile, data)
-	b.Logf("year %s prepared: %d segments, %d bytes (%d of inline data, the largest %d bytes), written in %v; the first Open, which rebuilds the tree and writes the cache at Close, %v",
+	b.Logf("year %s prepared: %d segments, %d bytes (%d of inline data, the largest %d bytes), written in %v; the first Open, a first sync, which builds the tree in one pass and writes the cache at Close, %v",
 		y.name, facts.Segments, facts.SegBytes, facts.InlineBytes, facts.Largest, facts.Write.Round(time.Millisecond), facts.FirstOpen.Round(time.Millisecond))
 	return dir
 }
