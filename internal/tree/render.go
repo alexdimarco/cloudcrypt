@@ -12,6 +12,7 @@ import (
 	"cmp"
 	"encoding/hex"
 	"fmt"
+	"hash/maphash"
 	"io"
 	"slices"
 	"strings"
@@ -396,6 +397,32 @@ func (s *Snapshot) OrphanRootsAfter(after *Root, n int) ([]Root, int) {
 	}
 	slices.SortFunc(h, compareRoots)
 	return h, total
+}
+
+// OrphanRootFingerprints appends to out the fingerprint under seed
+// (Root.Fingerprint) of each orphan root (F-207) the snapshot holds, each
+// root once by the name the release set gives it, released or not, the
+// roots OrphanRootsAfter counts and IsOrphanRoot reports, and returns out
+// with what it appended in ascending order, so that the answer depends on
+// the roots and the seed alone, not on row numbers. It reads every node row
+// once, as one count of OrphanRootsAfter does, with no paging, and holds
+// nothing besides out and the roots of one node: the engine's orphan clock
+// keeps so the roots of the tree it last read, 8 bytes a root, and not that
+// tree (the main Claude session's decision J80 of 2026-12-26). Out made
+// with room for the count, OrphanRootsAfter(nil, 0)'s, it allocates only
+// what that count does: a node's conflict copies, where a missing parent
+// places one of its heads (rootsOf).
+func (s *Snapshot) OrphanRootFingerprints(seed maphash.Seed, out []uint64) []uint64 {
+	from := len(out)
+	var mine []Root
+	for r := uint32(rowRecovered + 1); r < s.nodes.len(); r++ {
+		mine = s.rootsOf(r, mine[:0])
+		for _, rt := range mine {
+			out = append(out, rt.Fingerprint(seed))
+		}
+	}
+	slices.Sort(out[from:])
+	return out
 }
 
 // IsOrphanRoot reports whether rt names one of the snapshot's orphan roots

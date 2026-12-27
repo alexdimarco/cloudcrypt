@@ -8,6 +8,7 @@ package tree
 
 import (
 	"errors"
+	"hash/maphash"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
 	"github.com/alexdimarco/cloudcrypt/internal/wire"
@@ -163,6 +164,22 @@ type Input struct {
 type Root struct {
 	Node    format.NodeID
 	Missing format.NodeID
+}
+
+// Fingerprint returns rt's 8-byte fingerprint under seed: maphash of its
+// node and the parent id that holds it back, so that a caller keeps a set
+// of roots in 8 bytes a root (Snapshot.OrphanRootFingerprints), as the
+// engine's orphan clock does (the main Claude session's decision J80 of
+// 2026-12-26). Two roots give one fingerprint by chance alone, about once
+// in 2^64 for a pair [judgement: maphash's spread, not a cryptographic
+// bound]; under a seed of maphash.MakeSeed, which nothing outside the
+// process reads, no writer of records can choose roots that do. It
+// allocates nothing.
+func (rt Root) Fingerprint(seed maphash.Seed) uint64 {
+	var b [32]byte
+	copy(b[:16], rt.Node[:])
+	copy(b[16:], rt.Missing[:])
+	return maphash.Bytes(seed, b[:])
 }
 
 // Changes says what a merge changed in the rendered tree: the nodes whose
