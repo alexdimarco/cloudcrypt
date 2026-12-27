@@ -291,6 +291,75 @@ func TestReleaseSetShared(t *testing.T) {
 	}
 }
 
+// waitingRoots returns the records of n orphan roots, folders that wait
+// under 100 folders that have no version, as TestReleaseSetShared makes
+// them, and their fresh merge in the mode "only these" with an empty set,
+// in which every root waits.
+func waitingRoots(t *testing.T, n int) (*Snapshot, []Entry) {
+	t.Helper()
+	const folders = 100
+	entries := make([]Entry, 0, n)
+	for i := range n {
+		id, parent := format.NodeID{0x52, byte(i >> 16), byte(i >> 8), byte(i)}, format.NodeID{0x50, byte(i % folders)}
+		entries = append(entries, in(folderPut(fmt.Sprint("root ", i), id, parent, fmt.Sprintf("f%05d", i), 1), byte(2+i/1000), i%1000))
+	}
+	return fresh(t, entries, nil, map[Root]bool{}), entries
+}
+
+// TestRootMemoSkipsOrphanRoots checks that the memo of missingOf (rootMemo),
+// which Changes keeps for a pass over many rows that wait, holds no entry for
+// an orphan root itself: a walk that reaches a root ends there at once, so
+// such an entry saves no walk, and Changes kept one for each of the 200,000
+// roots of the orphans case's release merge, 5.35 MiB (the orphans
+// profile's finding D3; decision J79). Over 2,000 orphan roots that wait
+// under 100 folders that have no version, each holding a folder that waits
+// in it, a pass over the roots leaves the memo empty; a pass over the
+// folders below them then leaves an entry for each; and every answer is the
+// one a walk without a memo gives.
+// Rules: F-211.
+// Break it by: in Snapshot.missingOf, add each row to the memo's path before
+// asking whether it is an orphan root, as commit 5e12f67 did.
+func TestRootMemoSkipsOrphanRoots(t *testing.T) {
+	const n = 2_000
+	_, entries := waitingRoots(t, n)
+	rootID := func(i int) format.NodeID { return format.NodeID{0x52, byte(i >> 16), byte(i >> 8), byte(i)} }
+	belowID := func(i int) format.NodeID { return format.NodeID{0x55, byte(i >> 8), byte(i)} }
+	for i := range n {
+		entries = append(entries, in(folderPut(fmt.Sprint("below ", i), belowID(i), rootID(i), "below", 1), 100, i))
+	}
+	s := fresh(t, entries, nil, map[Root]bool{})
+	rowOf := func(id format.NodeID) uint32 {
+		t.Helper()
+		r, ok := s.nodeRowOf(id)
+		if !ok || s.nodes.at(r).flags&nfWaits == 0 {
+			t.Fatalf("node %x: a row %v, waiting %v; want a row that waits", id[:4], ok, ok && s.nodes.at(r).flags&nfWaits != 0)
+		}
+		return r
+	}
+	var roots, below []uint32
+	for i := range n {
+		roots, below = append(roots, rowOf(rootID(i))), append(below, rowOf(belowID(i)))
+	}
+	var memo rootMemo
+	pass := func(what string, rs []uint32) {
+		t.Helper()
+		for i, r := range rs {
+			want := format.NodeID{0x50, byte(i % 100)}
+			if got, walked := s.missingOf(r, &memo), s.missingOf(r, nil); got != walked || got != want {
+				t.Fatalf("%s %d: missing parent %x with the memo, %x without; want %x", what, i, got[:2], walked[:2], want[:2])
+			}
+		}
+	}
+	pass("root", roots)
+	if len(memo.ids) != 0 {
+		t.Errorf("after a pass over %d orphan roots the memo holds %d entries; want none", n, len(memo.ids))
+	}
+	pass("folder below a root", below)
+	if len(memo.ids) != n {
+		t.Errorf("after a pass over the %d folders below the roots the memo holds %d entries; want one for each", n, len(memo.ids))
+	}
+}
+
 // TestCacheKeepsReleaseMode checks that the merged-tree cache keeps the
 // release set's mode (decision G1; CodeVersion 11), one byte after the
 // set's roots, the last of the cache: a snapshot built in the mode "every

@@ -215,10 +215,15 @@ func (s *Snapshot) renderedName(r uint32) string {
 // holds back the orphan root it waits under, or that root's own id when it
 // is a folder kept for its children with no version to place it from
 // (F-211). It walks up the rendered parents to that root. With a memo, it
-// stops at a row the memo holds and leaves in it every row it walked, so
-// that a pass over many rows that wait under one deep chain walks each
-// row once (findings equivalence/deep-chain-quadratic and
-// hostile/deep-chain-walks); roots may be nil.
+// stops at a row the memo holds and leaves in it every row it walked but
+// the root, so that a pass over many rows that wait under one deep chain
+// walks each row once (findings equivalence/deep-chain-quadratic and
+// hostile/deep-chain-walks); roots may be nil. A walk that reaches the root
+// ends there at once, so an entry for the root would save no walk, and a
+// pass over many roots, as Changes makes over the 200,000 roots of the
+// orphans case's release merge, kept one for each, 5.35 MiB (the orphans
+// profile's finding D3; the main Claude session's decision J79 of
+// 2026-12-26).
 func (s *Snapshot) missingOf(r uint32, roots *rootMemo) format.NodeID {
 	var id format.NodeID
 	if roots != nil {
@@ -230,7 +235,6 @@ func (s *Snapshot) missingOf(r uint32, roots *rootMemo) format.NodeID {
 				id = known
 				break
 			}
-			roots.path = append(roots.path, r)
 		}
 		visit(r)
 		n := s.nodes.at(r)
@@ -240,6 +244,9 @@ func (s *Snapshot) missingOf(r uint32, roots *rootMemo) format.NodeID {
 				id = s.nodes.at(pv.parent).id
 			}
 			break
+		}
+		if roots != nil {
+			roots.path = append(roots.path, r)
 		}
 		r = n.rparent
 	}
@@ -255,9 +262,10 @@ func (s *Snapshot) missingOf(r uint32, roots *rootMemo) format.NodeID {
 }
 
 // rootMemo is a pass's memo of missingOf over one snapshot: the missing
-// parent id of each row a walk went through. Changes, Canonical, Conflicts,
-// Orphans and the placement's recShown each keep one for a pass; its zero
-// value is empty, and it allocates only once a walk stores a row.
+// parent id of each row a walk went through, but the orphan roots the
+// walks ended at. Changes, Canonical, Conflicts, Orphans and the
+// placement's recShown each keep one for a pass; its zero value is empty,
+// and it allocates only once a walk stores a row.
 type rootMemo struct {
 	ids  map[uint32]format.NodeID
 	path []uint32
