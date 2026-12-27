@@ -1088,9 +1088,14 @@ func caseFirstSync(r *caseRun) {
 // at five points [the adversarial check of J82's design, on 6423297:
 // 1h20m15s, its floor 152.35 MiB]. The cut first sync is the case's
 // preparation, unsampled, after the baseline, so whatever it leaves counts
-// in M2; the next Open, the inline-table cache filled, and the last Close
-// are phases checked against benchLimit, as every phase but the two of
-// decision J78 is, and the Open's time is reported.
+// in M2; the case fails unless it ended with the end of its context and
+// the seen set in its state folder, read back from there (readState),
+// holds a row, as the seam that cuts it counts a batch as its save begins,
+// before its rows are written (finding cut-premise-counted-before-save of
+// the review of the build of decision J82). The next Open, the inline-table
+// cache filled, and the last Close are phases checked against benchLimit,
+// as every phase but the two of decision J78 is, and the Open's time is
+// reported.
 func caseFirstSyncCut(r *caseRun) {
 	r.o.StateRoot = filepath.Join(r.cdir, "first sync cut")
 	r.baseline()
@@ -1106,13 +1111,22 @@ func caseFirstSyncCut(r *caseRun) {
 	}
 	r.rec.off.Store(true)
 	cut, err := Open(ctx, r.f, r.u, o)
+	rows := 0
+	if err != nil && errors.Is(err, context.Canceled) {
+		rows = len(readState(r.b, o.StateRoot, r.tv.ID).seen)
+	}
 	r.rec.off.Store(false)
 	cancel()
-	if err == nil {
+	switch {
+	case err == nil:
 		cut.Close()
 		r.b.Fatalf("the first sync was not cut (%d batches, %d segments saved)", batches, saved)
+	case !errors.Is(err, context.Canceled):
+		r.b.Fatalf("the cut first sync: %v; want the end of its context", err)
+	case rows == 0:
+		r.b.Fatalf("the cut first sync left no row in the seen set of its state folder (%d batches, %d segments counted as their saves began), so the next Open would be a clean first sync", batches, saved)
 	}
-	r.logf("the year's first sync cut by the end of its context as its first batch was saved (%d batches, %d segments saved): Open gave %v", batches, saved, err)
+	r.logf("the year's first sync cut by the end of its context as its first batch was saved (%d batches, %d segments saved, %d rows in its state folder's seen set): Open gave %v", batches, saved, rows, err)
 	r.open("the next Open after the year's first sync was cut as its first batch was saved")
 	r.logTree("after that Open")
 	r.fillInline()

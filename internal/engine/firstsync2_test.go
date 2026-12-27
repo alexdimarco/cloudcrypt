@@ -48,8 +48,14 @@ import (
 // context as batch at of its listing is saved, or, with at 0, once the
 // batches saved hold half of the year's segments, as a quit cuts it; it
 // fails t unless that Open failed with the end of its context after its
-// listing saved a batch, so that the seen set holds rows. The cut's seam
-// of batches is its own (Options.countBatch).
+// listing saved a batch and the seen set in o's state folder, read back
+// from there (readState), holds a row, so that the next Open resumes a
+// first sync rather than makes a clean one. The seam counts a batch as its
+// save begins (lister.saveBatch), before its rows are written, so only the
+// state read back shows that they were (finding
+// cut-premise-counted-before-save of the review of the build of the main
+// Claude session's decision J82). The cut's seam of batches is its own
+// (Options.countBatch).
 func cutFirstSync(t *testing.T, y *fsYear, f store.Store, o Options, at int) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
@@ -71,6 +77,9 @@ func cutFirstSync(t *testing.T, y *fsYear, f store.Store, o Options, at int) {
 		t.Fatalf("the cut first sync: %v; want the end of its context", err)
 	case saved == 0:
 		t.Fatal("the cut first sync saved no batch")
+	}
+	if len(readState(t, o.StateRoot, y.tv.ID).seen) == 0 {
+		t.Fatalf("the cut first sync left no row in the seen set of its state folder (%d batches, %d segments counted as their saves began)", batches, saved)
 	}
 }
 
