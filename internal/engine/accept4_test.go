@@ -186,6 +186,16 @@ func TestAcceptPlanHoldsBoundedNodes(t *testing.T) {
 		d.Close()
 		a.open()
 		a.plan()
+		// Two collections, not one. A collection moves what a sync.Pool
+		// holds into the pool's victim cache and only the next one drops
+		// it, so after one the measured call may take a buffer an earlier
+		// call put back, or allocate it, by whether the runtime collected
+		// in between. On Windows os.File.ReadDir takes a 64 KiB buffer
+		// from such a pool: in CI on windows-latest with Go 1.26.x on
+		// 2026-12-27, the measurement with one node took it and the one
+		// with 4,096 allocated it, 65,608 bytes, 16 bytes a node apart.
+		// After two collections, each measurement allocates it.
+		runtime.GC()
 		runtime.GC()
 		var m0, m1 runtime.MemStats
 		runtime.ReadMemStats(&m0)
