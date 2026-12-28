@@ -92,7 +92,7 @@ Mark claims as the design does: [repo] for a file you opened, [recall] for a fac
 
 You need Go 1.26 or newer. The modules are vendored, so nothing is downloaded.
 
-- `make test` runs `go test ./...` with no filters.
+- `make test` runs `go test ./...` with no filters, each test binary given 30 minutes, as in CI.
 - `make vet` runs `go vet ./...`.
 - `make fmt-check` fails, naming the files, if gofmt would change any Go file outside `vendor/`.
 - `make race` runs the tests under the race detector, which needs cgo and a C compiler.
