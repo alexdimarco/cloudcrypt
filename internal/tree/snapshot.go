@@ -97,6 +97,11 @@ type Snapshot struct {
 
 	small *smallTables
 	ov    overlay // rows merged since the last spill (layout 2.2)
+
+	// bound, when not nil, bounds the chain derivations of the history
+	// queries of this snapshot and of every snapshot made from it
+	// (DeriveBound; DeriveBound.Bind).
+	bound *DeriveBound
 }
 
 // fork returns a snapshot that shares every page and small table of s and
@@ -114,6 +119,7 @@ func (s *Snapshot) fork() *Snapshot {
 		bloom: s.bloom.fork(), maxRaise: s.maxRaise, recShown: s.recShown, recName: s.recName,
 		waits: s.waits, multi: s.multi,
 		small: s.small.fork(), ov: s.ov.fork(),
+		bound: s.bound,
 	}
 }
 
@@ -369,11 +375,15 @@ type smallTables struct {
 	// is refused grouped by node, as deriving a node reads it, and
 	// refusedNames, by node, the ids its refused versions' base lists name
 	// (refusedByNode). A merge replaces them whole. release names orphan
-	// roots, not nodes (Root; finding rules/f207-release-keyed-by-node).
-	refused      map[format.VersionID]Refused
-	release      map[Root]bool
-	refusedBy    map[format.NodeID]map[format.VersionID][]format.VersionID
-	refusedNames map[format.NodeID]map[format.VersionID]bool
+	// roots, not nodes (Root; finding rules/f207-release-keyed-by-node), and
+	// releaseAllBut is its mode (Input.ReleaseAllBut); release is the map
+	// the merge or the Builder was given, which nothing changes, so it is
+	// shared with the caller and with every fork.
+	refused       map[format.VersionID]Refused
+	release       map[Root]bool
+	releaseAllBut bool
+	refusedBy     map[format.NodeID]map[format.VersionID][]format.VersionID
+	refusedNames  map[format.NodeID]map[format.VersionID]bool
 
 	// freeHeads are head rows that no head uses, and freeChunks the chunk
 	// ranges that no head uses, by length, each list in the order freed:
@@ -1043,6 +1053,32 @@ type chunkRange struct{ start, n uint32 }
 
 // anyFreeChunks reports whether some chunk rows are free.
 func (t *smallTables) anyFreeChunks() bool { return len(t.freeChunks) > 0 || t.freeTail.n > 0 }
+
+// TestOnlyRows returns, for a test of a package above the tree, the rows of
+// s's tables that a fresh merge of its record set would not hold: the head
+// rows and the chunk rows that no head uses, which the incremental merge
+// frees as it derives a node again and reuses, but never gives back, and
+// Encode leaves out (freeHeads, freeChunks and freeTail); and the rows of
+// the deleted nodes that may leave memory (evictable), which a merge keeps
+// in the node table and Finish moves to the directory of deleted nodes
+// (layout section 8, cut 3). The engine's test of a first sync, whose tree
+// a Builder builds, reads it (the main Claude session's decision J80 of
+// 2026-12-26). Only a test file may use a TestOnly name (design D2;
+// TestArchTestOnlyIdentifiers).
+func TestOnlyRows(s *Snapshot) (freeHeads, freeChunks, deletedKept int) {
+	t := s.small
+	freeHeads = len(t.freeHeads)
+	for l, starts := range t.freeChunks {
+		freeChunks += int(l) * len(starts)
+	}
+	freeChunks += int(t.freeTail.n)
+	for _, out := range s.evictable() {
+		if out {
+			deletedKept++
+		}
+	}
+	return freeHeads, freeChunks, deletedKept
+}
 
 // allocChunks returns the first of n chunk rows for a head's list: a free
 // range of exactly n rows; else the start of the shortest longer one, whose

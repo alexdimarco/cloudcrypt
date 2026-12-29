@@ -363,13 +363,16 @@ func (s *Snapshot) rootOf(r uint32) Root {
 	return Root{Node: id, Missing: id}
 }
 
-// releases reports whether the release set names orphan root rt. A node's
-// own placement and each of its conflict copies are roots of their own,
-// released apart (finding rules/f207-release-keyed-by-node), but two of
-// them that one parent id holds back are one root, released together
-// (finding rules/rules/release-apart-overstated): a winner and a copy
-// waiting for one missing folder show once that one root is released.
-func (s *Snapshot) releases(rt Root) bool { return s.small.release[rt] }
+// releases reports whether the release set releases orphan root rt: the
+// set names it, or, in the mode "every orphan root but these"
+// (Input.ReleaseAllBut), does not name it (the main Claude session's
+// decision G1 of 2026-12-15). A node's own placement and each of its
+// conflict copies are roots of their own, released apart (finding
+// rules/f207-release-keyed-by-node), but two of them that one parent id
+// holds back are one root, released together (finding
+// rules/rules/release-apart-overstated): a winner and a copy waiting for
+// one missing folder show once that one root is released.
+func (s *Snapshot) releases(rt Root) bool { return s.small.release[rt] != s.small.releaseAllBut }
 
 // resolve gives each rendered node its status by going up its edges, which
 // no longer form a cycle, to the root, Recovered or an orphan root: shown,

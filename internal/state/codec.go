@@ -33,19 +33,23 @@ const (
 type fileKind uint8
 
 // The file kinds. The tree cache (12) is in cache.go and the log (13) in
-// log.go, so their code can change on its own.
+// log.go, so their code can change on its own. The sentinel's shards (14)
+// came in M2's slice 4 (sub-step 8 of its plan) as a kind of its own, so no
+// earlier file's body changed: a build of schema 1 without them never
+// writes or reads one.
 const (
-	kindManifest  fileKind = 1
-	kindAnchors   fileKind = 2
-	kindKeyFiles  fileKind = 3
-	kindSeenShard fileKind = 4
-	kindSeenTags  fileKind = 5
-	kindOwnChain  fileKind = 6
-	kindOwnShard  fileKind = 7
-	kindRefused   fileKind = 8
-	kindAccepted  fileKind = 9
-	kindFacts     fileKind = 10
-	kindTimers    fileKind = 11
+	kindManifest      fileKind = 1
+	kindAnchors       fileKind = 2
+	kindKeyFiles      fileKind = 3
+	kindSeenShard     fileKind = 4
+	kindSeenTags      fileKind = 5
+	kindOwnChain      fileKind = 6
+	kindOwnShard      fileKind = 7
+	kindRefused       fileKind = 8
+	kindAccepted      fileKind = 9
+	kindFacts         fileKind = 10
+	kindTimers        fileKind = 11
+	kindSentinelShard fileKind = 14
 )
 
 // Caps [judgement, each]. Every count and length is checked against the
@@ -155,6 +159,43 @@ const (
 	// timers: 2^20 of each kind of timer.
 	maxBodyTimers = 64 << 20
 	maxTimers     = 1 << 20
+
+	// sentinel/xx: at most one first-missing time for each row of seen/xx,
+	// so its cap is seen/xx's; 2^18 rows of 24 bytes is 6 MiB and 5 bytes.
+	maxBodySentinelShard = 8 << 20
+	maxSentinelRows      = maxSeenEntries
+)
+
+// The caps of anchors and keyfiles that the engine keeps every anchors and
+// keyfiles it saves under, so that a save of either never fails with
+// ErrOverCap (the slice 4 plan's 5.4 and 5.5), the cap of a name, and the
+// cap of seen/tags (the plan's 5.7): the same constants as the caps above,
+// which the encoders and decoders use, so the two cannot differ.
+const (
+	// MaxKeyFileEntries is the most entries anchors holds, and the most
+	// copies keyfiles holds.
+	MaxKeyFileEntries = maxKeyFileEntries
+	// MaxKeyIDs is the most superseded key ids anchors holds, and the most
+	// retired key ids.
+	MaxKeyIDs = maxKeyIDs
+	// MaxBodyAnchors and MaxBodyKeyFiles are the largest bodies of anchors
+	// and of keyfiles, in bytes.
+	MaxBodyAnchors  = maxBodyAnchors
+	MaxBodyKeyFiles = maxBodyKeyFiles
+	// MaxName is the longest name, in bytes, that a seen/xx entry or a
+	// timers entry holds, so that the engine records no name a save would
+	// refuse with ErrOverCap.
+	MaxName = maxName
+	// MaxSeenTags is the most tags seen/tags holds, so that the engine keeps
+	// its budget of tags below it and no save of seen/tags fails with
+	// ErrOverCap.
+	MaxSeenTags = maxSeenTags
+	// MaxSentinelRows is the most first-missing times a sentinel/xx file
+	// holds, so that the engine keeps the times of each shard of the seen
+	// set below it and no save of one fails with ErrOverCap (the slice 4
+	// plan's 5.7: a protected clock that cannot be kept counts as past its
+	// grace).
+	MaxSentinelRows = maxSentinelRows
 )
 
 // kindInfo is the name and body cap of a file kind.
@@ -175,6 +216,8 @@ var kindInfos = map[fileKind]kindInfo{
 	kindAccepted:  {"accepted", maxBodyAccepted},
 	kindFacts:     {"facts", maxBodyFacts},
 	kindTimers:    {"timers", maxBodyTimers},
+
+	kindSentinelShard: {"sentinel shard", maxBodySentinelShard},
 }
 
 func (k fileKind) name() string {
@@ -334,12 +377,22 @@ func (e *encoder) finish() ([]byte, error) {
 		return nil, e.err
 	}
 	n := len(e.b) - headerSize
-	if int64(n) > e.k.maxBody() {
-		return nil, fmt.Errorf("%w: %s: a body of %d bytes, cap %d", ErrOverCap, e.k.name(), n, e.k.maxBody())
+	if err := overBody(e.k, int64(n)); err != nil {
+		return nil, err
 	}
 	putHeader(e.b[:headerSize], e.k, schemaVersion, uint64(n))
 	sum := sha256.Sum256(e.b)
 	return append(e.b, sum[:]...), nil
+}
+
+// overBody refuses a body of n bytes over the cap of file kind k, as
+// finish does and as a body streamed a piece at a time is refused before
+// any of it is written (keyFilesBody).
+func overBody(k fileKind, n int64) error {
+	if n > k.maxBody() {
+		return fmt.Errorf("%w: %s: a body of %d bytes, cap %d", ErrOverCap, k.name(), n, k.maxBody())
+	}
+	return nil
 }
 
 // writeList writes a list's count and then each item.
@@ -362,9 +415,21 @@ type reader struct {
 	b   []byte
 	off int
 	err error
+	// check: a check reader (newCheckReader), whose readList reads and
+	// checks every item and keeps none.
+	check bool
 }
 
 func newReader(k fileKind, body []byte) *reader { return &reader{k: k, b: body} }
+
+// newCheckReader returns a reader of body that makes every read and every
+// check a reader made by newReader makes, at the same offsets, so it
+// refuses the same bodies with the same errors, but whose readList keeps no
+// list: each list it reads is nil. A decoder may be given one only when
+// none of its checks reads a list readList gave, and then reads a body back
+// without holding a decoded copy of it (checkAnchors; the main Claude
+// session's decision J80 of 2026-12-26).
+func newCheckReader(k fileKind, body []byte) *reader { return &reader{k: k, b: body, check: true} }
 
 // fail keeps a refusal at the current offset of the file (the body starts
 // after the header).
@@ -492,10 +557,21 @@ func (r *reader) done() error {
 
 // readList reads a list's count, allocates the list once the count has
 // passed both checks, and reads each item. It returns nil for an empty list
-// and on a refusal.
+// and on a refusal. A check reader reads and checks each item as the list
+// would, stopping at the same refusal, and allocates no list: it returns
+// nil.
 func readList[T any](r *reader, max, minSize int, what string, item func(*reader) T) []T {
 	c := r.count(max, minSize, what)
 	if c == 0 {
+		return nil
+	}
+	if r.check {
+		for range c {
+			item(r)
+			if r.err != nil {
+				break
+			}
+		}
 		return nil
 	}
 	out := make([]T, c)

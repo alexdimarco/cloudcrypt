@@ -196,7 +196,7 @@ func (d *Dir) SaveCache(write func(io.Writer) error) error {
 	} else if newer {
 		return fmt.Errorf("%w (%s); it is not written", ErrNewer, cacheName)
 	}
-	first := &countingWriter{max: maxCacheBody}
+	first := &countingWriter{max: maxCacheBody, what: "the cache"}
 	if err := write(first); err != nil {
 		return err
 	}
@@ -210,7 +210,7 @@ func (d *Dir) SaveCache(write func(io.Writer) error) error {
 		if _, err := out.Write(h[:]); err != nil {
 			return err
 		}
-		second := &countingWriter{w: out, max: n}
+		second := &countingWriter{w: out, max: n, what: "the cache"}
 		if err := write(second); err != nil {
 			return err
 		}
@@ -244,16 +244,20 @@ func cacheNewer(path string) (bool, error) {
 }
 
 // countingWriter counts what is written through it to w, or discards it
-// when w is nil, and refuses to pass max bytes.
+// when w is nil, and refuses to pass max bytes, naming what it writes (the
+// cache, or a durable file's body that SaveAccepted or SaveKeyFiles
+// streams through saveDurableStream: the main Claude session's decisions
+// J55 of 2026-12-15 and J80 of 2026-12-26).
 type countingWriter struct {
-	w   io.Writer
-	n   int64
-	max int64
+	w    io.Writer
+	n    int64
+	max  int64
+	what string
 }
 
 func (c *countingWriter) Write(p []byte) (int, error) {
 	if int64(len(p)) > c.max-c.n {
-		return 0, fmt.Errorf("%w: the cache would pass %d bytes", ErrOverCap, c.max)
+		return 0, fmt.Errorf("%w: %s would pass %d bytes", ErrOverCap, c.what, c.max)
 	}
 	if c.w == nil {
 		c.n += int64(len(p))

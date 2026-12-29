@@ -29,8 +29,8 @@ import (
 // folder or in the folder the link leads to. plantLink makes a symbolic
 // link on Unix and a junction on Windows.
 // Rules: F-198, F-011, F-017.
-// Break it by: in lookKind, take an entry of the kind folder's exact name
-// as the folder whatever its type.
+// Break it by: in kindOf, take an entry of the kind folder's exact name for
+// the folder whatever its type.
 func TestLayoutLinkInPlace(t *testing.T) {
 	f := newFolder(t)
 	elsewhere := t.TempDir()
@@ -66,9 +66,10 @@ func TestLayoutLinkInPlace(t *testing.T) {
 // default, caseSensitive checks that the disk really takes the two names
 // for one folder and logs it, and the test checks the real folders alone.
 // Rules: F-198, F-011.
-// Break it by: in lookKind, return kindStandIn for an entry whose name
-// differs from the kind folder's only in letter case even when the real
-// folder is there (red only on a disk that tells letter case apart).
+// Break it by: in readLayout, take an entry whose name differs from the
+// kind folder's only in letter case for a stand-in even when the real
+// folder is there (red only on a disk that tells letter case apart:
+// CheckLayout names it).
 func TestLayoutVariantBesideRealIgnored(t *testing.T) {
 	f := newFolder(t)
 	ctx := context.Background()

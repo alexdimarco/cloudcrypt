@@ -9,6 +9,7 @@ package store
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -21,10 +22,16 @@ import (
 // folder yet, or with the real ones, passes; a file named exactly "log"
 // where the folder would be gives ErrLayout naming it, and PutNew of a
 // segment then refuses with ErrLayout too, writing nothing; and with two
-// kinds' folders stood in for at once, the error names both entries.
+// kinds' folders stood in for at once, the error names both entries. The
+// error joins a *LayoutError for each folder stood in for, which gives the
+// kind whose folder it is and the entry, so that the engine tells which
+// folders it can still list (the slice 4 plan's 3.2 step 0; the builder's
+// open item of sub-step 7, which the fix round of the review of slice 4's
+// part B1 closes).
 // Rules: F-198, F-011.
 // Break it by: in CheckLayout, look at keys/ only (the stand-ins for
-// packs/ and log/ are then not named).
+// packs/ and log/ are then not named), or give each LayoutError the kind
+// KindKey (the kinds are then wrong).
 func TestCheckLayout(t *testing.T) {
 	ctx := context.Background()
 	f := newFolder(t)
@@ -46,6 +53,9 @@ func TestCheckLayout(t *testing.T) {
 	if !errors.Is(err, ErrLayout) || !strings.Contains(err.Error(), strconv.Quote("log")) {
 		t.Fatalf("CheckLayout with a file named log: %v, want ErrLayout naming it", err)
 	}
+	if got, want := layoutErrors(t, err), map[Kind]string{KindSegment: "log"}; !maps.Equal(got, want) {
+		t.Fatalf("CheckLayout with a file named log gives the LayoutErrors %v, want %v", got, want)
+	}
 	if err := put(f, KindSegment, "cd/y.ccj", []byte("new")); !errors.Is(err, ErrLayout) {
 		t.Fatalf("PutNew of a segment with a file named log: %v, want ErrLayout", err)
 	}
@@ -62,4 +72,29 @@ func TestCheckLayout(t *testing.T) {
 	if !errors.Is(err, ErrLayout) || !strings.Contains(err.Error(), strconv.Quote("PACKS")) || !strings.Contains(err.Error(), strconv.Quote("log")) {
 		t.Fatalf("CheckLayout with PACKS and a file named log: %v, want ErrLayout naming both", err)
 	}
+	if got, want := layoutErrors(t, err), map[Kind]string{KindPack: "PACKS", KindSegment: "log"}; !maps.Equal(got, want) {
+		t.Fatalf("CheckLayout with PACKS and a file named log gives the LayoutErrors %v, want %v", got, want)
+	}
+}
+
+// layoutErrors returns, by kind, the entry that each *LayoutError joined in
+// err names, failing t when err joins anything else.
+func layoutErrors(t *testing.T, err error) map[Kind]string {
+	t.Helper()
+	var joined interface{ Unwrap() []error }
+	if !errors.As(err, &joined) {
+		t.Fatalf("CheckLayout's error %v joins nothing", err)
+	}
+	out := map[Kind]string{}
+	for _, e := range joined.Unwrap() {
+		var le *LayoutError
+		if !errors.As(e, &le) {
+			t.Fatalf("CheckLayout's error joins %v, not a *LayoutError", e)
+		}
+		if _, ok := out[le.Kind]; ok {
+			t.Fatalf("CheckLayout's error names the folder of %v twice", le.Kind)
+		}
+		out[le.Kind] = le.Entry
+	}
+	return out
 }

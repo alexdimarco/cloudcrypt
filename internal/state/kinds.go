@@ -7,10 +7,13 @@
 package state
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -55,6 +58,10 @@ const (
 var fixedDurableNames = []string{anchorsName, keyFilesName, seenTagsName, ownChainName, refusedName, acceptedName}
 
 func seenShardName(b byte) string { return "seen/" + hex.EncodeToString([]byte{b}) }
+
+// sentinelShardName is the name of the rebuildable file that holds the
+// first-missing times of the rows of seen shard b (SentinelShard).
+func sentinelShardName(b byte) string { return "sentinel/" + hex.EncodeToString([]byte{b}) }
 
 func ownShardName(tag [16]byte, n uint32) string {
 	return "own/" + hex.EncodeToString(tag[:]) + "-" + strconv.FormatUint(uint64(n), 10)
@@ -167,6 +174,7 @@ const (
 	chunkFactSize     = 32 + 4
 	acceptedVerSize   = 32 + 16 + 1 + 1
 	acceptedSegSize   = 16 + 16 + 8
+	missingRowSize    = 16 + 8
 	otherFactSize     = 32 + 16 + 1
 	minOwnFact        = otherFactSize + 4
 )
@@ -226,8 +234,26 @@ func encodeAnchors(a *Anchors) ([]byte, error) {
 	return e.finish()
 }
 
-func decodeAnchors(body []byte) (*Anchors, error) {
-	r := newReader(kindAnchors, body)
+func decodeAnchors(body []byte) (*Anchors, error) { return readAnchors(newReader(kindAnchors, body)) }
+
+// checkAnchors reads body back as decodeAnchors does, with a check reader
+// (newCheckReader): every read and every check that decodeAnchors makes,
+// so it refuses exactly the bodies decodeAnchors refuses, with the same
+// error, while it keeps none of the lists, and anchors has no field of
+// bytes or text to copy. It is the check SaveAnchors makes of the file it
+// is about to write (checkWritten), which therefore holds no decoded copy
+// beside the file (the main Claude session's decision J80 of 2026-12-26;
+// cause C1 of round 2's analysis of the keys/ flood: 6.23 MiB at the
+// flood's size). It gives no value.
+func checkAnchors(body []byte) (struct{}, error) {
+	_, err := readAnchors(newCheckReader(kindAnchors, body))
+	return struct{}{}, err
+}
+
+// readAnchors is decodeAnchors and checkAnchors. None of its checks reads a
+// list readList gives, which is nil from a check reader: they read the
+// fields of one item, and the map of the SHA-256s read so far.
+func readAnchors(r *reader) (*Anchors, error) {
 	a := &Anchors{VaultID: r.id16(), MarkFileGen: r.u64(), MarkKeyGen: r.u32()}
 	seen := map[[32]byte]bool{}
 	a.Entries = readList(r, maxKeyFileEntries, minKeyFileEntry, "key file entries", func(r *reader) KeyFileEntry {
@@ -274,6 +300,12 @@ func decodeAnchors(body []byte) (*Anchors, error) {
 // errEmptyKeyFile refuses a key file of no bytes, which no vault holds.
 var errEmptyKeyFile = errors.New("state: keyfiles: a key file of 0 bytes")
 
+// keyFilesOneID is decodeKeyFiles' refusal of a key file whose object id
+// an earlier one has, which writeKeyFilesBody gives too.
+const keyFilesOneID = "two key files have one object id"
+
+// encodeKeyFiles returns the whole file of keyfiles k, as SaveKeyFiles
+// streams it (writeKeyFilesBody) between the header and the hash.
 func encodeKeyFiles(k *KeyFiles) ([]byte, error) {
 	e := newEncoder(kindKeyFiles)
 	writeList(e, k.Files, maxKeyFiles, "key files", func(e *encoder, f []byte) {
@@ -283,6 +315,90 @@ func encodeKeyFiles(k *KeyFiles) ([]byte, error) {
 		e.bytes(f, maxKeyFileSize, "key file")
 	})
 	return e.finish()
+}
+
+// keyFilesBody returns the length of the body that encodeKeyFiles writes
+// for k, or the error it gives for k, making its checks in its order
+// without encoding anything: a count over maxKeyFiles; then the first key
+// file, in order, that is empty or over maxKeyFileSize; then a body over the
+// cap of keyfiles.
+func keyFilesBody(k *KeyFiles) (int64, error) {
+	e := &encoder{k: kindKeyFiles}
+	if n := len(k.Files); n > maxKeyFiles {
+		e.overCap("key files", n, maxKeyFiles)
+		return 0, e.err
+	}
+	body := int64(4)
+	for _, f := range k.Files {
+		if len(f) == 0 {
+			e.refuse(errEmptyKeyFile)
+		}
+		if len(f) > maxKeyFileSize {
+			e.overCap("key file length", len(f), maxKeyFileSize)
+		}
+		body += 4 + int64(len(f))
+	}
+	if e.err != nil {
+		return 0, e.err
+	}
+	return body, overBody(kindKeyFiles, body)
+}
+
+// writeKeyFilesBody writes to w the body of keyfiles k, the bytes
+// encodeKeyFiles puts between the header and the hash, a key file at a time,
+// so that the body is never held whole and no key file is copied to be
+// checked (the main Claude session's decision J80 of 2026-12-26, as
+// writeAcceptedBody writes accepted's since its decision J55 of 2026-12-15).
+// Before anything is written it refuses what encodeKeyFiles refuses, with
+// the same error (keyFilesBody). Then the count and each key file's length
+// are encoded, read back with decodeKeyFiles' reader and written, and each
+// key file is written from k itself once it passes the checks decodeKeyFiles
+// makes of it: not empty and within maxKeyFileSize, which keyFilesBody
+// checked, and of an object id no earlier key file has, refused with the
+// error that checkWritten gives a file held whole. So no file this build
+// could not read back is written, and a value is refused as encoding it
+// whole and reading it back refused it.
+func writeKeyFilesBody(w io.Writer, k *KeyFiles) error {
+	if _, err := keyFilesBody(k); err != nil {
+		return err
+	}
+	e := &encoder{k: kindKeyFiles, b: make([]byte, 0, 4)}
+	// put writes n, a u32 the reader reads back first.
+	put := func(n int, what string) error {
+		e.u32(uint32(n))
+		r := reader{k: kindKeyFiles, b: e.b}
+		if c := r.u32(); r.err == nil && int64(c) != int64(n) {
+			r.fail(fmt.Sprintf("%s: %d reads back as %d", what, n, c))
+		}
+		if err := r.done(); err != nil {
+			return fmt.Errorf("state: refusing to write a file this build could not read back: %w", err)
+		}
+		_, err := w.Write(e.b)
+		e.b = e.b[:0]
+		return err
+	}
+	if err := put(len(k.Files), "the count of key files"); err != nil {
+		return err
+	}
+	seen := make(map[[16]byte]bool, len(k.Files))
+	// off is where decodeKeyFiles stands once it has read a key file.
+	off := 4
+	for _, f := range k.Files {
+		off += 4 + len(f)
+		id := objectIDOf(sha256.Sum256(f))
+		if seen[id] {
+			return fmt.Errorf("state: refusing to write a file this build could not read back: %w",
+				&DecodeError{Kind: kindKeyFiles.name(), Offset: int64(headerSize + off), Reason: keyFilesOneID})
+		}
+		seen[id] = true
+		if err := put(len(f), "a key file's length"); err != nil {
+			return err
+		}
+		if _, err := w.Write(f); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func decodeKeyFiles(body []byte) (*KeyFiles, error) {
@@ -299,7 +415,7 @@ func decodeKeyFiles(body []byte) (*KeyFiles, error) {
 		}
 		id := objectIDOf(sha256.Sum256(f))
 		if seen[id] {
-			r.fail("two key files have one object id")
+			r.fail(keyFilesOneID)
 		}
 		seen[id] = true
 		return f
@@ -544,35 +660,145 @@ func decodeRefused(body []byte) (*Refused, error) {
 	return &Refused{Segments: segs}, nil
 }
 
+// writeAcceptedVersion and writeAcceptedSegment encode one entry of each of
+// accepted's lists, as readAcceptedVersion and readAcceptedSegment decode
+// it; encodeAccepted, decodeAccepted and writeAcceptedBody share them.
+func writeAcceptedVersion(e *encoder, v AcceptedVersion) {
+	e.raw(v.Version[:])
+	e.raw(v.Node[:])
+	e.u8(v.Kind)
+	e.flag(v.Own)
+}
+
+func writeAcceptedSegment(e *encoder, s AcceptedSegment) {
+	e.raw(s.ObjectID[:])
+	e.raw(s.Tag[:])
+	e.u64(s.Seq)
+}
+
+func readAcceptedVersion(r *reader) AcceptedVersion {
+	return AcceptedVersion{Version: r.hash32(), Node: r.id16(), Kind: r.u8(), Own: r.flag()}
+}
+
+func readAcceptedSegment(r *reader) AcceptedSegment {
+	return AcceptedSegment{ObjectID: r.id16(), Tag: r.id16(), Seq: r.u64()}
+}
+
+// encodeAccepted returns the whole file of accepted, as SaveAccepted
+// streams it (writeAcceptedBody) between the header and the hash.
 func encodeAccepted(a *Accepted) ([]byte, error) {
 	e := newEncoder(kindAccepted)
-	writeList(e, a.Versions, maxAcceptedVersions, "versions", func(e *encoder, v AcceptedVersion) {
-		e.raw(v.Version[:])
-		e.raw(v.Node[:])
-		e.u8(v.Kind)
-		e.flag(v.Own)
-	})
-	writeList(e, a.Unknown, maxAcceptedSegments, "segments with versions unknown", func(e *encoder, s AcceptedSegment) {
-		e.raw(s.ObjectID[:])
-		e.raw(s.Tag[:])
-		e.u64(s.Seq)
-	})
+	writeList(e, a.Versions, maxAcceptedVersions, "versions", writeAcceptedVersion)
+	writeList(e, a.Unknown, maxAcceptedSegments, "segments with versions unknown", writeAcceptedSegment)
+	// The Incomplete mark ends the body (the main Claude session's decision
+	// J17 of 2026-12-15). It came into schema 1's body of accepted before
+	// any build that writes accepted left development, so no file without
+	// it is read [judgement]. The HeldUnlisted mark follows it (the main
+	// Claude session's decision J78 of 2026-12-26), on the same ground: no
+	// build that writes accepted has left development, so schema 1's body
+	// gains it, and a body without it reads as damaged [judgement]; a later
+	// schema keeps the mark's meaning or migrates it.
+	e.flag(a.Incomplete)
+	e.flag(a.HeldUnlisted)
 	return e.finish()
 }
 
 func decodeAccepted(body []byte) (*Accepted, error) {
 	r := newReader(kindAccepted, body)
 	a := &Accepted{}
-	a.Versions = readList(r, maxAcceptedVersions, acceptedVerSize, "versions", func(r *reader) AcceptedVersion {
-		return AcceptedVersion{Version: r.hash32(), Node: r.id16(), Kind: r.u8(), Own: r.flag()}
-	})
-	a.Unknown = readList(r, maxAcceptedSegments, acceptedSegSize, "segments with versions unknown", func(r *reader) AcceptedSegment {
-		return AcceptedSegment{ObjectID: r.id16(), Tag: r.id16(), Seq: r.u64()}
-	})
+	a.Versions = readList(r, maxAcceptedVersions, acceptedVerSize, "versions", readAcceptedVersion)
+	a.Unknown = readList(r, maxAcceptedSegments, acceptedSegSize, "segments with versions unknown", readAcceptedSegment)
+	a.Incomplete = r.flag()
+	a.HeldUnlisted = r.flag()
 	if err := r.done(); err != nil {
 		return nil, err
 	}
 	return a, nil
+}
+
+// acceptedPiece is the most entries of one of accepted's lists that a piece
+// of its streamed body holds (writeAcceptedBody) [judgement: 50 KiB of
+// versions, or 40 KiB of segments].
+const acceptedPiece = 1024
+
+// writeAcceptedBody writes to w the body of accepted a, the bytes
+// encodeAccepted puts between the header and the hash, a piece at a time,
+// each piece at most acceptedPiece entries of a list, so the body is never
+// held whole (the main Claude session's decision J55 of 2026-12-15): one
+// buffer of a piece, reused. Each piece is read again with decodeAccepted's
+// own readers before it is written, and must give back what was encoded,
+// every byte of it read, as checkWritten reads back a file held whole, so
+// that no file this build could not read back is written. A list over its
+// cap is refused (ErrOverCap) before any of it is written.
+func writeAcceptedBody(w io.Writer, a *Accepted) error {
+	e := &encoder{k: kindAccepted, b: make([]byte, 0, acceptedPiece*acceptedVerSize)}
+	// put checks the piece the encoder holds with check, then writes it.
+	put := func(check func(r *reader)) error {
+		if e.err != nil {
+			return e.err
+		}
+		r := newReader(kindAccepted, e.b)
+		check(r)
+		if err := r.done(); err != nil {
+			return fmt.Errorf("state: refusing to write a file this build could not read back: %w", err)
+		}
+		_, err := w.Write(e.b)
+		e.b = e.b[:0]
+		return err
+	}
+	// count writes a list's count, refusing one over max.
+	count := func(n, max int, what string) error {
+		e.count(n, max, what)
+		return put(func(r *reader) {
+			if c := r.u32(); r.err == nil && int64(c) != int64(n) {
+				r.fail(fmt.Sprintf("%s: a count of %d reads back as %d", what, n, c))
+			}
+		})
+	}
+	if err := count(len(a.Versions), maxAcceptedVersions, "versions"); err != nil {
+		return err
+	}
+	for vs := range slices.Chunk(a.Versions, acceptedPiece) {
+		for _, v := range vs {
+			writeAcceptedVersion(e, v)
+		}
+		if err := put(func(r *reader) {
+			for _, v := range vs {
+				if got := readAcceptedVersion(r); r.err == nil && got != v {
+					r.fail("a version reads back otherwise")
+				}
+			}
+		}); err != nil {
+			return err
+		}
+	}
+	if err := count(len(a.Unknown), maxAcceptedSegments, "segments with versions unknown"); err != nil {
+		return err
+	}
+	for ss := range slices.Chunk(a.Unknown, acceptedPiece) {
+		for _, x := range ss {
+			writeAcceptedSegment(e, x)
+		}
+		if err := put(func(r *reader) {
+			for _, x := range ss {
+				if got := readAcceptedSegment(r); r.err == nil && got != x {
+					r.fail("a segment with versions unknown reads back otherwise")
+				}
+			}
+		}); err != nil {
+			return err
+		}
+	}
+	e.flag(a.Incomplete)
+	e.flag(a.HeldUnlisted)
+	return put(func(r *reader) {
+		if got := r.flag(); r.err == nil && got != a.Incomplete {
+			r.fail("the Incomplete mark reads back otherwise")
+		}
+		if got := r.flag(); r.err == nil && got != a.HeldUnlisted {
+			r.fail("the HeldUnlisted mark reads back otherwise")
+		}
+	})
 }
 
 // A facts file's body starts with its object id, so a file put under
@@ -653,6 +879,7 @@ func encodeTimers(t *Timers) ([]byte, error) {
 		e.raw(x.Parent[:])
 		e.i64(x.FirstSeen)
 	})
+	e.i64(t.OrphanOverflowSince)
 	writeList(e, t.UnreadableKeyFiles, maxTimers, "unreadable key files", func(e *encoder, x UnreadableKeyFile) {
 		e.raw(x.ObjectID[:])
 		e.i64(x.FirstSeen)
@@ -688,6 +915,7 @@ func decodeTimers(body []byte) (*Timers, error) {
 	t.OrphanRoots = readList(r, maxTimers, 16+16+8, "orphan roots", func(r *reader) OrphanRoot {
 		return OrphanRoot{Node: r.id16(), Parent: r.id16(), FirstSeen: r.i64()}
 	})
+	t.OrphanOverflowSince = r.i64()
 	t.UnreadableKeyFiles = readList(r, maxTimers, 16+8, "unreadable key files", func(r *reader) UnreadableKeyFile {
 		return UnreadableKeyFile{ObjectID: r.id16(), FirstSeen: r.i64()}
 	})
@@ -698,4 +926,45 @@ func decodeTimers(body []byte) (*Timers, error) {
 		return nil, err
 	}
 	return t, nil
+}
+
+// A sentinel shard's body starts with its shard byte, so a file put under
+// another shard's name does not decode as that shard, and holds its rows in
+// ascending order of object id, so a value has one encoding and no object
+// id is there twice.
+func encodeSentinelShard(b byte, s *SentinelShard) ([]byte, error) {
+	e := newEncoder(kindSentinelShard)
+	// The whole file's room at once, so a save allocates the file once
+	// rather than as it grows.
+	if n := len(s.Rows); n <= maxSentinelRows {
+		e.b = slices.Grow(e.b, 1+4+n*missingRowSize+hashSize)
+	}
+	e.u8(b)
+	writeList(e, s.Rows, maxSentinelRows, "first-missing times", func(e *encoder, x MissingRow) {
+		e.raw(x.ObjectID[:])
+		e.i64(x.Since)
+	})
+	return e.finish()
+}
+
+func decodeSentinelShard(body []byte) (byte, *SentinelShard, error) {
+	r := newReader(kindSentinelShard, body)
+	b := r.u8()
+	first, last := true, [16]byte{}
+	rows := readList(r, maxSentinelRows, missingRowSize, "first-missing times", func(r *reader) MissingRow {
+		x := MissingRow{ObjectID: r.id16(), Since: r.i64()}
+		switch {
+		case r.err != nil:
+		case x.ObjectID[0] != b:
+			r.fail(fmt.Sprintf("a row of shard %02x in shard %02x", x.ObjectID[0], b))
+		case !first && bytes.Compare(x.ObjectID[:], last[:]) <= 0:
+			r.fail("the rows are not in ascending order of object id")
+		}
+		first, last = false, x.ObjectID
+		return x
+	})
+	if err := r.done(); err != nil {
+		return 0, nil, err
+	}
+	return b, &SentinelShard{Rows: rows}, nil
 }

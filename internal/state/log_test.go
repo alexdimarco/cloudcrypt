@@ -345,6 +345,51 @@ func TestRemoveLogsKeepsOneGeneration(t *testing.T) {
 	}
 }
 
+// TestRemoveLogRemovesOneGeneration makes two generations of the log, the
+// same generation of another log and a newer build's generation: RemoveLog
+// removes the generation it names and nothing else, removing it again is
+// no error, and a newer build's generation is left (layout 4; 6.1).
+// Break it by: in RemoveLog, return before removing the file.
+func TestRemoveLogRemovesOneGeneration(t *testing.T) {
+	d, root := openTest(t)
+	gens := [][16]byte{fill16(0x10), fill16(0x20)}
+	for _, g := range gens {
+		l, err := d.CreateLog(testLogName, g)
+		if err != nil {
+			t.Fatal(err)
+		}
+		l.Close()
+	}
+	other, err := d.CreateLog("other.store", gens[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	other.Close()
+	newerGen := fill16(0x40)
+	newer, err := d.CreateLog(testLogName, newerGen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newer.Close()
+	np := logPath(root, newerGen)
+	b := readFile(t, np)
+	binary.BigEndian.PutUint16(b[4:], schemaVersion+1)
+	writeFile(t, np, b)
+	exists := func(p string) bool { _, err := os.Stat(p); return err == nil }
+	for range 2 {
+		if err := d.RemoveLog(testLogName, gens[0]); err != nil {
+			t.Fatalf("RemoveLog: %v", err)
+		}
+		if exists(logPath(root, gens[0])) || !exists(logPath(root, gens[1])) || !exists(statePath(root, logFileName("other.store", gens[0]))) {
+			t.Fatalf("after RemoveLog of generation 0, generation 0 present %v, generation 1 present %v, the other log's present %v; want only generation 0 gone",
+				exists(logPath(root, gens[0])), exists(logPath(root, gens[1])), exists(statePath(root, logFileName("other.store", gens[0]))))
+		}
+	}
+	if err := d.RemoveLog(testLogName, newerGen); err != nil || !exists(np) {
+		t.Fatalf("RemoveLog of a newer build's generation gives %v, the file present %v; want no error and the file left", err, exists(np))
+	}
+}
+
 // TestLogConcurrentReadsWhileAppending reads and scans from several
 // goroutines while one appends, under the race detector in CI: every read
 // gives the block appended there (layout 4: readers and the one appender

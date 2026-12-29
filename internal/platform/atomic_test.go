@@ -347,3 +347,53 @@ func TestWriteFileAtomicFuncWriteErrorKeepsFile(t *testing.T) {
 		t.Fatalf("flushed %q after a failed write", *dirs)
 	}
 }
+
+// TestSkipFlushesWritesWithoutFlushing checks TestOnlySkipFlushes, which
+// internal/engine's memory benchmark sets for its own run (the main Claude
+// session's decision J67 of 2026-12-19): while it holds, WriteFileAtomic
+// writes into two new folders and renames into place as always, the file
+// holding the bytes written, with no flush of the file or of any folder,
+// and SyncDir still flushes the folder it is given; once the function it
+// returns is called, the next write flushes the file and its folder again.
+// F-155 and F-182, the flushes of the file and of its folder that PutNew
+// makes as WriteFileAtomic does, are the closest rules, a weak citation as
+// decision Q7 allows: no rule names a test seam.
+// Rules: F-155, F-182.
+// Break it by: in TestOnlySkipFlushes, set nothing (the write while it
+// holds flushes); or have the function it returns leave it set (the write
+// after it flushes nothing); or have WriteFileAtomicFunc still flush the
+// file's folder while it holds.
+func TestSkipFlushesWritesWithoutFlushing(t *testing.T) {
+	dirs := recordFlushes(t, nil)
+	origSync := syncFile
+	t.Cleanup(func() { syncFile = origSync })
+	files := 0
+	syncFile = func(f *os.File) error { files++; return origSync(f) }
+	base := t.TempDir()
+	p := filepath.Join(base, "a", "b", "file")
+	restore := TestOnlySkipFlushes()
+	t.Cleanup(func() { skipFlushes.Store(false) })
+	if err := WriteFileAtomic(p, []byte("one"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(p); err != nil || string(got) != "one" {
+		t.Fatalf("while TestOnlySkipFlushes holds, the file holds %q (%v); want %q", got, err, "one")
+	}
+	if files != 0 || len(*dirs) != 0 {
+		t.Fatalf("while TestOnlySkipFlushes holds, the write flushed %d files and the folders %q; want none", files, *dirs)
+	}
+	if err := SyncDir(base); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{base}; !slices.Equal(*dirs, want) {
+		t.Fatalf("while TestOnlySkipFlushes holds, SyncDir flushed %q; want %q, since only WriteFileAtomic's flushes are skipped", *dirs, want)
+	}
+	*dirs = nil
+	restore()
+	if err := WriteFileAtomic(p, []byte("two"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{filepath.Dir(p)}; files != 1 || !slices.Equal(*dirs, want) {
+		t.Fatalf("after the restore, the write flushed %d files and the folders %q; want the file and %q", files, *dirs, want)
+	}
+}

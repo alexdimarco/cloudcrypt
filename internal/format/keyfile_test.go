@@ -630,6 +630,79 @@ func TestKeyFileCutoffRemovalRefused(t *testing.T) {
 	}
 }
 
+// TestCutoffBodyHash checks the hash by which a device records a cutoff
+// block in its anchors and compares blocks across key files (M2 design 6.2
+// and 7.2; M2-D25). In a key file with three cutoff blocks, each opened
+// block's BodyHash is the SHA-256 of that block's body as the file stores
+// it, and the hashes ascend strictly in the order the blocks are stored and
+// opened (F-169). A later key file that copies the blocks byte for byte
+// gives each the same hash, and a block a caller builds, which has no
+// stored body, reports none.
+// Rules: F-169.
+// Break it by: in Cutoff.BodyHash, return the hash of the block's plaintext
+// instead of its stored body.
+func TestCutoffBodyHash(t *testing.T) {
+	r := newKFTestReplaced(t)
+	spec := r.cur.spec(1)
+	spec.History = []HistoryEntry{{KeyID: r.old.keyID, KeyGen: r.old.keyGen, Key: r.old.vk}}
+	var built []Cutoff
+	for i := range 3 {
+		run := r.run
+		run.NewestSeq += uint64(i)
+		built = append(built, Cutoff{SealingKeyID: r.cur.keyID, Retired: [][16]byte{r.old.keyID}, Runs: []CutoffRun{run}})
+	}
+	spec.Cutoffs = built
+	b := kfTestEncode(t, spec)
+	o, err := kfTestParse(t, b).UnlockWithVaultKey(&r.cur.vk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, blocks := kfTestSplit(t, b)
+	var stored [][]byte
+	for _, bl := range blocks {
+		if bl.typ == kfBlockCutoff {
+			stored = append(stored, bl.body)
+		}
+	}
+	if len(stored) != 3 || len(o.Cutoffs) != 3 {
+		t.Fatalf("%d stored and %d opened cutoff blocks, want 3 of each", len(stored), len(o.Cutoffs))
+	}
+	var sums [][sha256.Size]byte
+	for i, c := range o.Cutoffs {
+		sum, ok := c.BodyHash()
+		if want := sha256.Sum256(stored[i]); !ok || sum != want {
+			t.Errorf("block %d: BodyHash %x, %v; want the SHA-256 of its stored body, %x, true", i, sum, ok, want)
+		}
+		if i > 0 && bytes.Compare(sums[i-1][:], sum[:]) >= 0 {
+			t.Errorf("block %d: its hash does not follow the hash of the block before it (F-169)", i)
+		}
+		sums = append(sums, sum)
+	}
+
+	changed := *r.cur
+	changed.password = []byte("third password")
+	next := changed.spec(2)
+	next.History, next.Cutoffs = o.History, o.Cutoffs
+	copied, err := kfTestParse(t, kfTestEncode(t, next)).UnlockWithVaultKey(&r.cur.vk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(copied.Cutoffs) != len(sums) {
+		t.Fatalf("%d cutoff blocks in the copy, want %d", len(copied.Cutoffs), len(sums))
+	}
+	for i, c := range copied.Cutoffs {
+		if sum, ok := c.BodyHash(); !ok || sum != sums[i] {
+			t.Errorf("copied block %d: BodyHash %x, %v; want the original's, %x, true", i, sum, ok, sums[i])
+		}
+	}
+
+	for i, c := range built {
+		if sum, ok := c.BodyHash(); ok || sum != [sha256.Size]byte{} {
+			t.Errorf("caller-built block %d: BodyHash %x, %v; want a zero hash and false", i, sum, ok)
+		}
+	}
+}
+
 // TestKeyFileCountCaps checks the counts of F-064 and F-068 at their caps:
 // 1,024 history entries, 1,024 retired ids and 16,384 runs are read, and one
 // more of each is refused by the decoder and by the encoder.
@@ -1000,6 +1073,59 @@ func TestKeyFilePasswordNFC(t *testing.T) {
 	kf := kfTestParse(t, kfTestEncode(t, v.spec(0)))
 	if _, err := kf.UnlockPassword([]byte("café")); err != nil {
 		t.Errorf("the decomposed password does not open the file: %v", err)
+	}
+}
+
+// TestSlotKeysHelperOpensSlots checks the test-only helper TestOnlySlotKeys
+// (the main Claude session's decision J62 of 2026-12-19), on which the
+// engine's search of a device's state for every derived key rests, so that
+// search cannot pass while looking for the wrong bytes: the password
+// wrapping key it gives opens the password slot, and the recovery wrapping
+// key the recovery slot, each to the vault key; the password is
+// NFC-normalised first, so its decomposed form gives the same key; a wrong
+// password gives a key that opens nothing; and a nil password or recovery
+// key leaves its key zero.
+// Rules: F-043, F-060, F-061.
+// Break it by: in TestOnlySlotKeys, derive the password wrapping key over
+// the recovery slot's salt (the password slot does not open).
+func TestSlotKeysHelperOpensSlots(t *testing.T) {
+	v := newKFTestVault(t)
+	v.password = []byte("café au lait")
+	kf := kfTestParse(t, kfTestEncode(t, v.spec(0)))
+	pw, rec, err := TestOnlySlotKeys(kf, v.password, v.recovery(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &kf.Unverified
+	for _, c := range []struct {
+		name     string
+		key      seal.Key
+		slot, ad []byte
+	}{
+		{"the password slot", pw, kf.passwordSlot, kfHeaderAD(kfADPassword, kf.raw[:kf.headerEnd])},
+		{"the recovery slot", rec, kf.recoverySlot, kfRecoveryAD(h.VaultID, h.KeyID)},
+	} {
+		got, err := seal.Open(&c.key, c.slot[seal.SaltSize:], c.ad)
+		if err != nil || !bytes.Equal(got, v.vk[:]) {
+			t.Errorf("%s does not open to the vault key under the helper's key: %v", c.name, err)
+		}
+	}
+	nfd, _, err := TestOnlySlotKeys(kf, []byte("café au lait"), nil)
+	if err != nil || nfd != pw {
+		t.Errorf("the decomposed password gives another key (%v); want the composed form's", err)
+	}
+	wrong, none, err := TestOnlySlotKeys(kf, []byte("a wrong password"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := seal.Open(&wrong, kf.passwordSlot[seal.SaltSize:], kfHeaderAD(kfADPassword, kf.raw[:kf.headerEnd])); err == nil {
+		t.Error("a wrong password's key opens the password slot")
+	}
+	if none != (seal.Key{}) {
+		t.Error("with no recovery key, the helper gives a recovery wrapping key that is not zero")
+	}
+	if _, rec2, err := TestOnlySlotKeys(kf, nil, v.recovery(t)); err != nil || rec2 != rec {
+		t.Errorf("with no password, the recovery wrapping key differs (%v)", err)
 	}
 }
 

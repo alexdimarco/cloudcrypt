@@ -474,9 +474,10 @@ func TestPutNewFlushesFileBeforeRename(t *testing.T) {
 // vault folder itself has gone, as on an unplugged drive, and does not make
 // it again.
 // Rules: F-011, F-154.
-// Break it by: in PutNew, go on to makeFolders when lookKind cannot read the
-// vault folder, and in makeFolders, create folders with os.MkdirAll (each
-// alone leaves the other to refuse).
+// Break it by: in PutNew, go on to makeFolders when looking for the kind's
+// folder gives an error (lookKind, or readLayout after it), and in
+// makeFolders, create folders with os.MkdirAll (each alone leaves the other
+// to refuse).
 func TestPutNewNeverCreatesVaultFolder(t *testing.T) {
 	f := newFolder(t)
 	if err := os.Remove(f.Root()); err != nil {

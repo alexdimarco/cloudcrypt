@@ -411,8 +411,31 @@ type Accepted struct {
 	// unknown, because their one-copy facts file was damaged while the
 	// segment was gone; doctor names them by tag and sequence number
 	// (M2R-9's residual) [judgement: the note names them and gives no
-	// file for them].
+	// file for them]. The engine also lists here, by tag and sequence
+	// number, a segment whose versions found no room within its budget of
+	// versions, and one whose row an acceptance kept and a rebuild could
+	// not read, which may merge again (the main Claude session's decision
+	// J59 of 2026-12-19, for M2's slice 4).
 	Unknown []AcceptedSegment
+	// Incomplete marks a list that could not hold every acceptance whole:
+	// since the caller last confirmed the whole list, an entry found no
+	// room within the engine's budget, or the engine rebuilt the list after
+	// it loaded damaged, its entries not yet confirmed lost, so a segment
+	// that left the view may be named nowhere. The engine clears it only
+	// once the caller confirms the whole list (the main Claude session's
+	// decisions J17 and J43 of 2026-12-15, for M2's slice 4).
+	Incomplete bool
+	// HeldUnlisted marks that an acceptance has begun to reset the seen
+	// set, and rows whose records the tree from before it held may have
+	// left the view without being listed here yet: the engine sets it with
+	// the acceptance's first save of this list, before the seen set
+	// changes, and clears it only with a save that also lists each such
+	// row it cannot read, made by a rebuild during the session or by the
+	// next Open, so that the knowledge outlives a quit, a cancel or a
+	// crash (the main Claude session's decisions J78 and J79 of
+	// 2026-12-26, for M2's slice 4). A later schema of accepted keeps the
+	// mark's meaning, or migrates it (design 6.1, "Versions").
+	HeldUnlisted bool
 }
 
 // AcceptedVersion is one version that left the view when the person
@@ -483,6 +506,12 @@ type Timers struct {
 	DataMissing []MissingObject
 	// OrphanRoots lists orphan roots with their missing parent (5.3.1).
 	OrphanRoots []OrphanRoot
+	// OrphanOverflowSince is when the engine's current spell of orphan
+	// roots past its share of OrphanRoots began, 0 while none is past it:
+	// those roots share it as their first-seen time (the M2 slice 4 plan's
+	// S4-10, and the main Claude session's decision of 2026-12-14 on
+	// finding orphan-share-filled-by-writer-without-key).
+	OrphanOverflowSince int64
 	// UnreadableKeyFiles lists key files of the current key generation
 	// that the device cannot authenticate, which keep segments under
 	// retired keys waiting (7.3, R7-18, M2R-30).
@@ -553,6 +582,30 @@ type OrphanRoot struct {
 type UnreadableKeyFile struct {
 	ObjectID  [16]byte
 	FirstSeen int64
+}
+
+// SentinelShard is the rebuildable file sentinel/xx, one for each shard of
+// the seen set (seen/xx): the first-missing time of each row of that shard
+// that the engine's sentinel found missing or not delivered and has not
+// found present and delivered since, one clock per seen segment, which no
+// rename, folder that cannot be listed or restart starts again (F-222; the
+// slice 4 plan's question Q31, choice (a), built in its sub-step 8). One
+// file a shard, so a refresh that changes one row's time writes the times
+// of that shard alone (the note of 2026-12-14 beside the plan's Q31 gives
+// the measurement). If it is lost, those 24-hour clocks start again, as
+// every timer's does (6.2).
+type SentinelShard struct {
+	// Rows holds the rows' times, in ascending order of object id, each
+	// object id beginning with the shard's byte.
+	Rows []MissingRow
+}
+
+// MissingRow is the first-missing time of one row of the seen set.
+type MissingRow struct {
+	ObjectID [16]byte
+	// Since is when the sentinel first found the row's segment missing or
+	// not delivered, in nanoseconds since the Unix epoch.
+	Since int64
 }
 
 // MisnamedFile is the identification of a misnamed file by its name, size

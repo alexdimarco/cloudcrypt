@@ -8,8 +8,11 @@ package tree
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"fmt"
+	"hash/maphash"
+	"iter"
 	"maps"
 	"math/rand/v2"
 	"reflect"
@@ -25,12 +28,15 @@ import (
 // concurrentQueries names every query of the Snapshot's API: each exported
 // method of *Snapshot but Spill, which makes a snapshot. readEvery runs
 // them all: answers (wideset_test.go), through everything and summary,
-// runs each but Encode and OverlayBytes, and readEvery runs those two.
+// runs each but Encode, OverlayBytes, the Context forms of the queries
+// that derive a chain and OrphanRootFingerprints, and readEvery runs those
+// (contextAnswers, fingerprintAnswers).
 var concurrentQueries = []string{
-	"Canonical", "Chunk", "Collides", "CollidesRecovered", "Conflicts", "Descends", "Encode",
-	"Group", "HeadSetDigest", "Heads", "History", "List", "ListRecovered", "LosingFolders",
-	"MaxRaiseLevel", "Node", "Objects", "Orphans", "OverlayBytes", "Present", "RecoveredName",
-	"Stat", "Using", "Version",
+	"Canonical", "Chunk", "Collides", "CollidesRecovered", "ConflictCounts", "Conflicts", "Descends", "DescendsContext",
+	"Encode", "Group", "HeadSetDigest", "HeadSetDigestContext", "Heads", "HeadsContext", "History",
+	"HistoryContext", "IsOrphanRoot", "List", "ListRecovered", "LosingFolders", "MaxRaiseLevel",
+	"Node", "Objects", "OrphanRootFingerprints", "OrphanRootsAfter", "Orphans", "OverlayBytes", "Present", "PresentContext",
+	"RecoveredName", "Stat", "Using", "Version", "VersionContext",
 }
 
 // querySet is what readEvery asks a snapshot about, as answers takes it: a
@@ -55,8 +61,119 @@ type reading struct {
 // beside the merges and spills.
 func readEvery(t *testing.T, s *Snapshot, qs querySet) reading {
 	t.Helper()
-	a := answersBy(t, s, qs.entries, qs.refused, qs.nodes, descendsEach) + fmt.Sprintf("overlay %d bytes\n", s.OverlayBytes())
+	a := answersBy(t, s, qs.entries, qs.refused, qs.nodes, descendsEach) + fmt.Sprintf("overlay %d bytes\n", s.OverlayBytes()) + contextAnswers(t, s, qs) + fingerprintAnswers(t, s)
 	return reading{a, cacheOf(t, s)}
+}
+
+// fingerprintAnswers asks OrphanRootFingerprints of s under a seed of its
+// own, failing the test unless it gives the fingerprint of each root that
+// Orphans lists, once, in ascending order (the main Claude session's
+// decision J80 of 2026-12-26), and renders how many it gave, which does not
+// depend on the seed.
+func fingerprintAnswers(t *testing.T, s *Snapshot) string {
+	t.Helper()
+	var roots []Root
+	for _, o := range s.Orphans() {
+		roots = append(roots, o.Root())
+	}
+	slices.SortFunc(roots, compareRoots)
+	roots = slices.Compact(roots)
+	seed := maphash.MakeSeed()
+	want := make([]uint64, 0, len(roots))
+	for _, rt := range roots {
+		want = append(want, rt.Fingerprint(seed))
+	}
+	slices.Sort(want)
+	got := s.OrphanRootFingerprints(seed, nil)
+	if !slices.Equal(got, want) {
+		t.Errorf("OrphanRootFingerprints gives %d fingerprints %x; want those of the %d roots Orphans lists, in order, %x", len(got), got, len(want), want)
+	}
+	return fmt.Sprintf("orphan root fingerprints %d\n", len(got))
+}
+
+// contextAnswers asks the Context form of each query that derives a chain
+// (HistoryContext, HeadsContext, HeadSetDigestContext, PresentContext,
+// VersionContext and DescendsContext) of every node qs names, with a
+// context that never ends, and renders what they give, failing the test
+// where one gives other than its form without a context: History of each
+// node, its Heads and head-set digest, Present and Version of every id the
+// set has or names, and Descends of its last version from each.
+func contextAnswers(t *testing.T, s *Snapshot, qs querySet) string {
+	t.Helper()
+	ctx := context.Background()
+	var sb strings.Builder
+	ids := func(seq iter.Seq2[VersionView, error]) []format.VersionID {
+		var out []format.VersionID
+		for v, err := range seq {
+			if err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, v.ID)
+		}
+		return out
+	}
+	named := namedIDs(qs.entries, qs.refused)
+	for _, n := range qs.nodes {
+		hist := ids(s.HistoryContext(ctx, n, false))
+		if plain := ids(s.History(n, false)); !slices.Equal(hist, plain) {
+			t.Errorf("HistoryContext of %x gives %s; History %s", n[:2], labels(hist), labels(plain))
+		}
+		fmt.Fprintf(&sb, "history context %x: %s\n", n[:2], labels(hist))
+		heads, err := s.HeadsContext(ctx, n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plainHeads, err := s.Heads(n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fmt.Sprint(heads) != fmt.Sprint(plainHeads) {
+			t.Errorf("HeadsContext of %x gives %+v; Heads %+v", n[:2], heads, plainHeads)
+		}
+		digest, err := s.HeadSetDigestContext(ctx, n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if plain, err := s.HeadSetDigest(n); err != nil || plain != digest {
+			t.Errorf("HeadSetDigestContext of %x gives %x; HeadSetDigest %x, %v", n[:2], digest, plain, err)
+		}
+		fmt.Fprintf(&sb, "heads context %x: %d, digest %x\n", n[:2], len(heads), digest[:4])
+		for _, id := range named {
+			p, err := s.PresentContext(ctx, n, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			v, ok, err := s.VersionContext(ctx, n, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pp, perr := s.Present(n, id)
+			pv, pok, verr := s.Version(n, id)
+			if perr != nil || verr != nil || pp != p || pok != ok || fmt.Sprint(pv) != fmt.Sprint(v) {
+				t.Errorf("of %x, %s: PresentContext %v and VersionContext %v %+v; Present %v and Version %v %+v (%v, %v)", n[:2], lbl(id), p, ok, v, pp, pok, pv, perr, verr)
+			}
+			if p || ok {
+				fmt.Fprintf(&sb, "context of %x, %s: %v %v %+v\n", n[:2], lbl(id), p, ok, v)
+			}
+		}
+		if len(hist) == 0 {
+			continue
+		}
+		top := hist[len(hist)-1]
+		for _, x := range hist {
+			yes, err := s.DescendsContext(ctx, n, top, x)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if plain, err := s.Descends(n, top, x); err != nil || plain != yes {
+				t.Errorf("DescendsContext of %x, %s from %s gives %v; Descends %v, %v", n[:2], lbl(top), lbl(x), yes, plain, err)
+			}
+			if yes {
+				fmt.Fprintf(&sb, "descends context %x: %s %s\n", n[:2], lbl(top), lbl(x))
+			}
+		}
+	}
+	return sb.String()
 }
 
 // cacheOf returns the SHA-256 of the cache s encodes under a fixed key.

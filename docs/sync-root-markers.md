@@ -136,6 +136,7 @@ Built into macOS, and the iCloud for Windows app; Apple makes no Linux version. 
 - Trap, redirected folders: Desktop & Documents Folders stores the Desktop and Documents folders in iCloud Drive. [docs: https://support.apple.com/en-us/109344]
 - Trap, online-only files: Optimize Mac Storage lets the Mac keep documents only in iCloud when space is needed. [docs: https://support.apple.com/guide/mac-help/store-files-in-icloud-drive-mchle5a61431/mac]
 - Trap, online-only files: Before macOS 14, a file kept only in iCloud appears on disk as a hidden stub whose name ends in `.icloud`. [recall]
+  *(Note beside the original, 2026-12-14, by an agent for the main Claude session: M2's slice 4, its plan's sub-step 8 (`docs/plan-m2-slice4.md`), under the main Claude session's decision E2 of 2026-12-14. The vault's engine never sees this stub: no reader considers a name that begins with "." (`docs/format-spec.md`, F-016 and F-017), so a segment of a vault that this device merged and that iCloud keeps only so counts as missing, and planning turns report-only at once until the file is downloaded again, a residual recorded beside the plan's sub-step 8 and beside F-222; the engine's wait for a placeholder that wraps a segment's name covers only a visible "<name>.icloud", which is not known to be iCloud's. M3's work on sync clients' placeholders takes it up.)*
 
 ### Windows
 

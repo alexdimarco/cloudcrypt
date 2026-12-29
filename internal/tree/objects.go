@@ -166,3 +166,46 @@ func (s *Snapshot) LosingFolders() []format.NodeID {
 	slices.SortFunc(out, func(a, b format.NodeID) int { return bytes.Compare(a[:], b[:]) })
 	return out
 }
+
+// ConflictCounts returns how many nodes Conflicts lists, the file nodes
+// with conflict heads, and how many LosingFolders lists, the folder nodes
+// with a losing placement (F-205; M2-D6; condition M2R-28), building
+// neither list: the engine's Status counts both once for each view it
+// publishes (the M2 slice 4 plan's sub-step 12, part 12.1). A live node has
+// either only when its kept heads form two or more groups, as headsOf
+// numbers them, and the winner's group is the one that holds its latest
+// kept head (F-205's order, versionOrder): when that head is not a
+// folder's, as when the winner's content waits, the node has conflict
+// heads; when it is, a folder node has a losing placement. It reads, in
+// memory, the head rows of the nodes with two or more heads only (multi),
+// and allocates nothing.
+func (s *Snapshot) ConflictCounts() (conflicts, losingFolders int) {
+	for _, r := range s.multi {
+		n := s.nodes.at(r)
+		if n.state() != StateLive {
+			continue
+		}
+		groups := 0
+		var latest *headRow
+		for h := n.head; h != 0; h = s.heads.at(h).next {
+			hr := s.heads.at(h)
+			if hr.kind() == format.KindDelete || hr.sizeFlags&hfDiscarded != 0 {
+				continue
+			}
+			if hr.sizeFlags&hfGroupStart != 0 || groups == 0 {
+				groups++
+			}
+			if latest == nil || versionOrder(hr.written, &hr.id, latest.written, &latest.id) > 0 {
+				latest = hr
+			}
+		}
+		switch {
+		case groups < 2:
+		case latest.nodeKind() != format.NodeFolder:
+			conflicts++
+		case n.kind() == format.NodeFolder:
+			losingFolders++
+		}
+	}
+	return conflicts, losingFolders
+}

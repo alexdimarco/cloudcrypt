@@ -38,6 +38,7 @@ var (
 	_ Store         = (*Folder)(nil)
 	_ ShardTimer    = (*Folder)(nil)
 	_ LayoutChecker = (*Folder)(nil)
+	_ BatchLister   = (*Folder)(nil)
 )
 
 // OpenFolder returns the Store of the vault folder at root, which must
@@ -67,13 +68,21 @@ func (f *Folder) Root() string { return f.root }
 // its size and modification time. Temporary files, those system files,
 // sub-folders other than shard folders, links and anything else are left
 // out. The kind's folder is only the entry of the vault folder named exactly
-// keys, packs or log that is a folder and not a link (proposed F-198,
-// lookKind). Where the vault folder holds no such folder, because none
-// exists yet or because a case variant or a link stands in its place, the
-// kind lists as empty, as a shard folder that does not exist yet or is a
-// link does. A missing vault folder is an error, as is an entry of the kind
-// folder's exact name that is neither a folder nor a link, such as a file or
-// a named pipe. List looks at a folder by name and then reads it by path, so
+// keys, packs or log that is a folder and not a link (proposed F-198), which
+// List looks up by that name (lookKind). Where the vault folder holds no
+// such folder, because none exists yet, a link stands in its place or, on a
+// disk that tells letter case apart, a case variant does, the kind lists as
+// empty, as a shard folder that does not exist yet or is a link does. On a
+// disk that ignores letter case, the exact name reaches a case variant
+// standing in the folder's place, and List lists it as the folder, as it
+// does an entry of another name that the disk takes for the folder: List
+// never tells either from the folder. Only the layout check names them
+// (CheckLayout), and the engine, which asks it at the start of each of its
+// operations, then sets that folder aside or refuses, a stated residual
+// beside proposed F-198. A missing vault folder, or one that is no longer a
+// folder, is an error, as is an entry of the kind folder's exact name that
+// is neither a folder nor a link, such as a file or a named pipe. List
+// looks at a folder by name and then reads it by path, so
 // a folder swapped for a link between the two is read through once; one
 // swapped for a named pipe fails at once (F-195). Both are stated residuals
 // (M2 design 13.1).
@@ -97,7 +106,7 @@ func (f *Folder) List(ctx context.Context, kind Kind, shard string) ([]Item, err
 	case kindDir == "":
 		return nil, nil
 	case !sharded:
-		return f.listFiles(kindDir, "", items)
+		return f.readFiles(kindDir, "", items)
 	case shard != "":
 		p := filepath.Join(kindDir, shard)
 		isShard, err := isShardDir(p)
@@ -107,20 +116,20 @@ func (f *Folder) List(ctx context.Context, kind Kind, shard string) ([]Item, err
 		if !isShard {
 			return nil, nil
 		}
-		return f.listFiles(p, shard+"/", items)
+		return f.readFiles(p, shard+"/", items)
 	}
 	shards, err := f.readDir(kindDir)
 	if err != nil {
 		return nil, err
 	}
 	for _, e := range shards {
-		if !e.IsDir() || !validPart(e.Name()) {
+		if !isShardEntry(e) {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if items, err = f.listFiles(filepath.Join(kindDir, e.Name()), e.Name()+"/", items); err != nil {
+		if items, err = f.readFiles(filepath.Join(kindDir, e.Name()), e.Name()+"/", items); err != nil {
 			return nil, err
 		}
 	}
@@ -130,14 +139,141 @@ func (f *Folder) List(ctx context.Context, kind Kind, shard string) ([]Item, err
 	return items, nil
 }
 
-// listFiles appends the regular files of dir, keys/ or a shard folder, to
-// items, each named prefix followed by the file's name. It skips the names
-// that macOS or Windows writes into folders (F-236).
-func (f *Folder) listFiles(dir, prefix string, items []Item) ([]Item, error) {
+// listBatch is how many entries ListEach reads from a folder at once, and so
+// the most items it hands over at once [judgement: the slice 4 plan, section
+// 2.6].
+const listBatch = 1024
+
+// ListEach is List in batches (BatchLister). It reads each folder listBatch
+// (1,024) entries at a time, in the order the system gives them, and hands
+// fn the files a reader considers among each read, when there are any, so
+// it never holds more of a folder's listing than one read. It finds the
+// kind's folder and the shard folders as List does, and decides with List's
+// own code which files and shard folders a reader considers (listFiles,
+// isShardEntry). It opens each folder it reads only as a folder
+// (openFolderToList), so a named pipe swapped in for one after it looked
+// fails at once (F-195); a folder swapped for a link between its look and
+// its read is read through once, as List reads it, a stated residual (M2
+// design 13.1).
+func (f *Folder) ListEach(ctx context.Context, kind Kind, shard string, fn func([]Item) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	dir, sharded, ok := kind.folder()
+	if !ok {
+		return fmt.Errorf("store: list %v: %w", kind, ErrBadName)
+	}
+	if shard != "" && (!sharded || !validPart(shard)) {
+		return fmt.Errorf("store: list %v shard %q: %w", kind, shard, ErrBadName)
+	}
+	kindDir, err := f.kindDir(dir)
+	if err != nil {
+		return fmt.Errorf("store: list %v: %w", kind, err)
+	}
+	var batch []Item
+	switch {
+	case kindDir == "":
+		return nil
+	case !sharded:
+		return f.eachFile(ctx, kindDir, "", &batch, fn)
+	case shard != "":
+		p := filepath.Join(kindDir, shard)
+		isShard, err := isShardDir(p)
+		if err != nil {
+			return fmt.Errorf("store: list %v shard %s: %w", kind, shard, err)
+		}
+		if !isShard {
+			return nil
+		}
+		return f.eachFile(ctx, p, shard+"/", &batch, fn)
+	}
+	return f.eachEntry(ctx, kindDir, func(shards []os.DirEntry) error {
+		for _, e := range shards {
+			if !isShardEntry(e) {
+				continue
+			}
+			if err := f.eachFile(ctx, filepath.Join(kindDir, e.Name()), e.Name()+"/", &batch, fn); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// eachFile reads the folder dir, keys/ or a shard folder, listBatch entries
+// at a time (eachEntry), and hands fn the files a reader considers among
+// each read (listFiles), each named prefix followed by the file's name,
+// when there are any. batch holds them, and is reused from one read to the
+// next.
+func (f *Folder) eachFile(ctx context.Context, dir, prefix string, batch *[]Item, fn func([]Item) error) error {
+	return f.eachEntry(ctx, dir, func(entries []os.DirEntry) error {
+		items, err := listFiles(entries, prefix, (*batch)[:0])
+		if err != nil || len(items) == 0 {
+			return err
+		}
+		*batch = items
+		return fn(items)
+	})
+}
+
+// openFolderToList opens a folder below the vault folder for ListEach,
+// which reads it a batch at a time. It opens only a folder (dirFlags), as
+// os.ReadDir does for List, so a named pipe swapped in for the folder after
+// ListEach looked at it fails at once instead of waiting (F-195). Tests wrap
+// it to make that swap.
+var openFolderToList = func(dir string) (*os.File, error) {
+	return os.OpenFile(dir, os.O_RDONLY|dirFlags, 0)
+}
+
+// eachEntry reads the folder dir below the vault folder listBatch entries
+// at a time, in the order the system gives them, and calls fn with each
+// read, checking ctx before each. fn's error, or ctx's, is returned as it
+// is. A folder that does not exist reads as empty, as long as the vault
+// folder itself is still there, a folder (rootGone).
+func (f *Folder) eachEntry(ctx context.Context, dir string, fn func([]os.DirEntry) error) error {
+	d, err := openFolderToList(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return f.rootGone()
+	}
+	if err != nil {
+		return fmt.Errorf("store: list: %w", err)
+	}
+	defer d.Close()
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		entries, err := d.ReadDir(listBatch)
+		if len(entries) > 0 {
+			if err := fn(entries); err != nil {
+				return err
+			}
+		}
+		switch {
+		case errors.Is(err, io.EOF), err == nil && len(entries) == 0:
+			return nil
+		case err != nil:
+			return fmt.Errorf("store: list: %w", err)
+		}
+	}
+}
+
+// readFiles reads the folder dir, keys/ or a shard folder, whole, and
+// appends its files to items (listFiles).
+func (f *Folder) readFiles(dir, prefix string, items []Item) ([]Item, error) {
 	entries, err := f.readDir(dir)
 	if err != nil {
 		return nil, err
 	}
+	return listFiles(entries, prefix, items)
+}
+
+// listFiles appends to items the regular files among entries, the entries
+// of keys/ or of a shard folder, each named prefix followed by the file's
+// name. It skips the names that macOS or Windows writes into folders
+// (F-236). List and ListEach both decide with it which files a reader
+// considers.
+func listFiles(entries []os.DirEntry, prefix string, items []Item) ([]Item, error) {
 	for _, e := range entries {
 		if !e.Type().IsRegular() || !validPart(e.Name()) || systemName(e.Name()) {
 			continue
@@ -154,51 +290,75 @@ func (f *Folder) listFiles(dir, prefix string, items []Item) ([]Item, error) {
 	return items, nil
 }
 
+// isShardEntry reports whether e, an entry of packs/ or log/, is a shard
+// folder a reader considers: a folder, not a link, whose name does not
+// begin with "." (F-017). List and ListEach both decide with it.
+func isShardEntry(e os.DirEntry) bool { return e.IsDir() && validPart(e.Name()) }
+
 // ShardTimes returns the modification time of each shard folder of packs/ or
 // log/ that a reader considers (F-017), keyed by its name, with one Lstat of
 // each folder the kind's folder lists, so a reader lists again only the
-// shards whose time changed (design 5.4). It finds the kind's folder as List
-// does: where the vault folder holds none, there is no shard. KindKey has
-// no shard folders and gives ErrBadName, as an unknown kind does.
+// shards whose time changed (design 5.4): what ShardTimesEach hands over,
+// gathered in one map. KindKey has no shard folders and gives ErrBadName, as
+// an unknown kind does.
 func (f *Folder) ShardTimes(ctx context.Context, kind Kind) (map[string]time.Time, error) {
-	if err := ctx.Err(); err != nil {
+	times := map[string]time.Time{}
+	err := f.ShardTimesEach(ctx, kind, func(shard string, t time.Time) error {
+		times[shard] = t
+		return nil
+	})
+	if err != nil {
 		return nil, err
+	}
+	return times, nil
+}
+
+// ShardTimesEach calls fn with the name and the modification time of each
+// shard folder of packs/ or log/ that a reader considers (F-017), one at a
+// time (ShardTimer): it reads the kind's folder listBatch (1,024) entries at
+// a time, as ListEach does (eachEntry), and takes the time of each shard
+// folder among them with one Lstat, so it never holds more of the kind's
+// folder than one read. It finds the kind's folder as List does: where the
+// vault folder holds none, there is no shard. KindKey has no shard folders
+// and gives ErrBadName, as an unknown kind does.
+func (f *Folder) ShardTimesEach(ctx context.Context, kind Kind, fn func(shard string, t time.Time) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	dir, sharded, ok := kind.folder()
 	if !ok || !sharded {
-		return nil, fmt.Errorf("store: shard times %v: %w", kind, ErrBadName)
+		return fmt.Errorf("store: shard times %v: %w", kind, ErrBadName)
 	}
 	kindDir, err := f.kindDir(dir)
 	if err != nil {
-		return nil, fmt.Errorf("store: shard times %v: %w", kind, err)
+		return fmt.Errorf("store: shard times %v: %w", kind, err)
 	}
-	times := map[string]time.Time{}
 	if kindDir == "" {
-		return times, nil
+		return nil
 	}
-	entries, err := f.readDir(kindDir)
-	if err != nil {
-		return nil, err
-	}
-	for _, e := range entries {
-		if !e.IsDir() || !validPart(e.Name()) {
-			continue
+	return f.eachEntry(ctx, kindDir, func(entries []os.DirEntry) error {
+		for _, e := range entries {
+			if !isShardEntry(e) {
+				continue
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			fi, err := os.Lstat(filepath.Join(kindDir, e.Name()))
+			if errors.Is(err, fs.ErrNotExist) {
+				continue // removed since the folder was read
+			}
+			if err != nil {
+				return fmt.Errorf("store: shard times %v: %w", kind, err)
+			}
+			if fi.IsDir() {
+				if err := fn(e.Name(), fi.ModTime()); err != nil {
+					return err
+				}
+			}
 		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		fi, err := os.Lstat(filepath.Join(kindDir, e.Name()))
-		if errors.Is(err, fs.ErrNotExist) {
-			continue // removed since the folder was read
-		}
-		if err != nil {
-			return nil, fmt.Errorf("store: shard times %v: %w", kind, err)
-		}
-		if fi.IsDir() {
-			times[e.Name()] = fi.ModTime()
-		}
-	}
-	return times, nil
+		return nil
+	})
 }
 
 // kindState is what the vault folder holds under the name of a kind's
@@ -206,102 +366,280 @@ func (f *Folder) ShardTimes(ctx context.Context, kind Kind) (map[string]time.Tim
 type kindState uint8
 
 const (
-	kindAbsent    kindState = iota // no entry of that name, in any letter case
+	kindAbsent    kindState = iota // nothing answers to that name (readLayout: and no entry has it in any letter case)
 	kindReal                       // a folder of exactly that name, not a link
-	kindStandIn                    // a link of that name or, with no entry of that name, one whose name differs only in letter case
+	kindStandIn                    // a link of that name or, for readLayout, with no entry of that name, one whose name differs only in letter case, or one of another name that the disk takes for it
 	kindNotFolder                  // an entry of exactly that name that is neither a folder nor a link
 )
 
-// lookKind reads the vault folder's own entries, once, and returns what
-// stands under dir, the name of a kind's folder, and the entry it found.
-// Only an entry named exactly dir, byte for byte, that is a folder and not
-// a link is the kind's folder (proposed F-198). A symbolic link is not, nor
-// is a Windows junction or other name surrogate, which Go 1.23 and later
-// report as irregular and never as a folder. With no entry of that exact
-// name, an entry whose name differs from it only in letter case (as
-// strings.EqualFold compares) stands where the folder would be: on a disk
-// that ignores letter case, joining the vault folder and dir would reach
-// it, and on one that tells case apart, a folder made beside it would split
-// the vault between devices. Beside the real folder, such an entry changes
-// nothing.
-func (f *Folder) lookKind(dir string) (kindState, string, error) {
-	entries, err := os.ReadDir(f.root)
-	if err != nil {
-		return kindAbsent, "", fmt.Errorf("vault folder: %w", err)
-	}
-	variant := ""
-	for _, e := range entries {
-		switch name := e.Name(); {
-		case name == dir && e.IsDir():
-			return kindReal, name, nil
-		case name == dir && e.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0:
-			return kindStandIn, name, nil
-		case name == dir:
-			return kindNotFolder, name, nil
-		case variant == "" && strings.EqualFold(name, dir):
-			variant = name
+// layoutKinds are the kinds whose folders the vault folder holds, in the
+// order CheckLayout names them.
+var layoutKinds = [...]Kind{KindKey, KindPack, KindSegment}
+
+// lookUpEntry looks up an entry of the vault folder by its name without
+// following a link (os.Lstat), for lookKind and readLayout. Tests stand in
+// for it to act as a disk that takes an entry of another name for a kind's
+// folder, or as Windows, where the path of an entry below a vault folder
+// that a file has replaced is not found.
+var lookUpEntry = os.Lstat
+
+// lookKind looks up dir, the name of a kind's folder, in the vault folder
+// by that exact name and without following a link (lookUpEntry), and says
+// what stands there (kindOf): only a folder that is not a link is the
+// kind's folder (proposed F-198). It reads none of the vault folder's own
+// entries, so a store call costs the same however many entries a writer of
+// the folder put beside keys/, packs/ and log/ (the owner's decision on
+// the slice 4 plan's Q30, its choice (a)). So it finds no case variant
+// itself. Where nothing answers to the exact name (kindAbsent), an entry
+// whose name differs from it only in letter case may still stand where the
+// folder would be on a disk that tells letter case apart: a reader lists
+// nothing and finds nothing there, as it does in that variant's place, and
+// only PutNew, before it makes the folder, and CheckLayout read the
+// entries to find it (readLayout). On a disk that ignores letter case, the
+// exact name reaches such a variant, as it reaches an entry of another name
+// that the disk takes for the folder, and lookKind takes either for the
+// folder: a call reads it, and PutNew writes in it, as in the folder, before
+// the layout check names it (CheckLayout) and after. What stops the reads
+// and writes there is the engine, which asks that check at the start of
+// each of its operations and then sets the folder aside or refuses: a
+// stated residual beside proposed F-198. Where nothing answers to the exact
+// name, a vault folder that is gone, or is no longer a folder, is an error
+// (vaultFolderThere).
+func (f *Folder) lookKind(dir string) (kindState, error) {
+	fi, err := lookUpEntry(filepath.Join(f.root, dir))
+	if errors.Is(err, fs.ErrNotExist) {
+		if err := f.vaultFolderThere(); err != nil {
+			return kindAbsent, err
 		}
+		return kindAbsent, nil
 	}
-	if variant != "" {
-		return kindStandIn, variant, nil
+	if err != nil {
+		return kindAbsent, fmt.Errorf("vault folder: %w", err)
 	}
-	return kindAbsent, "", nil
+	return kindOf(fi.Mode().Type()), nil
 }
 
-// CheckLayout says, without writing, whether a link, a case variant or an
-// entry that is not a folder stands where keys/, packs/ or log/ would be,
-// with no real folder of that name (proposed F-198; LayoutChecker). For
-// each of the three folders it names the entry standing in its place, the
-// first one found if there are several, each in an error that wraps
-// ErrLayout.
-func (f *Folder) CheckLayout(ctx context.Context) error {
-	var errs []error
-	for _, kind := range []Kind{KindKey, KindPack, KindSegment} {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+// kindOf says what an entry named exactly as a kind's folder is, from its
+// type (proposed F-198): the folder when it is a folder; a stand-in when it
+// is a symbolic link, or irregular, as Go 1.23 and later report a Windows
+// junction or another name surrogate, never as a folder; otherwise not a
+// folder. lookKind and readLayout both decide with it.
+func kindOf(t fs.FileMode) kindState {
+	switch {
+	case t.IsDir():
+		return kindReal
+	case t&(fs.ModeSymlink|fs.ModeIrregular) != 0:
+		return kindStandIn
+	}
+	return kindNotFolder
+}
+
+// openVaultFolder opens the vault folder itself for readLayout, which reads
+// its entries a batch at a time. It opens only a folder (dirFlags), as
+// openFolderToList does. Tests wrap it to count those readings.
+var openVaultFolder = func(root string) (*os.File, error) {
+	return os.OpenFile(root, os.O_RDONLY|dirFlags, 0)
+}
+
+// layoutEntry is what stands under the name of a kind's folder: its state,
+// the name of the entry standing there, and, for alias, that no entry has
+// the folder's name in any letter case while the disk takes an entry of
+// another name for it, whose name the store cannot learn (entry is then the
+// folder's own name, by which the disk reaches it).
+type layoutEntry struct {
+	state kindState
+	entry string
+	alias bool
+}
+
+// readLayout says what stands under the name of each kind's folder. It
+// looks up each of the three names first, without following a link
+// (lookUpEntry), and then reads the vault folder's own entries listBatch
+// (1,024) at a time, in the order the system gives them, checking ctx
+// before each read, so it never holds more of them than one read. Under
+// each name stands the entry named exactly so, byte for byte, by its type
+// (kindOf); with none, the first in byte order of the entries whose names
+// differ from it only in letter case (as strings.EqualFold compares); with
+// neither, when the look-up found something, an entry of another name that
+// the disk takes for the folder (alias), such as, on Mac OS Extended, a
+// name that holds a code point that disk ignores, or on NTFS, FAT and SMB
+// shares an entry whose short name is the folder's [recall]. On a disk
+// that ignores letter case, joining the vault folder and the name reaches a
+// case variant, as it reaches an alias on a disk that has one, and on one
+// that tells case apart, a folder made beside a case variant would split
+// the vault between devices. Beside the real folder, such an entry changes
+// nothing. The look-ups come before the entries are read so that a kind's
+// folder that another device makes meanwhile is not taken for an alias
+// [judgement]. CheckLayout reads the entries once for the three folders at
+// each call, and PutNew only when it would make a kind's folder; no other
+// call reads them (lookKind). ctx's error is returned as it is.
+func (f *Folder) readLayout(ctx context.Context) (map[Kind]layoutEntry, error) {
+	var (
+		found   [len(layoutKinds)]bool
+		exact   [len(layoutKinds)]fs.FileMode
+		seen    [len(layoutKinds)]bool
+		variant [len(layoutKinds)]string
+	)
+	for i, kind := range layoutKinds {
 		dir, _, _ := kind.folder()
-		state, entry, err := f.lookKind(dir)
+		_, err := lookUpEntry(filepath.Join(f.root, dir))
 		switch {
+		case err == nil:
+			found[i] = true
+		case !errors.Is(err, fs.ErrNotExist):
+			return nil, fmt.Errorf("vault folder: %w", err)
+		}
+	}
+	d, err := openVaultFolder(f.root)
+	if err != nil {
+		return nil, fmt.Errorf("vault folder: %w", err)
+	}
+	defer d.Close()
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		entries, err := d.ReadDir(listBatch)
+		for _, e := range entries {
+			name := e.Name()
+			for i, kind := range layoutKinds {
+				dir, _, _ := kind.folder()
+				switch {
+				case name == dir:
+					exact[i], seen[i] = e.Type(), true
+				case strings.EqualFold(name, dir) && (variant[i] == "" || name < variant[i]):
+					variant[i] = name
+				}
+			}
+		}
+		switch {
+		case errors.Is(err, io.EOF), err == nil && len(entries) == 0:
+			out := make(map[Kind]layoutEntry, len(layoutKinds))
+			for i, kind := range layoutKinds {
+				dir, _, _ := kind.folder()
+				switch {
+				case seen[i]:
+					out[kind] = layoutEntry{state: kindOf(exact[i]), entry: dir}
+				case variant[i] != "":
+					out[kind] = layoutEntry{state: kindStandIn, entry: variant[i]}
+				case found[i]:
+					out[kind] = layoutEntry{state: kindStandIn, entry: dir, alias: true}
+				}
+			}
+			return out, nil
 		case err != nil:
-			return fmt.Errorf("store: layout: %w", err)
-		case state == kindStandIn:
-			errs = append(errs, fmt.Errorf("store: %s: %w", standIn(dir, entry), ErrLayout))
-		case state == kindNotFolder:
-			errs = append(errs, fmt.Errorf("store: %q is not a folder: %w", entry, ErrLayout))
+			return nil, fmt.Errorf("vault folder: %w", err)
+		}
+	}
+}
+
+// CheckLayout says, without writing, whether a link, a case variant, an
+// entry that is not a folder, or an entry of another name that the disk
+// takes for the folder stands where keys/, packs/ or log/ would be, with no
+// real folder of that name (proposed F-198; LayoutChecker). It looks up the
+// three names and reads the vault folder's own entries once for the three
+// folders, a batch at a time (readLayout), and so names a case variant on
+// every disk, and an entry of another name on a disk that takes one for
+// the folder, where a store call, which looks up only the exact name,
+// takes either for the folder on such a disk (lookKind). It changes nothing
+// that the store's other calls do: they go on reading and writing through
+// such an entry until the engine, told by this check, sets the folder aside
+// or refuses. For each of the three folders it names the entry standing in
+// its place, the first in byte order if there are several, each in a
+// *LayoutError, which wraps ErrLayout, and it joins them (errors.Join). ctx
+// is checked before each read of the entries, and when it has ended
+// CheckLayout returns ctx.Err() as it is.
+func (f *Folder) CheckLayout(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	layout, err := f.readLayout(ctx)
+	switch {
+	case err != nil && ctx.Err() != nil:
+		return ctx.Err()
+	case err != nil:
+		return fmt.Errorf("store: layout: %w", err)
+	}
+	var errs []error
+	for _, kind := range layoutKinds {
+		switch le := layout[kind]; le.state {
+		case kindStandIn:
+			errs = append(errs, &LayoutError{Kind: kind, Entry: le.entry, alias: le.alias})
+		case kindNotFolder:
+			errs = append(errs, &LayoutError{Kind: kind, Entry: le.entry, notFolder: true})
 		}
 	}
 	return errors.Join(errs...)
 }
 
+// LayoutError is the error CheckLayout gives for one of the vault folder's
+// keys/, packs/ and log/ in whose place an entry stands (proposed F-198):
+// Kind is the kind whose folder it is, and Entry the name of the entry
+// standing there, the first one found if there are several; for an entry
+// of another name that the disk takes for the folder, whose name the check
+// cannot learn, Entry is the folder's own name, by which the disk reaches
+// it. It wraps ErrLayout, and its text names Entry. CheckLayout joins one
+// for each such folder, so a caller tells which folders are stood in for by
+// asking errors.As of each error the join holds, and lists the others.
+type LayoutError struct {
+	Kind  Kind
+	Entry string
+	// notFolder: Entry has the folder's exact name and is not a folder.
+	// alias: the disk takes an entry of another name for the folder.
+	// Otherwise Entry is a link of the folder's name, or a name that
+	// differs from it only in letter case (standIn).
+	notFolder, alias bool
+}
+
+// Error names Entry and how it stands in the folder's place, as
+// CheckLayout's error did before it gave a LayoutError.
+func (e *LayoutError) Error() string {
+	dir, _, _ := e.Kind.folder()
+	le := layoutEntry{state: kindStandIn, entry: e.Entry, alias: e.alias}
+	if e.notFolder {
+		le.state = kindNotFolder
+	}
+	return fmt.Sprintf("store: %s: %v", standIn(dir, le), ErrLayout)
+}
+
+// Unwrap returns ErrLayout.
+func (e *LayoutError) Unwrap() error { return ErrLayout }
+
 // kindDir returns the path of the kind folder dir when the vault folder
 // holds it (lookKind), or "" when a reader finds no such folder there: none
-// exists yet, or a case variant or a link stands in its place. An entry of
-// exactly that name that is neither a folder nor a link, such as a file or
-// a named pipe, is an error.
+// exists yet, a link stands in its place, or, on a disk that tells letter
+// case apart, a case variant does. An entry of exactly that name that is
+// neither a folder nor a link, such as a file or a named pipe, is an error.
 func (f *Folder) kindDir(dir string) (string, error) {
-	state, entry, err := f.lookKind(dir)
+	state, err := f.lookKind(dir)
 	switch {
 	case err != nil:
 		return "", err
 	case state == kindNotFolder:
-		return "", notAFolder(filepath.Join(f.root, entry))
+		return "", notAFolder(filepath.Join(f.root, dir))
 	case state != kindReal:
 		return "", nil
 	}
 	return filepath.Join(f.root, dir), nil
 }
 
-// standIn says what stands where the kind folder dir would be: entry, a
-// link of that name or a name that differs from it only in letter case.
-// Go gives a Windows junction and a reparse point that is a file, such as a
-// cloud-file placeholder, the same mode, so an entry of the exact name is
-// named as a link or another special entry.
-func standIn(dir, entry string) string {
-	if entry == dir {
-		return strconv.Quote(entry) + " is a link or another special entry, not a folder"
+// standIn says what stands where the kind folder dir would be, as the
+// store's errors say it: le.entry, an entry of that name that is not a
+// folder, a link of that name, or a name that differs from it only in
+// letter case; or, for le.alias, an entry of another name that the disk
+// takes for dir. Go gives a Windows junction and a reparse point that is a
+// file, such as a cloud-file placeholder, the same mode, so a stand-in of
+// the exact name is named as a link or another special entry.
+func standIn(dir string, le layoutEntry) string {
+	switch {
+	case le.state == kindNotFolder:
+		return strconv.Quote(le.entry) + " is not a folder"
+	case le.alias:
+		return strconv.Quote(dir) + " reaches an entry of another name, which this disk takes for it"
+	case le.entry == dir:
+		return strconv.Quote(le.entry) + " is a link or another special entry, not a folder"
 	}
-	return fmt.Sprintf("%q differs from %s only in letter case", entry, dir)
+	return fmt.Sprintf("%q differs from %s only in letter case", le.entry, dir)
 }
 
 // isShardDir reports whether path, the place of a shard folder, holds one a
@@ -326,14 +664,14 @@ func isShardDir(path string) (bool, error) {
 // exact name that is neither a folder nor a link gives kindDir's error.
 func (f *Folder) findable(kind Kind, p string) error {
 	dir, sharded, _ := kind.folder()
-	state, entry, err := f.lookKind(dir)
+	state, err := f.lookKind(dir)
 	switch {
 	case err != nil:
 		return err
 	case state == kindNotFolder:
-		return notAFolder(filepath.Join(f.root, entry))
+		return notAFolder(filepath.Join(f.root, dir))
 	case state == kindStandIn:
-		return fmt.Errorf("%s: %w", standIn(dir, entry), fs.ErrNotExist)
+		return fmt.Errorf("%s: %w", standIn(dir, layoutEntry{state: state, entry: dir}), fs.ErrNotExist)
 	case state == kindAbsent:
 		return fmt.Errorf("no %s/ in the vault folder: %w", dir, fs.ErrNotExist)
 	}
@@ -364,19 +702,46 @@ func notAFolder(path string) error {
 var readFolder = os.ReadDir
 
 // readDir reads a folder below the vault folder. A folder that does not exist
-// reads as empty, as long as the vault folder itself is still there.
+// reads as empty, as long as the vault folder itself is still there, a
+// folder (rootGone).
 func (f *Folder) readDir(dir string) ([]os.DirEntry, error) {
 	entries, err := readFolder(dir)
 	if errors.Is(err, fs.ErrNotExist) {
-		if _, rootErr := os.Stat(f.root); rootErr != nil {
-			return nil, fmt.Errorf("store: vault folder: %w", rootErr)
-		}
-		return nil, nil
+		return nil, f.rootGone()
 	}
 	if err != nil {
 		return nil, fmt.Errorf("store: list: %w", err)
 	}
 	return entries, nil
+}
+
+// rootGone returns nil while the vault folder is there and is a folder, and
+// otherwise an error that says it is not (vaultFolderThere): a folder below
+// the vault folder that does not exist reads as empty only while the vault
+// folder itself is a folder.
+func (f *Folder) rootGone() error {
+	if err := f.vaultFolderThere(); err != nil {
+		return fmt.Errorf("store: %w", err)
+	}
+	return nil
+}
+
+// vaultFolderThere returns nil while the vault folder is there and is a
+// folder, and otherwise an error that says it is gone or is not a folder.
+// On Windows, a path that runs through a file, as one below a vault folder
+// that a file has replaced, is not found (Go gives ERROR_PATH_NOT_FOUND,
+// which satisfies fs.ErrNotExist [recall: Windows not run]), so a folder
+// found missing there reads as empty only once the vault folder is seen to
+// be a folder.
+func (f *Folder) vaultFolderThere() error {
+	fi, err := os.Stat(f.root)
+	switch {
+	case err != nil:
+		return fmt.Errorf("vault folder: %w", err)
+	case !fi.IsDir():
+		return fmt.Errorf("vault folder: %w", notAFolder(f.root))
+	}
+	return nil
 }
 
 // Get opens a regular file of the vault folder for reading. A missing file

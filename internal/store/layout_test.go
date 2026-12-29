@@ -9,6 +9,7 @@ package store
 import (
 	"context"
 	"errors"
+	"io"
 	"io/fs"
 	"maps"
 	"os"
@@ -72,12 +73,23 @@ func layoutTree(t *testing.T, root string) map[string]string {
 }
 
 // caseSensitive reports whether the disk of the temporary folders tells
-// letter case apart, by making "case" and then "CASE" in a new temporary
-// folder. Where the disk ignores case, the second folder must be refused as
-// existing and be the first one; anything else fails t, so a test never
-// takes a broken disk for one that ignores case. It logs what a test that
-// needs both names cannot build there.
+// letter case apart (tellsCase), and logs what a test that needs both
+// names cannot build where it does not.
 func caseSensitive(t *testing.T) bool {
+	t.Helper()
+	if tellsCase(t) {
+		return true
+	}
+	t.Log("the temporary folders' disk ignores letter case: a name and its case variant cannot both exist, so only the real folders are checked")
+	return false
+}
+
+// tellsCase reports whether the disk of the temporary folders tells letter
+// case apart, by making "case" and then "CASE" in a new temporary folder.
+// Where the disk ignores case, the second folder must be refused as
+// existing and be the first one; anything else fails t, so a test never
+// takes a broken disk for one that ignores case.
+func tellsCase(t *testing.T) bool {
 	t.Helper()
 	dir := t.TempDir()
 	lower, upper := filepath.Join(dir, "case"), filepath.Join(dir, "CASE")
@@ -96,7 +108,6 @@ func caseSensitive(t *testing.T) bool {
 	if errA != nil || errB != nil || !os.SameFile(a, b) {
 		t.Fatalf("%s is refused as existing but is not %s (%v, %v)", upper, lower, errA, errB)
 	}
-	t.Log("the temporary folders' disk ignores letter case: a name and its case variant cannot both exist, so only the real folders are checked")
 	return false
 }
 
@@ -143,17 +154,79 @@ func checkStandIn(t *testing.T, f *Folder, kind Kind, entry string) {
 	}
 }
 
-// TestLayoutCaseVariantInPlace checks that a kind folder present only in
-// other letter case is not the kind's folder, whatever the disk (proposed
-// F-198): with "KEYS", "Packs" and "lOg" in the vault folder, each holding a
-// file where its kind's folder would, and no folder of the exact name, a
-// reader finds nothing of any kind, and PutNew refuses with ErrLayout and
-// changes nothing. On a disk that ignores letter case, joining the vault
-// folder and "keys" would reach "KEYS"; on one that tells case apart,
-// PutNew would make "keys" beside it.
+// checkReadThrough checks what a reader and a writer do on a disk that
+// takes entry for kind's folder, with no folder of the exact name there:
+// entry is a name that differs from the folder's only in letter case, on a
+// disk that ignores letter case, or another name that the disk takes for
+// it. Each call looks up only the exact name, which reaches entry
+// (lookKind), so List of the kind, and of the shard of its first
+// layoutFiles name, lists that file; ShardTimes gives its shard; Get and
+// GetRange read it; and PutNew of the second name writes it in entry, the
+// stated residual beside proposed F-198. The store does so before a layout
+// check names entry and after: only the engine, told by the check, stops.
+func checkReadThrough(t *testing.T, f *Folder, kind Kind, entry string) {
+	t.Helper()
+	ctx := context.Background()
+	names := layoutFiles[kind]
+	if items, err := f.List(ctx, kind, ""); err != nil || len(items) != 1 || items[0].Name != names[0] {
+		t.Errorf("List %v with %q in its place = %v, %v; want %s read through it", kind, entry, items, err, names[0])
+	}
+	if shard, _, ok := strings.Cut(names[0], "/"); ok {
+		if items, err := f.List(ctx, kind, shard); err != nil || len(items) != 1 || items[0].Name != names[0] {
+			t.Errorf("List %v shard %s with %q in its place = %v, %v; want %s read through it", kind, shard, entry, items, err, names[0])
+		}
+		if times, err := f.ShardTimes(ctx, kind); err != nil || len(times) != 1 || times[shard].IsZero() {
+			t.Errorf("ShardTimes %v with %q in its place = %v, %v; want the shard %s read through it", kind, entry, times, err, shard)
+		}
+	}
+	for _, get := range []func() (io.ReadCloser, error){
+		func() (io.ReadCloser, error) { return f.Get(ctx, kind, names[0]) },
+		func() (io.ReadCloser, error) { return f.GetRange(ctx, kind, names[0], 0, int64(len("planted"))) },
+	} {
+		rc, err := get()
+		if err != nil {
+			t.Errorf("Get or GetRange %v %s with %q in its place: %v; want it read through it", kind, names[0], entry, err)
+			continue
+		}
+		b, err := io.ReadAll(rc)
+		rc.Close()
+		if err != nil || string(b) != "planted" {
+			t.Errorf("Get or GetRange %v %s with %q in its place read %q, %v; want the planted file", kind, names[0], entry, b, err)
+		}
+	}
+	if err := put(f, kind, names[1], []byte("new bytes")); err != nil {
+		t.Errorf("PutNew %v %s with %q in its place: %v; want it written in %q", kind, names[1], entry, err, entry)
+	}
+	if b, err := os.ReadFile(filepath.Join(f.Root(), entry, filepath.FromSlash(names[1]))); err != nil || string(b) != "new bytes" {
+		t.Errorf("after PutNew %v %s, %q holds %q, %v; want the new bytes", kind, names[1], entry, b, err)
+	}
+}
+
+// TestLayoutCaseVariantInPlace checks a kind folder present only in other
+// letter case, which is not the kind's folder (proposed F-198): with
+// "KEYS", "Packs" and "lOg" in the vault folder, each holding a file where
+// its kind's folder would, and no folder of the exact name. On every disk,
+// the layout check names each of the three (CheckLayout), as the engine
+// asks it at the start of each Open, refresh, Unlock and Create. On a disk
+// that tells letter case apart, a reader finds nothing of any kind, and
+// PutNew refuses with ErrLayout, naming the variant, and changes nothing;
+// there, it would make "keys" beside "KEYS". On a disk that ignores letter
+// case, as macOS and Windows have by default, joining the vault folder and
+// "keys" reaches "KEYS", and each call, which looks up only the exact name
+// (the owner's decision on the slice 4 plan's Q30, its choice (a)), takes
+// the variant for the folder, before the layout check names it and after:
+// a reader reads the planted files and PutNew writes in the variant
+// (checkReadThrough), the stated residual beside proposed F-198, which the
+// engine, told by the check at the start of each operation, ends. Before
+// that decision, each call read the vault folder's entries and found
+// nothing there on any disk.
 // Rules: F-198, F-011.
-// Break it by: in lookKind, skip an entry whose name differs from the kind
-// folder's only in letter case, as if it were not there.
+// Break it by: in readLayout, skip an entry whose name differs from the
+// kind folder's only in letter case, as if it were not there (CheckLayout
+// then names no variant: on a disk that tells letter case apart it names
+// nothing, and on one that ignores letter case, where the look-up of the
+// exact name reaches the variant, it names each folder as reaching an entry
+// of another name).
 func TestLayoutCaseVariantInPlace(t *testing.T) {
 	f := newFolder(t)
 	variants := map[Kind]string{KindKey: "KEYS", KindPack: "Packs", KindSegment: "lOg"}
@@ -161,6 +234,23 @@ func TestLayoutCaseVariantInPlace(t *testing.T) {
 		writeAt(t, filepath.Join(f.Root(), v, filepath.FromSlash(layoutFiles[kind][0])), "planted")
 	}
 	before := layoutTree(t, f.Root())
+	err := f.CheckLayout(t.Context())
+	if !errors.Is(err, ErrLayout) {
+		t.Fatalf("CheckLayout with the three case variants: %v, want ErrLayout", err)
+	}
+	if got := layoutErrors(t, err); !maps.Equal(got, variants) {
+		t.Fatalf("CheckLayout with the three case variants gives the LayoutErrors %v, want %v", got, variants)
+	}
+	if !tellsCase(t) {
+		t.Log("the temporary folders' disk ignores letter case: each call reads and writes the variants as the folders; only a layout check names them")
+		for kind, v := range variants {
+			checkReadThrough(t, f, kind, v)
+		}
+		if got := layoutErrors(t, f.CheckLayout(t.Context())); !maps.Equal(got, variants) {
+			t.Fatalf("CheckLayout after the calls gives the LayoutErrors %v, want %v", got, variants)
+		}
+		return
+	}
 	for kind, v := range variants {
 		checkStandIn(t, f, kind, v)
 	}

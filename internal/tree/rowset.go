@@ -16,8 +16,9 @@ import (
 
 // Rows in full: the rows the Builder buffers, the new rows of a merge, the
 // rows the fast path seeds from the heads in memory, and, of a chain read,
-// its newest eagerRows rows and any other row whose content the result
-// needs (workSet.need, workSet.peek). A row is fixed-size and free of Go
+// its newest eagerRows rows while its set holds fewer than eagerChunks
+// chunk-list entries, and any other row whose content the result needs
+// (workSet.need, workSet.peek). A row is fixed-size and free of Go
 // pointers; its base ids and chunk list are held by range in its rowSet.
 // Rows and base ids live in pages, so a set that grows never copies what
 // it holds. Steps 1 to 6 read rows in their working form, the workSet
@@ -90,6 +91,27 @@ func firstPage(want, had, full int) int {
 // many rows, as nearly every chain is, is read once]. It is a variable
 // only so that tests can read every chain with no row kept in full.
 var eagerRows = 1024
+
+// eagerChunks is how many chunk-list entries the set of a chain read may
+// hold, those of its rows in full before the read included, before the
+// read keeps no further row in full (chainRows.add): 65,536 entries, about
+// 3 MiB at chunkBytes each, where the newest eagerRows rows of a file of
+// 500 chunks a version hold 512,000, about 23 MiB [arithmetic] (cause H4
+// of the analysis of the history case at 1.2 million versions of
+// 2026-12-26; the main Claude session's decision J80 of that date)
+// [judgement: the number, far above the 1,024 entries of the newest
+// eagerRows rows of a chain of one-chunk versions, so that only a chain of
+// large chunk lists keeps fewer rows in full]. It is a threshold, tested
+// before each row is decoded, not a bound on what the set holds: the last
+// row kept in full can take the set past it by its own chunk list, by at
+// most what one block holds, 61,680 entries, about 2.8 MiB at chunkBytes
+// each, since an entry takes at least 34 bytes of a block of MaxBlock
+// bytes (decodeRow's chunk count) [arithmetic]; a row that Merge or the
+// Builder writes holds at most 32,765, about 1.5 MiB, since checkEntry
+// bounds a row at 64 bytes an entry (rowMax) [measured: checkEntry passes
+// a file put of 32,765 inline chunks and refuses one of 32,766]. It is a
+// variable only so that tests can set it low.
+var eagerChunks = 1 << 16
 
 // rowPages holds rows in pages, which no growth copies.
 type rowPages struct {

@@ -105,6 +105,36 @@ func (kf *KeyFile) UnlockRecovery(rk *RecoveryKey) (*OpenedKeyFile, error) {
 	return kf.openSlot(&key, kf.recoverySlot, kfRecoveryAD(h.VaultID, h.KeyID))
 }
 
+// TestOnlySlotKeys returns the wrapping keys of kf's two slots, as
+// UnlockPassword and UnlockRecovery derive them: the password slot's from
+// password, NFC-normalised first (F-043, F-044), zero when password is
+// nil, and the recovery slot's from rk (F-061), zero when rk is nil. It
+// opens and checks nothing. The test that searches a device's state for
+// every key a scenario derives needs them, and the slots' salts are not
+// exported (TestStateHoldsNoSecret in internal/engine; the main Claude
+// session's decision J62 of 2026-12-19).
+//
+// It is for tests only (design M2 2.2), as TestOnlyEncodeKeyFileWithMinWriter
+// is. It stays in a non-test file so other packages' tests can use it; the
+// internal/archtest rule fails any non-test file that refers to it.
+func TestOnlySlotKeys(kf *KeyFile, password []byte, rk *RecoveryKey) (pw, rec seal.Key, err error) {
+	if !kf.parsed() {
+		return seal.Key{}, seal.Key{}, kfUnlockErr()
+	}
+	if password != nil {
+		if pw, err = passwordKey([]byte(names.NFC(string(password))), kf.passwordSlot[:seal.SaltSize], kf.Unverified.Argon, kf.floor); err != nil {
+			return seal.Key{}, seal.Key{}, fmt.Errorf("key file password slot: %w", err)
+		}
+	}
+	if rk != nil {
+		if rec, err = seal.RecoveryWrappingKey(&rk.Key, kf.recoverySlot[:seal.SaltSize]); err != nil {
+			pw.Wipe()
+			return seal.Key{}, seal.Key{}, fmt.Errorf("key file recovery slot: %w", err)
+		}
+	}
+	return pw, rec, nil
+}
+
 // UnlockWithVaultKey authenticates the file with a vault key the device
 // already holds under the header's key id, skipping both slots (F-079).
 func (kf *KeyFile) UnlockWithVaultKey(vaultKey *seal.Key) (*OpenedKeyFile, error) {

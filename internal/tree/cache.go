@@ -65,7 +65,10 @@ import (
 //	(head 4, put 32, segment row 4, index 4), the refused-version map (id
 //	32, node 16, a count and the base ids, 32 each) and the release set
 //	(32 each: an orphan root's node 16 and the parent id that holds it
-//	back 16, since CodeVersion 7; finding rules/f207-release-keyed-by-node).
+//	back 16, since CodeVersion 7; finding rules/f207-release-keyed-by-node),
+//	followed by its mode, the cache's last byte, since CodeVersion 11: 0 for
+//	"only these", 1 for "every orphan root but these" (Input.ReleaseAllBut;
+//	the main Claude session's decision G1 of 2026-12-15).
 //	Since CodeVersion 6 there is no section of extra holders, which nothing
 //	read (finding equivalence/holders-never-read).
 //
@@ -478,6 +481,11 @@ func (s *Snapshot) Encode(w io.Writer, key CacheKey) error {
 		c.bytes(rt.Node[:])
 		c.bytes(rt.Missing[:])
 	}
+	var mode uint8
+	if t.releaseAllBut {
+		mode = 1
+	}
+	c.u8(mode)
 	if c.err != nil {
 		return c.err
 	}
@@ -736,6 +744,18 @@ func (c *cacheReader) rows(count, size int, what string, add func(b []byte)) {
 // bytes, so a false count allocates nothing. It rebuilds the hash indexes
 // with this process's seed.
 func Decode(r io.Reader, max int64, st Store) (*Snapshot, CacheKey, error) {
+	return DecodeChecked(r, max, st, nil)
+}
+
+// DecodeChecked is Decode, but for check, when not nil, which is given the
+// key once it is read, of this CodeVersion, before any byte of the tables:
+// an error from check ends the decoding at once and is returned as it is,
+// so a caller refuses a cache whose key it cannot use without decoding the
+// snapshot, which allocates about as much as the cache is long (the slice
+// 4 plan's 3.4, "At Open"; the main Claude session's decision G8 of
+// 2026-12-15, finding refused-cache-decoded-whole of the review of its
+// sub-step 9).
+func DecodeChecked(r io.Reader, max int64, st Store, check func(*CacheKey) error) (*Snapshot, CacheKey, error) {
 	c := &cacheReader{r: bufio.NewReaderSize(r, 64<<10), max: max}
 	if string(c.read(len(cacheMagic), "magic")) != cacheMagic || c.u8("format") != cacheFormat {
 		c.fail("not a merged-tree cache of this format")
@@ -743,6 +763,11 @@ func Decode(r io.Reader, max int64, st Store) (*Snapshot, CacheKey, error) {
 	key := c.key()
 	if c.err == nil && key.Code != CodeVersion {
 		c.fail(fmt.Sprintf("written by tree code version %d, not %d", key.Code, CodeVersion))
+	}
+	if c.err == nil && check != nil {
+		if err := check(&key); err != nil {
+			return nil, CacheKey{}, err
+		}
 	}
 	s := &Snapshot{st: st, small: newSmallTables()}
 	nameOffs := c.tables(s)
@@ -1039,6 +1064,13 @@ func (c *cacheReader) smallTables(s *Snapshot, nameOffs []uint32) {
 		}
 		lastRelease = rt
 		t.release[rt] = true
+	}
+	switch c.u8("release mode") {
+	case 0:
+	case 1:
+		t.releaseAllBut = true
+	default:
+		c.fail("a release mode other than 0 and 1")
 	}
 	// Head names are numbers in the cache; give them their offsets.
 	for h := uint32(1); h < s.heads.len() && c.err == nil; h++ {

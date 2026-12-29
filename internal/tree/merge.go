@@ -50,6 +50,14 @@ var skipRefusedNames bool
 // cache/fuzzmergeafterdecode-slow-path-only).
 var pathsTaken func(fast, slow int)
 
+// beforePlacement, when not nil, is called by each Merge just before its
+// incremental placement, with the snapshot the merge came from, the new
+// snapshot as steps 1 to 6 left it, and the node rows they derived again,
+// none of which it may change. Only tests set it, to run the placement on
+// forks of that snapshot and check what it gives
+// (TestPlaceIncrementalWritesWhatChanged).
+var beforePlacement func(prev, s *Snapshot, derived map[uint32]bool)
+
 // plantTreeBug plants FuzzMerge's bug (M2 design 11.5): the fast path
 // then drops the pending names and waiting discards a node had,
 // keeping only its new rows'. Only a test file built with the tag
@@ -87,6 +95,31 @@ const (
 	peakPoints                    // how many places there are
 )
 
+// peakPlaces names each place where the tree calls peakHook, as
+// TestOnlyPeakHook gives it.
+var peakPlaces = [peakPoints]string{
+	peakSlowPath: "the slow path, a chain decoded and derived from",
+	peakFinish:   "Finish, the largest node derived",
+	peakMerge:    "Merge, before it returns",
+	peakSpill:    "Spill, blocks built for the Store",
+}
+
+// TestOnlyPeakHook sets peakHook, which only the tree's own tests can set,
+// for a test of a package above the tree: f is called with the name of
+// each place layout condition LR-15 names, on the goroutine that called
+// the tree, which waits for it while the transient of that place is
+// alive. The function it returns sets peakHook back to nil. As peakHook
+// is, it is set and restored while no call of the tree runs. The memory
+// benchmark of internal/engine samples there, as the slice 4 plan's 6.11
+// asks (finding lr15-tree-hook-not-sampled of the review of its parts 12.4
+// and 12.5; the main Claude session's decision J67 of 2026-12-19). Only a
+// test file may use a TestOnly name (design D2;
+// TestArchTestOnlyIdentifiers).
+func TestOnlyPeakHook(f func(place string)) (restore func()) {
+	peakHook = func(at peakPoint) { f(peakPlaces[at]) }
+	return func() { peakHook = nil }
+}
+
 // errNilSnapshot refuses Merge of no snapshot.
 var errNilSnapshot = errors.New("tree: Merge needs a snapshot; Empty gives the one of no records")
 
@@ -96,8 +129,12 @@ var errNilSnapshot = errors.New("tree: Merge needs a snapshot; Empty gives the o
 // holds leaves the set, and a version or discard another segment holds
 // stays, with that segment as its Home (layout section 6, condition LR-1);
 // then the records of in.Add join it, and a removed segment merged again
-// holds only the records added again. in.Refused and in.Release replace
-// prev's whole. Merge reads prev's Store and never writes it; the rows it
+// holds only the records added again. in.Refused and in.Release, with its
+// mode in.ReleaseAllBut, replace prev's whole; in.Release is kept by
+// reference, never changed, as Builder.Finish keeps it, so a merge whose
+// release state is unchanged copies nothing of it (the main Claude
+// session's decision G1 of 2026-12-15). Merge reads prev's Store and never
+// writes it; the rows it
 // merges go to the overlay, which Spill appends to the Store. It never
 // changes prev, which stays valid for whoever holds it. On an error it
 // returns only the error: one wrapping ErrStore for a failed read of the
@@ -152,8 +189,11 @@ type merger struct {
 	// refusedChanged holds the nodes whose refused versions changed.
 	refusedChanged map[format.NodeID]bool
 	// derived holds the node rows derived again in this call, and written
-	// the rows whose placement the incremental placement changed.
-	derived, written map[uint32]bool
+	// the rows whose placement the incremental placement changed, in
+	// ascending order (finding D2 of the orphans profile; the main Claude
+	// session's decision J79 of 2026-12-26).
+	derived map[uint32]bool
+	written []uint32
 	// fast and slow count the nodes each path derived, for tests.
 	fast, slow int
 	// enc encodes the new rows of each node in turn, keeping its memory.
@@ -284,7 +324,10 @@ func (m *merger) run(in *Input) error {
 			}
 		}
 	}
-	s.small.release = maps.Clone(in.Release)
+	s.small.release, s.small.releaseAllBut = in.Release, in.ReleaseAllBut
+	if beforePlacement != nil {
+		beforePlacement(m.prev, s, m.derived)
+	}
 	m.written = s.placeIncremental(m.prev, m.derived)
 	return nil
 }
@@ -730,11 +773,15 @@ func (a *rendering) equal(b *rendering) bool {
 // m.s: what Node shows of them, or their conflict copies. It compares only
 // candidates, which hold every node that can differ: a node derived again
 // or new, a node whose row the placement changed, a node one of whose
-// orphan roots the release set names or no longer names; a node waiting
-// for data under such a row on its way up, since its missing parent id
-// comes from there; and a node with a conflict copy placed in such a row,
+// orphan roots the release state releases or no longer releases; a node
+// waiting for data under such a row on its way up, since its missing parent
+// id comes from there; and a node with a conflict copy placed in such a row,
 // or waiting under one. Waiting nodes and nodes with two or more heads
-// come from s's lists, so it reads no other row. A new node has no
+// come from s's lists, so it reads no other row, but on a change of the
+// release set's mode, when any orphan root may have changed: it then walks
+// s's node rows for the roots whose release changed, as incPlacer.releases
+// does, building no set of them (the main Claude session's decision G1 of
+// 2026-12-15). A new node has no
 // rendering in m.prev, so it changed when Node shows it, when it is not
 // unknown (F-206); a row the merge brought back from m.prev's directory of deleted nodes
 // out of memory is compared with what m.prev shows of that node (layout
@@ -744,17 +791,38 @@ func (a *rendering) equal(b *rendering) bool {
 // equivalence/deep-chain-quadratic and hostile/deep-chain-walks).
 func (m *merger) changes() Changes {
 	s, prev := m.s, m.prev
+	switched := prev.small.releaseAllBut != s.small.releaseAllBut
 	released := make(map[uint32]bool)
-	for _, rel := range []map[Root]bool{prev.small.release, s.small.release} {
-		for rt := range rel {
-			if prev.small.release[rt] != s.small.release[rt] {
-				if r, ok := s.nodeRowOf(rt.Node); ok {
-					released[r] = true
+	if !switched {
+		for _, rel := range []map[Root]bool{prev.small.release, s.small.release} {
+			for rt := range rel {
+				if prev.releases(rt) != s.releases(rt) {
+					if r, ok := s.nodeRowOf(rt.Node); ok {
+						released[r] = true
+					}
 				}
 			}
 		}
 	}
-	dirty := func(r uint32) bool { return r >= prev.nodes.len() || m.derived[r] || m.written[r] || released[r] }
+	// relChanged says whether one of node row r's orphan roots is released
+	// in one snapshot and not the other. On a change of mode it asks s's
+	// roots of the row: a root that only one snapshot holds is one of a row
+	// derived again, or whose placement changed, which is dirty anyway.
+	var mine []Root
+	relChanged := func(r uint32) bool {
+		if !switched {
+			return released[r]
+		}
+		mine = s.rootsOf(r, mine[:0])
+		for _, rt := range mine {
+			if prev.releases(rt) != s.releases(rt) {
+				return true
+			}
+		}
+		return false
+	}
+	wrote := func(r uint32) bool { _, ok := slices.BinarySearch(m.written, r); return ok }
+	dirty := func(r uint32) bool { return r >= prev.nodes.len() || m.derived[r] || wrote(r) || relChanged(r) }
 	// up says whether a row, or a row on the way up that its missing
 	// parent id reads, is dirty.
 	up := make(map[uint32]bool)
@@ -784,13 +852,23 @@ func (m *merger) changes() Changes {
 	// The largest of the sets the candidates join is the least they can
 	// be, and in a merge of new nodes about all of them.
 	cands := make(map[uint32]bool, max(len(m.derived), len(m.written), len(released), int(s.nodes.len()-prev.nodes.len())))
-	for _, set := range []map[uint32]bool{m.derived, m.written, released} {
+	for _, set := range []map[uint32]bool{m.derived, released} {
 		for r := range set {
 			cands[r] = true
 		}
 	}
+	for _, r := range m.written {
+		cands[r] = true
+	}
 	for r := prev.nodes.len(); r < s.nodes.len(); r++ {
 		cands[r] = true
+	}
+	if switched {
+		for r := uint32(rowRecovered + 1); r < min(prev.nodes.len(), s.nodes.len()); r++ {
+			if !cands[r] && relChanged(r) {
+				cands[r] = true
+			}
+		}
 	}
 	for _, r := range s.waits {
 		if !cands[r] && dirtyUp(r) {

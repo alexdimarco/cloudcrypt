@@ -35,10 +35,11 @@ import (
 // What steps 1 to 6 do not read of a row, its Home, size, modified time and
 // chunk list, stays in its block. A chain read keeps in full, in the set's
 // rowSet, only the rows that were in full before it (the new rows of a
-// merge) and the chain's newest eagerRows rows; any other row that the
-// result needs in full (a head and the row its content comes from, the
-// copies of one record) is read again from its block (need); Version reads
-// a version's block again for its view (peek), History keeps rowViews.
+// merge) and the chain's newest eagerRows rows, while the set holds fewer
+// than eagerChunks chunk-list entries; any other row that the result needs
+// in full (a head and the row its content comes from, the copies of one
+// record) is read again from its block (need); Version reads a version's
+// block again for its view (peek), History keeps rowViews.
 
 // wrow is one row in the working form: 56 bytes.
 type wrow struct {
@@ -330,6 +331,9 @@ type workSet struct {
 	scratch *rowSet
 	peeks   *[2]peekBlock
 	clock   uint64
+	// bound, when not nil, is charged as a history query's chain read
+	// grows (chargeRead); a merge's set has none.
+	bound *DeriveBound
 }
 
 // newWorkSet returns the working set of rs's rows, every one in full.
@@ -524,10 +528,11 @@ func (ws *workSet) find(id *format.VersionID) (int32, bool) {
 // where one holder read its record, so these are exactly the copies of the
 // node's records that the set holds, and a removal needs no tombstone
 // (layout section 6, conditions LR-1 and LR-19). It keeps in full only the
-// chain's newest eagerRows rows (condition LR-17). It records which block
-// each row came from (rs.spans), so that a head stored from a row names the
-// block its content row is in (layout section 8, cuts 1 and 5), and so that
-// a row can be read again. An error wraps ErrStore.
+// chain's newest eagerRows rows (condition LR-17), and only while the set
+// holds fewer than eagerChunks chunk-list entries (chainRows.add). It
+// records which block each row came from (rs.spans), so that a head stored
+// from a row names the block its content row is in (layout section 8, cuts
+// 1 and 5), and so that a row can be read again. An error wraps ErrStore.
 func (s *Snapshot) readChainFrom(id format.NodeID, h uint64, r uint32, ws *workSet) error {
 	rs := ws.rs
 	rs.src, ws.node = s, id
@@ -569,7 +574,8 @@ func (s *Snapshot) readChainFrom(id format.NodeID, h uint64, r uint32, ws *workS
 // chainRows is what decodeRows needs to decode a block of a chain into a
 // working set: the set, the snapshot whose segments say which rows the set
 // holds, the node row that rows kept in full name, and how many rows the
-// set holds before it keeps rows in full no more.
+// set holds before it keeps rows in full no more. readChainFrom makes one
+// for each block of the chain.
 type chainRows struct {
 	ws   *workSet
 	s    *Snapshot
@@ -581,17 +587,29 @@ type chainRows struct {
 // their working form, and returns how many of them it may keep in full.
 func (c *chainRows) reserve(n int) int {
 	ws := c.ws
+	ws.chargeRead(n)
 	ws.blk.clear(n)
 	ws.rows.reserve(n)
+	if len(ws.rs.chunks) >= eagerChunks {
+		return 0
+	}
 	return max(0, min(n, c.full-ws.len()))
 }
 
 // add decodes the next row of a block whose head is h into c's working
 // set, unless its segment has left the set; in full too while the set
-// holds fewer than c.full rows. It reports whether the row decoded.
+// holds fewer than c.full rows and its rowSet fewer than eagerChunks
+// chunk-list entries. Both tests are on the set, not on this block, and
+// neither can pass again once it fails, a row not kept in full adding no
+// entry: so the rows in full stay the set's first rows, across the chain's
+// blocks, as fullIndex needs, and a row the result needs whole is read
+// again (need, peek). Both come before the row is decoded, so the last row
+// kept in full can take the set past eagerChunks by its own chunk list, by
+// at most one block's worth of entries (eagerChunks). It reports whether
+// the row decoded.
 func (c *chainRows) add(rd *blockReader, rs *rowSet, h *blockHead, segs uint32) bool {
 	ws := c.ws
-	keep := ws.len() < c.full
+	keep := ws.len() < c.full && len(rs.chunks) < eagerChunks
 	mark := len(rs.chunks)
 	var w row
 	ws.ids = ws.ids[:0]

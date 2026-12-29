@@ -712,3 +712,143 @@ func TestOpenSegmentChain(t *testing.T) {
 		t.Fatalf("held segment under another vault key: %+v, held %v, %v; want not authentic", s, held, err)
 	}
 }
+
+// TestEncodeSegmentWithIntent checks the test-only writer of a segment that
+// a reader holds, which the engine's tests of a held segment use instead of
+// sealing segment bytes themselves (F-036; design M2 5.5.1 and 2.2; finding
+// held-fixture-seals-segment-in-engine-tests of the review of M2's slice 4,
+// part B1). From the same random stream as EncodeSegment it
+// writes EncodeSegment's header, salt included, and a sealed block that
+// opens, with the specification's label, to EncodeSegment's body with an
+// intent record, kind 0x86 with no field, after the records (F-048, F-099,
+// F-115). A reader holds the segment: OpenSegment refuses it as
+// "unsupported" with ErrMustUnderstand (F-123), and OpenSegmentChain gives
+// it back held, with the body fields from the writer level to the seen list
+// as written, no inline table and no records. It refuses with
+// ErrWouldBeRefused, drawing nothing from the random source, a segment that
+// EncodeSegment refuses, and one whose body is one byte below its cap,
+// which EncodeSegment writes, since the intent record would take that body
+// past the cap (F-117, F-177).
+// Rules: F-036, F-048, F-099, F-115, F-117, F-123, F-177.
+// Break it by: in encodeSegment, leave out the intent record (append
+// nothing to the body when intent is set).
+func TestEncodeSegmentWithIntent(t *testing.T) {
+	vk := objTestVaultKey()
+	in := segTestSegment(t)
+	recs := segTestRecords(t)
+	plain, err := EncodeSegment(seal.TestOnlySource("format-segment-intent"), vk, objTestKeyID, in, recs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, err := TestOnlyEncodeSegmentWithIntent(seal.TestOnlySource("format-segment-intent"), vk, objTestKeyID, in, recs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(file[:ObjectHeaderSize], plain[:ObjectHeaderSize]) {
+		t.Fatalf("header %x, want EncodeSegment's %x from the same stream", file[:ObjectHeaderSize], plain[:ObjectHeaderSize])
+	}
+	// body opens the sealed block of a segment file with the labels written
+	// out in the test (F-048).
+	body := func(file []byte) []byte {
+		t.Helper()
+		lk, err := seal.FileKey(vk, file[26:42], seal.PurposeLog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lk.Wipe()
+		hh := sha256.Sum256(file[:42])
+		b, err := seal.Open(&lk, file[42:], append([]byte("cc0/ad/segment"), hh[:]...))
+		if err != nil {
+			t.Fatalf("the sealed block does not open with the specification's label: %v", err)
+		}
+		return b
+	}
+	if got, want := body(file), append(body(plain), 0x86, 0x00); !bytes.Equal(got, want) {
+		t.Fatalf("body\n got %x\nwant EncodeSegment's body and an intent record after the records\n     %x", got, want)
+	}
+
+	_, err = OpenSegment(file, vk)
+	wantClass(t, err, wire.Unsupported)
+	if !errors.Is(err, ErrMustUnderstand) {
+		t.Fatalf("OpenSegment = %v, want ErrMustUnderstand", err)
+	}
+	s, held, err := OpenSegmentChain(file, vk)
+	if err != nil || !held || s == nil {
+		t.Fatalf("OpenSegmentChain = %+v, held %v, %v; want a held segment", s, held, err)
+	}
+	h, _, err := ParseSegment(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Header != h || s.WriterLevel != BuildLevel || s.DeviceTag != in.DeviceTag || s.Seq != in.Seq || s.Prev != in.Prev ||
+		s.Time != in.Time || s.Label != in.Label || !slices.Equal(s.Seen, in.Seen) {
+		t.Fatalf("held segment %+v does not carry the body fields written, %+v", s, in)
+	}
+	if s.Inline != nil || s.RecordCount() != 0 {
+		t.Fatalf("held segment has %d inline chunks and %d records, want none", len(s.Inline), s.RecordCount())
+	}
+
+	// refuse fails t unless the writer refuses s with recs, drawing nothing.
+	fresh, err := seal.TestOnlySource("format-segment-intent-refused").Salt()
+	if err != nil {
+		t.Fatal(err)
+	}
+	refuse := func(name string, s *Segment, recs []Record) {
+		t.Helper()
+		src := seal.TestOnlySource("format-segment-intent-refused")
+		b, err := TestOnlyEncodeSegmentWithIntent(src, vk, objTestKeyID, s, recs)
+		if !errors.Is(err, ErrWouldBeRefused) || b != nil {
+			t.Fatalf("%s: %d bytes, %v; want ErrWouldBeRefused", name, len(b), err)
+		}
+		if next, _ := src.Salt(); next != fresh {
+			t.Fatalf("%s: the refused encode drew from the random source", name)
+		}
+	}
+	refuse("no records", segTestSegment(t), nil)
+	long := segTestSegment(t)
+	long.Label = string(make([]byte, 65))
+	refuse("label of 65 bytes", long, recs)
+	refuse("an unknown record kind", segTestSegment(t), append(slices.Clone(recs), Record{Kind: 0x07}))
+
+	// A body one byte below its cap: puts of many chunks, then entries of
+	// the seen list, 24 bytes each, and the label make it up exactly.
+	put := func(m int) Record {
+		r := Record{Kind: KindPut, NodeID: recTestNode, Name: "big", NodeKind: NodeFile, Size: uint64(m), Written: 1}
+		r.Chunks = slices.Repeat([]ChunkRef{{Location: InlineElsewhere, ChunkID: recTestChunk1, Object: recTestSeg, PlainLen: 1}}, m)
+		return r
+	}
+	size := func(r Record) int {
+		t.Helper()
+		b, err := EncodeRecord(&r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(b)
+	}
+	// Past 16 KiB of chunks, each length prefix holds the same number of
+	// bytes, so each chunk adds the same.
+	perChunk := (size(put(2000)) - size(put(1000))) / 1000
+	big := put((MaxRecordSize / 2) / perChunk)
+	target := segMaxBody - 1
+	n := (target - segFixedSize - 40_000) / size(big)
+	near := slices.Repeat([]Record{big}, n)
+	rest := target - segFixedSize - n*size(big)
+	mid := put((rest - 20_000) / perChunk)
+	near = append(near, mid)
+	rest -= size(mid)
+	if rest < 0 || rest > 1024*segSeenSize+segMaxLabel {
+		t.Fatalf("the test's filler leaves %d bytes for the seen list and the label", rest)
+	}
+	edge := &Segment{DeviceTag: segTestOwn, Seq: 1, Time: 1, Label: string(make([]byte, rest%segSeenSize))}
+	for i := range rest / segSeenSize {
+		edge.Seen = append(edge.Seen, SeenEntry{Tag: [16]byte{0x01, byte(i >> 8), byte(i)}, Seq: 1})
+	}
+	f, err := EncodeSegment(seal.TestOnlySource("format-segment-intent-edge"), vk, objTestKeyID, edge, near)
+	if err != nil {
+		t.Fatalf("EncodeSegment of a body one byte below its cap: %v", err)
+	}
+	if got := len(f) - ObjectHeaderSize - seal.Overhead; got != target {
+		t.Fatalf("the test's segment has a body of %d bytes, want %d", got, target)
+	}
+	refuse("a body one byte below its cap", edge, near)
+}

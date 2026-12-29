@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -49,6 +50,16 @@ func TestCapsRefuseBeforeAllocating(t *testing.T) {
 		t.Fatalf("a count over its cap allocated %d bytes", n)
 	}
 
+	// sentinel/xx: a count of rows one over the cap, seen/xx's, with 24
+	// bytes (an object id and a time) for each of them.
+	body = binary.BigEndian.AppendUint32([]byte{testShard}, maxSentinelRows+1)
+	body = append(body, make([]byte, (maxSentinelRows+1)*missingRowSize)...)
+	n = allocatedBy(func() { _, _, err = decodeSentinelShard(body) })
+	wantRefusal(t, err, "over the cap")
+	if n > little {
+		t.Fatalf("a count of first-missing times over its cap allocated %d bytes", n)
+	}
+
 	// own/chain: a count of old tags at its cap, with no bytes for them.
 	body = binary.BigEndian.AppendUint32(make([]byte, 16+8+32), maxOldTags)
 	n = allocatedBy(func() { _, err = decodeOwnChain(body) })
@@ -84,6 +95,28 @@ func TestCapsRefuseBeforeAllocating(t *testing.T) {
 	}
 	if n > little {
 		t.Fatalf("an oversized file allocated %d bytes", n)
+	}
+
+	// A sentinel/xx file larger than its kind's cap: the same.
+	sp := statePath(root, sentinelShardName(testShard))
+	if err := os.MkdirAll(filepath.Dir(sp), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f, err = os.Create(sp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	putHeader(h[:], kindSentinelShard, schemaVersion, maxBodySentinelShard+1)
+	f.Write(h[:])
+	f.Truncate(frameSize + maxBodySentinelShard + 1)
+	f.Close()
+	var shard *SentinelShard
+	n = allocatedBy(func() { shard, err = d.LoadSentinelShard(testShard) })
+	if err != nil || !reflect.DeepEqual(shard, &SentinelShard{}) {
+		t.Fatalf("an oversized sentinel/xx file: %+v, %v; want empty", shard, err)
+	}
+	if n > little {
+		t.Fatalf("an oversized sentinel/xx file allocated %d bytes", n)
 	}
 }
 

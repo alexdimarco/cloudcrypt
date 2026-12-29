@@ -76,7 +76,7 @@ func plantLink(t *testing.T, link, target string) {
 // nor a link is named as not a folder (PutNew refuses both), and List finds
 // nothing behind it, where such an entry makes List fail.
 // Rules: F-198.
-// Break it by: in lookKind, test only for fs.ModeSymlink, not
+// Break it by: in kindOf, test only for fs.ModeSymlink, not
 // fs.ModeIrregular, before calling an entry of the exact name a link.
 func TestLayoutJunctionIsNotAFolder(t *testing.T) {
 	f := newFolder(t)

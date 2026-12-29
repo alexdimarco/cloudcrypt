@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"syscall"
 )
 
@@ -19,6 +20,25 @@ import (
 // temporary file after setting its mode and before the rename, and can make
 // it fail.
 var syncFile = (*os.File).Sync
+
+// skipFlushes is set only while a TestOnlySkipFlushes holds.
+var skipFlushes atomic.Bool
+
+// TestOnlySkipFlushes makes WriteFileAtomic and WriteFileAtomicFunc, in the
+// whole process, write the temporary file and rename it into place as
+// always but flush neither the file nor any folder, until the function it
+// returns is called; a crash may then lose what they wrote. SyncDir, and
+// every other flush, flush as always. internal/engine's memory benchmark
+// calls it for its own run, whose writes through them are this device's
+// state files: a flush allocates nothing and holds no memory the benchmark
+// counts, so its hours go to what it measures (the main Claude session's
+// decision J67 of 2026-12-19). It is set and restored while no write runs.
+// Only a test file may use a TestOnly name (design D2;
+// TestArchTestOnlyIdentifiers).
+func TestOnlySkipFlushes() (restore func()) {
+	skipFlushes.Store(true)
+	return func() { skipFlushes.Store(false) }
+}
 
 // SyncDir flushes a folder's entries to stable storage, so a file renamed or
 // created in it survives a crash (design 6.1 principle 1). On Windows it does
@@ -62,7 +82,8 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 // removed, nothing is renamed and the file at path is left as it was.
 // Everything else (the temporary name, the folders, the flushes and the
 // rename) is as WriteFileAtomic says: WriteFileAtomic calls this function,
-// so the two cannot drift apart.
+// so the two cannot drift apart. While TestOnlySkipFlushes holds, which
+// only a test sets, it flushes nothing.
 func WriteFileAtomicFunc(path string, perm os.FileMode, write func(io.Writer) error) error {
 	if path == "" || os.IsPathSeparator(path[len(path)-1]) {
 		return errFolderPath
@@ -75,9 +96,11 @@ func WriteFileAtomicFunc(path string, perm os.FileMode, write func(io.Writer) er
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
+	// skip: TestOnlySkipFlushes holds, so nothing is flushed.
+	skip := skipFlushes.Load()
 	// Flush the parent of each newly created folder, outermost first, so the
 	// new entries are on disk before the file is published inside them.
-	for i := len(created) - 1; i >= 0; i-- {
+	for i := len(created) - 1; i >= 0 && !skip; i-- {
 		if err := fsyncDir(filepath.Dir(created[i])); err != nil && !FlushUnsupported(err) {
 			return err
 		}
@@ -100,8 +123,10 @@ func WriteFileAtomicFunc(path string, perm os.FileMode, write func(io.Writer) er
 	if err := tmp.Chmod(perm & os.ModePerm); err != nil {
 		return err
 	}
-	if err := syncFile(tmp); err != nil {
-		return err
+	if !skip {
+		if err := syncFile(tmp); err != nil {
+			return err
+		}
 	}
 	if err := tmp.Close(); err != nil {
 		return err
@@ -116,6 +141,9 @@ func WriteFileAtomicFunc(path string, perm os.FileMode, write func(io.Writer) er
 	// folder at all (some FUSE or network mounts return EINVAL or ENOTSUP) is
 	// let through, since there is nothing more to do there and every write
 	// would otherwise fail.
+	if skip {
+		return nil
+	}
 	if err := fsyncDir(dir); err != nil && !FlushUnsupported(err) {
 		return err
 	}

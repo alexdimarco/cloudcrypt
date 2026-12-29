@@ -9,6 +9,7 @@ package state
 import (
 	"bytes"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -24,25 +25,31 @@ var (
 	errFull  = errors.New("no space left on the state volume")
 )
 
-// faultyWriter replaces writeFileAtomic, until restore or the test's end,
-// with a writer that asks fault about each call. name is the file's name
-// relative to the state folder under root, with "/" separators, and n counts
-// the writes of that name since faultyWriter was called, from 1. fault says
-// whether to write the file and what to return: an error after a write is a
-// rename that reached the disk before the folder flush failed, which
-// platform.WriteFileAtomic can return.
+// faultyWriter replaces writeFileAtomic, and writeFileAtomicFunc, which
+// writes the copies of a durable file whose body is streamed (accepted
+// since the main Claude session's decision J55 of 2026-12-15, and keyfiles
+// since its decision J80 of 2026-12-26), until restore or the test's end,
+// with writers that ask fault about each call. name is the file's name
+// relative to the state folder under root, with "/" separators, and n
+// counts the writes of that name since faultyWriter was called, from 1.
+// fault says whether to write the file and what to return: an error after
+// a write is a rename that reached the disk before the folder flush
+// failed, which platform.WriteFileAtomic can return.
 func faultyWriter(t *testing.T, root string, fault func(name string, n int) (write bool, err error)) (restore func()) {
 	t.Helper()
-	orig := writeFileAtomic
+	orig, origFunc := writeFileAtomic, writeFileAtomicFunc
 	counts := map[string]int{}
-	writeFileAtomic = func(path string, data []byte, perm os.FileMode) error {
+	ask := func(path string) (bool, error) {
 		rel, err := filepath.Rel(vaultPath(root), path)
 		if err != nil {
-			return err
+			return false, err
 		}
 		name := filepath.ToSlash(rel)
 		counts[name]++
-		write, ferr := fault(name, counts[name])
+		return fault(name, counts[name])
+	}
+	writeFileAtomic = func(path string, data []byte, perm os.FileMode) error {
+		write, ferr := ask(path)
 		if write {
 			if err := orig(path, data, perm); err != nil {
 				return err
@@ -50,7 +57,16 @@ func faultyWriter(t *testing.T, root string, fault func(name string, n int) (wri
 		}
 		return ferr
 	}
-	restore = func() { writeFileAtomic = orig }
+	writeFileAtomicFunc = func(path string, perm os.FileMode, w func(io.Writer) error) error {
+		write, ferr := ask(path)
+		if write {
+			if err := origFunc(path, perm, w); err != nil {
+				return err
+			}
+		}
+		return ferr
+	}
+	restore = func() { writeFileAtomic, writeFileAtomicFunc = orig, origFunc }
 	t.Cleanup(restore)
 	return restore
 }
@@ -98,9 +114,16 @@ func sortedManifest(t *testing.T, root string) []string {
 // again. Whenever the load after the crash gave the saved value, the load
 // after the loss is ErrDamaged, never empty: a file that was loaded, and so
 // used, is never later taken for one never written (M2R-25). A load after
-// the crash that found nothing stays empty after the loss.
+// the crash that found nothing stays empty after the loss. Each first save
+// makes six writes, so each crashes at six points, each copy of the file
+// among them, whether it is written whole or its body is streamed, as
+// accepted's and keyfiles' are (writeFileAtomicFunc; the main Claude
+// session's decisions J55 of 2026-12-15 and J80 of 2026-12-26).
 // Break it by: in loadDurable, return a value it found without marking the
-// file written in the manifest.
+// file written in the manifest; or, in saveDurableStream, write each copy
+// with platform.WriteFileAtomicFunc rather than writeFileAtomicFunc
+// (keyfiles' first save, the first streamed one the test makes, then
+// finishes after four crash points, and the test stops there).
 func TestCrashInFirstSaveKeepsTheFileKnown(t *testing.T) {
 	for _, c := range durableCases() {
 		crashed := 0
@@ -134,9 +157,12 @@ func TestCrashInFirstSaveKeepsTheFileKnown(t *testing.T) {
 			}
 			crashed++
 		}
-		// A first save writes at least both copies of the manifest and of
-		// the file, so at least four crash points were tried.
-		if crashed < 4 {
+		// A first save writes both copies of the manifest, to list the file
+		// as being written, both copies of the file, and both copies of the
+		// manifest again, to list it as written, so six crash points were
+		// tried (decisions J55 and J80: the copies of a streamed body among
+		// them).
+		if crashed < 6 {
 			t.Fatalf("%s: the first save finished after %d writes", c.name, crashed)
 		}
 	}
@@ -384,6 +410,41 @@ func TestManifestMissingBesideOwnFilesOnly(t *testing.T) {
 	removeBoth(t, root, ownChainName)
 	if got, err := reopen(t, root).LoadOwnChain(); !errors.Is(err, ErrDamaged) {
 		t.Fatalf("own/chain lost after RebuildManifest: %+v, %v; want ErrDamaged", got, err)
+	}
+}
+
+// TestDurablePresentWithoutManifest checks DurablePresent while the
+// manifest is damaged in both copies: it lists, in sorted order, the
+// durable files of which a copy is present, a file missing in both copies
+// left out and the manifest itself never listed, as RebuildManifest would
+// name them, and it writes nothing, the manifest staying damaged. Accepting
+// the folder reads it to find the own files then (the M2 slice 4 plan's
+// 4.8 step 7, from its step7 prototype).
+// Break it by: in DurablePresent, return the names the manifest lists.
+func TestDurablePresentWithoutManifest(t *testing.T) {
+	d, root := openTest(t)
+	saveAll(t, d)
+	mp := statePath(root, manifestName)
+	damage(t, mp)
+	damage(t, mp+secondSuffix)
+	removeBoth(t, root, anchorsName)
+	d = reopen(t, root)
+	got, err := d.DurablePresent()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want []string
+	for _, c := range durableCases() {
+		if c.name != anchorsName {
+			want = append(want, c.name)
+		}
+	}
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("DurablePresent beside a damaged manifest gives %q, want %q", got, want)
+	}
+	if _, err := reopen(t, root).LoadManifest(); !errors.Is(err, ErrDamaged) {
+		t.Fatalf("LoadManifest after DurablePresent: %v, want ErrDamaged", err)
 	}
 }
 

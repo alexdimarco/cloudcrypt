@@ -11,7 +11,6 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
@@ -161,12 +160,28 @@ func (s *Snapshot) appendBlocks(blocks [][]byte, nodes []uint32) error {
 // Finish derives every node once from its rows, largest first, places the
 // folders (3.3 steps 7 to 9) and returns the snapshot, whose overlay is
 // empty. refused is the refused-version map and release the release set
-// (M2 design 3.1), of orphan roots (Root); neither is kept by reference. b
-// is then spent. An error from the Store wraps ErrStore. A refused-version
-// map holding a refused version recorded under the root node, which is no
-// record's node (F-125), or a base list no decoded record holds is refused
-// with ErrEntry (checkRefused), and b is not spent.
+// (M2 design 3.1), of orphan roots (Root), in the mode "only these": the
+// roots it names are released. refused is copied; release is kept by
+// reference, never changed, so the caller, which must not change it either,
+// and the snapshot share one copy (the main Claude session's decision G1 of
+// 2026-12-15). b is then spent. An error from the Store wraps ErrStore. A
+// refused-version map holding a refused version recorded under the root
+// node, which is no record's node (F-125), or a base list no decoded record
+// holds is refused with ErrEntry (checkRefused), and b is not spent.
 func (b *Builder) Finish(refused map[format.VersionID]Refused, release map[Root]bool) (*Snapshot, error) {
+	return b.finish(refused, release, false)
+}
+
+// FinishAllBut is Finish with the release set in its other mode, "every
+// orphan root but these" (Input.ReleaseAllBut): every orphan root is
+// released but those held names. held is kept by reference, as Finish
+// keeps its release set.
+func (b *Builder) FinishAllBut(refused map[format.VersionID]Refused, held map[Root]bool) (*Snapshot, error) {
+	return b.finish(refused, held, true)
+}
+
+// finish is Finish and FinishAllBut.
+func (b *Builder) finish(refused map[format.VersionID]Refused, release map[Root]bool, allBut bool) (*Snapshot, error) {
 	if b.spent || b.err != nil {
 		return nil, cmp.Or(b.err, errSpent)
 	}
@@ -225,7 +240,7 @@ func (b *Builder) Finish(refused map[format.VersionID]Refused, release map[Root]
 			s.maxRaise = sr.level
 		}
 	}
-	s.small.release = maps.Clone(release)
+	s.small.release, s.small.releaseAllBut = release, allBut
 	// The deleted nodes that nothing in memory needs leave the node table
 	// before the placement (layout section 8, cut 3).
 	s.evictBuilt()

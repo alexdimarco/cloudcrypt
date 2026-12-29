@@ -50,7 +50,12 @@ type Store interface {
 	// the same bytes is success (F-156); one with other bytes gives
 	// ErrNameTaken and is left as it is. Where the kind's folder that
 	// readers use is missing and a case variant or a link stands in its
-	// place, PutNew writes nothing and gives ErrLayout (proposed F-198).
+	// place, PutNew writes nothing and gives ErrLayout (proposed F-198). A
+	// store may tell a case variant, or an entry of another name that its
+	// disk takes for the folder, from the folder only at its layout check
+	// (LayoutChecker), and write in it before that check and after, as
+	// Folder does on a disk that ignores letter case: the engine, which asks
+	// the check, then writes nothing in that folder.
 	PutNew(ctx context.Context, kind Kind, name string, r io.Reader) error
 }
 
@@ -86,7 +91,7 @@ func (k Kind) folder() (dir string, sharded, ok bool) {
 	return "", false, false
 }
 
-// Item is one file that List found.
+// Item is one file that List or ListEach found.
 type Item struct {
 	Name    string    // relative to the kind's folder, as Store's names are
 	Size    int64     // in bytes, when listed
@@ -102,6 +107,55 @@ type ShardTimer interface {
 	// its name. A kind folder that does not exist yet has no shard. KindKey
 	// has no shard folders and gives ErrBadName.
 	ShardTimes(ctx context.Context, kind Kind) (map[string]time.Time, error)
+
+	// ShardTimesEach calls fn with the name and the modification time of
+	// each shard folder that ShardTimes would return, one at a time, so
+	// that its caller never holds every folder's time: a writer of the
+	// vault folder can make any number of shard folders (F-017), and then
+	// costs the caller time, not memory (the slice 4 plan's 3.2 step 2 and
+	// its notes). The folders come in no promised order. fn is never called
+	// concurrently. ctx is checked before each folder, and when it has
+	// ended ShardTimesEach returns ctx.Err() as it is; an error from fn
+	// stops it at once, and it returns that error as it is. Any other error
+	// is the store's, as ShardTimes's errors are. A folder that changes
+	// while it is read gives a listing of no single moment, as List's does.
+	ShardTimesEach(ctx context.Context, kind Kind, fn func(shard string, t time.Time) error) error
+}
+
+// BatchLister is an optional interface of a Store that hands a listing over
+// in batches, so that its caller never holds the whole listing of a folder:
+// a keys/ that someone filled with very many files then costs the caller
+// time, not memory (the slice 4 plan, section 2.6 and residual R8). Folder
+// implements it.
+type BatchLister interface {
+	// ListEach calls fn with the files that List would return for kind and
+	// shard, a batch at a time: the same files, found by the same rules
+	// (F-016, F-017, F-236), each with its size and modification time. A
+	// folder that does not exist yet hands over nothing. A caller may rely
+	// on what follows, and on nothing more.
+	//
+	// Each batch holds at least one item and at most the store's batch
+	// size, 1,024 for Folder. fn is called with one batch at a time, never
+	// concurrently, and the slice is valid only until fn returns: ListEach
+	// may reuse it for the next batch, so fn copies the items it keeps.
+	//
+	// The items come in no promised order: in the order the store reads
+	// them, which need not be name order and may differ from one listing
+	// to the next. A caller that needs an order sorts what it keeps.
+	//
+	// A kind or shard that List refuses gives ErrBadName before fn is
+	// called. ctx is checked before each batch is read, and when it has
+	// ended ListEach returns ctx.Err() as it is. An error from fn stops the
+	// listing at once, and ListEach returns that error as it is. Any other
+	// error is the store's, as List's errors are. After any error, the
+	// batches already handed over are only part of the listing: a file
+	// missing from them may still be in the folder.
+	//
+	// A folder that changes while it is read, as while List reads it, gives
+	// a listing of no single moment: a file added, removed or renamed
+	// meanwhile may be handed over or not, and a name removed and made
+	// again may be handed over twice.
+	ListEach(ctx context.Context, kind Kind, shard string, fn func([]Item) error) error
 }
 
 // Errors the store returns. Callers test them with errors.Is.
@@ -139,8 +193,9 @@ var (
 	// holds no real folder named exactly keys, packs or log, as the file
 	// needs, while an entry whose name differs from it only in letter case,
 	// a link of that name, or an entry of that name that is not a folder
-	// stands where it would be (proposed F-198). Nothing is written until
-	// the vault folder is put right. CheckLayout reports the same.
+	// stands where it would be (proposed F-198); PutNew writes nothing when
+	// it gives it. CheckLayout reports the same, and also an entry of
+	// another name that the disk takes for the folder.
 	ErrLayout = errors.New("the vault folder's keys/, packs/ or log/ is not a real folder of exactly that name")
 )
 
@@ -148,13 +203,22 @@ var (
 // whether the vault folder breaks proposed F-198: where keys/, packs/ or
 // log/ would be, the vault folder holds no real folder of exactly that name
 // but a link of that name, an entry whose name differs from it only in
-// letter case, or an entry of that name that is not a folder. CheckLayout
+// letter case, an entry of that name that is not a folder, or, on a disk
+// that takes one for the folder, an entry of another name. CheckLayout
 // returns nil when nothing stands in the place of any of the three, or an
 // error that satisfies errors.Is(err, ErrLayout) and names, for each of the
 // three, the entry standing in its place (the first one found, if there are
-// several). A kind folder that does not exist yet is not an error. The engine
-// asks it when it opens a vault (design M2 5.2 step 1), so the person is
-// told why a vault waits, rather than shown one that waits for ever.
+// several); Folder's joins one *LayoutError for each, which says which
+// folder it is. A kind folder that does not exist yet is not an error. The engine
+// asks it at the start of each Open, refresh, Unlock and Create (design M2
+// 5.2 step 1; the slice 4 plan's 3.2 step 0 and Q30), so the person is told
+// why a vault waits, rather than shown one that waits for ever. On a disk
+// that ignores letter case, it is where Folder finds a case variant that
+// stands in a folder's place, or an entry of another name that the disk
+// takes for the folder, which Folder's other calls, looking up only the
+// exact name, take for the folder, before the check names it and after:
+// the engine, which the check tells, then sets that folder aside or
+// refuses.
 type LayoutChecker interface {
 	CheckLayout(ctx context.Context) error
 }

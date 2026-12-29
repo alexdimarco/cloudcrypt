@@ -12,6 +12,7 @@ import (
 	"cmp"
 	"encoding/hex"
 	"fmt"
+	"hash/maphash"
 	"io"
 	"slices"
 	"strings"
@@ -362,6 +363,144 @@ func (s *Snapshot) Orphans() []Orphan {
 		return cmp.Or(bytes.Compare(a.Node[:], b.Node[:]), bytes.Compare(a.Version[:], b.Version[:]))
 	})
 	return out
+}
+
+// OrphanRootsAfter returns the orphan roots (F-207) that come after after,
+// at most n of them, in ascending byte order of node id and then of the
+// parent id that holds each back, and how many orphan roots the snapshot
+// holds in all: each root once by the name the release set gives it
+// (Root), released or not, a node's own and each of its conflict copies'
+// (condition M2R-2), two that one parent id holds back being one root, the
+// roots Orphans lists. A nil after starts at the first root. It reads every
+// node row once and holds at most n roots besides its answer, so a caller
+// can count the roots, and page through them, with memory for one page:
+// the engine's orphan clock keeps a bounded share of them and counts the
+// rest (the M2 slice 4 plan's S4-10 and its sub-step 8).
+func (s *Snapshot) OrphanRootsAfter(after *Root, n int) ([]Root, int) {
+	var h []Root // a heap of the least roots after after, the greatest on top
+	total := 0
+	var mine []Root
+	for r := uint32(rowRecovered + 1); r < s.nodes.len(); r++ {
+		mine = s.rootsOf(r, mine[:0])
+		for _, rt := range mine {
+			total++
+			switch {
+			case n <= 0, after != nil && compareRoots(rt, *after) <= 0:
+			case len(h) < n:
+				h = append(h, rt)
+				rootsUp(h, len(h)-1)
+			case compareRoots(rt, h[0]) < 0:
+				h[0] = rt
+				rootsDown(h, 0)
+			}
+		}
+	}
+	slices.SortFunc(h, compareRoots)
+	return h, total
+}
+
+// OrphanRootFingerprints appends to out the fingerprint under seed
+// (Root.Fingerprint) of each orphan root (F-207) the snapshot holds, each
+// root once by the name the release set gives it, released or not, the
+// roots OrphanRootsAfter counts and IsOrphanRoot reports, and returns out
+// with what it appended in ascending order, so that the answer depends on
+// the roots and the seed alone, not on row numbers. It reads every node row
+// once, as one count of OrphanRootsAfter does, with no paging, and holds
+// nothing besides out and the roots of one node: the engine's orphan clock
+// keeps so the roots of the tree it last read, 8 bytes a root, and not that
+// tree (the main Claude session's decision J80 of 2026-12-26). Out made
+// with room for the count, OrphanRootsAfter(nil, 0)'s, it allocates only
+// what that count does: a node's conflict copies, where a missing parent
+// places one of its heads (rootsOf).
+func (s *Snapshot) OrphanRootFingerprints(seed maphash.Seed, out []uint64) []uint64 {
+	from := len(out)
+	var mine []Root
+	for r := uint32(rowRecovered + 1); r < s.nodes.len(); r++ {
+		mine = s.rootsOf(r, mine[:0])
+		for _, rt := range mine {
+			out = append(out, rt.Fingerprint(seed))
+		}
+	}
+	slices.Sort(out[from:])
+	return out
+}
+
+// IsOrphanRoot reports whether rt names one of the snapshot's orphan roots
+// (F-207), released or not, as OrphanRootsAfter and Orphans give them. It
+// reads the row of rt's node alone, and allocates only to find the
+// conflict copies of a node that a missing parent places one of.
+func (s *Snapshot) IsOrphanRoot(rt Root) bool {
+	r, ok := s.nodeRowOf(rt.Node)
+	var mine [4]Root
+	return ok && slices.Contains(s.rootsOf(r, mine[:0]), rt)
+}
+
+// rootsOf appends to out the orphan roots of node row r, each once: its
+// own, when the row is one (Orphans), and those of its conflict copies that
+// a parent id naming a node with no version, or one whose kind is not known
+// yet, places (step 8's case 3; copyView), two that one parent id holds
+// back being one root. It finds a node's copies, which reading its heads
+// allocates for, only when a head of it is placed so.
+func (s *Snapshot) rootsOf(r uint32, out []Root) []Root {
+	n := s.nodes.at(r)
+	if n.flags&nfOrphan != 0 {
+		out = append(out, s.rootOf(r))
+	}
+	if n.nheads < 2 || !s.headPlacedByMissing(r) {
+		return out
+	}
+	for _, h := range s.copiesOf(r) {
+		hr := s.heads.at(h)
+		if s.parentCase(r, hr.parent) != caseOrphan {
+			continue
+		}
+		if rt := (Root{Node: n.id, Missing: s.nodes.at(hr.parent).id}); !slices.Contains(out, rt) {
+			out = append(out, rt)
+		}
+	}
+	return out
+}
+
+// headPlacedByMissing reports whether a head row of node row r is placed by
+// a parent id that names a node with no version, or one whose kind is not
+// known yet (step 8's case 3), as a conflict copy that is an orphan root is.
+func (s *Snapshot) headPlacedByMissing(r uint32) bool {
+	for h := s.nodes.at(r).head; h != 0; h = s.heads.at(h).next {
+		if s.parentCase(r, s.heads.at(h).parent) == caseOrphan {
+			return true
+		}
+	}
+	return false
+}
+
+// rootsUp and rootsDown keep h a heap of roots whose greatest, by
+// compareRoots, is at h[0], after h[i] was added at its end, or replaced.
+func rootsUp(h []Root, i int) {
+	for i > 0 {
+		p := (i - 1) / 2
+		if compareRoots(h[p], h[i]) >= 0 {
+			return
+		}
+		h[p], h[i] = h[i], h[p]
+		i = p
+	}
+}
+
+func rootsDown(h []Root, i int) {
+	for {
+		c := 2*i + 1
+		if c >= len(h) {
+			return
+		}
+		if c+1 < len(h) && compareRoots(h[c+1], h[c]) > 0 {
+			c++
+		}
+		if compareRoots(h[i], h[c]) >= 0 {
+			return
+		}
+		h[i], h[c] = h[c], h[i]
+		i = c
+	}
 }
 
 // Canonical writes the tree listing of F-211 to w: for each conflict head a

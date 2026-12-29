@@ -11,7 +11,7 @@ import (
 	"cmp"
 	"fmt"
 	"iter"
-	"maps"
+	"math/bits"
 	"slices"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
@@ -28,7 +28,8 @@ import (
 // and the new ones; the deleted folders on the way up from their old and
 // new placements whose kept state changes; the children of a node whose
 // kind, or whether it is unknown (F-206), changed; the nodes one of whose
-// orphan roots the release set names or no longer names; the members of
+// orphan roots the release state releases or no longer releases, in either
+// of its modes; the members of
 // every cycle a changed edge closes or opened; and the nodes below a
 // folder whose status (shown or waiting) changed. It
 // names again the folders that gain, lose or change a shown child. For any
@@ -92,8 +93,17 @@ type incPlacer struct {
 	prev, s *Snapshot
 	// d holds the node rows derived again, and the rows the merge added.
 	d map[uint32]bool
-	// region holds the rows whose steps 7 and 8 run again.
-	region map[uint32]*rspot
+	// region holds the rows whose steps 7 and 8 run again, each with the
+	// number of its result in spots, in the order the rows joined; spots
+	// holds the results in blocks that never move (spotPlace), so that a
+	// result's pointer stays good while the region grows. A map of 8-byte
+	// entries and results in blocks replace a map of 16-byte entries and a
+	// result allocated for each row, which held 9.3 MiB at the 200,000 rows
+	// of the release merge of the memory benchmark's orphans case (the
+	// orphans profile's finding E1; the main Claude session's decision J79
+	// of 2026-12-26).
+	region map[uint32]uint32
+	spots  [][]rspot
 	// cand holds the deleted folders whose kept state may change, and
 	// kept those of them kept for their children (step 7).
 	cand, kept map[uint32]bool
@@ -106,12 +116,18 @@ type incPlacer struct {
 	// showed in Recovered, by the parent row their placement names, for
 	// childrenPrev; waitsIn indexes the waiting rows that are not orphan
 	// roots by the row they wait in, for statuses. Each is built when
-	// first needed, reading its list once, so that a call reads each list
-	// once however many rows it asks about (findings
+	// first needed, reading its list once, so that a call reads prev.waits
+	// at most twice, once for each of its two indexes, and the rows shown
+	// in Recovered once, however many rows it asks about (findings
 	// equivalence/waits-multi-scan-quadratic and
-	// hostile/placement-scans-waits).
-	waitsPlaced, waitsIn, recPlaced keyedRows
-	waitsIndexed, recIndexed        bool
+	// hostile/placement-scans-waits), and builds no index it does not read:
+	// one function built both indexes of the waiting rows in one reading,
+	// and the release merge of the orphans case held 1.67 MiB of
+	// waitsPlaced, which nothing read (finding D4; decision J79; note
+	// waits-index-comment-reads-twice of the review of the orphans
+	// placement, decision J80).
+	waitsPlaced, waitsIn, recPlaced      keyedRows
+	placedIndexed, inIndexed, recIndexed bool
 	// near indexes the nodes of prev.multi that the call did not derive
 	// again and that are live in s, by the parent row of each of their
 	// heads with a placement; copyParents holds, for each of them that a
@@ -205,10 +221,10 @@ func delFolder(x *Snapshot, r uint32) bool {
 // from prev by deriving the node rows in derived again (steps 1 to 6) and
 // adding the rows from prev's count on, so that s's node rows, folder
 // index, recShown, waits and multi are those place would give. It returns
-// the node rows whose placement fields it changed.
-func (s *Snapshot) placeIncremental(prev *Snapshot, derived map[uint32]bool) map[uint32]bool {
+// the node rows whose placement fields it changed, in ascending order.
+func (s *Snapshot) placeIncremental(prev *Snapshot, derived map[uint32]bool) []uint32 {
 	p := &incPlacer{
-		prev: prev, s: s, d: make(map[uint32]bool, len(derived)), region: make(map[uint32]*rspot),
+		prev: prev, s: s, d: make(map[uint32]bool, len(derived)), region: make(map[uint32]uint32),
 		cand: make(map[uint32]bool), kept: make(map[uint32]bool), status: make(map[uint32]uint8),
 	}
 	for r := range derived {
@@ -426,7 +442,7 @@ func (p *incPlacer) childrenPrev(x uint32, fn func(y uint32) bool) {
 			return
 		}
 	}
-	p.indexWaits()
+	p.indexWaitsPlaced()
 	for y := range p.waitsPlaced.of(x) {
 		visit(y)
 		if !fn(y) {
@@ -475,22 +491,33 @@ func (p *incPlacer) prevRecovered() iter.Seq[uint32] {
 	}
 }
 
-// indexWaits builds waitsPlaced and waitsIn, reading prev.waits once.
-func (p *incPlacer) indexWaits() {
-	if p.waitsIndexed {
+// indexWaitsPlaced builds waitsPlaced, reading prev.waits once.
+func (p *incPlacer) indexWaitsPlaced() {
+	if p.placedIndexed {
 		return
 	}
-	p.waitsIndexed = true
+	p.placedIndexed = true
 	prev := p.prev
 	for y := range p.prevWaits() {
 		if pv, ok := prev.placementOf(y); ok {
 			p.waitsPlaced.add(pv.parent, y)
 		}
+	}
+	p.waitsPlaced.sort(false)
+}
+
+// indexWaitsIn builds waitsIn, reading prev.waits once.
+func (p *incPlacer) indexWaitsIn() {
+	if p.inIndexed {
+		return
+	}
+	p.inIndexed = true
+	prev := p.prev
+	for y := range p.prevWaits() {
 		if n := prev.nodes.at(y); n.flags&nfOrphan == 0 {
 			p.waitsIn.add(n.rparent, y)
 		}
 	}
-	p.waitsPlaced.sort(false)
 	p.waitsIn.sort(false)
 }
 
@@ -510,16 +537,73 @@ func (p *incPlacer) indexRecovered() {
 	p.recPlaced.sort(false)
 }
 
+// The blocks of the region's results (incPlacer.spots): the first two hold
+// spotFirst results each, each block after them twice as many as the one
+// before, up to spotBlock, and every later block spotBlock. So the room
+// they keep past the region's rows is less than spotFirst results while
+// the region holds fewer rows, less than the region's rows while the
+// blocks grow, and less than spotBlock results after; and a merge whose
+// region holds a few rows allocates spotFirst results, not a block of
+// spotBlock, as finding E1's fix asks: with blocks of 1,024 results from
+// the first, the placement of a merge that releases one root allocated
+// 62,272 bytes, against 37,792 with these blocks and 37,888 with a result
+// allocated for each row (TestReleaseModeSwitchAllocation). A first block
+// of 16 results allocated 38,080 there, and 176 to 384 bytes more than a
+// result for each row in seven of the nine merges of one record of the
+// review's probe; with a first block of 4 those merges allocate no more
+// than a result for each row did, but a file put into the root beside
+// 2,000 orphan roots, up to 64 bytes more in the highest of three runs
+// (finding small-merges-allocate-more of the review of the orphans
+// placement; the main Claude session's decision J80 of 2026-12-26)
+// [measured: the probe on 5e12f67 and on this code, the least of 20
+// merges a run, three runs each, darwin/arm64, Go 1.26.0].
+const (
+	spotFirstLog = 2  // spotFirst is 1 << spotFirstLog
+	spotBlockLog = 10 // spotBlock is 1 << spotBlockLog
+	spotFirst    = 1 << spotFirstLog
+	spotBlock    = 1 << spotBlockLog
+)
+
+// spotPlace returns the block of the region's result number i, counted
+// from 0, and its place in that block.
+func spotPlace(i uint32) (block, at uint32) {
+	switch {
+	case i < spotFirst:
+		return 0, i
+	case i < spotBlock:
+		k := uint32(bits.Len32(i)) - 1 // 1<<k <= i < 2<<k: the block's first result and its size
+		return k - spotFirstLog + 1, i - 1<<k
+	}
+	return i>>spotBlockLog + spotBlockLog - spotFirstLog, i & (spotBlock - 1)
+}
+
+// spot returns region row y's result, and whether y is in the region.
+func (p *incPlacer) spot(y uint32) (*rspot, bool) {
+	i, ok := p.region[y]
+	if !ok {
+		return nil, false
+	}
+	b, at := spotPlace(i)
+	return &p.spots[b][at], true
+}
+
 // join adds node row y to the region, with how steps 7 and 8 place it in
 // s before cycles are cut, and returns its result.
 func (p *incPlacer) join(y uint32) *rspot {
-	if rs, ok := p.region[y]; ok {
+	if rs, ok := p.spot(y); ok {
 		return rs
 	}
 	visit(y)
 	s := p.s
-	rs := &rspot{}
-	p.region[y] = rs
+	i := uint32(len(p.region))
+	b, at := spotPlace(i)
+	if at == 0 {
+		// A block starts: of spotFirst results first, then of as many as
+		// the blocks before it hold, up to spotBlock.
+		p.spots = append(p.spots, make([]rspot, min(max(i, spotFirst), spotBlock)))
+	}
+	rs := &p.spots[b][at]
+	p.region[y] = i
 	n := s.nodes.at(y)
 	rs.kept = delFolder(s, y) && p.keptNew(y)
 	if st0(n) != StateLive && !rs.kept {
@@ -565,18 +649,52 @@ func (p *incPlacer) parentChanges() {
 }
 
 // releases adds to the region the rows of the nodes one of whose orphan
-// roots the release set names or no longer names.
+// roots the release state releases or no longer releases (the main Claude
+// session's decision G1 of 2026-12-15). In one mode, those are roots that
+// one of the two sets names: a pass over each set, sorting neither, finds
+// those whose release changed, which it joins in the order of compareRoots,
+// so that what it does never depends on a map's order. When the mode
+// changed, any orphan root of prev may have changed: it walks prev's node
+// rows, as OrphanRootsAfter does, and joins each row one of whose roots
+// changed, building no set of them. A row the merge derived again, or
+// added, is in the region already, and a root that prev does not hold is
+// one of those rows', or of a child's of a node whose kind or whether it is
+// unknown changed (parentChanges).
 func (p *incPlacer) releases() {
 	prev, s := p.prev, p.s
-	for _, rel := range []map[Root]bool{prev.small.release, s.small.release} {
-		for _, rt := range slices.SortedFunc(maps.Keys(rel), compareRoots) {
-			if prev.small.release[rt] == s.small.release[rt] {
+	if prev.small.releaseAllBut != s.small.releaseAllBut {
+		var mine []Root
+		for r := uint32(rowRecovered + 1); r < prev.nodes.len(); r++ {
+			if p.d[r] {
 				continue
 			}
-			p.copies = true
-			if r, ok := s.nodeRowOf(rt.Node); ok {
-				p.join(r)
+			mine = prev.rootsOf(r, mine[:0])
+			for _, rt := range mine {
+				if prev.releases(rt) != s.releases(rt) {
+					p.copies = true
+					p.join(r)
+					break
+				}
 			}
+		}
+		return
+	}
+	var changed []Root
+	for rt := range prev.small.release {
+		if prev.releases(rt) != s.releases(rt) {
+			changed = append(changed, rt)
+		}
+	}
+	for rt := range s.small.release {
+		if _, both := prev.small.release[rt]; !both && prev.releases(rt) != s.releases(rt) {
+			changed = append(changed, rt)
+		}
+	}
+	slices.SortFunc(changed, compareRoots)
+	for _, rt := range changed {
+		p.copies = true
+		if r, ok := s.nodeRowOf(rt.Node); ok {
+			p.join(r)
 		}
 	}
 }
@@ -590,7 +708,7 @@ func compareRoots(a, b Root) int {
 // cur returns row x's result in s before statuses: the region's, or what
 // prev stored, which is s's for a row outside the region.
 func (p *incPlacer) cur(x uint32) spot {
-	if rs, ok := p.region[x]; ok {
+	if rs, ok := p.spot(x); ok {
 		return rs.spot
 	}
 	return p.s.spotOf(x)
@@ -635,7 +753,7 @@ func (p *incPlacer) cycles() {
 	}
 	cur := cycleWalk{edge: newEdge, hint: len(p.region)}
 	for _, y := range sortedRows(p.region) {
-		if p.region[y].how != howFolder {
+		if rs, _ := p.spot(y); rs.how != howFolder {
 			continue
 		}
 		cyc := cur.from(y)
@@ -730,7 +848,7 @@ func (p *incPlacer) statusOf(x uint32) uint8 {
 		if steps > p.s.nodes.len() {
 			panic(fmt.Sprintf("tree: incremental placement: the edges above node row %d form a cycle", x))
 		}
-		if rs, ok := p.region[x]; ok && rs.statusSet {
+		if rs, ok := p.spot(x); ok && rs.statusSet {
 			st = rs.status
 			break
 		}
@@ -759,7 +877,7 @@ func (p *incPlacer) statusOf(x uint32) uint8 {
 		break
 	}
 	for _, y := range path {
-		if rs, ok := p.region[y]; ok {
+		if rs, ok := p.spot(y); ok {
 			rs.status, rs.statusSet = st, true
 		} else {
 			p.status[y] = st
@@ -802,7 +920,7 @@ func (p *incPlacer) statuses() {
 			// that the call builds once (findings
 			// equivalence/waits-multi-scan-quadratic and
 			// hostile/placement-scans-waits).
-			p.indexWaits()
+			p.indexWaitsIn()
 			kids = slices.AppendSeq(kids, p.waitsIn.of(f))
 		}
 		for _, y := range kids {
@@ -823,15 +941,22 @@ func (p *incPlacer) statuses() {
 // shown children changed: each row's state, rendered parent, suffix and
 // placement flags, the folder index's entries, recShown, waits and multi,
 // and Recovered's name when the names shown in the root changed (finding
-// hostile/recovered-name-per-stat). It returns the rows it changed.
-func (p *incPlacer) write() map[uint32]bool {
+// hostile/recovered-name-per-stat). It returns the rows it changed, in
+// ascending order: a slice of them, made at its own length, in place of a
+// map, which held 2.29 MiB at the 200,000 rows of the orphans case's
+// release merge where the slice holds 0.77 (finding D2; decision J79).
+func (p *incPlacer) write() []uint32 {
 	prev, s := p.prev, p.s
 	rows := sortedRows(p.region)
 	var removes []folderEntry
 	adds := make([]folderEntry, 0, len(rows))
-	touched := make(map[uint32]bool, len(rows))
+	// touched holds the folders named again, few beside the region's rows,
+	// so it is made with no room for a row each, which held 2.27 MiB at
+	// the 200,000 rows of the orphans case's release merge for the two
+	// folders it named again (finding D5; decision J79).
+	touched := make(map[uint32]bool)
 	for _, y := range rows {
-		rs := p.region[y]
+		rs, _ := p.spot(y)
 		n := s.nodes.at(y)
 		how, why := rs.how, rs.why
 		if rs.cut {
@@ -899,7 +1024,7 @@ func (p *incPlacer) write() map[uint32]bool {
 			if (k == 0) != (was == 0) {
 				moved = append(moved, e)
 			}
-			if rs, ok := p.region[e.node]; ok {
+			if rs, ok := p.spot(e.node); ok {
 				rs.suffix = k
 			} else if k != was {
 				suffixes[e.node] = k
@@ -909,19 +1034,32 @@ func (p *incPlacer) write() map[uint32]bool {
 	slices.SortFunc(moved, s.folderEntryCompare)
 	s.folders.apply(moved, nil, s.folderEntryCompare)
 
-	written := make(map[uint32]bool, len(rows))
+	changed := func(y uint32) (*rspot, bool) {
+		rs, _ := p.spot(y)
+		n := s.nodes.at(y)
+		return rs, n.flags != rs.flags || n.rparent != rs.rparent || n.suffix != rs.suffix
+	}
+	nw := len(suffixes)
 	for _, y := range rows {
-		rs := p.region[y]
-		if n := s.nodes.at(y); n.flags != rs.flags || n.rparent != rs.rparent || n.suffix != rs.suffix {
+		if _, ok := changed(y); ok {
+			nw++
+		}
+	}
+	// The rows whose suffix alone changed are outside the region, so none
+	// is written twice.
+	written := make([]uint32, 0, nw)
+	for _, y := range rows {
+		if rs, ok := changed(y); ok {
 			m := s.nodes.mut(y)
 			m.flags, m.rparent, m.suffix = rs.flags, rs.rparent, rs.suffix
-			written[y] = true
+			written = append(written, y)
 		}
 	}
 	for _, y := range sortedRows(suffixes) {
 		s.nodes.mut(y).suffix = suffixes[y]
-		written[y] = true
+		written = append(written, y)
 	}
+	slices.Sort(written)
 	slices.SortFunc(moved, s.folderEntryCompare)
 	s.folders.apply(nil, moved, s.folderEntryCompare)
 	if touched[rowRoot] {
@@ -939,33 +1077,46 @@ func (p *incPlacer) write() map[uint32]bool {
 // head counts.
 func (p *incPlacer) lists() {
 	s := p.s
-	update := func(list []uint32, rows map[uint32]bool, in func(r uint32) bool) []uint32 {
-		changed := false
-		for r := range rows {
-			_, has := slices.BinarySearch(list, r)
-			if has != in(r) {
-				changed = true
-				break
-			}
+	s.waits = updateList(s.waits, p.region, func(r uint32) bool { return s.nodes.at(r).flags&nfWaits != 0 })
+	s.multi = updateList(s.multi, p.d, func(r uint32) bool { return s.nodes.at(r).nheads >= 2 })
+}
+
+// updateList returns list, a sorted list of node rows, with each row of
+// rows in it when in says so and out of it otherwise: list itself when no
+// row changes, or else a new list made at its own length. It reads the
+// keys of rows where they are, so that lists passes it the region itself:
+// a copy of the region as a map held 2.34 MiB at the 200,000 rows of the
+// orphans case's release merge (finding D1); and the new list holds no
+// array of the old one's length: the copy it was cut down from kept
+// 200,000 slots for 2 rows in that merge's snapshot, 0.77 MiB, until its
+// waiting rows next changed (finding D6; decision J79).
+func updateList[V any](list []uint32, rows map[uint32]V, in func(r uint32) bool) []uint32 {
+	n, changed := len(list), false
+	for r := range rows {
+		_, has := slices.BinarySearch(list, r)
+		switch now := in(r); {
+		case has && !now:
+			n, changed = n-1, true
+		case !has && now:
+			n, changed = n+1, true
 		}
-		if !changed {
-			return list
-		}
-		out := slices.DeleteFunc(slices.Clone(list), func(r uint32) bool { return rows[r] })
-		for r := range rows {
-			if in(r) {
-				out = append(out, r)
-			}
-		}
-		slices.Sort(out)
-		return slices.Clip(out)
 	}
-	region := make(map[uint32]bool, len(p.region))
-	for r := range p.region {
-		region[r] = true
+	if !changed {
+		return list
 	}
-	s.waits = update(s.waits, region, func(r uint32) bool { return s.nodes.at(r).flags&nfWaits != 0 })
-	s.multi = update(s.multi, p.d, func(r uint32) bool { return s.nodes.at(r).nheads >= 2 })
+	out := make([]uint32, 0, n)
+	for _, r := range list {
+		if _, ok := rows[r]; !ok {
+			out = append(out, r)
+		}
+	}
+	for r := range rows {
+		if in(r) {
+			out = append(out, r)
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 // recovered finds recShown again: whether a node or a conflict copy shows

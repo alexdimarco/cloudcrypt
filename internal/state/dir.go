@@ -7,7 +7,9 @@
 package state
 
 import (
+	"bufio"
 	"bytes"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -55,10 +57,18 @@ const (
 	folderMode = 0o700
 )
 
-// writeFileAtomic writes every state file but the cache and the logs. It
-// is a package var so a test can stop a write between the temporary file
-// and the rename, as a crash would (TestCrashBeforeRenameKeepsOldFile).
+// writeFileAtomic writes every state file but the cache, the logs and the
+// durable files whose body is streamed. It is a package var so a test can
+// stop a write between the temporary file and the rename, as a crash would
+// (TestCrashBeforeRenameKeepsOldFile).
 var writeFileAtomic = platform.WriteFileAtomic
+
+// writeFileAtomicFunc writes each copy of a durable file whose body is
+// streamed, never held whole: accepted and keyfiles (saveDurableStream; the
+// main Claude session's decisions J55 of 2026-12-15 and J80 of
+// 2026-12-26). It is a package var for the same tests' faults as
+// writeFileAtomic (faultyWriter).
+var writeFileAtomicFunc = platform.WriteFileAtomicFunc
 
 // tempPrefix begins the name of each temporary file that
 // platform.WriteFileAtomicFunc makes (os.CreateTemp with ".tmp-*"). Open
@@ -450,6 +460,11 @@ func copyNewer(path string, k fileKind) (bool, error) {
 // writeTwo writes both copies of a file, <name> then <name>.2, each
 // atomically (6.1), unless either is of a newer schema.
 func (d *Dir) writeTwo(name string, k fileKind, data []byte) error {
+	return d.writeTwoWith(name, k, func(p string) error { return writeFileAtomic(p, data, fileMode) })
+}
+
+// writeTwoWith is writeTwo with each copy, at path p, written by write.
+func (d *Dir) writeTwoWith(name string, k fileKind, write func(p string) error) error {
 	p1 := d.file(name)
 	p2 := p1 + secondSuffix
 	for _, p := range []string{p1, p2} {
@@ -462,11 +477,51 @@ func (d *Dir) writeTwo(name string, k fileKind, data []byte) error {
 		}
 	}
 	for _, p := range []string{p1, p2} {
-		if err := writeFileAtomic(p, data, fileMode); err != nil {
+		if err := write(p); err != nil {
 			return fmt.Errorf("state: writing %s: %w", p, err)
 		}
 	}
 	return nil
+}
+
+// saveDurableStream is saveDurableValue for a durable file whose body body
+// writes, streamed, never held whole (the main Claude session's decision
+// J55 of 2026-12-15): body runs once into a counter, which gives the
+// body's length for the header and refuses a body over the cap of its
+// kind, before anything is written, body checking each piece as
+// checkWritten checks a file held whole (writeAcceptedBody,
+// writeKeyFilesBody); then once for each copy, written through
+// writeFileAtomicFunc between the header and the SHA-256 it hashes as it
+// goes, as writeTwo writes a copy. A run that writes another number of
+// bytes fails that copy's write, which leaves the file at its name as it
+// was. body must write the same bytes each time.
+func (d *Dir) saveDurableStream(name string, k fileKind, body func(io.Writer) error) error {
+	first := &countingWriter{max: k.maxBody(), what: name + "'s body"}
+	if err := body(first); err != nil {
+		return err
+	}
+	n := first.n
+	frame := func(w io.Writer) error {
+		sum := sha256.New()
+		out := io.MultiWriter(w, sum)
+		var h [headerSize]byte
+		putHeader(h[:], k, schemaVersion, uint64(n))
+		if _, err := out.Write(h[:]); err != nil {
+			return err
+		}
+		second := &countingWriter{w: out, max: n, what: name + "'s body"}
+		if err := body(second); err != nil {
+			return err
+		}
+		if second.n != n {
+			return fmt.Errorf("state: %s's body was %d bytes, then %d", name, n, second.n)
+		}
+		_, err := w.Write(sum.Sum(nil))
+		return err
+	}
+	return d.saveDurableWith(name, func() error {
+		return d.writeTwoWith(name, k, func(p string) error { return writeFileAtomicFunc(p, fileMode, frame) })
+	})
 }
 
 // saveDurable writes a durable file's two copies. Before the first write of
@@ -476,6 +531,11 @@ func (d *Dir) writeTwo(name string, k fileKind, data []byte) error {
 // it is, until RebuildManifest; while it is unknown (manifestKnown) nothing
 // is written.
 func (d *Dir) saveDurable(name string, k fileKind, data []byte) error {
+	return d.saveDurableWith(name, func() error { return d.writeTwo(name, k, data) })
+}
+
+// saveDurableWith is saveDurable with the two copies written by writeTwo.
+func (d *Dir) saveDurableWith(name string, writeTwo func() error) error {
 	if err := d.manifestKnown(); err != nil {
 		return err
 	}
@@ -488,7 +548,7 @@ func (d *Dir) saveDurable(name string, k fileKind, data []byte) error {
 			return err
 		}
 	}
-	if err := d.writeTwo(name, k, data); err != nil {
+	if err := writeTwo(); err != nil {
 		return err
 	}
 	return d.markWritten(name)
@@ -646,6 +706,21 @@ func (d *Dir) LoadManifest() ([]string, error) {
 	return names, nil
 }
 
+// DurablePresent lists the durable files of which a copy is present now,
+// the manifest left out, in sorted order: the names RebuildManifest would
+// write, whatever the manifest says (6.1, M2R-25). Accepting the folder reads
+// it to find the own files while the manifest is damaged and cannot name
+// them (design 7.7; the M2 slice 4 plan's 4.8 step 7). It writes
+// nothing.
+func (d *Dir) DurablePresent() ([]string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err := d.usable(false); err != nil {
+		return nil, err
+	}
+	return d.durablePresent()
+}
+
 // RebuildManifest writes a manifest that names, as written, every durable
 // file of which a copy is present now, and ends a damaged manifest. Accepting
 // the folder calls it after it has rebuilt the damaged durable files (7.7):
@@ -701,7 +776,11 @@ func (d *Dir) LoadAnchors() (*Anchors, error) {
 }
 
 // SaveAnchors writes both copies of anchors (6.1). a.VaultID must be the
-// Dir's vault id.
+// Dir's vault id. The file is encoded whole, and checkAnchors reads it
+// back before it is written: every check decodeAnchors makes, and no
+// decoded copy kept (the main Claude session's decision J80 of 2026-12-26).
+// At the keys/ flood's size, Rules C and D of the slice 4 plan's 5.4 full,
+// that copy was about 6.2 MiB beside the file.
 func (d *Dir) SaveAnchors(a *Anchors) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -714,7 +793,7 @@ func (d *Dir) SaveAnchors(a *Anchors) error {
 	if a.VaultID != d.vaultID {
 		return errors.New("state: anchors of another vault id; nothing is written")
 	}
-	return saveDurableValue(d, anchorsName, kindAnchors, func() ([]byte, error) { return encodeAnchors(a) }, decodeAnchors)
+	return saveDurableValue(d, anchorsName, kindAnchors, func() ([]byte, error) { return encodeAnchors(a) }, checkAnchors)
 }
 
 // saveDurableValue encodes a value, checks it decodes, and writes it.
@@ -739,7 +818,17 @@ func (d *Dir) LoadKeyFiles() (*KeyFiles, error) {
 	return loadDurable(d, keyFilesName, kindKeyFiles, decodeKeyFiles)
 }
 
-// SaveKeyFiles writes both copies of keyfiles (6.1).
+// SaveKeyFiles writes both copies of keyfiles (6.1), its body streamed a
+// key file at a time and never held whole, the count and each length read
+// back and each key file checked before it is written (writeKeyFilesBody,
+// saveDurableStream; the main Claude session's decision J80 of 2026-12-26,
+// as SaveAccepted since its decision J55): with Rules C and D of the slice
+// 4 plan's 5.4 full, 6 MiB of copies, one encoding held the file whole and
+// decoded it again whole to check it, a copy of every key file made, and a
+// save allocated about 37 MiB. The bytes go to each copy through one buffer
+// of at most keyFilesBuffer. The file is byte for byte what encodeKeyFiles
+// gives, and a value is refused with the error that encoding it whole and
+// reading it back gave.
 func (d *Dir) SaveKeyFiles(k *KeyFiles) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -749,8 +838,26 @@ func (d *Dir) SaveKeyFiles(k *KeyFiles) error {
 	if k == nil {
 		return errNotValue
 	}
-	return saveDurableValue(d, keyFilesName, kindKeyFiles, func() ([]byte, error) { return encodeKeyFiles(k) }, decodeKeyFiles)
+	n, err := keyFilesBody(k)
+	if err != nil {
+		return err
+	}
+	bw := bufio.NewWriterSize(nil, int(min(n, keyFilesBuffer)))
+	return d.saveDurableStream(keyFilesName, kindKeyFiles, func(w io.Writer) error {
+		bw.Reset(w)
+		if err := writeKeyFilesBody(bw, k); err != nil {
+			return err
+		}
+		return bw.Flush()
+	})
 }
+
+// keyFilesBuffer is the most bytes SaveKeyFiles' buffer holds
+// [judgement]: a body with Rules C and D full, about 6 MiB, goes to each
+// copy in about 24 writes, where 6 MiB written 4 KiB at a time took 1,536
+// writes and 1.9 s on the builder's Mac, beside other work, and in one write
+// 5 ms [measured, darwin/arm64, Go 1.26.0, 2026-12-27].
+const keyFilesBuffer = 256 << 10
 
 // LoadSeenShard loads seen/xx, the shard of the seen set whose object ids
 // begin with b (6.1 "Sharding", 6.2). A copy that holds another shard is
@@ -898,7 +1005,13 @@ func (d *Dir) LoadAccepted() (*Accepted, error) {
 	return loadDurable(d, acceptedName, kindAccepted, decodeAccepted)
 }
 
-// SaveAccepted writes both copies of accepted.
+// SaveAccepted writes both copies of accepted, its body streamed a piece
+// at a time and never held whole, each piece read back before it is
+// written (writeAcceptedBody, saveDurableStream; the main Claude session's
+// decision J55 of 2026-12-15): at the engine's cap of 32,768 versions and
+// 8,192 segments, a body of about 1.9 MiB that one encoding held whole,
+// and decoded again whole to check it, allocated about 12.0 MiB a save.
+// The file is byte for byte what encodeAccepted gives.
 func (d *Dir) SaveAccepted(a *Accepted) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -908,7 +1021,7 @@ func (d *Dir) SaveAccepted(a *Accepted) error {
 	if a == nil {
 		return errNotValue
 	}
-	return saveDurableValue(d, acceptedName, kindAccepted, func() ([]byte, error) { return encodeAccepted(a) }, decodeAccepted)
+	return d.saveDurableStream(acceptedName, kindAccepted, func(w io.Writer) error { return writeAcceptedBody(w, a) })
 }
 
 // LoadTimers loads timers, a rebuildable file of one copy (6.2). A file
@@ -958,6 +1071,74 @@ func (d *Dir) SaveTimers(t *Timers) error {
 	}
 	if err := writeFileAtomic(p, data, fileMode); err != nil {
 		return fmt.Errorf("state: writing %s: %w", timersName, err)
+	}
+	return nil
+}
+
+// decodeSentinelShardOf returns the decoder of sentinel/xx for shard b: a
+// file that holds another shard is damaged.
+func decodeSentinelShardOf(b byte) func([]byte) (*SentinelShard, error) {
+	return func(body []byte) (*SentinelShard, error) {
+		got, s, err := decodeSentinelShard(body)
+		if err == nil && got != b {
+			return nil, &DecodeError{Kind: kindSentinelShard.name(), Offset: headerSize, Reason: fmt.Sprintf("shard %02x, at the name of shard %02x", got, b)}
+		}
+		return s, err
+	}
+}
+
+// LoadSentinelShard loads sentinel/xx, the first-missing times of the rows
+// of seen shard b, a rebuildable file of one copy, as LoadTimers loads
+// timers: a file that is missing, cannot be read, is damaged, holds another
+// shard or is of an older schema loads as empty, and those clocks start
+// again; one of a newer schema is ErrNewer and is never written (6.1).
+func (d *Dir) LoadSentinelShard(b byte) (*SentinelShard, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err := d.usable(false); err != nil {
+		return nil, err
+	}
+	name := sentinelShardName(b)
+	s, err := decodeCopy(readCopy(d.file(name), kindSentinelShard), kindSentinelShard, decodeSentinelShardOf(b))
+	switch {
+	case errors.Is(err, ErrNewer):
+		return nil, fmt.Errorf("%w (%s); it is not written", err, name)
+	case err != nil:
+		return &SentinelShard{}, nil
+	}
+	return s, nil
+}
+
+// SaveSentinelShard writes sentinel/xx for shard b in one copy, atomically.
+// Every row's object id must begin with b, and the rows must be in
+// ascending order of object id.
+func (d *Dir) SaveSentinelShard(b byte, s *SentinelShard) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err := d.usable(true); err != nil {
+		return err
+	}
+	if s == nil {
+		return errNotValue
+	}
+	name := sentinelShardName(b)
+	data, err := encodeSentinelShard(b, s)
+	if err != nil {
+		return err
+	}
+	if err := checkWritten(kindSentinelShard, data, decodeSentinelShardOf(b)); err != nil {
+		return err
+	}
+	p := d.file(name)
+	newer, err := copyNewer(p, kindSentinelShard)
+	if err != nil {
+		return err
+	}
+	if newer {
+		return fmt.Errorf("%w (%s); it is not written", ErrNewer, name)
+	}
+	if err := writeFileAtomic(p, data, fileMode); err != nil {
+		return fmt.Errorf("state: writing %s: %w", name, err)
 	}
 	return nil
 }
