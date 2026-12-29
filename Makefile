@@ -12,9 +12,10 @@ FUZZTIME ?= 30s
 .PHONY: test vet fmt-check race fuzz-smoke vectors
 
 # test runs every test in the module, with no filters (design section 9).
-# Each test binary gets 30 minutes, as in CI, not go test's default of 10:
-# on 2026-12-27 the default stopped internal/engine's tests at 600 s, and
-# with 30 minutes they passed in 614 s [measured, darwin/arm64, Go 1.26.0].
+# Each test binary gets 30 minutes, as in CI on Linux and macOS (Windows
+# gets 60 there), not go test's default of 10: on 2026-12-27 the default
+# stopped internal/engine's tests at 600 s, and with 30 minutes they passed
+# in 614 s [measured, darwin/arm64, Go 1.26.0].
 test:
 	go test -timeout 30m ./...
 

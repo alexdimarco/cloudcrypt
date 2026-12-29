@@ -58,11 +58,26 @@ jobs:
     # targets the newest Go's jobs took 12 to 13 minutes on all three
     # systems, the fuzz smoke 11 to 12 of them (CI run 48384035456, commit
     # aad2637). The limit of 60 minutes is the owner's answer of 2026-12-26
-    # (the main Claude session's decision J78), above the step's 30.
-    timeout-minutes: 60
+    # (the main Claude session's decision J78), above the step's 30. On
+    # Windows the job gets 90 minutes and its test step 60 a test binary,
+    # the owner's answer of 2026-12-29 (the main Claude session's decision
+    # J88). In the first CI run of slice 4's pull request (run 52215006386,
+    # commit c759c37), internal/engine's tests stopped at the step's 30
+    # minutes on windows-latest with both Go releases. The tests that had
+    # passed took 4.3 to 4.4 times as long there as on that Mac on
+    # 2026-12-27 (commit ce363c9, the same tests), most of it in the
+    # first-sync tests, so all of them would take 36 to 45 minutes there,
+    # and a Windows job with the newest Go 50 to 60 minutes [judgement].
+    # The job's 90 leave room for the fuzz smoke after the step's 60
+    # [judgement]: the smoke took about 15 minutes on Linux and macOS in
+    # that run, which stopped before it on Windows, and 14 on Windows at 25
+    # targets (run 49389315731, commit dcbd8cb).
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 90 || 60 }}
     strategy:
       fail-fast: false
       matrix:
+        # windows-latest is named again in timeout-minutes above and in the
+        # test step's TEST_TIMEOUT below.
         os: [ubuntu-latest, macos-latest, windows-latest]
         # The oldest and the newest Go release that the Go project supports
         # (design 11.5). When that changes, change this list and the include row.
@@ -106,12 +121,15 @@ jobs:
       # plain run beside other runs stopped at the default's 600 s (the
       # main Claude session's decision J63 of 2026-12-19, note
       # ci-engine-default-timeout). A time limit, not a check; the job's
-      # timeout-minutes above still bounds the whole job.
+      # timeout-minutes above still bounds the whole job. On Windows each
+      # test binary gets 60 minutes (decision J88, the job's comment above).
       - name: Test without cgo
         id: test
+        env:
+          TEST_TIMEOUT: ${{ matrix.os == 'windows-latest' && '60m' || '30m' }}
         run: |
           set -o pipefail # the step fails with go test, not with tee
-          CGO_ENABLED=0 go test -json -count=1 -timeout 30m ./... | tee test.json
+          CGO_ENABLED=0 go test -json -count=1 -timeout "$TEST_TIMEOUT" ./... | tee test.json
 
       # Runs after failed tests too, so a skipped or missing suite is still
       # reported; the job keeps the failure of the step above.
