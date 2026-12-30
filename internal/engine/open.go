@@ -1206,6 +1206,7 @@ func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha
 	// J82 of 2026-12-27); startFirst makes one for a first sync over a
 	// cache of no segment.
 	v.startFirst()
+	listed := true
 	if _, err := v.refreshFolder(op.ctx, op.now, true, nil); err != nil {
 		// A tree built in one pass over a seen set that held a row, which
 		// met a failure of the history file, fails Open, as a failed rebuild
@@ -1215,6 +1216,19 @@ func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha
 			return nil, err
 		}
 		v.noteFailure(err)
+		listed = false
+	}
+	// Once the listing of log/ has ended, the current tag's pending own
+	// lines are resolved and own/chain is repaired, before Open publishes
+	// (resolveAtOpen; the slice 5 plan's 3.6, S5-5, S5-12 and S5-28). A
+	// listing that a failure of the history file stopped resolves nothing:
+	// the lines stay pending for the first commit's step 6 [judgement, the
+	// plan's].
+	if listed {
+		if err := v.resolveAtOpen(op.ctx, &res.facts); err != nil {
+			v.abandon()
+			return nil, err
+		}
 	}
 	// A failure of the history file that the catch-up's steps or the
 	// listing's merges met leaves the rebuild it asks for to the first

@@ -7,12 +7,15 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 
 	"github.com/alexdimarco/cloudcrypt/internal/seal"
 	"github.com/alexdimarco/cloudcrypt/internal/state"
+	"github.com/alexdimarco/cloudcrypt/internal/wire"
 )
 
 // This device's own record of the segments it seals (the slice 5 plan's
@@ -45,19 +48,80 @@ import (
 // session. A step that needs it loads it then, under the manifest's check
 // (loadOwnShard), or fails, writing nothing. The fresh tag's shard 0 is
 // held as loaded empty from the draw on, since no file can exist under a
-// tag just drawn (decision J94, point 3). The later sub-steps of slice 5
-// add the rest of the plan's 2.3 as they build what reads and changes it.
+// tag just drawn (decision J94, point 3).
+//
+// The record holds what the session resolved of the current tag's pending
+// lines, published or abandoned, at Open and in each commit's step 6, and
+// own/chain as repaired from the latest published line (resolveAtOpen,
+// resolveLines; the plan's S5-5 and S5-12): a shard or own/chain that it
+// holds so and whose save failed is marked unsaved, and the next commit's
+// step 6 saves it again before it writes anything (saveOwn; S5-28). The
+// later sub-steps of slice 5 add the rest of the plan's 2.3 as they build
+// what reads and changes it.
 type ownSession struct {
 	chain  *state.OwnChain
 	shards map[uint32]*state.OwnShard
+	// unsaved names the shards held as resolved whose save failed, and
+	// chainUnsaved says own/chain as held is not saved (saveOwn).
+	unsaved      map[uint32]bool
+	chainUnsaved bool
 }
 
 // drawn records that own/chain was saved as chain, with a tag just drawn:
 // its shard 0 is held as loaded empty, since no file can exist under that
 // tag, and no other shard (decision J94 of the main Claude session, point
-// 3).
+// 3); nothing of an earlier tag is left unsaved.
 func (o *ownSession) drawn(chain *state.OwnChain) {
 	o.chain, o.shards = chain, map[uint32]*state.OwnShard{0: {}}
+	o.unsaved, o.chainUnsaved = nil, false
+}
+
+// ownPending is a pending own line of the current tag that the record
+// holds: its own shard, its sequence number, its segment's SHA-256 and its
+// object id (F-012).
+type ownPending struct {
+	k   uint32
+	seq uint64
+	sha [32]byte
+	id  wire.ObjectID
+}
+
+// pending returns the pending lines of the current tag that the record
+// holds, in the order of their shards and lines.
+func (o *ownSession) pending() []ownPending {
+	if o == nil || o.chain == nil || o.chain.Tag == ([16]byte{}) {
+		return nil
+	}
+	var out []ownPending
+	for _, k := range slices.Sorted(maps.Keys(o.shards)) {
+		s := o.shards[k]
+		if s == nil {
+			continue
+		}
+		for _, l := range s.Lines {
+			if l.State == state.OwnPending {
+				out = append(out, ownPending{k: k, seq: l.Seq, sha: l.SHA256, id: wire.ObjectID(l.ObjectID())})
+			}
+		}
+	}
+	return out
+}
+
+// resolve records the pending line p as published or abandoned (st): a new
+// shard in the record, marked unsaved until saveOwn saves it.
+func (o *ownSession) resolve(p ownPending, st state.OwnState) {
+	s := o.shards[p.k]
+	lines := slices.Clone(s.Lines)
+	for i := range lines {
+		if lines[i].Seq == p.seq && lines[i].SHA256 == p.sha && lines[i].State == state.OwnPending {
+			lines[i].State = st
+		}
+	}
+	o.keep(p.k, &state.OwnShard{Lines: lines})
+	if o.unsaved == nil {
+		o.unsaved = map[uint32]bool{}
+	}
+	o.unsaved[p.k] = true
 }
 
 // shard returns the own shard k of the current tag as the record holds it,
@@ -144,7 +208,7 @@ func (v *Vault) nextShard(chain *state.OwnChain) (uint32, *state.OwnShard, error
 	if s, ok := v.ss.own.shard(k); ok {
 		return k, s, nil
 	}
-	s, err := v.loadOwnShard(chain.Tag, k)
+	s, err := v.loadOwnShard(chain.Tag, k, false)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -168,22 +232,39 @@ func (v *Vault) nextShard(chain *state.OwnChain) (uint32, *state.OwnShard, error
 // written loads empty, and one the manifest names written but that is
 // missing in both copies, or damaged, gives its error, a read that
 // failed, as nextShard returns it.
-func (v *Vault) loadOwnShard(tag [16]byte, k uint32) (*state.OwnShard, error) {
+//
+// At Open (atOpen), for the repair that Open's resolution makes (the
+// plan's S5-12), the loads are Open's own and are noted as loadState notes
+// them, before Open publishes anything (sessionState.note): the manifest,
+// and the shard too when it loads damaged or newer, as loadState notes any
+// own shard, so that S4-7 starts; any other error stops Open, as
+// loadState's do (design 6.3).
+func (v *Vault) loadOwnShard(tag [16]byte, k uint32, atOpen bool) (*state.OwnShard, error) {
 	name := ownShardName(tag, k)
+	note := v.noteLoad
+	if atOpen {
+		note = func(n string, err error) error { return v.ss.note(n, true, err) }
+	}
 	if _, err := v.ss.dir.LoadManifest(); err != nil {
 		if !errors.Is(err, state.ErrDamaged) && !errors.Is(err, state.ErrNewer) {
 			return nil, failed(fmt.Errorf("engine: loading the manifest of this device's state: %w", err), true)
 		}
-		if nerr := v.noteLoad("the manifest", err); nerr != nil {
+		if nerr := note("the manifest", err); nerr != nil {
 			return nil, nerr
 		}
 		return nil, fmt.Errorf("engine: %s, which may never have been written, is not loaded, since the manifest that says whether it was cannot be read (S4-7): %w", name, err)
 	}
 	s, err := v.ss.dir.LoadOwnTag(tag, k)
-	if err != nil {
-		return nil, failed(fmt.Errorf("engine: loading %s: %w", name, err), true)
+	switch {
+	case err == nil:
+		return s, nil
+	case atOpen:
+		if nerr := note(name, err); nerr != nil {
+			return nil, nerr
+		}
+		return nil, fmt.Errorf("engine: loading %s: %w", name, err)
 	}
-	return s, nil
+	return nil, failed(fmt.Errorf("engine: loading %s: %w", name, err), true)
 }
 
 // freshTag draws a device tag from src that is not all zero (F-102) and is
@@ -204,4 +285,210 @@ func freshTag(src *seal.Source, inUse [][16]byte) ([16]byte, error) {
 		fresh = id
 	}
 	return fresh, nil
+}
+
+// resolveAtOpen resolves the current tag's pending own lines once Open's
+// listing of log/ has ended, and repairs own/chain, before Open publishes
+// (the slice 5 plan's 3.6, first paragraph; S5-5, S5-12 and S5-28),
+// facts being the key-file pass's: nothing while S4-7 holds (the plan's
+// 2.4), nor while own/chain holds no tag. Until the owner answers the
+// plan's question P-35 a line is resolved on F-228 as written (the main
+// Claude session's decision J90): published only when a listing found a
+// file with its object id (foundBySession), or its correct name read
+// again now holds it (deliveredBytes); the fourth look-up of presentNow,
+// a file at its correct name that arrives, does not count (the check of
+// the plan's draft 5, C5-5). It is abandoned, its number given up, only
+// when its shard folder of log/ was listed whole, the listing can be
+// taken for the real folder (listingDoubtful) and no place that could
+// hold its segment by the sentinel's rule D1 remains (linePlace);
+// otherwise it stays pending, with no time limit. Then own/chain is
+// repaired from the latest published line, read forward (repairChain).
+// What it resolved or repaired is saved, each shard and then own/chain
+// (saveOwn): a save that fails is recorded (Status.LastStateWriteFailure)
+// and Open goes on, the record holding it as resolved, so that the next
+// commit's step 6 saves it again before it writes anything (S5-28; the
+// plan's question P-27). A load that fails stops Open, as loadState's
+// loads do (design 6.3), and one that finds S4-7 ends the resolution with
+// nothing saved, Open going on read-only and report-only (S4-7).
+func (v *Vault) resolveAtOpen(ctx context.Context, facts *keyFacts) error {
+	own := v.ss.own
+	if v.ss.durableBad || own == nil || own.chain == nil || own.chain.Tag == ([16]byte{}) {
+		return nil
+	}
+	doubtful := v.listingDoubtful(facts)
+	for _, p := range own.pending() {
+		found := v.foundBySession(p.id)
+		if !found {
+			b, err := v.deliveredBytes(ctx, p.id, nil)
+			if err != nil {
+				return err
+			}
+			found = b != nil
+		}
+		switch {
+		case found:
+			own.resolve(p, state.OwnPublished)
+		case !doubtful && v.list.unlisted[logFolders[p.id[0]]] == nil && !v.linePlace(p.id, true):
+			own.resolve(p, state.OwnAbandoned)
+		}
+	}
+	if err := v.repairChain(true); err != nil {
+		if v.ss.durableBad && (errors.Is(err, state.ErrDamaged) || errors.Is(err, state.ErrNewer)) {
+			return nil
+		}
+		return err
+	}
+	return v.saveOwn(true)
+}
+
+// listingDoubtful reports whether what the session's listings show cannot
+// be taken for the real folder, so that no pending line is abandoned on
+// it (the slice 5 plan's S5-5 and 3.6 [judgement, the plan's]): a view
+// that is report-only now (viewReportOnly, S4-7 and a state file of a
+// newer schema included), an older vault served (StopOlderVault, by the
+// key-file pass's facts), an entry standing in the place of keys/, packs/
+// or log/ (StopLayout), or S4-7.
+func (v *Vault) listingDoubtful(facts *keyFacts) bool {
+	return v.viewReportOnly() || facts != nil && facts.older != nil || v.layout.Load() || v.ss.durableBad
+}
+
+// foundBySession reports whether a listing of the session found a file
+// with the object id id (F-228 as written; the slice 5 plan's S5-5, as the
+// main Claude session's decision J90 builds it): a row of the seen set,
+// which a listing, or this session's commit once its PutNew succeeded,
+// adds only for a file read whole and hashing to it, gone rows included,
+// since such a segment reached the folder; a file the listing read at its
+// correct name and keeps by object id (listSession.named), but for an
+// entry the listing refused, which at a correct name can be a file over
+// the segment cap, kept under the name it claims before any hash; or a
+// copy the listing identified under another name (listSession.misnamed;
+// F-019, F-021), also in a folder that cannot be listed now (the main
+// Claude session's decision J91, on C5-8 (v)).
+func (v *Vault) foundBySession(id wire.ObjectID) bool {
+	if v.seen.row(id) != nil {
+		return true
+	}
+	if n := v.list.namedOf(id); n != nil && !n.class.refusal() {
+		return true
+	}
+	for _, m := range v.list.misnamed {
+		if m.id == id {
+			return true
+		}
+	}
+	return false
+}
+
+// linePlace reports whether a place that could hold the segment of object
+// id id remains by the sentinel's rule D1, as the session's listings left
+// what they know (lister.verdict's places): a file under another
+// name, not ready, whose file name begins with its object id, or a visible
+// placeholder of its name, not ready or refused (places.named); or a shard
+// folder of log/ that cannot be listed now whose name begins with its
+// shard name and is not it (lister.foldersOut). With ownFolder, at Open,
+// the places in its own shard folder of log/ are taken from the session
+// too: its file at its correct name not delivered or not ready
+// (lister.ownArriving); without, in a commit's step 6, whose own listing
+// of that folder is newer, its entries in that folder are not read.
+func (v *Vault) linePlace(id wire.ObjectID, ownFolder bool) bool {
+	l := &lister{v: v, ls: v.list, set: v.seen}
+	if ownFolder && l.ownArriving(id) {
+		return true
+	}
+	p := l.places()
+	for _, rel := range p.named[id] {
+		if !ownFolder && shardOf(rel) == id.Shard() {
+			continue
+		}
+		if v.list.arriving[rel] != nil {
+			return true
+		}
+		if _, ok := placeholderOf(rel); ok && v.list.misRefused[rel] != nil {
+			return true
+		}
+	}
+	return l.foldersOut(p, id[0])
+}
+
+// repairChain repairs own/chain in the record from the latest published
+// line of its tag (the slice 5 plan's S5-12; its 3.6): its next sequence
+// number one more than the highest published line, and its previous hash
+// that line's SHA-256, when the values held are behind, the own shards
+// read forward from the one of own/chain's next number, each that held a
+// published line at or above that number leading to the next, until one
+// holds none, since own/chain falls behind when its saves fail while the
+// shards' succeed. A shard the record does not hold is loaded then, under
+// the manifest's check (loadOwnShard, at Open as Open's own loads), never
+// taken for empty (the main Claude session's decision J94, points 3 and
+// 4), and held. A repair marks own/chain unsaved, for saveOwn.
+func (v *Vault) repairChain(atOpen bool) error {
+	own := v.ss.own
+	c := own.chain
+	if c == nil || c.Tag == ([16]byte{}) {
+		return nil
+	}
+	next, prev := c.NextSeq, c.Prev
+	k, ok := state.OwnShardOf(next)
+	for ok {
+		s, held := own.shard(k)
+		if !held {
+			loaded, err := v.loadOwnShard(c.Tag, k, atOpen)
+			if err != nil {
+				return err
+			}
+			own.keep(k, loaded)
+			s = loaded
+		}
+		top := -1
+		for i, l := range s.Lines {
+			if l.State == state.OwnPublished && l.Seq >= next && (top < 0 || l.Seq > s.Lines[top].Seq) {
+				top = i
+			}
+		}
+		if top < 0 {
+			break
+		}
+		next, prev = s.Lines[top].Seq+1, s.Lines[top].SHA256
+		ok = k < 1<<32-1
+		k++
+	}
+	if next != c.NextSeq {
+		own.chain = &state.OwnChain{Tag: c.Tag, NextSeq: next, Prev: prev, OldTags: slices.Clone(c.OldTags)}
+		own.chainUnsaved = true
+	}
+	return nil
+}
+
+// saveOwn saves what the record holds and has not saved (ownSession): each
+// unsaved own shard, in ascending order, then own/chain, only once every
+// shard is saved, so the published line is on disk before own/chain (the
+// slice 5 plan's S5-12 and 3.5). At Open (atOpen) a failed save is
+// recorded (Status.LastStateWriteFailure) and Open goes on, the record
+// keeping it unsaved (S5-28); in a commit's step 6 it fails the commit,
+// writing nothing, and the next commit tries it again (step 6).
+func (v *Vault) saveOwn(atOpen bool) error {
+	own := v.ss.own
+	if own == nil || own.chain == nil {
+		return nil
+	}
+	fail := func(err error) error {
+		if atOpen {
+			v.noteFailure(err)
+			return nil
+		}
+		return err
+	}
+	for _, k := range slices.Sorted(maps.Keys(own.unsaved)) {
+		if err := v.ss.dir.SaveOwnTag(own.chain.Tag, k, own.shards[k]); err != nil {
+			return fail(failed(fmt.Errorf("engine: saving %s: %w", ownShardName(own.chain.Tag, k), err), false))
+		}
+		delete(own.unsaved, k)
+	}
+	if own.chainUnsaved {
+		if err := v.ss.dir.SaveOwnChain(own.chain); err != nil {
+			return fail(failed(fmt.Errorf("engine: saving own/chain: %w", err), false))
+		}
+		own.chainUnsaved = false
+	}
+	return nil
 }
