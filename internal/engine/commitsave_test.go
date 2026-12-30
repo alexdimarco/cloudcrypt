@@ -84,21 +84,23 @@ func (x *crashFixture) wantWrittenWait(t *testing.T, when string, line state.Own
 	}
 }
 
-// wantNextAfter commits the batch of the node {0x0c, 3} once the view can
-// hold the segment of line, and wants it sealed at 3 after that segment's
-// SHA-256, no number used twice and none skipped, the view holding the
-// change of the batch whose receipt was not given (row 17), and
-// Status.Waiting.Own counting nothing. The clock is moved by
-// Limits.FullListing first, so that the commit's refresh is a full listing,
-// which lists the segment's shard folder whatever its tries before.
+// wantNextAfter wants a refresh, once the view can hold the segment of
+// line, to admit and merge it, the view then holding the change of the
+// batch whose receipt was not given (row 17) and Status.Waiting.Own
+// counting nothing; then it commits the batch of the node {0x0c, 3} and
+// wants it sealed at 3 after that segment's SHA-256, no number used twice
+// and none skipped. The clock is moved by Limits.FullListing first, so
+// that the refresh is a full listing, which lists the segment's shard
+// folder whatever its tries before.
 func (x *crashFixture) wantNextAfter(t *testing.T, when string, line state.OwnLine) {
 	t.Helper()
 	x.clock.Advance(x.o.Limits.FullListing)
-	x.after(t, 3, line.SHA256)
+	mustRefresh(t, x.v)
 	x.wantInView(t, when, 2)
 	if own := x.v.Status().Waiting.Own; own != (WaitCount{}) {
-		t.Errorf("%s, Status.Waiting.Own is %+v; want nothing waited for", when, own)
+		t.Errorf("%s, after a refresh that merged the segment, Status.Waiting.Own is %+v; want nothing waited for (S5-33)", when, own)
 	}
+	x.after(t, 3, line.SHA256)
 }
 
 // TestCommitSaveFailureAfterSegment checks what a commit keeps and refuses
@@ -120,9 +122,11 @@ func (x *crashFixture) wantNextAfter(t *testing.T, when string, line state.OwnLi
 //   - in turn the published line's save, own/chain's save, the seen
 //     shard's save and seen/tags' save: with the segment's shard folder of
 //     log/ unlistable, so that no refresh can admit it, the next commit is
-//     refused; once the folder lists again, the next commit's refresh
-//     admits and merges the segment, and the commit takes 3 after that
-//     segment's SHA-256, the view holding node 2 (row 17); after a reopen
+//     refused; once the folder lists again, a refresh admits and merges the
+//     segment, the view holding node 2 (row 17) and Status.Waiting.Own
+//     counting nothing, and the next commit takes 3 after that segment's
+//     SHA-256, any failed save of its line or own/chain made again first;
+//     after a reopen
 //     in place of the refused commit, the same holds, Open's listing
 //     admitting the segment, which TestCommitCrashTable's rows of these
 //     four failures check;

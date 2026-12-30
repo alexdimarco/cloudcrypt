@@ -463,6 +463,9 @@ func TestPendingLineResolved(t *testing.T) {
 		if st := x.lineState(t); st != state.OwnPending {
 			t.Errorf("after an Open whose listing passed the stub over, the line at 2 is in state %d; want pending, the passed-over file a place that could hold its segment (C5-1)", st)
 		}
+		if own := x.v.Status().Waiting.Own; own.Count != 1 || !own.Oldest.Equal(x.clock.Now()) {
+			t.Errorf("after that Open, Status.Waiting.Own is %+v; want the line counted from that Open, at %v, which its resolution left pending (S5-33)", own, x.clock.Now())
+		}
 		x.wantWaits(t, "after that Open", nil)
 		x.pastGrace(t)
 		removeLogFile(t, x.f.Root(), format.SegmentPath(x.id))
