@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -248,7 +249,10 @@ func ownWrites(calls []string) []string {
 // whole; with the manifest whole and own shard 1, which it names written,
 // lost in both copies, at 257; and under a newer manifest at 258. In each,
 // Commit saves no facts file, no own line and no own/chain, makes no
-// PutNew, and own shard 1 keeps what it held. That a commit writes nothing
+// PutNew, and own shard 1 keeps what it held. In the cases at 257 the
+// session holds no own shard 1, and its load at the commit fails too,
+// writing nothing (nextShard), so the break shows in the cases at 258,
+// whose own shard 1 the session holds. That a commit writes nothing
 // under S4-7 is no rule's (design 6.1; the slice 4 plan's decision Q15);
 // F-228 is the rule its cases check, the number of a segment that reached
 // the folder never sealed again.
@@ -306,6 +310,217 @@ func TestCommitWritesNothingUnderDamagedState(t *testing.T) {
 			}
 			if chain, err := ro.LoadOwnChain(); err != nil || chain.Tag != ([16]byte{9}) || chain.NextSeq != c.next {
 				t.Errorf("after Commit, own/chain is %+v (%v); want tag {9} at %d, as planted", chain, err, c.next)
+			}
+		})
+	}
+}
+
+// ownNoted returns the own files the session of v noted damaged or newer.
+func ownNoted(v *Vault) []string {
+	var out []string
+	for _, n := range append(append([]string(nil), v.ss.damaged...), v.ss.newer...) {
+		if strings.HasPrefix(n, "own/") {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// ownListed returns the own files the plan p lists damaged or newer.
+func ownListed(p AcceptPlan) []string {
+	var out []string
+	for _, d := range p.Damaged {
+		if strings.HasPrefix(d.Name, "own/") {
+			out = append(out, d.Name)
+		}
+	}
+	return out
+}
+
+// TestNextOwnShardLoad checks how this device's session loads the own
+// shard of own/chain's next number, where the next pending line goes (the
+// main Claude session's decision J93 of 2026-12-30, and its decision J94,
+// points 2 (b), 3, 4 and 7, on the adversarial check of J93; the slice 5
+// plan's notes of that date beside S5-32). Open loads it, when it is
+// another file than the shard of own/chain's latest line, as at sequence
+// 1 or 257, only while the manifest loaded whole: with own/chain at 1 and
+// at 257, under a damaged manifest and under a newer one, Open notes no
+// own shard, the plan of accepting lists none, and accepting writes no
+// file at the next shard's name, under the newer manifest refusing with an
+// error that names none, since under such a manifest a file missing in
+// both copies loads damaged or newer whether or not it was ever written;
+// and with the manifest whole, a next shard that the manifest names
+// written and that is lost in both copies is noted damaged, so that a line
+// of a number that reached disk is not taken for one never written
+// (F-228). Accepting under the damaged manifest draws a fresh tag, at 1
+// with an all-zero previous hash (F-102, F-104), and the session holds the
+// fresh tag's shard 0 as loaded empty, since no file can exist under a tag
+// just drawn: the next commit, while every load of an own shard fails,
+// seals under it at 1 (point 3); so does a first commit whose fresh tag
+// step 9 draws. In the session, a shard the session has not loaded is
+// loaded when a step needs it, never taken for empty, the manifest loaded
+// first: a commit at 256 moves own/chain into own shard 1, and the next
+// commit loads the manifest, then shard 1 (points 3 and 4); with the
+// manifest turned damaged or newer in the session, as state gives it once
+// a failed write of the manifest reads it back so (a faultDir standing in
+// for that turn), that commit notes the manifest, which starts S4-7,
+// loads no own shard, and fails, writing nothing (points 2 (b) and 4).
+// Which file Open loads under which manifest is no rule's: local state's
+// own files are not in the specification (design 6.1; the slice 4 plan's
+// decision Q15). F-228 is the rule of the whole-manifest case, F-102 and
+// F-104 of the fresh tag.
+//
+// Rules: F-228, F-102, F-104.
+// Break it by: load the next own shard at Open whatever the manifest, or
+// never; or, in the session, load an own shard without loading the
+// manifest first, or take one not loaded for empty; or hold no shard of a
+// fresh tag as loaded empty.
+func TestNextOwnShardLoad(t *testing.T) {
+	tag9 := [16]byte{9}
+	for _, next := range []uint64{1, 257} {
+		k, _ := state.OwnShardOf(next)
+		shard := ownShardOf(tag9, k)
+		for _, kind := range []string{"damaged", "newer"} {
+			t.Run(fmt.Sprintf("a %s manifest, own/chain at %d", kind, next), func(t *testing.T) {
+				a := newAcceptFixture(t, fmt.Sprintf("next own shard, %s manifest at %d", kind, next))
+				a.v.Close()
+				plantOwnAt(t, a, next, false)
+				if kind == "damaged" {
+					spoilState(t, a.o.StateRoot, a.tv.ID, "manifest")
+				} else {
+					newerState(t, a.o.StateRoot, a.tv.ID, "manifest")
+				}
+				fd := a.faultOpen()
+				if got := ownNoted(a.v); len(got) > 0 {
+					t.Errorf("Open notes %v damaged or newer; want no own file", got)
+				}
+				p := a.plan()
+				if got := ownListed(p); len(got) > 0 {
+					t.Errorf("the plan lists %v; want no own file", got)
+				}
+				_, err := a.v.AcceptFolder(t.Context(), a.pw(a.p1), p)
+				switch {
+				case kind == "newer" && !errors.Is(err, state.ErrNewer):
+					t.Errorf("AcceptFolder: %v; want its refusal of a newer manifest, state.ErrNewer", err)
+				case kind == "newer" && strings.Contains(err.Error(), shard):
+					t.Errorf("AcceptFolder's refusal names %s: %v", shard, err)
+				case kind == "damaged" && err != nil:
+					t.Fatalf("AcceptFolder: %v", err)
+				}
+				if stateHas(t, a.o.StateRoot, a.tv.ID, shard) {
+					t.Errorf("after AcceptFolder, %s is in this device's state; want no file at its name", shard)
+				}
+				if kind == "newer" {
+					return
+				}
+				chain := ownChainRead(t, a.o.StateRoot, a.tv.ID)
+				if chain.Tag == tag9 || chain.Tag == ([16]byte{}) || chain.NextSeq != 1 || chain.Prev != ([32]byte{}) || len(chain.OldTags) != 1 || chain.OldTags[0] != tag9 {
+					t.Fatalf("after AcceptFolder, own/chain is %+v; want a fresh tag at 1 after an all-zero hash, {9} its old tag (F-102, F-104)", chain)
+				}
+				fd.failCalls(func(call string) error {
+					if call == "LoadOwnTag" {
+						return errInjected
+					}
+					return nil
+				})
+				r, err := commitNow(t, a.v, a.clock, &Batch{Ops: []Op{putFileOp("fresh.txt", []byte("under the fresh tag"), format.NodeID{})}})
+				fd.failCalls(nil)
+				if err != nil {
+					t.Fatalf("Commit after accepting, every load of an own shard failing: %v; want the fresh tag's shard 0 held as loaded empty, no load (decision J94, point 3)", err)
+				}
+				if _, seg := committedSegment(t, a.f, a.k1, r); r.Tag != chain.Tag || r.Seq != 1 || seg.Prev != ([32]byte{}) {
+					t.Errorf("after AcceptFolder, Commit seals %v after %x; want the fresh tag %x at 1 after an all-zero hash", tagSeq{r.Tag, r.Seq}, seg.Prev[:4], chain.Tag[:2])
+				}
+			})
+		}
+		t.Run(fmt.Sprintf("a whole manifest, own/chain at %d, the next shard lost", next), func(t *testing.T) {
+			a := newAcceptFixture(t, fmt.Sprintf("next own shard, whole manifest at %d", next))
+			a.v.Close()
+			plantOwnAt(t, a, next, true)
+			loseState(t, a.o.StateRoot, a.tv.ID, shard)
+			a.open()
+			if !slices.Contains(a.v.ss.damaged, shard) || !hasStop(a.v.Status(), StopStateDamaged) {
+				t.Errorf("Open notes %v damaged, Status lists %+v; want %s noted damaged and StopStateDamaged, the manifest naming it written (F-228)", a.v.ss.damaged, a.v.Status().Stops, shard)
+			}
+		})
+	}
+	t.Run("a first commit, its fresh tag drawn", func(t *testing.T) {
+		a := newAcceptFixture(t, "next own shard, a first commit")
+		a.v.Close()
+		fd := a.faultOpen()
+		fd.failCalls(func(call string) error {
+			if call == "LoadOwnTag" {
+				return errInjected
+			}
+			return nil
+		})
+		r, err := commitNow(t, a.v, a.clock, &Batch{Ops: []Op{putFileOp("first.txt", []byte("the first"), format.NodeID{})}})
+		fd.failCalls(nil)
+		if err != nil {
+			t.Fatalf("a first Commit, every load of an own shard failing: %v; want the drawn tag's shard 0 held as loaded empty, no load (decision J94, point 3)", err)
+		}
+		if _, seg := committedSegment(t, a.f, a.k1, r); r.Seq != 1 || seg.Prev != ([32]byte{}) {
+			t.Errorf("a first Commit seals %v after %x; want a fresh tag at 1 after an all-zero hash (F-102, F-104)", tagSeq{r.Tag, r.Seq}, seg.Prev[:4])
+		}
+	})
+	for _, c := range []struct {
+		name string
+		turn error // the manifest's load in the session gives it; nil: whole
+		stop StopReason
+	}{
+		{"the manifest whole", nil, 0},
+		{"the manifest turned damaged in the session", state.ErrDamaged, StopStateDamaged},
+		{"the manifest turned newer in the session", state.ErrNewer, StopStateNewer},
+	} {
+		t.Run("a commit crossing into own shard 1, "+c.name, func(t *testing.T) {
+			a := newAcceptFixture(t, "next own shard, a crossing, "+c.name)
+			a.v.Close()
+			plantOwnAt(t, a, 256, false)
+			fd := a.faultOpen()
+			if r := mustCommit(t, a.v, a.clock, &Batch{Ops: []Op{putFileOp("256.txt", []byte("at 256"), format.NodeID{})}}); r.Tag != tag9 || r.Seq != 256 {
+				t.Fatalf("the commit before the crossing seals %v; want tag {9} at 256", tagSeq{r.Tag, r.Seq})
+			}
+			if c.turn != nil {
+				// What state gives once its manifest turned damaged or newer in
+				// the session: the manifest's load, and the load of a file
+				// missing in both copies, with that error.
+				fd.failCalls(func(call string) error {
+					if call == "LoadManifest" || call == "LoadOwnTag" {
+						return fmt.Errorf("%w: engine test: the manifest turned in the session", c.turn)
+					}
+					return nil
+				})
+			}
+			calls, puts := len(fd.Calls()), a.puts()
+			r, err := commitNow(t, a.v, a.clock, &Batch{Ops: []Op{putFileOp("257.txt", []byte("at 257"), format.NodeID{})}})
+			fd.failCalls(nil)
+			var loads []string
+			for _, call := range fd.Calls()[calls:] {
+				if call == "LoadManifest" || call == "LoadOwnTag" {
+					loads = append(loads, call)
+				}
+			}
+			if c.turn == nil {
+				if err != nil || r.Tag != tag9 || r.Seq != 257 {
+					t.Fatalf("the commit at the crossing: %v, %v; want tag {9} at 257", tagSeq{r.Tag, r.Seq}, err)
+				}
+				if !slices.Equal(loads, []string{"LoadManifest", "LoadOwnTag"}) {
+					t.Errorf("the commit at the crossing loads %v; want the manifest, then own shard 1, which it never took for empty (decision J94, points 3 and 4)", loads)
+				}
+				return
+			}
+			var stop *WriteStop
+			if !errors.Is(err, c.turn) || errors.As(err, &stop) {
+				t.Errorf("the commit at the crossing: %v; want an error that wraps %v and is not a *WriteStop", err, c.turn)
+			}
+			if !slices.Equal(loads, []string{"LoadManifest"}) {
+				t.Errorf("the commit at the crossing loads %v; want the manifest alone, no own shard (decision J94, point 4)", loads)
+			}
+			if !slices.Contains(append(append([]string(nil), a.v.ss.damaged...), a.v.ss.newer...), "the manifest") || !hasStop(a.v.Status(), c.stop) {
+				t.Errorf("after it, the session notes %v damaged and %v newer, Status lists %+v; want the manifest noted, stop %d", a.v.ss.damaged, a.v.ss.newer, a.v.Status().Stops, c.stop)
+			}
+			if got := ownWrites(fd.Calls()[calls:]); len(got) > 0 || a.puts() != puts {
+				t.Errorf("the commit at the crossing saved %v and made %d PutNew; want nothing written", got, a.puts()-puts)
 			}
 		})
 	}

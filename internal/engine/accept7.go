@@ -494,7 +494,9 @@ func (v *Vault) topHashes(top map[uint32]*seenRow) (map[wire.ObjectID][32]byte, 
 // next plan of accepting finds and lists (loadOwnAndRefused); no number
 // can be used twice meanwhile, the tag being fresh. The session's own
 // record is set right after own/chain's save (ownSession; the slice 5
-// plan's S5-32): it is what was saved.
+// plan's S5-32): it is what was saved, the fresh tag's shard 0 held as
+// loaded empty, since no file can exist under a tag just drawn (decision
+// J94, point 3).
 func (v *Vault) rebuildOwn(d *stateDamage) error {
 	var old [][16]byte
 	if !d.chain {
@@ -527,8 +529,10 @@ func (v *Vault) rebuildOwn(d *stateDamage) error {
 	if err := v.ss.dir.SaveOwnChain(chain); err != nil {
 		return failed(fmt.Errorf("engine: saving own/chain: %w", err), false)
 	}
-	// The fresh tag, at sequence 1, has no own shard yet.
-	v.ss.own = &ownSession{chain: chain}
+	// The fresh tag, at sequence 1, has no own shard yet: its shard 0 is
+	// held as loaded empty (decision J94, point 3).
+	v.ss.own = &ownSession{}
+	v.ss.own.drawn(chain)
 	for _, n := range d.ownShards {
 		tag, k, _ := parseOwnShardName(n)
 		if err := v.ss.dir.SaveOwnTag(tag, k, &state.OwnShard{}); err != nil {
