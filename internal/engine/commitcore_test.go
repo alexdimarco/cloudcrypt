@@ -12,12 +12,15 @@ package engine
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
@@ -147,6 +150,144 @@ func TestCommitDeterministic(t *testing.T) {
 	if len(rs1) == 2 && (rs1[0].Seq != 1 || rs1[1].Seq != 2 || rs1[0].Tag != rs1[1].Tag) {
 		t.Errorf("the two commits carry tag %x at %d and tag %x at %d; want one tag at 1 and 2", rs1[0].Tag, rs1[0].Seq, rs1[1].Tag, rs1[1].Seq)
 	}
+}
+
+// TestCommitWritesOwnFacts checks F-228's write-ahead of an own segment's
+// facts (M2-D60, M2R-12; the slice 5 plan's 4.5 and its 6.2 row) and the
+// version ids in them (F-129): a commit of a put, a move, a delete, a
+// discard and a raise-min-writer saves, before its segment, a facts file
+// whose two copies are present, so state.Dir.FactsIDs reports it own, with
+// Own set and one fact per record of the segment, in record order, each
+// with the version id that is the SHA-256 of the record's bytes, its node id
+// and its kind byte, and with the record's exact bytes for the delete, the
+// discard and the raise-min-writer and none for the put and the move. The
+// discard ends one of two heads of a conflict, which no rule makes into
+// anything else. And after a commit whose save of its seen row failed, its
+// published line and own/chain saved, with the second copy of its facts
+// file then removed and the vault opened again, as a crash past the
+// published line leaves it, Open keeps the facts file, whose segment is not
+// in the seen set, and writes its second copy again (S5-19), where slice 4's
+// cleanFacts removed a facts file that has no second copy and that no seen
+// row names, Open's listing then writing another device's facts file in its
+// place.
+//
+// Rules: F-228, F-129.
+// Break it by: write the facts without the records' bytes; or let cleanFacts
+// remove an own facts file whose second copy is missing.
+func TestCommitWritesOwnFacts(t *testing.T) {
+	a := newAcceptFixture(t, "commit writes own facts")
+	a.v.Close()
+	fd := a.faultOpen()
+	r1 := mustCommit(t, a.v, a.clock, &Batch{Ops: []Op{
+		putFileOp("a.txt", []byte("a"), format.NodeID{}),
+		putFileOp("b.txt", []byte("b"), format.NodeID{}),
+		putFileOp("c.txt", []byte("c"), format.NodeID{}),
+	}})
+	nodeA, nodeB, nodeC := r1.Nodes[0], r1.Nodes[1], r1.Nodes[2]
+	// Two edits of c.txt from its first version: two heads, a conflict.
+	r2 := mustCommit(t, a.v, a.clock, &Batch{Ops: []Op{putFileOp("c.txt", []byte("c, one way"), nodeC, r1.Versions[2])}})
+	mustCommit(t, a.v, a.clock, &Batch{Ops: []Op{putFileOp("c.txt", []byte("c, the other way"), nodeC, r1.Versions[2])}})
+	r := mustCommit(t, a.v, a.clock, &Batch{Ops: []Op{
+		putFileOp("d.txt", []byte("d"), format.NodeID{}),
+		{Kind: OpMove, Node: nodeA, Name: "a, moved.txt", Base: []format.VersionID{r1.Versions[0]}},
+		{Kind: OpDelete, Node: nodeB, Base: []format.VersionID{r1.Versions[1]}},
+		{Kind: OpDiscard, Node: nodeC, Target: r2.Versions[0]},
+		{Kind: OpRaiseMinWriter, Level: 1},
+	}})
+	kinds := []format.RecordKind{format.KindPut, format.KindMove, format.KindDelete, format.KindDiscard, format.KindRaiseMinWriter}
+	_, seg := committedSegment(t, a.f, a.k1, r)
+	facts, own := factsRead(t, a.o.StateRoot, a.tv.ID, r.Segment)
+	if !own || !facts.Own {
+		t.Errorf("the facts file of the committed segment: FactsIDs reports it own %v, Own %v; want both, two copies (M2R-12)", own, facts.Own)
+	}
+	if len(facts.Records) != seg.RecordCount() || seg.RecordCount() != len(kinds) {
+		t.Fatalf("the facts file holds %d facts for a segment of %d records; want %d, one per record", len(facts.Records), seg.RecordCount(), len(kinds))
+	}
+	for i, rec := range seg.Records() {
+		f := facts.Records[i]
+		var bytesWant []byte
+		if k := rec.Kind; k == format.KindDelete || k == format.KindDiscard || k == format.KindRaiseMinWriter {
+			bytesWant = rec.Raw
+		}
+		switch {
+		case rec.Kind != kinds[i]:
+			t.Errorf("record %d is of kind %#x; want %#x, in op order", i, rec.Kind, kinds[i])
+		case f.Version != sha256.Sum256(rec.Raw) || f.Version != rec.VersionID || f.Version != r.Versions[i]:
+			t.Errorf("fact %d names the version %x; want the SHA-256 of the record's bytes, %x, the receipt's (F-129)", i, f.Version[:4], rec.VersionID[:4])
+		case f.Node != rec.NodeID || f.Kind != uint8(rec.Kind):
+			t.Errorf("fact %d names node %x of kind %#x; want node %x of kind %#x", i, f.Node, f.Kind, rec.NodeID, rec.Kind)
+		case !bytes.Equal(f.Bytes, bytesWant):
+			t.Errorf("fact %d, of kind %#x, keeps %d bytes of its record; want %d, the record's exact bytes for a delete, a discard or a raise-min-writer and none otherwise", i, rec.Kind, len(f.Bytes), len(bytesWant))
+		}
+	}
+
+	// A commit whose save of its seen row fails, past its published line
+	// and own/chain: the segment is in the folder, and the seen set lacks it.
+	// The save fails only once the segment's PutNew has returned, so that
+	// the commit's refresh, which saves the row updates of its listing,
+	// goes through.
+	var put atomic.Bool
+	a.s.failAfterCalls(func(c storeCall) error {
+		put.Store(put.Load() || c.Kind == store.KindSegment)
+		return nil
+	})
+	fd.failCalls(func(call string) error {
+		if call == "SaveSeenShard" && put.Load() {
+			return errInjected
+		}
+		return nil
+	})
+	_, err := commitNow(t, a.v, a.clock, &Batch{Ops: []Op{{Kind: OpDelete, Node: r.Nodes[0], Base: []format.VersionID{r.Versions[0]}}}})
+	fd.failCalls(nil)
+	a.s.failAfterCalls(nil)
+	if !errors.Is(err, errInjected) {
+		t.Fatalf("Commit, with the save of its seen row failing: %v; want that failure", err)
+	}
+	chain := ownChainRead(t, a.o.StateRoot, a.tv.ID)
+	line := ownLineRead(t, a.o.StateRoot, a.tv.ID, chain.Tag, 5)
+	lost := wire.ObjectID(line.ObjectID())
+	if chain.NextSeq != 6 || line.State != state.OwnPublished || seenHolds(t, a.o.StateRoot, a.tv.ID, lost) {
+		t.Fatalf("after that commit own/chain is at %d, its line in state %d, the seen set holding it %v; want 6, published, not held", chain.NextSeq, line.State, seenHolds(t, a.o.StateRoot, a.tv.ID, lost))
+	}
+	a.v.Close()
+	before, own := factsRead(t, a.o.StateRoot, a.tv.ID, lost)
+	if !own || !before.Own {
+		t.Fatalf("before the crash, the facts file of that segment: own %v, Own %v; want two copies, Own set", own, before.Own)
+	}
+	second := filepath.Join(stateFolderOf(a.o.StateRoot, a.tv.ID), "facts", lost.Shard(), lost.String()+".2")
+	if err := os.Remove(second); err != nil {
+		t.Fatal(err)
+	}
+	a.o.openDir = nil
+	a.open()
+	after, own := factsRead(t, a.o.StateRoot, a.tv.ID, lost)
+	if !own || !reflect.DeepEqual(after, before) {
+		t.Errorf("after Open, the facts file whose second copy a crash cut: own %v, Own %v, %d facts; want it kept, its second copy written again, the same facts (S5-19)", own, after.Own, len(after.Records))
+	}
+}
+
+// ownLineRead returns the own line of sequence number seq under tag in this
+// device's state of vault under root, read without writing: the last of
+// that number in its shard.
+func ownLineRead(tb testing.TB, root string, vault [16]byte, tag [16]byte, seq uint64) state.OwnLine {
+	tb.Helper()
+	d, err := state.OpenReadOnly(root, vault)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	defer d.Close()
+	n, _ := state.OwnShardOf(seq)
+	sh, err := d.LoadOwnTag(tag, n)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	for i := len(sh.Lines) - 1; i >= 0; i-- {
+		if sh.Lines[i].Seq == seq {
+			return sh.Lines[i]
+		}
+	}
+	tb.Fatalf("no own line of tag %x at %d", tag, seq)
+	return state.OwnLine{}
 }
 
 // TestLostStateRejoin checks F-228's fresh tag when this device's record of
