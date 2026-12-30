@@ -171,6 +171,20 @@ var (
 	// refuses to write to it; reading continues (F-157).
 	ErrCreateOnlyUnsupported = errors.New("This folder's file system cannot make create-only writes")
 
+	// ErrNoSpace says that PutNew failed because the system gave an error
+	// for lack of space: ENOSPC or EDQUOT on Linux, macOS and the other
+	// Unix systems, ERROR_DISK_FULL or ERROR_HANDLE_DISK_FULL on Windows.
+	// Folder's PutNew gives it for such a failure in any of its steps: the
+	// temporary file's creation, write, flush or rename, a folder it makes
+	// or the flush of that folder's parent, and the flush of the final
+	// folder after the rename, in an error that wraps the system's too. The
+	// engine reads it as "provider full" (M2 design 7.5, M2-D67). After the
+	// rename, when only the folder's flush failed (F-182), the file may
+	// already be at its final name, whole, so a caller keeps a segment's
+	// line pending until a listing finds the file, as after any PutNew
+	// error but ErrNameTaken (F-228).
+	ErrNoSpace = errors.New("the vault folder's disk or quota is full")
+
 	// ErrNotDelivered says that a file is too short for the bytes asked
 	// of it: it is empty, truncated or still arriving, and is retried later
 	// (F-163).

@@ -29,13 +29,16 @@ const tempPrefix = ".cc-tmp-"
 var errNoExclusiveRename = errors.New("the file system has no exclusive rename")
 
 // The system calls PutNew makes, as package vars so tests can stand in for a
-// file system without an exclusive rename or without hard links, and record
-// the file and folder flushes.
+// file system without an exclusive rename or without hard links, record
+// the file and folder flushes, and fail the creation of the temporary file
+// or of a folder.
 var (
 	renameExclusive = sysRenameExclusive
 	linkFile        = os.Link
 	flushDir        = platform.SyncDir
 	syncFile        = (*os.File).Sync
+	createTemp      = os.CreateTemp
+	makeDir         = os.Mkdir
 )
 
 // linkFallback says whether a hard link replaces a missing exclusive rename.
@@ -78,7 +81,10 @@ const linkFallback = runtime.GOOS != "windows"
 // PutNew succeeds; with other bytes it returns ErrNameTaken and leaves the
 // existing file as it is (F-156). A file system with neither an exclusive
 // rename nor hard links gives ErrCreateOnlyUnsupported (F-157). No temporary
-// file is left behind when PutNew fails.
+// file is left behind when PutNew fails. A failure that the system gives
+// for lack of space, in any step, gives an error that wraps ErrNoSpace and
+// the system's error; when only the folder's flush after the rename failed,
+// the file is already at its final name, whole.
 func (f *Folder) PutNew(ctx context.Context, kind Kind, name string, r io.Reader) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -106,19 +112,31 @@ func (f *Folder) PutNew(ctx context.Context, kind Kind, name string, r io.Reader
 		return fmt.Errorf("store: put %v %s: %s: %w", kind, name, standIn(dir, stood), ErrLayout)
 	}
 	if err := f.makeFolders(filepath.Dir(final)); err != nil {
-		return fmt.Errorf("store: put %v %s: %w", kind, name, err)
+		return fmt.Errorf("store: put %v %s: %w", kind, name, wrapNoSpace(err))
 	}
 	if err := f.putNew(ctx, final, r); err != nil {
-		return fmt.Errorf("store: put %v %s: %w", kind, name, err)
+		return fmt.Errorf("store: put %v %s: %w", kind, name, wrapNoSpace(err))
 	}
 	return nil
+}
+
+// wrapNoSpace returns err, wrapped in ErrNoSpace as well when the system
+// gave it for lack of space (noSpace, which lists each system's codes).
+// Every system call of PutNew's writes returns its error through
+// makeFolders or putNew, so the two wraps of their errors are where it is
+// called.
+func wrapNoSpace(err error) error {
+	if noSpace(err) {
+		return fmt.Errorf("%w: %w", ErrNoSpace, err)
+	}
+	return err
 }
 
 // putNew writes and publishes the file; PutNew has checked the name and made
 // the folders.
 func (f *Folder) putNew(ctx context.Context, final string, r io.Reader) (err error) {
 	dir := filepath.Dir(final)
-	tmp, err := os.CreateTemp(dir, tempPrefix+"*")
+	tmp, err := createTemp(dir, tempPrefix+"*")
 	if err != nil {
 		return err
 	}
@@ -206,7 +224,7 @@ func (f *Folder) makeFolders(dir string) error {
 	}
 	for i := len(missing) - 1; i >= 0; i-- {
 		d := missing[i]
-		err := os.Mkdir(d, 0o700)
+		err := makeDir(d, 0o700)
 		if errors.Is(err, fs.ErrExist) {
 			if fi, statErr := os.Lstat(d); statErr != nil || !fi.IsDir() {
 				return notAFolder(d)

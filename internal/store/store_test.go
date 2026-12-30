@@ -33,12 +33,12 @@ func newFolder(t *testing.T) *Folder {
 	return f
 }
 
-// withSeams restores the rename, link, file flush and folder flush seams
-// when the test ends.
+// withSeams restores the rename, link, file flush, folder flush, temporary
+// file and folder creation seams when the test ends.
 func withSeams(t *testing.T) {
 	t.Helper()
-	r, l, fl, sf := renameExclusive, linkFile, flushDir, syncFile
-	t.Cleanup(func() { renameExclusive, linkFile, flushDir, syncFile = r, l, fl, sf })
+	r, l, fl, sf, ct, md := renameExclusive, linkFile, flushDir, syncFile, createTemp, makeDir
+	t.Cleanup(func() { renameExclusive, linkFile, flushDir, syncFile, createTemp, makeDir = r, l, fl, sf, ct, md })
 }
 
 // put calls PutNew with data.
