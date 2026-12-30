@@ -26,9 +26,12 @@ type Snapshot struct {
 	// check compares it with its own, a view of another session being
 	// stale (the plan's 3.3). A view's tree reaches the session already,
 	// through its history store (sessionStore, whose heldDir holds the
-	// Vault), so the reference keeps no more of a session alive than its
-	// views did; the placeholder's tree, over a store that holds no block,
-	// reaches nothing.
+	// Vault), so in a view the reference keeps nothing more alive. The
+	// placeholder's tree, over a store that holds no block, reaches
+	// nothing, so through this field the placeholder now reaches the
+	// session too, as S5-31 asks: a placeholder held past Close keeps the
+	// closed Vault and what it holds in memory, as a view held past Close
+	// already does.
 	session                *Vault
 	reportOnly, rebuilding bool
 	// counts guards conflicts and losingFolders, which the first call of
