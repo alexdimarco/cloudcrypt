@@ -9,6 +9,7 @@ package engine
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
@@ -73,10 +74,17 @@ func (p *placements) place(idk *seal.Key, chunk []byte) (int, error) {
 // file, in op order: each op's Content is read from its start (S5-1) with
 // the lending chunker and the session's chunk sizes, and each chunk placed
 // under idk, the chunk-id key of the sealing key (F-045). It returns, for
-// each op, its chunk list as places in p.refs, and the bytes it read. A
-// seek or read error fails the batch in an *OpError naming the op; a batch
-// whose new chunks pass F-110's caps gives an error that says that writing
-// packs is not built yet.
+// each op, its chunk list as places in p.refs, and the bytes it read. The
+// bytes read are counted against Op.Size: a count past it fails the batch
+// at once, before the chunk that passes it is placed, and one below it at
+// the end of the read fails it then; and Op.Stable, when set, is called at
+// the end of each read; each gives ErrContentChanged in an *OpError naming
+// the op, the error of Stable wrapped beside it, so that no segment is
+// written for a batch one of whose files changed while it was read (F-232;
+// design 4.4, M2-D62 and M2R-10; the plan's 4.1). A seek or read error
+// fails the batch in an *OpError naming the op; a batch whose new chunks
+// pass F-110's caps gives an error that says that writing packs is not
+// built yet.
 func (v *Vault) chunkFiles(ops []Op, idk *seal.Key, p *placements) (lists [][]int, sizes []uint64, err error) {
 	lists, sizes = make([][]int, len(ops)), make([]uint64, len(ops))
 	for i := range ops {
@@ -87,7 +95,11 @@ func (v *Vault) chunkFiles(ops []Op, idk *seal.Key, p *placements) (lists [][]in
 		if _, err := op.Content.Seek(0, io.SeekStart); err != nil {
 			return nil, nil, &OpError{Index: i, Err: err}
 		}
+		var read int64
 		err := forEachChunkBorrowed(op.Content, v.o.Chunking, func(chunk []byte) error {
+			if read += int64(len(chunk)); read > op.Size {
+				return fmt.Errorf("%w: past its size of %d bytes", ErrContentChanged, op.Size)
+			}
 			at, err := p.place(idk, chunk)
 			if err != nil {
 				return err
@@ -101,6 +113,12 @@ func (v *Vault) chunkFiles(ops []Op, idk *seal.Key, p *placements) (lists [][]in
 			return nil, nil, notBuilt("writing packs")
 		case err != nil:
 			return nil, nil, &OpError{Index: i, Err: err}
+		case read != op.Size:
+			return nil, nil, &OpError{Index: i, Err: fmt.Errorf("%w: %d bytes read, its size %d", ErrContentChanged, read, op.Size)}
+		case op.Stable != nil:
+			if err := op.Stable(); err != nil {
+				return nil, nil, &OpError{Index: i, Err: fmt.Errorf("%w: %w", ErrContentChanged, err)}
+			}
 		}
 	}
 	return lists, sizes, nil

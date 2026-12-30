@@ -265,3 +265,74 @@ func TestCommitResealsOnNameTaken(t *testing.T) {
 		x.after(t, 2, x.r1.SHA256)
 	})
 }
+
+// TestContentChangedFailsBatch checks F-232's "one commit is one segment,
+// written whole or not at all: if any change of a batch fails, no segment
+// is written" for a file that changes while Commit reads it (design 4.4,
+// M2R-10; the slice 5 plan's 4.1 and its 6.2 row): Commit counts the bytes
+// it reads of each file put, and a count that ends below Op.Size, or that
+// passes it, failing the batch at once, mid-read, or an Op.Stable that
+// fails at the end of the read, as a check of a file's size and time
+// would once its bytes changed, gives ErrContentChanged in an *OpError
+// naming the op, the second of the batch, with no segment written, no
+// facts file, own line or own/chain saved and no receipt; and the next
+// commit takes the same number. Each case's session commits once, at
+// sequence 1, with chunks of 1 to 16 KiB, so that a read of 1 MiB cuts
+// many. From the plan's sub-step 7, a change early in a large read stops
+// before the next pack (M2R-10), and from its sub-step 8 a retry within
+// the hour writes only the changed chunks, its size the owner's question
+// P-29 (the plan's 6.2 row).
+//
+// Rules: F-232.
+// Break it by: skip the comparison of the byte count with Op.Size; or skip
+// Op.Stable at the end of a read.
+func TestContentChangedFailsBatch(t *testing.T) {
+	content := chunkTestData(41, 1<<20)
+	changed := slices.Clone(content)
+	for i := len(changed) / 2; i < len(changed); i++ {
+		changed[i] ^= 0x5a
+	}
+	cases := []struct {
+		name string
+		file func() (Op, *changingContent)
+		// read is whether the whole content is read before the batch fails.
+		read bool
+	}{
+		{"fewer bytes than Op.Size", func() (Op, *changingContent) {
+			c := &changingContent{b: content, at: int64(len(content)) + 1}
+			return Op{Kind: OpPutFile, Name: "f.bin", Content: c, Size: int64(len(content)) + 1}, c
+		}, true},
+		{"more bytes than Op.Size, the count past it mid-read", func() (Op, *changingContent) {
+			c := &changingContent{b: content, at: int64(len(content)) + 1}
+			return Op{Kind: OpPutFile, Name: "f.bin", Content: c, Size: 8 << 10}, c
+		}, false},
+		{"a Stable that fails at the end of the read", func() (Op, *changingContent) {
+			c := &changingContent{b: content, then: changed, at: int64(len(content)) / 2}
+			return Op{Kind: OpPutFile, Name: "f.bin", Content: c, Size: int64(len(content)), Stable: c.stable}, c
+		}, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			a := newAcceptFixture(t, "content changed fails batch, "+c.name)
+			a.v.Close()
+			a.o.Chunking = ChunkParams{MinSize: 1 << 10, AvgSize: 4 << 10, MaxSize: 16 << 10}
+			x := &crashFixture{acceptFixture: a, fd: a.faultOpen()}
+			x.r1 = mustCommit(t, a.v, a.clock, &Batch{Ops: []Op{crashOp(1)}})
+			op, cc := c.file()
+			op.Modified = fakeEpoch.UnixNano()
+			calls, puts := len(x.fd.Calls()), x.puts()
+			r, err := commitNow(t, a.v, a.clock, &Batch{Ops: []Op{{Kind: OpPutFolder, Name: "folder", Modified: fakeEpoch.UnixNano()}, op}})
+			var oe *OpError
+			if !errors.Is(err, ErrContentChanged) || !errors.As(err, &oe) || oe.Index != 1 || r.Segment != (wire.ObjectID{}) {
+				t.Errorf("Commit gives %v, %v; want ErrContentChanged in an *OpError naming op 1, and no receipt (F-232)", tagSeq{r.Tag, r.Seq}, err)
+			}
+			if got := ownWrites(x.fd.Calls()[calls:]); len(got) > 0 || x.puts() != puts {
+				t.Errorf("Commit saved %v and made %d PutNew; want no segment written and nothing pending (F-232)", got, x.puts()-puts)
+			}
+			if done := cc.pos >= int64(len(cc.bytesNow())); done != c.read {
+				t.Errorf("the batch failed with %d of the file's %d bytes read; want the whole read %v (design 4.4: a count past Op.Size fails at once)", cc.pos, len(cc.bytesNow()), c.read)
+			}
+			x.after(t, 2, x.r1.SHA256)
+		})
+	}
+}

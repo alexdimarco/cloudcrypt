@@ -32,16 +32,19 @@ import (
 // which no rule gives. The case of the seams checks no rule. It cites
 // F-098 and F-172 for the caps that its cases compare the defaults with,
 // F-098's 32 MiB for the pack target and the 256 ids that F-172's field
-// table allows a base, as TestSeenTagsDefaultBudget cites F-108 for its
-// budget: it writes no pack and no record, and format's tests check those
-// two rules themselves (the slice 5 plan's P-16). The cases of
-// the added discards, the part limits, what a commit keeps verified, the
-// retry map and the inline source check bounds of F-230, F-232, F-096 and
-// F-114, whose lines stay in ci/rules-later.txt until the sub-steps that
-// build those paths, so this test cites none of them yet: the plan's row
-// gives F-230 and F-232 to its citation in sub-step 4.
+// table allows a base, and F-232 for its 14 MiB, which a part's estimate
+// is compared with, as TestSeenTagsDefaultBudget cites F-108 for its
+// budget: it writes no pack, record or segment, and format's tests check
+// F-098 and F-172 themselves, as TestContentChangedFailsBatch and the
+// sizes' tests of the plan's sub-step 6 check F-232 (the slice 5 plan's
+// P-16; the main Claude session's decision J93). The cases of the added
+// discards, what a commit keeps verified, the retry map and the inline
+// source check bounds of F-230, F-096 and F-114, whose lines stay in
+// ci/rules-later.txt until the sub-steps that build those paths, so this
+// test cites none of them yet: the plan's row gives F-230 to its citation
+// in sub-step 4.
 //
-// Rules: F-098, F-108, F-172.
+// Rules: F-098, F-108, F-172, F-232.
 // Break it by: change one default, as the seen list's to 1,023 tags, under
 // which that case fails; or let commitBounds keep the defaults whatever the
 // seams say, under which the case of the seams fails.
