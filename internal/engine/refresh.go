@@ -548,6 +548,16 @@ var errOverlayHeld = errors.New("engine: the tree's overlay is held at its bound
 // L-5; rebuildDue; the plan's 3.3 and 3.4, "When"; decision G7). It
 // reports whether it published a view.
 func (v *Vault) merge(ctx context.Context, pend map[wire.ObjectID]*pendingSeg, now time.Time, atOpen bool) (published bool, err error) {
+	return v.mergeUntil(ctx, pend, now, atOpen, v.ended)
+}
+
+// mergeUntil is merge, with ended in place of Vault.ended for its checks
+// between two segments and two steps, so that a commit's merge of its own
+// segment, once that segment's PutNew has succeeded, runs to its end
+// whatever the caller's context or Close say (the slice 5 plan's S5-22 and
+// its 3.1 step 11.6): Commit gives an ended that never ends the merge, and
+// the records of its segment, so nothing is read on ctx.
+func (v *Vault) mergeUntil(ctx context.Context, pend map[wire.ObjectID]*pendingSeg, now time.Time, atOpen bool, ended func(context.Context) error) (published bool, err error) {
 	if len(pend) == 0 {
 		return false, nil
 	}
@@ -668,7 +678,7 @@ func (v *Vault) merge(ctx context.Context, pend map[wire.ObjectID]*pendingSeg, n
 			start := 0
 			for i, p := range segs {
 				if i > 0 {
-					if err := v.ended(ctx); err != nil {
+					if err := ended(ctx); err != nil {
 						return err
 					}
 				}
@@ -688,7 +698,7 @@ func (v *Vault) merge(ctx context.Context, pend map[wire.ObjectID]*pendingSeg, n
 		return spill()
 	}
 	for _, p := range all {
-		if err := v.ended(ctx); err != nil {
+		if err := ended(ctx); err != nil {
 			return published, err
 		}
 		ents := p.ents
@@ -709,7 +719,7 @@ func (v *Vault) merge(ctx context.Context, pend map[wire.ObjectID]*pendingSeg, n
 			if err := flush(); err != nil {
 				return published, err
 			}
-			if err := v.ended(ctx); err != nil {
+			if err := ended(ctx); err != nil {
 				return published, err
 			}
 		}
