@@ -96,7 +96,10 @@ type Status struct {
 	// state in this session that stopped an operation before it acted
 	// (6.3, M2R-55), or the last failed write of a rebuildable file that
 	// stops nothing, the tree's cache, which is tried again later (the
-	// main Claude session's decision C2 of 2026-12-14), so M4 sees a
+	// main Claude session's decision C2 of 2026-12-14), or a failed save
+	// at Open of a pending own line that Open resolved or of own/chain's
+	// repair, which Open goes on past and the next commit saves again
+	// before it writes anything (the slice 5 plan's S5-28), so M4 sees a
 	// failing disk either way; nil when there was none.
 	LastStateWriteFailure *StateWriteFailure
 	// Rebuilding is true while the tree is rebuilt in the session: the
@@ -339,8 +342,10 @@ type OverflowFacts struct {
 
 // StateWriteFailure is a failure to read or write local state that stopped
 // an operation before it acted (6.3, M2R-55), or a failed write of the
-// tree's cache, which stops nothing (Status.LastStateWriteFailure): when
-// it happened, and its class. It names no file.
+// tree's cache, which stops nothing, or a failed save at Open of an own
+// line it resolved or of own/chain's repair, which Open goes on past (the
+// slice 5 plan's S5-28) (Status.LastStateWriteFailure): when it happened,
+// and its class. It names no file.
 type StateWriteFailure struct {
 	Time  time.Time
 	Class StateFailureClass
