@@ -213,12 +213,18 @@ func openPackFooter(vaultKey *seal.Key, h ObjectHeader, header, footer []byte, f
 // bytes, and holds at least the trailer and the sealed footer. Given those,
 // it gives the header, entries and refusal that OpenPackFooter gives the
 // whole pack, by the same checks in the same order, with the same classes
-// and offsets. A tail that does not reach back to the start of the trailer,
-// or of the footer the trailer names, is refused as malformed with
-// wire.ErrEndOfInput, and a head, tail and size that cannot be one pack's
-// (a size below either slice's length, or a head longer than 42 bytes) as
-// malformed too. It checks every length and offset against size and
-// len(tail) before it slices, so no input makes it panic.
+// and offsets. A check that needs no more of the tail than it holds still
+// refuses first, as OpenPackFooter's would: the size cap, the header, the
+// size against the header and trailer, and, once the tail holds the
+// trailer, the footer length the trailer names. Only once those pass is a
+// tail that does not reach back to the start of the trailer, or of the
+// footer the trailer names, refused as malformed with wire.ErrEndOfInput,
+// at that start. A head shorter than 42 bytes gets the header's refusal of
+// those bytes, even where size holds a header. A negative size, a size
+// below either slice's length, or a head longer than 42 bytes cannot be
+// one pack's, and is refused as malformed. It checks every length and
+// offset against size and len(tail) before it slices, so no input makes it
+// panic.
 func OpenPackFooterTail(head []byte, tail []byte, size int64, vaultKey *seal.Key) (ObjectHeader, []PackEntry, error) {
 	switch {
 	case size > PackMaxSize:
