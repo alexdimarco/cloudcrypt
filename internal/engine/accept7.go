@@ -480,13 +480,16 @@ func (v *Vault) topHashes(top map[uint32]*seenRow) (map[wire.ObjectID][32]byte, 
 // loaded whole, else those the own shards name [judgement]. The shards come
 // first, so a crash before own/chain leaves a whole state that continues
 // the old tag, whose next sequence number own/chain still records
-// [judgement].
+// [judgement]. The session's own record follows each save (ownSession; the
+// slice 5 plan's S5-32): it is what was saved.
 func (v *Vault) rebuildOwn(d *stateDamage) error {
 	for _, n := range d.ownShards {
 		tag, k, _ := parseOwnShardName(n)
-		if err := v.ss.dir.SaveOwnTag(tag, k, &state.OwnShard{}); err != nil {
+		empty := &state.OwnShard{}
+		if err := v.ss.dir.SaveOwnTag(tag, k, empty); err != nil {
 			return failed(fmt.Errorf("engine: saving %s: %w", n, err), false)
 		}
+		v.ss.own.savedShard(tag, k, empty)
 	}
 	var old [][16]byte
 	if !d.chain {
@@ -515,9 +518,12 @@ func (v *Vault) rebuildOwn(d *stateDamage) error {
 	if err != nil {
 		return err
 	}
-	if err := v.ss.dir.SaveOwnChain(&state.OwnChain{Tag: fresh, NextSeq: 1, OldTags: old}); err != nil {
+	chain := &state.OwnChain{Tag: fresh, NextSeq: 1, OldTags: old}
+	if err := v.ss.dir.SaveOwnChain(chain); err != nil {
 		return failed(fmt.Errorf("engine: saving own/chain: %w", err), false)
 	}
+	// The fresh tag, at sequence 1, has no own shard yet.
+	v.ss.own = &ownSession{chain: chain}
 	return nil
 }
 

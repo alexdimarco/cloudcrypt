@@ -1319,6 +1319,9 @@ type sessionState struct {
 	// loaded damaged or newer gives no row.
 	seen     *seenSet
 	seenTags *state.SeenTags
+	// own is this device's own record as loaded, never nil once loadState
+	// returns (ownSession; the slice 5 plan's S5-32).
+	own *ownSession
 	// sentinel holds, for each shard of the seen set that has rows, the
 	// first-missing times its sentinel/xx file held, until the sentinel
 	// takes them (newSentinel), and sentinelNewer the shards whose file is
@@ -1412,9 +1415,11 @@ func (ss *sessionState) reportOnly() bool { return len(ss.damaged) > 0 || len(ss
 // M2R-25, S4-7); any other error, such as a copy that cannot be read now,
 // stops Open (design 6.3). Own, refused and accepted are loaded so that a
 // damaged one stops the vault now; the parts of the session that use them
-// keep them. The seen set is kept as rows of the seenSet, one shard file
-// held at a time, each shard's rows and index sized from the entries of its
-// file (seenSet.reserve), and seen/tags as loaded.
+// keep them, own/chain and the own shard of its latest line as they load
+// whole (ownSession; the slice 5 plan's S5-32). The seen set is kept as
+// rows of the seenSet, one shard file held at a time, each shard's rows and
+// index sized from the entries of its file (seenSet.reserve), and seen/tags
+// as loaded.
 func loadState(d stateDir) (*sessionState, error) {
 	ss := &sessionState{dir: d}
 	note := ss.note
@@ -1461,11 +1466,17 @@ func loadState(d stateDir) (*sessionState, error) {
 	if err := note("own/chain", true, err); err != nil {
 		return nil, err
 	}
+	// What loads whole of own is kept for the session, each file loaded
+	// once (ownSession; the slice 5 plan's S5-32).
+	ss.own = &ownSession{chain: chain}
 	if chain != nil && chain.NextSeq > 1 {
 		if n, ok := state.OwnShardOf(chain.NextSeq - 1); ok {
-			_, err := d.LoadOwnTag(chain.Tag, n)
+			sh, err := d.LoadOwnTag(chain.Tag, n)
 			if err := note(ownShardName(chain.Tag, n), true, err); err != nil {
 				return nil, err
+			}
+			if sh != nil {
+				ss.own.shards = map[uint32]*state.OwnShard{n: sh}
 			}
 		}
 	}
