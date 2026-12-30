@@ -12,6 +12,7 @@ import (
 	"errors"
 	"maps"
 	"math"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -123,19 +124,24 @@ func sameRefusal(err, want error) bool {
 // TestOpenPackFooterTail checks the opener of a pack's footer given only the
 // pack's first 42 bytes, its size and its tail, which the streamed check of
 // verified dedup runs (F-096). For every pack of the golden vectors and
-// three the builder makes, any tail at least the trailer and footer long,
-// up to the whole pack, gives the header and entries that OpenPackFooter
-// gives the whole pack. A shorter tail is refused as malformed, an end of
+// three the builder makes, a tail at least the trailer and footer long
+// gives the header and entries that OpenPackFooter gives the whole pack, at
+// every length up to the whole pack, sampled past 1,024 lengths
+// (tailLengths). A shorter tail is refused as malformed, an end of
 // input. A size that disagrees with the trailer (the pack with its frames
 // cut or grown), and a changed bit of the header, the footer or the
 // trailer, are refused as OpenPackFooter refuses the pack of that size and
 // those bytes, with the same class and text; a size over 32 MiB is too
 // large; and a head, tail and size that cannot be one pack's are refused
-// as malformed. No refusal comes with entries.
+// as malformed. No refusal comes with entries. Given the shortest tail or
+// the whole pack, it allocates at most a few KiB more than OpenPackFooter
+// does given the whole pack, so it holds no buffer of the pack's size:
+// that is the memory the streamed check exists to save (the M2 slice 5
+// plan's S5-7), which no rule covers.
 // Rules: F-089, F-090, F-048.
 // Break it by: in OpenPackFooterTail, take the footer's length from the
 // tail's length instead of the trailer (a good pack given a longer tail is
-// then refused).
+// then refused); or let it allocate a buffer of the pack's size.
 func TestOpenPackFooterTail(t *testing.T) {
 	for _, p := range tailPacks(t) {
 		t.Run(p.name, func(t *testing.T) {
@@ -161,8 +167,52 @@ func TestOpenPackFooterTail(t *testing.T) {
 			tailSizes(t, p, least)
 			tailFlips(t, p)
 			tailArgs(t, p, least)
+			tailAllocation(t, p, least)
 		})
 	}
+}
+
+// tailAllocSlack is how many bytes more than OpenPackFooter, given the
+// whole pack, OpenPackFooterTail may allocate given its head, size and
+// tail [judgement]. Both open the footer through one function, so they
+// differ only in the few small values each makes around it: for every pack
+// here OpenPackFooterTail allocated 96 bytes fewer [measured on 2026-12-30,
+// darwin/arm64, Go 1.26.0, with and without the race detector]. A buffer
+// of the pack's size is 1 MiB for the largest pack of the vectors.
+const tailAllocSlack = 4 << 10
+
+// tailAllocation checks that OpenPackFooterTail, given p's first 42 bytes,
+// its size and its shortest tail or all of it, allocates at most
+// tailAllocSlack bytes more than OpenPackFooter does given the whole pack:
+// what it allocates follows the footer, not the pack's size or the tail's
+// length.
+func tailAllocation(t *testing.T, p tailPack, least int) {
+	t.Helper()
+	file, size := p.file, len(p.file)
+	whole := tailAllocated(func() { _, _, _ = format.OpenPackFooter(file, p.key) })
+	for _, n := range []int{least, size} {
+		got := tailAllocated(func() {
+			_, _, _ = format.OpenPackFooterTail(file[:format.ObjectHeaderSize], file[size-n:], int64(size), p.key)
+		})
+		t.Logf("tail of %d bytes of a pack of %d: OpenPackFooterTail allocated %d bytes, OpenPackFooter %d", n, size, got, whole)
+		if got > whole+tailAllocSlack {
+			t.Fatalf("tail of %d bytes of a pack of %d: OpenPackFooterTail allocated %d bytes, OpenPackFooter %d; want at most %d more", n, size, got, whole, tailAllocSlack)
+		}
+	}
+}
+
+// tailAllocated returns the bytes fn allocates, by runtime.MemStats'
+// TotalAlloc, counted after two collections: the first moves what a
+// sync.Pool holds into its victim cache and only the second drops it, so
+// neither count takes a buffer an earlier call put back.
+func tailAllocated(fn func()) uint64 {
+	runtime.GC()
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	fn()
+	runtime.ReadMemStats(&after)
+	return after.TotalAlloc - before.TotalAlloc
 }
 
 // tailSizes checks sizes that disagree with p's trailer. The pack with its
