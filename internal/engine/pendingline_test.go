@@ -230,6 +230,48 @@ func (x *pendingFixture) lineState(t *testing.T) state.OwnState {
 	return 0
 }
 
+// wantPendingAtOpen wants the line at 2 still pending on disk after the
+// Open that just ran, neither published nor abandoned, and
+// Status.Waiting.Own counting it from that Open's time (S5-5, S5-33).
+func (x *pendingFixture) wantPendingAtOpen(t *testing.T, when string) {
+	t.Helper()
+	if st := x.lineState(t); st != state.OwnPending {
+		t.Errorf("%s, the line at 2 is in state %d; want pending, a place that could hold its segment left by that Open's listing (S5-5; decision J90)", when, st)
+	}
+	if own := x.v.Status().Waiting.Own; own.Count != 1 || !own.Oldest.Equal(x.clock.Now()) {
+		t.Errorf("%s, Status.Waiting.Own is %+v; want the line counted from that Open, at %v (S5-33)", when, own, x.clock.Now())
+	}
+}
+
+// wantKept commits the batch of the node {0x0c, 3} on a view that cannot
+// be taken for the real folder and wants Commit to write nothing and to
+// leave the line at 2 pending: in the plan's sub-step 3 it waits, as
+// wantWaits checks, and from its sub-step 4 step 3 refuses first, with
+// the *WriteStop of StopReportOnly (the plan's 6.2 row).
+func (x *pendingFixture) wantKept(t *testing.T, when string) {
+	t.Helper()
+	calls, puts := len(x.fd.Calls()), x.puts()
+	r, err := commitNow(t, x.v, x.clock, &Batch{Ops: []Op{crashOp(3)}})
+	if !x.v.Snapshot().ReportOnly() {
+		t.Fatalf("setup: %s, the view is not report-only", when)
+	}
+	tag := hex.EncodeToString(x.r1.Tag[:])
+	var stop *WriteStop
+	waits := errors.Is(err, wire.Waiting) && strings.Contains(err.Error(), tag) && strings.Contains(err.Error(), "sequence 2 ")
+	if !waits && !(errors.As(err, &stop) && stop.Reason == StopReportOnly) {
+		t.Errorf("%s, Commit gives %v, %v; want an error of class wire.Waiting naming tag %s and sequence 2, or the refusal of StopReportOnly, the line neither published nor abandoned on a listing that cannot be taken for the real folder (S5-5)", when, tagSeq{r.Tag, r.Seq}, err, tag)
+	}
+	if got := ownWrites(x.fd.Calls()[calls:]); len(got) > 0 || x.puts() != puts {
+		t.Errorf("%s, Commit saved %v and made %d PutNew; want nothing written", when, got, x.puts()-puts)
+	}
+	if st := x.lineState(t); st != state.OwnPending {
+		t.Errorf("%s, the line at 2 is in state %d; want pending (S5-5)", when, st)
+	}
+	if own := x.v.Status().Waiting.Own; waits && own.Count != 1 {
+		t.Errorf("%s, Status.Waiting.Own is %+v; want the one pending line counted (S5-33)", when, own)
+	}
+}
+
 // pastGrace moves the clock past Limits.Grace, the 24 hours after which
 // draft 4 of the plan gave a number up, and wants Commit to wait still,
 // Status.Waiting.Own counting the line past the grace (S5-33).
@@ -269,10 +311,24 @@ func (x *pendingFixture) pastGrace(t *testing.T) {
 //     another name whose folder cannot be listed now (C5-10);
 //   - with the line's shard folder unlistable, Commit waits, its error
 //     wrapping the listing's (C5-6);
+//   - on an older copy of the folder, as a provider serves one after a
+//     restore, which lacks the segment at 2 and the seen segment at 1, so
+//     that the view is report-only and no listing can be taken for the
+//     real folder: the commit abandons nothing and waits, writing nothing,
+//     and once the real folder is back the next commit finds the segment
+//     and takes the next number (S5-5);
 //   - at Open, the listing of log/ resolves the line before Open publishes,
 //     and an Open that goes on past a failure of the history file, here a
 //     first sync's build, which the listing records, resolves nothing, the
 //     next commit resolving it;
+//   - at Open, a line whose shard folder Open's listing could not list
+//     whole, its segment unreadable at its name now, stays pending, and so
+//     does one whose shard folder the listing listed whole with a place by
+//     rule D1 in it: a stub at its correct name within S4-10's share, a
+//     visible "<name>.icloud" placeholder of it, or a file not ready whose
+//     name begins with its object id; Status.Waiting.Own counts it from
+//     that Open, and the next commit waits, or, once the folder lists
+//     again, takes the next number;
 //   - with the segment only at a place by rule D1 that no listing settles,
 //     a visible "<name>.icloud" placeholder of it, a file not ready whose
 //     name begins with its object id, a stub at its correct name, a file
@@ -293,8 +349,9 @@ func (x *pendingFixture) pastGrace(t *testing.T) {
 //
 // From the plan's sub-step 4, while the view is report-only or another
 // stop holds, Commit refuses before any listing (Open's half, that it
-// abandons nothing then, is in TestCommitCrashTable), and the stale check
-// refuses the same batch committed again; and from its sub-step 9, a
+// abandons nothing then, is in TestCommitCrashTable), so the case of the
+// older copy takes that refusal too, and the stale check refuses the same
+// batch committed again; and from its sub-step 9, a
 // pending line of an old tag does not stop Commit, and the reopen's Open
 // adopts no fresh tag (the plan's 6.2 row). Each wait is counted by
 // Status.Waiting.Own from the first time the session found it so, past
@@ -310,7 +367,12 @@ func (x *pendingFixture) pastGrace(t *testing.T) {
 // resolution's failed save; or let passOver leave a pending line unmarked
 // (C5-1); or let a commit write once its own listing published a line
 // whose segment the view does not hold (the cases where only that listing
-// finds the segment).
+// finds the segment); or, in a commit, abandon a line on a listing that
+// cannot be taken for the real folder (the older copy's case; from the
+// plan's sub-step 4 with step 3's refusal skipped too); or, at Open,
+// abandon a line whose shard folder was not listed whole, or while a
+// stub at its correct name, or a placeholder or a file not ready of its
+// name, stands in its shard folder (the cases at Open of each).
 func TestPendingLineResolved(t *testing.T) {
 	t.Run("a PutNew error once the segment is at its name", func(t *testing.T) {
 		x := newPendingFixture(t, "at its name", true, nil)
@@ -353,6 +415,78 @@ func TestPendingLineResolved(t *testing.T) {
 		})
 		x.wantWaits(t, "its shard folder unlistable", errShardUnlistable)
 	})
+	t.Run("a commit on an older copy of the folder", func(t *testing.T) {
+		x := newPendingFixture(t, "older copy", true, nil)
+		rel, rel1 := format.SegmentPath(x.id), format.SegmentPath(x.r1.Segment)
+		seg1 := readFile(t, x.f.Root(), rel1)
+		// An older copy of the folder, as a provider serves one after a
+		// restore (SC-17): neither the segment at 2 nor the seen segment at 1,
+		// whose absence makes the view report-only, so that no listing of the
+		// session can be taken for the real folder.
+		removeLogFile(t, x.f.Root(), rel)
+		removeLogFile(t, x.f.Root(), rel1)
+		x.wantKept(t, "on an older copy of the folder")
+		plantFile(t, x.f.Root(), rel1, seg1)
+		plantFile(t, x.f.Root(), rel, x.seg)
+		x.clock.Advance(x.o.Limits.FullListing)
+		x.wantNext(t, "the real folder back, a full listing since", false)
+	})
+	t.Run("at Open, the line's shard folder unlistable, its segment unreadable", func(t *testing.T) {
+		x := newPendingFixture(t, "unlistable at Open", true, nil)
+		x.v.Close()
+		shard, correct := x.shard(), strings.TrimPrefix(format.SegmentPath(x.id), "log/")
+		// Open's listing cannot list the line's shard folder, and the
+		// segment cannot be read at its name now, so no look-up finds it
+		// (deliveredBytes would publish the line on a read that succeeds).
+		x.s.failCalls(func(c storeCall) error {
+			switch {
+			case (c.Method == "List" || c.Method == "ListEach") && c.Kind == store.KindSegment && c.Name == shard:
+				return errShardUnlistable
+			case c.Method == "Get" && c.Kind == store.KindSegment && c.Name == correct:
+				return errInjected
+			}
+			return nil
+		})
+		x.reopen()
+		x.wantPendingAtOpen(t, "after an Open whose listing could not list the line's shard folder")
+		x.s.failCalls(nil)
+		x.clock.Advance(x.o.Limits.FullListing)
+		x.wantNext(t, "once the folder lists again, a full listing since", false)
+	})
+	for _, c := range []struct {
+		name     string
+		rel      func(x *pendingFixture) string
+		getFails bool
+	}{
+		{"at Open, a stub at its correct name", func(x *pendingFixture) string { return format.SegmentPath(x.id) }, false},
+		{"at Open, a visible placeholder of its name", func(x *pendingFixture) string {
+			return "log/" + x.shard() + "/" + x.id.String() + ".ccj.icloud"
+		}, false},
+		{"at Open, a file not ready whose name begins with its object id", func(x *pendingFixture) string {
+			return "log/" + x.shard() + "/" + x.id.String() + " (1).ccj"
+		}, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			// Open's listing lists the line's shard folder whole and leaves
+			// this place in it, within S4-10's share.
+			x := newPendingFixture(t, c.name, false, nil)
+			x.v.Close()
+			rel := c.rel(x)
+			plantFile(t, x.f.Root(), rel, []byte("a place that could hold the segment"))
+			if c.getFails {
+				name := strings.TrimPrefix(rel, "log/")
+				x.s.failCalls(func(sc storeCall) error {
+					if sc.Method == "Get" && sc.Kind == store.KindSegment && sc.Name == name {
+						return errInjected
+					}
+					return nil
+				})
+			}
+			x.reopen()
+			x.wantPendingAtOpen(t, "after an Open whose listing left that place")
+			x.wantWaits(t, "the commit after that Open", nil)
+		})
+	}
 	t.Run("at Open, before the publish", func(t *testing.T) {
 		x := newPendingFixture(t, "at Open", true, nil)
 		x.v.Close()
