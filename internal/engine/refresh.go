@@ -153,6 +153,21 @@ func (v *Vault) Refresh(ctx context.Context) (changed bool, err error) {
 	if v.closed {
 		return false, ErrClosed
 	}
+	return v.refreshLocked(ctx, true)
+}
+
+// refreshLocked is Refresh's body, its steps in Refresh's order (the slice
+// 5 plan's S5-21): the caller holds the gate, and the session is not
+// closed. Refresh runs it with cache set, and so writes the tree's cache
+// when the write policy says so, the last of its writes. Commit's refresh
+// (the plan's 3.1 step 2) runs it under Commit's own hold of the gate with
+// cache unset, so that no cache is written inside a commit, which would
+// encode the whole snapshot under the gate: the write policy's points stay
+// after a refresh and at Close (cacheDue), and the next of them writes the
+// cache, counting what the commit merged. Either way a failed access to
+// this device's state is recorded (noteFailure), and an error leaves
+// Status.Merged false, as Refresh's doc says.
+func (v *Vault) refreshLocked(ctx context.Context, cache bool) (changed bool, err error) {
 	defer func() { v.noteFailure(err) }()
 	// A refresh that fails leaves Status.Merged false, one that fails before
 	// it lists log/ too, as when its key-file pass cannot read keys/ or save
@@ -196,7 +211,7 @@ func (v *Vault) Refresh(ctx context.Context) (changed bool, err error) {
 		}
 	}
 	published, err := v.refreshFolder(ctx, now, false, aside)
-	if err == nil && v.ended(ctx) == nil && v.cacheDue(now, false) {
+	if cache && err == nil && v.ended(ctx) == nil && v.cacheDue(now, false) {
 		v.noteFailure(v.writeCache(now))
 	}
 	return changed || published, err
