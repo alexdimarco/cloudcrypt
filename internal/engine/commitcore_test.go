@@ -344,3 +344,38 @@ func TestLostStateRejoin(t *testing.T) {
 		t.Errorf("own/chain after the loss: tag %x, next %d, old tags %x; want the fresh tag at 2, naming no earlier tag", chain.Tag, chain.NextSeq, chain.OldTags)
 	}
 }
+
+// TestEmptyBatchRefused checks F-115 for Commit (the slice 5 plan's
+// question P-18, as the main Claude session's decision J89 of 2026-12-30
+// answered it, and its 6.2 row): a segment holds at least one record, so a
+// batch with no op, and a nil batch, give ErrEmptyBatch before Commit
+// refreshes, the store seeing no call, so no PutNew, and the state folder
+// no write. From sub-step 6, SplitBatch of a nil or an empty batch gives
+// ErrEmptyBatch too (the plan's 6.2 row).
+//
+// Rules: F-115.
+// Break it by: let an empty batch reach the encoder; or read the ops of a
+// nil batch.
+func TestEmptyBatchRefused(t *testing.T) {
+	a := newAcceptFixture(t, "empty batch refused")
+	a.v.Close()
+	fd := a.faultOpen()
+	for _, c := range []struct {
+		name string
+		b    *Batch
+	}{{"a batch with no op", &Batch{}}, {"a nil batch", nil}} {
+		t.Run(c.name, func(t *testing.T) {
+			calls, writes := len(a.s.Calls()), len(writeCalls(fd.Calls()))
+			_, err := commitNow(t, a.v, a.clock, c.b)
+			if !errors.Is(err, ErrEmptyBatch) {
+				t.Errorf("Commit: %v; want ErrEmptyBatch (F-115)", err)
+			}
+			if got := a.s.Calls()[calls:]; len(got) > 0 {
+				t.Errorf("the store saw %d calls, the first %+v; want none, no refresh and no PutNew", len(got), got[0])
+			}
+			if got := writeCalls(fd.Calls())[writes:]; len(got) > 0 {
+				t.Errorf("the state folder saw the writes %v; want none", got)
+			}
+		})
+	}
+}

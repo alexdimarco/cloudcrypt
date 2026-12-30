@@ -45,8 +45,8 @@ import (
 // (P-18). M3 commits through SplitBatch (S5-17).
 //
 // Built so far, by the first part of the plan's sub-step 3 (its section 7,
-// item 3), for a batch whose new chunks all go inline: the checks of each
-// op (its 3.1 step 0), the refresh under Commit's hold of the gate (step 2;
+// item 3), for a batch whose new chunks all go inline: the refusal of an
+// empty batch and the checks of each op (its 3.1 step 0), the refresh under Commit's hold of the gate (step 2;
 // S5-21), the ids of new nodes (step 6), the chunks of each file in the
 // segment's inline table (step 7), the records with the caller's bases
 // (step 8), a fresh tag when this device has none (step 9), the seal under
@@ -68,6 +68,11 @@ func (v *Vault) Commit(ctx context.Context, b *Batch, planned *Snapshot) (rc Rec
 	// A failed access to this device's state is recorded as a refresh
 	// records it (Status.LastStateWriteFailure; the plan's 2.2).
 	defer func() { v.noteFailure(err) }()
+	// Step 0: a segment holds at least one record (F-115), and a nil
+	// batch's ops are never read (the plan's question P-18).
+	if b == nil || len(b.Ops) == 0 {
+		return Receipt{}, ErrEmptyBatch
+	}
 	if err := checkOps(b.Ops); err != nil {
 		return Receipt{}, err
 	}
@@ -127,12 +132,12 @@ func (v *Vault) Commit(ctx context.Context, b *Batch, planned *Snapshot) (rc Rec
 	return rc, nil
 }
 
-// checkOps is step 0 of the slice 5 plan's 3.1, but for its check of an
-// empty batch: each op is checked against its kind, and its record is then
-// encoded once with an empty chunk list and, for a file, a size of 0, as
-// F-135 asks of an empty list, so that format refuses a bad name, kind or
-// level (F-131, F-134, F-136, F-177) before anything else runs. The first
-// op that fails gives an *OpError naming it.
+// checkOps is step 0 of the slice 5 plan's 3.1 after the check of an empty
+// batch, which Commit makes first: each op is checked against its kind, and
+// its record is then encoded once with an empty chunk list and, for a
+// file, a size of 0, as F-135 asks of an empty list, so that format
+// refuses a bad name, kind or level (F-131, F-134, F-136, F-177) before
+// anything else runs. The first op that fails gives an *OpError naming it.
 func checkOps(ops []Op) error {
 	for i := range ops {
 		op := &ops[i]
