@@ -6,13 +6,35 @@
 
 package engine
 
+import (
+	"fmt"
+	"time"
+)
+
 // WriteStop says why the vault takes no writes now; nothing was written
 // (design 4.1). Status lists every stop that holds (5.8), and Commit
-// refuses with one before it writes anything (4.2).
+// refuses with one before it writes anything (4.2): a *WriteStop is an
+// error (Error), which a caller finds with errors.As (the slice 5 plan's
+// S5-18 and question P-20).
 type WriteStop struct {
 	Reason StopReason
 	// Detail is for logs and doctor. It never names a file (5.8).
 	Detail string
+	// Since is the time of the failed write that set StopProviderFull or
+	// StopCreateOnlyUnsupported, design 5.8's "provider full, with the time
+	// of the failed write" (the slice 5 plan's S5-18); zero for the other
+	// reasons.
+	Since time.Time
+}
+
+// Error gives the stop's Detail and the number of its Reason, as in
+// "engine: the vault takes no writes now: an older vault is being served
+// (stop reason 5)". Like Detail, it names no file (design 5.8).
+func (w *WriteStop) Error() string {
+	if w.Detail == "" {
+		return fmt.Sprintf("engine: the vault takes no writes now (stop reason %d)", w.Reason)
+	}
+	return fmt.Sprintf("engine: the vault takes no writes now: %s (stop reason %d)", w.Detail, w.Reason)
 }
 
 // StopReason is why the vault takes no writes (design 4.1, 4.2).
