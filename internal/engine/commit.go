@@ -44,17 +44,20 @@ import (
 // Close, ErrClosed (S5-25). A nil or empty batch gives ErrEmptyBatch
 // (P-18). M3 commits through SplitBatch (S5-17).
 //
-// Built so far, by the first part of the plan's sub-step 3 (its section 7,
-// item 3), for a batch whose new chunks all go inline: the refusal of an
-// empty batch and the checks of each op (its 3.1 step 0), the refresh under Commit's hold of the gate (step 2;
-// S5-21), the ids of new nodes (step 6), the chunks of each file in the
+// Built so far, by the first two parts of the plan's sub-step 3 (its
+// section 7, item 3), for a batch whose new chunks all go inline: the
+// refusal of an empty batch and the checks of each op (its 3.1 step 0),
+// the refresh under Commit's hold of the gate (step 2; S5-21), nothing
+// written while S4-7 holds, with an error that is not yet the *WriteStop
+// of sub-step 4's refusals (stateHeld; the main Claude session's decision
+// J94), the ids of new nodes (step 6), the chunks of each file in the
 // segment's inline table (step 7), the records with the caller's bases
 // (step 8), a fresh tag when this device has none (step 9), the seal under
 // the key KeyForKeychain gives (step 10; S5-16), and the write (step 11):
 // the facts file, the pending line, the segment, the published line,
 // own/chain, the seen row and the merge, then the receipt. A batch whose
 // new chunks pass the inline caps gives an error that says packs are not
-// built. Not built yet: the refusals and the stale check, the bases of
+// built. Not built yet: step 3's refusals and the stale check, the bases of
 // whole groups, the estimate and the floor, the resolution of pending
 // lines, the handling of a failed save or merge after the segment's PutNew,
 // the re-seal after store.ErrNameTaken, and the comparison of a file's
@@ -77,6 +80,11 @@ func (v *Vault) Commit(ctx context.Context, b *Batch, planned *Snapshot) (rc Rec
 		return Receipt{}, err
 	}
 	if _, err := v.refreshLocked(ctx, false); err != nil {
+		return Receipt{}, err
+	}
+	// Nothing is written while S4-7 holds, the refresh's own finds
+	// included (decision J94 of the main Claude session, point 2 (a)).
+	if err := v.stateHeld(); err != nil {
 		return Receipt{}, err
 	}
 	// The store calls run on a context that ends with the session too.
@@ -130,6 +138,29 @@ func (v *Vault) Commit(ctx context.Context, b *Batch, planned *Snapshot) (rc Rec
 		return Receipt{}, err
 	}
 	return rc, nil
+}
+
+// stateHeld returns, while S4-7 holds, the error with which Commit writes
+// nothing, checked after its refresh and before its own lines (the main
+// Claude session's decision J94 of 2026-12-30, point 2 (a), on finding
+// J93-2 of the adversarial check of its decision J93): a durable file of
+// this device's state loaded damaged in both copies or of a newer schema
+// (sessionState.durableBad), at Open or in the session, as a load that
+// noteLoad notes. While it holds, nothing durable is saved and no pending
+// own line is resolved (the slice 5 plan's 2.4), so a commit could seal
+// again at a number whose segment reached the folder. The error wraps
+// state.ErrNewer when a durable file is of a newer schema, as
+// StopStateNewer comes before StopStateDamaged, and state.ErrDamaged
+// otherwise. It is not a *WriteStop: the plan's sub-step 4 makes it the
+// refusal of StopStateNewer or StopStateDamaged (its 3.1 step 3).
+func (v *Vault) stateHeld() error {
+	switch {
+	case slices.ContainsFunc(v.ss.newer, func(n string) bool { return !rebuildableState(n) }):
+		return fmt.Errorf("engine: committing: a durable file of this device's state is of a newer schema, so nothing is written (S4-7): %w", state.ErrNewer)
+	case v.ss.durableBad:
+		return fmt.Errorf("engine: committing: a durable file of this device's state is damaged in both copies, so nothing is written until accepting the folder rebuilds it (S4-7): %w", state.ErrDamaged)
+	}
+	return nil
 }
 
 // checkOps is step 0 of the slice 5 plan's 3.1 after the check of an empty

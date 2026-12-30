@@ -217,3 +217,96 @@ func TestAcceptRebuildsOwnChainFirst(t *testing.T) {
 		}
 	}
 }
+
+// ownWrites returns the calls of calls, a faultDir's, that save an own
+// segment's facts file, an own shard or own/chain.
+func ownWrites(calls []string) []string {
+	var out []string
+	for _, c := range calls {
+		if c == "SaveFacts" || c == "SaveOwnTag" || c == "SaveOwnChain" {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// TestCommitWritesNothingUnderDamagedState checks that Commit writes
+// nothing while S4-7 holds, a durable file of this device's state damaged
+// in both copies or of a newer schema (the slice 4 plan's rule S4-7; the
+// main Claude session's decision J94 of 2026-12-30, point 2 (a), on
+// finding J93-2 of the adversarial check of its decision J93): checked
+// after Commit's refresh and before its own lines, it gives an error that
+// wraps state.ErrDamaged or state.ErrNewer and is not a *WriteStop, which
+// the plan's sub-step 4 turns into the refusal of StopStateDamaged or
+// StopStateNewer. While S4-7 holds no pending line is resolved (the plan's
+// 2.4), so a commit would seal again at a number whose segment reached the
+// folder. Each case plants own/chain of tag {9} at next, the published line
+// of next-1 and the pending line of next in own shard 1, its segment in the
+// folder (F-228: only a pending segment that never reached the folder
+// gives its number up again): under a damaged manifest at 257, whose own
+// shard 1 Open does not load, and at 258, whose own shard 1 Open holds
+// whole; with the manifest whole and own shard 1, which it names written,
+// lost in both copies, at 257; and under a newer manifest at 258. In each,
+// Commit saves no facts file, no own line and no own/chain, makes no
+// PutNew, and own shard 1 keeps what it held. That a commit writes nothing
+// under S4-7 is no rule's (design 6.1; the slice 4 plan's decision Q15);
+// F-228 is the rule its cases check, the number of a segment that reached
+// the folder never sealed again.
+//
+// Rules: F-228.
+// Break it by: let Commit write while S4-7 holds.
+func TestCommitWritesNothingUnderDamagedState(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		next  uint64
+		spoil func(a *acceptFixture)
+		lost  bool // own shard 1 is lost
+		want  error
+	}{
+		{"a damaged manifest, own/chain at 257", 257, func(a *acceptFixture) { spoilState(t, a.o.StateRoot, a.tv.ID, "manifest") }, false, state.ErrDamaged},
+		{"a damaged manifest, own/chain at 258", 258, func(a *acceptFixture) { spoilState(t, a.o.StateRoot, a.tv.ID, "manifest") }, false, state.ErrDamaged},
+		{"a whole manifest, own shard 1 lost, own/chain at 257", 257, func(a *acceptFixture) {
+			loseState(t, a.o.StateRoot, a.tv.ID, ownShardOf([16]byte{9}, 1))
+		}, true, state.ErrDamaged},
+		{"a newer manifest, own/chain at 258", 258, func(a *acceptFixture) { newerState(t, a.o.StateRoot, a.tv.ID, "manifest") }, false, state.ErrNewer},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			a := newAcceptFixture(t, "commit under damaged state, "+c.name)
+			a.v.Close()
+			seg := plantOwnAt(t, a, c.next, true)
+			plantFile(t, a.f.Root(), "log/"+segName(seg), seg)
+			shard := ownShardOf([16]byte{9}, 1)
+			before, err := openStateRO(t, a.o.StateRoot, a.tv.ID).LoadOwnTag([16]byte{9}, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.spoil(a)
+			fd := a.faultOpen()
+			calls, puts := len(fd.Calls()), a.puts()
+			_, err = commitNow(t, a.v, a.clock, &Batch{Ops: []Op{putFileOp("under S4-7.txt", []byte("nothing is written"), format.NodeID{})}})
+			t.Logf("Commit gives %v", err)
+			var stop *WriteStop
+			if !errors.Is(err, c.want) || errors.As(err, &stop) {
+				t.Errorf("Commit: %v; want an error that wraps %v and is not a *WriteStop", err, c.want)
+			}
+			if got := ownWrites(fd.Calls()[calls:]); len(got) > 0 {
+				t.Errorf("Commit saved %v; want no facts file, no own line and no own/chain", got)
+			}
+			if got := a.puts() - puts; got > 0 {
+				t.Errorf("Commit made %d PutNew; want none", got)
+			}
+			a.v.Close()
+			ro := openStateRO(t, a.o.StateRoot, a.tv.ID)
+			if c.lost {
+				if stateHas(t, a.o.StateRoot, a.tv.ID, shard) {
+					t.Errorf("after Commit, a copy of %s, lost before it, is in this device's state; want none", shard)
+				}
+			} else if after, err := ro.LoadOwnTag([16]byte{9}, 1); err != nil || fmt.Sprint(after.Lines) != fmt.Sprint(before.Lines) {
+				t.Errorf("after Commit, %s holds %+v (%v); want what it held before, %+v", shard, after, err, before.Lines)
+			}
+			if chain, err := ro.LoadOwnChain(); err != nil || chain.Tag != ([16]byte{9}) || chain.NextSeq != c.next {
+				t.Errorf("after Commit, own/chain is %+v (%v); want tag {9} at %d, as planted", chain, err, c.next)
+			}
+		})
+	}
+}
