@@ -496,7 +496,12 @@ func (v *Vault) topHashes(top map[uint32]*seenRow) (map[wire.ObjectID][32]byte, 
 // record is set right after own/chain's save (ownSession; the slice 5
 // plan's S5-32): it is what was saved, the fresh tag's shard 0 held as
 // loaded empty, since no file can exist under a tag just drawn (decision
-// J94, point 3).
+// J94, point 3). Only the segments of this session in the folder that the
+// view does not hold (ownSession.written), which no file records, are
+// kept from the record it replaces, as a draw keeps them (drawn): an
+// acceptance is none of the ends of the slice 5 plan's S5-24, and a retry
+// of a batch whose segment the view does not hold would otherwise write
+// the change twice under the fresh tag.
 func (v *Vault) rebuildOwn(d *stateDamage) error {
 	var old [][16]byte
 	if !d.chain {
@@ -530,8 +535,13 @@ func (v *Vault) rebuildOwn(d *stateDamage) error {
 		return failed(fmt.Errorf("engine: saving own/chain: %w", err), false)
 	}
 	// The fresh tag, at sequence 1, has no own shard yet: its shard 0 is
-	// held as loaded empty (decision J94, point 3).
-	v.ss.own = &ownSession{}
+	// held as loaded empty (decision J94, point 3). The written segments
+	// still wait (S5-24).
+	own := &ownSession{}
+	if v.ss.own != nil {
+		own.written = v.ss.own.written
+	}
+	v.ss.own = own
 	v.ss.own.drawn(chain)
 	// The record replaced, nothing of the old one waits (Status.Waiting.Own;
 	// the slice 5 plan's S5-33).

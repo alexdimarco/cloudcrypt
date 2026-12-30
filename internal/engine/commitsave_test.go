@@ -84,6 +84,31 @@ func (x *crashFixture) wantWrittenWait(t *testing.T, when string, line state.Own
 	}
 }
 
+// wantWrittenKept commits the batch of the node {0x0c, 3} on a view that
+// cannot be taken for the real folder, while the view does not hold the
+// segment of line, written at since, and wants Commit to write nothing: in
+// the plan's sub-step 3 it refuses as wantWrittenWait checks, and from its
+// sub-step 4 step 3 refuses first, with the *WriteStop of StopReportOnly.
+func (x *crashFixture) wantWrittenKept(t *testing.T, when string, line state.OwnLine, since time.Time) {
+	t.Helper()
+	calls, puts := len(x.fd.Calls()), x.puts()
+	r, err := commitNow(t, x.v, x.clock, &Batch{Ops: []Op{crashOp(3)}})
+	if !x.v.Snapshot().ReportOnly() {
+		t.Fatalf("setup: %s, the view is not report-only", when)
+	}
+	var stop *WriteStop
+	waits := errors.Is(err, wire.Waiting)
+	if !waits && !(errors.As(err, &stop) && stop.Reason == StopReportOnly) || r.Segment != (wire.ObjectID{}) {
+		t.Errorf("%s, Commit gives %v, %v; want an error of class wire.Waiting, or the refusal of StopReportOnly, the segment at 2 kept waiting on a listing that cannot be taken for the real folder (S5-24)", when, tagSeq{r.Tag, r.Seq}, err)
+	}
+	if got := ownWrites(x.fd.Calls()[calls:]); len(got) > 0 || x.puts() != puts {
+		t.Errorf("%s, Commit saved %v and made %d PutNew; want nothing written (S5-24)", when, got, x.puts()-puts)
+	}
+	if own := x.v.Status().Waiting.Own; waits && (own.Count != 1 || !own.Oldest.Equal(since)) {
+		t.Errorf("%s, Status.Waiting.Own is %+v; want the one segment written at %v, counted from then (S5-33)", when, own, since)
+	}
+}
+
 // wantNextAfter wants a refresh, once the view can hold the segment of
 // line, to admit and merge it, the view then holding the change of the
 // batch whose receipt was not given (row 17) and Status.Waiting.Own
@@ -143,6 +168,19 @@ func (x *crashFixture) wantNextAfter(t *testing.T, when string, line state.OwnLi
 //     batch committed then takes 3 and is written a second time, S5-24's
 //     stated repeat, both versions shown once the folder lists again,
 //     nothing lost (the check of the plan's draft 4, FC-5);
+//   - the seen shard's save, then each thing that keeps the wait going
+//     though a listing could otherwise end it: the clock set back a year,
+//     the segment's first-seen time then set to now, so that the wait ends
+//     Limits.Grace later, not a year more (design 6.4); the segment cut
+//     short at its correct name in a folder that lists whole, a place by
+//     the sentinel's rule D1, until it is delivered; the segment gone from
+//     its folder while a "<xx> (1)" folder that cannot be listed could
+//     hold it, the next commit taking 3 once that folder is gone, the
+//     number 2 a gap; an older copy of the folder, which lacks the segment
+//     and the seen segment at 1, the view report-only, so that its listing
+//     cannot be taken for the real folder, until the real folder is back;
+//     and an acceptance that rebuilds own under a fresh tag, which is none
+//     of the wait's ends (S5-24);
 //   - the merge, the history file's reads failing (Options.histFault)
 //     once the segment is written, for a delete whose merge reads the
 //     node's versions from the history file (a reopen that rebuilt the
@@ -163,7 +201,8 @@ func (x *crashFixture) wantNextAfter(t *testing.T, when string, line state.OwnLi
 //     once the disk has room, the next number.
 //
 // From the plan's sub-step 4, the same batch committed again once the view
-// holds the segment gives ErrStale, and from its sub-step 9
+// holds the segment gives ErrStale, the case of the older copy takes step
+// 3's refusal of StopReportOnly too, and from its sub-step 9
 // SealedByThisDevice is true for its versions (the plan's 6.2 row). That a
 // commit waits, and what Status counts, are no rule's; F-228 and F-103 are
 // the rules its cases check, the number of a segment that reached the
@@ -177,7 +216,12 @@ func (x *crashFixture) wantNextAfter(t *testing.T, when string, line state.OwnLi
 // the segment deleted); or let a commit run while a segment of the session
 // is in the folder and not in the view (the cases' refused commits); or
 // give the receipt while the merge left the segment unmerged (the merge's
-// cases).
+// cases); or keep a first-seen time ahead of the clock (the clock set
+// back); or end the wait while a place by rule D1 could hold the segment,
+// at its correct name or in another folder, or on a listing that cannot
+// be taken for the real folder (from the plan's sub-step 4 with step 3's
+// refusal skipped too); or let an acceptance that rebuilds own drop the
+// segments of the session that the view does not hold.
 func TestCommitSaveFailureAfterSegment(t *testing.T) {
 	saves := []struct {
 		name string
@@ -263,6 +307,113 @@ func TestCommitSaveFailureAfterSegment(t *testing.T) {
 		heads, err := x.v.Snapshot().Heads(format.NodeID{0x0c, 2})
 		if err != nil || len(heads) != 2 {
 			t.Errorf("once the folder lists again, node 2 shows the heads %v (%v); want two, the batch written twice past the grace, nothing lost (FC-5)", heads, err)
+		}
+	})
+
+	t.Run("the seen shard's save, the clock set back while the segment waits", func(t *testing.T) {
+		x := newCrashFixture(t, "save failure after segment, clock back")
+		x.failAfterPut("SaveSeenShard")
+		line, at := x.failedAfterSegment(t, StateWriteFailed)
+		x.unlistable(wire.ObjectID(line.ObjectID()).Shard())
+		// The clock goes back a year (design 6.4): the segment's first-seen
+		// time, then ahead of now, is set to the time of the next commit, so
+		// that the wait lasts Limits.Grace from there, not a year more.
+		back := at.AddDate(-1, 0, 0)
+		x.clock.Set(back)
+		x.wantWrittenWait(t, "the clock set back a year", line, back.Add(x.o.Limits.Floor+time.Second))
+		x.clock.Set(back.Add(x.o.Limits.Grace))
+		r, err := commitNow(t, x.v, x.clock, &Batch{Ops: []Op{crashOp(3)}})
+		if err != nil || r.Tag != x.r1.Tag || r.Seq != 3 {
+			t.Errorf("Limits.Grace after the clock went back, Commit gives %v, %v; want it sealed at 3, the wait over and the number 2 kept (S5-24; design 6.4)", tagSeq{r.Tag, r.Seq}, err)
+		}
+	})
+
+	t.Run("the seen shard's save, the segment then cut short at its name", func(t *testing.T) {
+		x := newCrashFixture(t, "save failure after segment, cut short")
+		x.failAfterPut("SaveSeenShard")
+		line, at := x.failedAfterSegment(t, StateWriteFailed)
+		rel := format.SegmentPath(wire.ObjectID(line.ObjectID()))
+		whole := readFile(t, x.f.Root(), rel)
+		// The file at its correct name not delivered, as a sync client's
+		// partial copy is, in a folder that lists whole: a place that could
+		// hold the segment by the sentinel's rule D1, so the wait goes on.
+		plantFile(t, x.f.Root(), rel, whole[:len(whole)/2])
+		x.wantWrittenWait(t, "the segment cut short at its correct name", line, at)
+		plantFile(t, x.f.Root(), rel, whole)
+		x.wantNextAfter(t, "once the segment is delivered", line)
+	})
+
+	t.Run("the seen shard's save, the segment then gone and a renamed folder unlistable", func(t *testing.T) {
+		x := newCrashFixture(t, "save failure after segment, renamed folder")
+		x.failAfterPut("SaveSeenShard")
+		line, at := x.failedAfterSegment(t, StateWriteFailed)
+		id := wire.ObjectID(line.ObjectID())
+		// The segment's own shard folder lists whole without it, and a
+		// "<xx> (1)" folder that cannot be listed is a place in another
+		// folder that could hold it by rule D1 (linePlace).
+		removeLogFile(t, x.f.Root(), format.SegmentPath(id))
+		renamed := id.Shard() + " (1)"
+		plantFile(t, x.f.Root(), "log/"+renamed+"/junk", []byte("a file of a folder that cannot be listed"))
+		x.unlistable(renamed)
+		x.wantWrittenWait(t, "the segment gone from its folder, a \"<xx> (1)\" folder unlistable", line, at)
+		x.s.failCalls(nil)
+		removeLogFile(t, x.f.Root(), "log/"+renamed+"/junk")
+		removeLogFile(t, x.f.Root(), "log/"+renamed)
+		r := mustCommit(t, x.v, x.clock, &Batch{Ops: []Op{crashOp(3)}})
+		if r.Tag != x.r1.Tag || r.Seq != 3 {
+			t.Errorf("once that folder is gone, Commit seals %v; want tag %x at 3, the number 2 kept as a gap (S5-11)", tagSeq{r.Tag, r.Seq}, x.r1.Tag[:2])
+		}
+		if twice := usedTwice(segmentNumbers(t, x.acceptFixture)); len(twice) > 0 {
+			t.Errorf("two segments carry %v; want no number used twice (F-228)", twice)
+		}
+	})
+
+	t.Run("the seen shard's save, then an older copy of the folder", func(t *testing.T) {
+		x := newCrashFixture(t, "save failure after segment, older copy")
+		x.failAfterPut("SaveSeenShard")
+		line, at := x.failedAfterSegment(t, StateWriteFailed)
+		rel, rel1 := format.SegmentPath(wire.ObjectID(line.ObjectID())), format.SegmentPath(x.r1.Segment)
+		seg, seg1 := readFile(t, x.f.Root(), rel), readFile(t, x.f.Root(), rel1)
+		// An older copy of the folder, which lacks the segment and the seen
+		// segment at 1, so that the view is report-only and no listing of
+		// the session can be taken for the real folder: the wait goes on.
+		removeLogFile(t, x.f.Root(), rel)
+		removeLogFile(t, x.f.Root(), rel1)
+		x.wantWrittenKept(t, "on an older copy of the folder", line, at)
+		plantFile(t, x.f.Root(), rel1, seg1)
+		plantFile(t, x.f.Root(), rel, seg)
+		x.wantNextAfter(t, "the real folder back", line)
+	})
+
+	t.Run("the seen shard's save, then an acceptance that rebuilds own", func(t *testing.T) {
+		x := newCrashFixture(t, "save failure after segment, accepting")
+		x.failAfterPut("SaveSeenShard")
+		line, at := x.failedAfterSegment(t, StateWriteFailed)
+		x.unlistable(wire.ObjectID(line.ObjectID()).Shard())
+		x.wantWrittenWait(t, "before accepting the folder", line, at)
+		// own/chain turns damaged in both copies in the session, which the
+		// plan of accepting loads again and lists: accepting the folder then
+		// rebuilds own under a fresh tag (rebuildOwn), which is none of the
+		// wait's ends.
+		spoilState(t, x.o.StateRoot, x.tv.ID, "own/chain")
+		p := x.plan()
+		if !listsDamaged(p, "own/chain", false) {
+			t.Fatalf("setup: the plan lists %+v damaged; want own/chain among them", p.Damaged)
+		}
+		if _, err := x.v.AcceptFolder(t.Context(), x.pw(x.p1), p); err != nil {
+			t.Fatalf("AcceptFolder: %v", err)
+		}
+		x.wantWrittenWait(t, "after accepting the folder rebuilt own", line, at)
+		x.s.failCalls(nil)
+		x.clock.Advance(x.o.Limits.FullListing)
+		mustRefresh(t, x.v)
+		x.wantInView(t, "once the folder lists again", 2)
+		heads, err := x.v.Snapshot().Heads(format.NodeID{0x0c, 2})
+		if err != nil || len(heads) != 1 {
+			t.Errorf("once the folder lists again, node 2 shows the heads %v (%v); want one, the batch written once", heads, err)
+		}
+		if own := x.v.Status().Waiting.Own; own != (WaitCount{}) {
+			t.Errorf("once the folder lists again, Status.Waiting.Own is %+v; want nothing waited for (S5-33)", own)
 		}
 	})
 
