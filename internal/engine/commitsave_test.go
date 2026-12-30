@@ -126,10 +126,9 @@ func (x *crashFixture) wantNextAfter(t *testing.T, when string, line state.OwnLi
 //     segment, the view holding node 2 (row 17) and Status.Waiting.Own
 //     counting nothing, and the next commit takes 3 after that segment's
 //     SHA-256, any failed save of its line or own/chain made again first;
-//     after a reopen
-//     in place of the refused commit, the same holds, Open's listing
-//     admitting the segment, which TestCommitCrashTable's rows of these
-//     four failures check;
+//     after a reopen in place of the refused commit, the same holds, Open's
+//     listing admitting the segment, which TestCommitCrashTable's rows of
+//     these four failures check;
 //   - the published line's save, with the segment deleted from the vault
 //     folder before the next listing, its line pending on disk: the next
 //     commit, of the same batch, saves the line as published before any
