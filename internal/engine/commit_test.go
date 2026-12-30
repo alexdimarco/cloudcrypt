@@ -29,7 +29,12 @@ import (
 // its own bound and changes no other.
 //
 // The numbers but F-108's and the field table's are the plan's judgement,
-// which no rule gives. The case of the seams checks no rule. The cases of
+// which no rule gives. The case of the seams checks no rule. It cites
+// F-098 and F-172 for the caps that its cases compare the defaults with,
+// F-098's 32 MiB for the pack target and the 256 ids that F-172's field
+// table allows a base, as TestSeenTagsDefaultBudget cites F-108 for its
+// budget: it writes no pack and no record, and format's tests check those
+// two rules themselves (the slice 5 plan's P-16). The cases of
 // the added discards, the part limits, what a commit keeps verified, the
 // retry map and the inline source check bounds of F-230, F-232, F-096 and
 // F-114, whose lines stay in ci/rules-later.txt until the sub-steps that
