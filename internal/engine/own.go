@@ -384,10 +384,14 @@ func (v *Vault) commitTag() (*state.OwnChain, error) {
 // The record holds that shard from Open on, but where Open did not load it
 // under a damaged or newer manifest, when S4-7 holds and Commit has
 // refused already (stateHeld), and where own/chain moved into it in the
-// session, past a multiple of 256: the commit after that move loads it.
-// A load that fails, or that finds the file damaged or newer, fails the
-// commit before any write, as a read that failed (the plan's S5-26 being
-// its sub-step 4's).
+// session, past a multiple of 256: the commit after that move loads it in
+// its step 6, whose repair of own/chain reads forward from that shard
+// (repairChain), and a tag just drawn holds its shard 0 (drawn), so no
+// commit reaches the load here as built; it stays as a guard, so that a
+// later step that moves own/chain after step 6 never takes a shard not
+// loaded for empty. A load that fails, or that finds the file damaged or
+// newer, fails the commit before any write, as a read that failed (the
+// plan's S5-26 being its sub-step 4's).
 func (v *Vault) nextShard(chain *state.OwnChain) (uint32, *state.OwnShard, error) {
 	k, ok := state.OwnShardOf(chain.NextSeq)
 	if !ok {
@@ -821,7 +825,11 @@ func (v *Vault) repairChain(atOpen bool) error {
 // slice 5 plan's S5-12 and 3.5). At Open (atOpen) a failed save is
 // recorded (Status.LastStateWriteFailure) and Open goes on, the record
 // keeping it unsaved (S5-28); in a commit's step 6 it fails the commit,
-// writing nothing, and the next commit tries it again (step 6).
+// writing nothing, and the next commit tries it again (step 6). Each
+// unsaved shard is saved under own/chain's tag as held: every change of
+// that tag goes through ownSession.drawn, which drops what is unsaved, so
+// a later draw of a fresh tag that did not would write a shard of the old
+// tag under the new tag's name.
 func (v *Vault) saveOwn(atOpen bool) error {
 	own := v.ss.own
 	if own == nil || own.chain == nil {
