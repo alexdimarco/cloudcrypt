@@ -106,6 +106,62 @@ func ForEachChunk(r io.Reader, params ChunkParams, fn func(chunk []byte) error) 
 	return nil
 }
 
+// forEachChunkBorrowed is ForEachChunk for the engine's commit (the slice 5
+// plan's 4.1 and its 5.1, cut 1): it cuts the content of r at the same
+// places, by the same gear hash and sizes, but lends fn each chunk, a slice
+// that is valid only until fn returns and that the next chunk overwrites,
+// and it reads r through its own buffer of 256 KiB with no bufio.Reader, so
+// it holds one chunk of MaxSize and that buffer, and no copy of a chunk: the
+// commit seals or hashes each chunk at once, and copies only the bytes it
+// keeps. ForEachChunk keeps its contract that each chunk is the caller's
+// (TestForEachChunkOwnsChunks), and FuzzForEachChunk checks that both cut
+// the same chunks. It returns fn's first error unchanged and wraps an error
+// from r; a reader that gives no bytes and no error 100 times running gives
+// io.ErrNoProgress, wrapped, as bufio.Reader does under ForEachChunk.
+func forEachChunkBorrowed(r io.Reader, params ChunkParams, fn func(chunk []byte) error) error {
+	if err := params.Validate(); err != nil {
+		return err
+	}
+	table := gearTable()
+	mask := uint64(params.AvgSize - 1)
+	chunk := make([]byte, 0, params.MaxSize)
+	var h uint64
+
+	buf := make([]byte, 256*1024)
+	for empty := 0; ; {
+		n, readErr := r.Read(buf)
+		for _, b := range buf[:n] {
+			h = (h << 1) + table[b]
+			chunk = append(chunk, b)
+			if len(chunk) >= params.MinSize && ((h&mask) == 0 || len(chunk) >= params.MaxSize) {
+				if err := fn(chunk); err != nil {
+					return err
+				}
+				chunk = chunk[:0]
+				h = 0
+			}
+		}
+		switch {
+		case readErr == io.EOF:
+		case readErr != nil:
+			return fmt.Errorf("engine: reading content to chunk: %w", readErr)
+		case n == 0:
+			if empty++; empty == 100 {
+				return fmt.Errorf("engine: reading content to chunk: %w", io.ErrNoProgress)
+			}
+			continue
+		default:
+			empty = 0
+			continue
+		}
+		break
+	}
+	if len(chunk) > 0 {
+		return fn(chunk)
+	}
+	return nil
+}
+
 // gearTable returns the gear hash's 256 random-looking 64-bit values, one per
 // byte value, from a fixed splitmix64 sequence, so every device cuts the same
 // content at the same places.
