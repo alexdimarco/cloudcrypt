@@ -152,9 +152,17 @@ func (v *Vault) Commit(ctx context.Context, b *Batch, planned *Snapshot) (rc Rec
 	if err != nil {
 		return Receipt{}, err
 	}
-	sealed, err := format.EncodeSegment(v.o.Source, &key.Key, key.KeyID, v.segmentBody(chain, now.UnixNano(), p.inline), recs)
+	body := v.segmentBody(chain, now.UnixNano(), p.inline)
+	sealBody := func() ([]byte, error) {
+		b, err := format.EncodeSegment(v.o.Source, &key.Key, key.KeyID, body, recs)
+		if err != nil {
+			return nil, fmt.Errorf("engine: sealing the segment: %w", err)
+		}
+		return b, nil
+	}
+	sealed, err := sealBody()
 	if err != nil {
-		return Receipt{}, fmt.Errorf("engine: sealing the segment: %w", err)
+		return Receipt{}, err
 	}
 	rc = Receipt{
 		Segment: wire.ObjectIDOf(sealed), SHA256: sha256.Sum256(sealed), Tag: chain.Tag, Seq: chain.NextSeq,
@@ -164,7 +172,7 @@ func (v *Vault) Commit(ctx context.Context, b *Batch, planned *Snapshot) (rc Rec
 		rc.Versions[i] = sha256.Sum256(raws[i])
 		rc.Chunks[i] = recs[i].Chunks
 	}
-	if err := v.writeSegment(ctx, sealed, &rc, ownFacts(recs, raws, rc.Versions), chain, k, shard, &key.Key, now); err != nil {
+	if err := v.writeSegment(ctx, sealed, sealBody, &rc, ownFacts(recs, raws, rc.Versions), chain, k, shard, &key.Key, now); err != nil {
 		return Receipt{}, err
 	}
 	return rc, nil
@@ -192,6 +200,14 @@ func (v *Vault) stateHeld() error {
 	}
 	return nil
 }
+
+// reseals is the most times a commit seals its segment again after its
+// name was found taken, each with a fresh salt (F-156; the slice 5 plan's
+// 3.1 step 11.5 [judgement, the plan's]): names are hashes of freshly
+// salted bytes, so two writes want one name only by a retry after a crash
+// or a damaged file (F-156), and the bound keeps a store that keeps giving
+// that error from holding the gate for good.
+const reseals = 4
 
 // errCommitAwaitsRebuild: the session holds no tree, as after a rebuild of
 // the tree during the session that failed on the history file and waits
@@ -428,7 +444,10 @@ func records(ops []Op, nodes []format.NodeID, written int64, p *placements, list
 // runs to its end (mergeUntil; S5-22), the view published. A failed PutNew
 // sets the stop its error gives, as of now (noteWriteStop; S5-18), and
 // leaves the line pending (F-228), the shard folder rechecked too unless
-// the name was taken.
+// the name was taken. A name already taken (store.ErrNameTaken) abandons
+// the line and seals the segment again with a fresh salt, through reseal,
+// at most reseals times, the receipt naming the sealing that reached the
+// folder (F-156; the plan's 3.1 step 11.5).
 //
 // Once the PutNew has succeeded, the session's own record holds the line
 // as published and own/chain at the next number at once, whatever their
@@ -449,36 +468,77 @@ func records(ops []Op, nodes []format.NodeID, written int64, p *placements, list
 // (noteFailure). Not built yet, after its test in the plan's sub-step 4:
 // what a commit does when saveSeen finds a seen shard damaged or newer and
 // S4-7 starts, which it does not read here (S5-26).
-func (v *Vault) writeSegment(ctx context.Context, sealed []byte, rc *Receipt, facts *state.Facts, chain *state.OwnChain, k uint32, shard *state.OwnShard, key *seal.Key, now time.Time) error {
+func (v *Vault) writeSegment(ctx context.Context, sealed []byte, reseal func() ([]byte, error), rc *Receipt, facts *state.Facts, chain *state.OwnChain, k uint32, shard *state.OwnShard, key *seal.Key, now time.Time) error {
 	own := v.ss.own
 	if err := v.ss.dir.SaveFacts(rc.Segment, facts); err != nil {
 		return failed(fmt.Errorf("engine: saving the facts of the segment: %w", err), false)
 	}
+	// held is the shard's lines before this segment's own, and the
+	// abandoned lines of its sealings whose name was taken (F-156).
+	held := slices.Clone(shard.Lines)
 	line := state.OwnLine{Seq: chain.NextSeq, SHA256: rc.SHA256, KeyID: rc.KeyID, State: state.OwnPending}
-	pending := &state.OwnShard{Lines: append(slices.Clone(shard.Lines), line)}
+	pending := &state.OwnShard{Lines: append(slices.Clone(held), line)}
 	if err := v.ss.dir.SaveOwnTag(chain.Tag, k, pending); err != nil {
 		return failed(fmt.Errorf("engine: saving %s: %w", ownShardName(chain.Tag, k), err), false)
 	}
 	own.keep(k, pending)
-	err := v.s.PutNew(ctx, store.KindSegment, trimLog(format.SegmentPath(rc.Segment)), bytes.NewReader(sealed))
-	// The segment's shard folder of log/ is listed at the next refresh
-	// whatever its store time says, once the PutNew has succeeded or failed
-	// with any error but a name already taken, after which the segment may
-	// be at its name (the plan's S5-23; F-228; M2R-23): its row, if saved,
-	// records no modification time, and only a listing that reads it at
-	// its correct name makes it present (rowAtName).
-	if !errors.Is(err, store.ErrNameTaken) {
-		v.list.recheck[rc.Segment.Shard()] = true
-	}
-	if err != nil {
-		v.noteWriteStop(err, now)
-		return fmt.Errorf("engine: writing the segment: %w", err)
+	for try := 0; ; try++ {
+		err := v.s.PutNew(ctx, store.KindSegment, trimLog(format.SegmentPath(rc.Segment)), bytes.NewReader(sealed))
+		// The segment's shard folder of log/ is listed at the next refresh
+		// whatever its store time says, once the PutNew has succeeded or
+		// failed with any error but a name already taken, after which the
+		// segment may be at its name (the plan's S5-23; F-228; M2R-23): its
+		// row, if saved, records no modification time, and only a listing
+		// that reads it at its correct name makes it present (rowAtName).
+		if !errors.Is(err, store.ErrNameTaken) {
+			v.list.recheck[rc.Segment.Shard()] = true
+		}
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, store.ErrNameTaken) {
+			v.noteWriteStop(err, now)
+			return fmt.Errorf("engine: writing the segment: %w", err)
+		}
+		// Other bytes hold the segment's name, which the folder leaves as
+		// they are (F-156), so this sealing never reached the folder: its
+		// line is abandoned at once in the record, kept in its shard with
+		// its hash own (design 4.9; F-228: only a pending segment that never
+		// reached the folder gives its number up again), and the segment is
+		// sealed again with a fresh salt, which gives new bytes and so a new
+		// name, at most reseals times, with its facts file and a new pending
+		// line saved before its PutNew, the write-ahead (the plan's 3.1 step
+		// 11.5). A save of the record that fails leaves it unsaved, for the
+		// next commit's step 6 (saveOwn).
+		line.State = state.OwnAbandoned
+		held = append(held, line)
+		abandon := func(err error) error {
+			own.keep(k, &state.OwnShard{Lines: slices.Clone(held)})
+			own.markUnsaved(k)
+			return errors.Join(err, v.saveOwn(false))
+		}
+		if try == reseals {
+			return abandon(fmt.Errorf("engine: writing the segment: %d sealings found their names taken: %w", try+1, err))
+		}
+		if sealed, err = reseal(); err != nil {
+			return abandon(err)
+		}
+		rc.Segment, rc.SHA256 = wire.ObjectIDOf(sealed), sha256.Sum256(sealed)
+		if err := v.ss.dir.SaveFacts(rc.Segment, facts); err != nil {
+			return abandon(failed(fmt.Errorf("engine: saving the facts of the segment sealed again: %w", err), false))
+		}
+		line = state.OwnLine{Seq: chain.NextSeq, SHA256: rc.SHA256, KeyID: rc.KeyID, State: state.OwnPending}
+		own.keep(k, &state.OwnShard{Lines: append(slices.Clone(held), line)})
+		own.markUnsaved(k)
+		if err := v.saveOwn(false); err != nil {
+			return err
+		}
 	}
 	// The segment is in the folder: the record holds its line published and
 	// own/chain at the next number before either is saved (S5-11), and the
 	// segment among those the view does not hold yet (S5-24).
 	line.State = state.OwnPublished
-	own.keep(k, &state.OwnShard{Lines: append(slices.Clone(shard.Lines), line)})
+	own.keep(k, &state.OwnShard{Lines: append(slices.Clone(held), line)})
 	own.markUnsaved(k)
 	own.chain = &state.OwnChain{Tag: chain.Tag, NextSeq: chain.NextSeq + 1, Prev: rc.SHA256, OldTags: slices.Clone(chain.OldTags)}
 	own.chainUnsaved = true

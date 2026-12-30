@@ -6,11 +6,14 @@
 
 package engine
 
-// The test of the listing that follows a commit, of its own row's shard
-// folder (the slice 5 plan's S5-23 and its 6.2 row of
-// TestCommitOwnRowStaysPresent, sub-step 3).
+// The tests of a commit's segment in the vault folder (the slice 5 plan's
+// 6.2 rows of TestCommitOwnRowStaysPresent and TestCommitResealsOnNameTaken,
+// sub-step 3): the listing that follows a commit, of its own row's shard
+// folder (S5-23), and a segment's name already taken (F-156).
 
 import (
+	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -139,4 +142,126 @@ func TestCommitOwnRowStaysPresent(t *testing.T) {
 			}
 		})
 	}
+}
+
+// takeNames makes the store find the name of each of the next n segments a
+// commit puts taken, as F-156 has it: before the PutNew reaches the vault
+// folder, other bytes are planted at its name, which the folder's PutNew
+// then refuses with store.ErrNameTaken; after them, fail, when set, gives
+// each segment's PutNew its error. It returns the names it took, relative
+// to log/, as the calls gave them.
+func (x *crashFixture) takeNames(t *testing.T, n int, fail error) *[]string {
+	t.Helper()
+	var taken []string
+	x.s.failCalls(func(c storeCall) error {
+		if c.Method != "PutNew" || c.Kind != store.KindSegment {
+			return nil
+		}
+		if len(taken) == n {
+			return fail
+		}
+		plantFile(t, x.f.Root(), "log/"+c.Name, otherBytes)
+		taken = append(taken, c.Name)
+		return nil
+	})
+	return &taken
+}
+
+// otherBytes are the bytes takeNames plants at a segment's name.
+var otherBytes = []byte("other bytes at this name, which are not the segment")
+
+// linesAt returns the own lines of sequence number seq of the fixture's
+// tag, in their shard's order, as this device's state holds them.
+func (x *crashFixture) linesAt(t *testing.T, seq uint64) []state.OwnLine {
+	t.Helper()
+	k, _ := state.OwnShardOf(seq)
+	sh, err := openStateRO(t, x.o.StateRoot, x.tv.ID).LoadOwnTag(x.r1.Tag, k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []state.OwnLine
+	for _, l := range sh.Lines {
+		if l.Seq == seq {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// wantOtherBytesKept fails t unless each name of taken, relative to log/,
+// still holds the bytes takeNames planted there (F-156: the existing file
+// is left as it is), and then removes them, so that the test's later
+// checks open every segment of the folder.
+func (x *crashFixture) wantOtherBytesKept(t *testing.T, taken []string) {
+	t.Helper()
+	for _, n := range taken {
+		if got := readFile(t, x.f.Root(), "log/"+n); !bytes.Equal(got, otherBytes) {
+			t.Errorf("the file at the taken name %s holds %d other bytes; want the bytes planted there, left as they were (F-156)", n, len(got))
+		}
+		removeLogFile(t, x.f.Root(), "log/"+n)
+	}
+}
+
+// TestCommitResealsOnNameTaken checks F-156 for a commit's segment (the
+// slice 5 plan's 3.1 step 11.5 and its 6.2 row): when the segment's PutNew
+// finds its name taken by other bytes, the commit seals the segment again
+// with a fresh salt, which gives new bytes and a new name, saves the new
+// object id's facts file, abandons the first line, which stays in its
+// shard with its hash own (design 4.9), adds a new pending line and tries
+// again, up to 4 times; the other bytes are left where they are. With the
+// name taken once, the commit gives its receipt at the same number, after
+// the same previous hash, for the second sealing, both facts files own,
+// and the next commit takes the next number. With the name taken at each
+// of its 5 tries, the commit fails with store.ErrNameTaken, its 5 lines
+// all abandoned, since no segment of it reached the folder, so nothing is
+// left for a listing to wait on, and the next commit takes the number
+// again with the same previous hash (F-228: a pending segment that never
+// reached the folder gives its number up again). From the plan's sub-step
+// 7, the same for a pack's name (its 6.2 row).
+//
+// Rules: F-156, F-228.
+// Break it by: return ErrNameTaken without sealing again.
+func TestCommitResealsOnNameTaken(t *testing.T) {
+	t.Run("the name taken once", func(t *testing.T) {
+		x := newCrashFixture(t, "reseal on name taken, once")
+		taken := x.takeNames(t, 1, nil)
+		r, err := commitNow(t, x.v, x.clock, &Batch{Ops: []Op{crashOp(2)}})
+		x.s.failCalls(nil)
+		if err != nil {
+			t.Fatalf("Commit, the segment's name taken once: %v; want it sealed again and written (F-156)", err)
+		}
+		lines := x.linesAt(t, 2)
+		if len(*taken) != 1 || len(lines) != 2 || lines[0].State != state.OwnAbandoned || lines[1].State != state.OwnPublished || lines[1].SHA256 != r.SHA256 {
+			t.Fatalf("after the commit, %d names taken and the lines at 2 %+v; want one, the first line abandoned and kept, then the receipt's line published", len(*taken), lines)
+		}
+		firstID := wire.ObjectID(lines[0].ObjectID())
+		if format.SegmentPath(firstID) != "log/"+(*taken)[0] || firstID == r.Segment {
+			t.Errorf("the abandoned line names %v, the taken name was %s, the receipt names %v; want the abandoned line's the taken name, the receipt a new name", firstID, (*taken)[0], r.Segment)
+		}
+		if got := ownFactsIDs(t, x.acceptFixture); !slices.Contains(got, firstID) || !slices.Contains(got, r.Segment) {
+			t.Errorf("the own facts files are %v; want both sealings', %v and %v, the first hash staying own (design 4.9)", got, firstID, r.Segment)
+		}
+		_, seg := committedSegment(t, x.f, x.k1, r)
+		if r.Tag != x.r1.Tag || r.Seq != 2 || seg.Prev != x.r1.SHA256 {
+			t.Errorf("the commit seals %v after %x; want tag %x at 2 after %x", tagSeq{r.Tag, r.Seq}, seg.Prev[:4], x.r1.Tag[:2], x.r1.SHA256[:4])
+		}
+		x.wantInView(t, "after the commit", 2)
+		x.wantOtherBytesKept(t, *taken)
+		x.after(t, 3, r.SHA256)
+	})
+	t.Run("the name taken at every try", func(t *testing.T) {
+		x := newCrashFixture(t, "reseal on name taken, every try")
+		taken := x.takeNames(t, 5, nil)
+		r, err := commitNow(t, x.v, x.clock, &Batch{Ops: []Op{crashOp(2)}})
+		x.s.failCalls(nil)
+		if !errors.Is(err, store.ErrNameTaken) || r.Segment != (wire.ObjectID{}) {
+			t.Fatalf("Commit, the segment's name taken at every try: %v, %v; want store.ErrNameTaken and no receipt", tagSeq{r.Tag, r.Seq}, err)
+		}
+		lines := x.linesAt(t, 2)
+		if len(*taken) != 5 || len(lines) != 5 || slices.ContainsFunc(lines, func(l state.OwnLine) bool { return l.State != state.OwnAbandoned }) {
+			t.Errorf("after the commit, %d names taken and the lines at 2 %+v; want 5 tries, the first and 4 sealings again, every line abandoned", len(*taken), lines)
+		}
+		x.wantOtherBytesKept(t, *taken)
+		x.after(t, 2, x.r1.SHA256)
+	})
 }

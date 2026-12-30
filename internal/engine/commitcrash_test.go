@@ -235,13 +235,18 @@ func (x *crashFixture) wantInView(t *testing.T, when string, n byte) {
 //     Commit refuses with an error of class wire.Waiting, writing nothing
 //     (S5-11, S5-24); once the folder lists again, the next commit's
 //     refresh admits and merges the segment, and the commit takes the next
-//     number.
+//     number;
+//   - a re-seal after a name already taken (F-156), the re-sealed
+//     segment's PutNew failing before it wrote: the first line abandoned,
+//     the second pending, both hashes own; Open's listing finds no file
+//     with the second's object id and abandons it, as the row of the
+//     pending line, and the next commit takes the number again with the
+//     same previous hash (design 4.9).
 //
 // Its other rows are later sub-steps' (the plan's 6.2 row): the packs'
-// rows sub-step 7's, the fresh tag saved at a foreign segment's admission
-// sub-step 9's, and, with its guard, the re-seal after a name already
-// taken, part 4 of sub-step 3's; and S5-26's case, a seen shard that a
-// commit's load finds damaged after the segment's PutNew, is sub-step 4's.
+// rows sub-step 7's and the fresh tag saved at a foreign segment's
+// admission sub-step 9's; and S5-26's case, a seen shard that a commit's
+// load finds damaged after the segment's PutNew, is sub-step 4's.
 // That a commit writes nothing while S4-7 holds is no rule's (design 6.1;
 // the slice 4 plan's decision Q15), and neither is how the orphan clock
 // shows a root (F-210 brings it home), nor that a commit waits.
@@ -250,7 +255,7 @@ func (x *crashFixture) wantInView(t *testing.T, when string, n byte) {
 // Break it by: reuse a pending line's number without listing its shard;
 // or, in a commit, repair own/chain only after a resolution; or let a
 // commit run while a segment of the session is in the folder and not in
-// the view.
+// the view; or return ErrNameTaken without sealing again.
 func TestCommitCrashTable(t *testing.T) {
 	t.Run("nothing written", func(t *testing.T) {
 		x := newCrashFixture(t, "nothing written")
@@ -576,6 +581,28 @@ func TestCommitCrashTable(t *testing.T) {
 		r3 := x.after(t, 3, line.SHA256)
 		x.wantInView(t, "after the commit at 3", 2)
 		x.wantChainOnDisk(t, "after the commit at 3", 4, r3.SHA256)
+	})
+	t.Run("a re-seal after a name already taken", func(t *testing.T) {
+		x := newCrashFixture(t, "a re-seal")
+		taken := x.takeNames(t, 1, errInjected)
+		x.crash(t)
+		lines := x.linesAt(t, 2)
+		if len(*taken) != 1 || len(lines) != 2 || lines[0].State != state.OwnAbandoned || lines[1].State != state.OwnPending {
+			t.Fatalf("after the crash, %d names taken and the lines at 2 %+v; want one, the first line abandoned, the second pending", len(*taken), lines)
+		}
+		x.reopen()
+		after := x.linesAt(t, 2)
+		if len(after) != 2 || after[0] != lines[0] || after[1].State != state.OwnAbandoned || after[1].SHA256 != lines[1].SHA256 {
+			t.Errorf("after Open, the lines at 2 are %+v; want the first kept abandoned and the second abandoned, no file with its object id (S5-5)", after)
+		}
+		own := ownFactsIDs(t, x.acceptFixture)
+		for _, l := range lines {
+			if !slices.Contains(own, wire.ObjectID(l.ObjectID())) {
+				t.Errorf("after Open, the facts file of the line %x is not own; want both hashes own (design 4.9)", l.SHA256[:4])
+			}
+		}
+		x.wantOtherBytesKept(t, *taken)
+		x.after(t, 2, x.r1.SHA256)
 	})
 }
 
