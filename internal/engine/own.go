@@ -10,11 +10,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"slices"
+	"strings"
 
+	"github.com/alexdimarco/cloudcrypt/internal/format"
 	"github.com/alexdimarco/cloudcrypt/internal/seal"
 	"github.com/alexdimarco/cloudcrypt/internal/state"
+	"github.com/alexdimarco/cloudcrypt/internal/store"
 	"github.com/alexdimarco/cloudcrypt/internal/wire"
 )
 
@@ -55,7 +59,11 @@ import (
 // own/chain as repaired from the latest published line (resolveAtOpen,
 // resolveLines; the plan's S5-5 and S5-12): a shard or own/chain that it
 // holds so and whose save failed is marked unsaved, and the next commit's
-// step 6 saves it again before it writes anything (saveOwn; S5-28). The
+// step 6 saves it again before it writes anything (saveOwn; S5-28). It
+// also holds the marks that a listing's passOver gives a pending line of
+// the current tag whose segment's file it passed over past S4-10's share,
+// kept until the next full listing, as rowOver is kept for a seen row
+// (over; the plan's S5-5, finding C5-1 of the check of its draft 5). The
 // later sub-steps of slice 5 add the rest of the plan's 2.3 as they build
 // what reads and changes it.
 type ownSession struct {
@@ -65,15 +73,27 @@ type ownSession struct {
 	// chainUnsaved says own/chain as held is not saved (saveOwn).
 	unsaved      map[uint32]bool
 	chainUnsaved bool
+	// over holds, by object id, the marks ownOver and ownOverNow of the
+	// pending lines of the current tag (markOver).
+	over map[wire.ObjectID]uint8
 }
+
+// The marks of a pending own line that a listing passed over (markOver):
+// ownOver, since the last full listing; ownOverNow, this full listing,
+// which its end makes the new ownOver, as rowOver and rowOverNow are for a
+// seen row (lister.endCopies).
+const (
+	ownOver uint8 = 1 << iota
+	ownOverNow
+)
 
 // drawn records that own/chain was saved as chain, with a tag just drawn:
 // its shard 0 is held as loaded empty, since no file can exist under that
 // tag, and no other shard (decision J94 of the main Claude session, point
-// 3); nothing of an earlier tag is left unsaved.
+// 3); nothing of an earlier tag is left unsaved or marked.
 func (o *ownSession) drawn(chain *state.OwnChain) {
 	o.chain, o.shards = chain, map[uint32]*state.OwnShard{0: {}}
-	o.unsaved, o.chainUnsaved = nil, false
+	o.unsaved, o.chainUnsaved, o.over = nil, false, nil
 }
 
 // ownPending is a pending own line of the current tag that the record
@@ -122,6 +142,55 @@ func (o *ownSession) resolve(p ownPending, st state.OwnState) {
 		o.unsaved = map[uint32]bool{}
 	}
 	o.unsaved[p.k] = true
+	delete(o.over, p.id)
+}
+
+// markOver marks, for a listing that passed over past S4-10's share a file
+// of log/ that could hold the segment of object id id (lister.passOver),
+// the pending line of the current tag of that object id, if the record
+// holds one, ownOver, and ownOverNow too at a full listing (full): its
+// segment has no seen row for rowOver to mark, so without it a whole
+// listing would give its number up while a copy of its segment stands in
+// the folder (the plan's S5-5; finding C5-1 of the check of its draft 5).
+func (o *ownSession) markOver(id wire.ObjectID, full bool) {
+	if !slices.ContainsFunc(o.pending(), func(p ownPending) bool { return p.id == id }) {
+		return
+	}
+	if o.over == nil {
+		o.over = map[wire.ObjectID]uint8{}
+	}
+	m := ownOver
+	if full {
+		m |= ownOverNow
+	}
+	o.over[id] |= m
+}
+
+// startFull clears, as a full listing of log/ begins, the marks of the
+// last full listing's own (ownOverNow), as listFolder clears rowOverNow.
+func (o *ownSession) startFull() {
+	if o == nil {
+		return
+	}
+	for id, m := range o.over {
+		o.over[id] = m &^ ownOverNow
+	}
+}
+
+// endFull makes, at the end of a full listing of log/, the marks it gave
+// (ownOverNow) the ones that hold until the next (ownOver), and drops the
+// others, as lister.endCopies does for rowOver.
+func (o *ownSession) endFull() {
+	if o == nil {
+		return
+	}
+	for id, m := range o.over {
+		if m&ownOverNow != 0 {
+			o.over[id] = ownOver
+		} else {
+			delete(o.over, id)
+		}
+	}
 }
 
 // shard returns the own shard k of the current tag as the record holds it,
@@ -300,8 +369,9 @@ func freshTag(src *seal.Source, inUse [][16]byte) ([16]byte, error) {
 // the plan's draft 5, C5-5). It is abandoned, its number given up, only
 // when its shard folder of log/ was listed whole, the listing can be
 // taken for the real folder (listingDoubtful) and no place that could
-// hold its segment by the sentinel's rule D1 remains (linePlace);
-// otherwise it stays pending, with no time limit. Then own/chain is
+// hold its segment by the sentinel's rule D1 remains (linePlace), Open's
+// own listing having applied S4-10's share, past which passOver marks the
+// line (markOver); otherwise it stays pending, with no time limit. Then own/chain is
 // repaired from the latest published line, read forward (repairChain).
 // What it resolved or repaired is saved, each shard and then own/chain
 // (saveOwn): a save that fails is recorded (Status.LastStateWriteFailure)
@@ -339,6 +409,87 @@ func (v *Vault) resolveAtOpen(ctx context.Context, facts *keyFacts) error {
 		return err
 	}
 	return v.saveOwn(true)
+}
+
+// resolveLines is the resolution of step 6 of the slice 5 plan's 3.1 in
+// each commit (its 3.6, second paragraph; S5-5): the current tag's lines
+// still pending are resolved on F-228 as written (the main Claude
+// session's decision J90), after the refresh and before anything is
+// written to the vault, its store calls on ctx. A line is published when
+// a listing of the session found a file with its object id
+// (foundBySession), or when the commit's own listing of the line's shard
+// folder of log/ finds one there (listLine), which looks at every name the
+// store gives with no share of unknown names, since it keeps nothing for
+// a name that is not the line's: the file at the line's correct name, and
+// every file whose name begins with its hash32, as a sync client's
+// conflict copy or placeholder, each read and identified (F-019, F-021).
+// A line is abandoned, its number given up, only when that listing ended
+// whole, held no file of it and no place that could hold it, no other
+// place that could hold it remains by the sentinel's rule D1 (linePlace),
+// a file passed over past S4-10's share in another shard folder among
+// them (markOver; C5-1), and the listing can be taken for the real folder
+// (listingDoubtful), which the plan's sub-step 4 makes sure of before this
+// step by its refusals (step 3). Otherwise the line stays pending, with no
+// time limit and no fresh tag, and Commit fails, writing nothing, with an
+// error of class wire.Waiting that names the line's tag and number and
+// wraps the listing's error when its shard folder could not be listed
+// whole (lineWaits; C5-6); the end of ctx, or of the session, gives its
+// own error (S5-25). What a resolution changed is repaired into own/chain
+// (repairChain) and saved, each shard and then own/chain (saveOwn): a
+// save that fails fails the commit, writing nothing, the record holding
+// it as resolved for the next commit's step 6.
+func (v *Vault) resolveLines(ctx context.Context) error {
+	own := v.ss.own
+	lines := own.pending()
+	if len(lines) == 0 {
+		return nil
+	}
+	doubtful := v.listingDoubtful(v.facts.Load())
+	var wait error
+	resolved := false
+	for _, p := range lines {
+		found, place := v.foundBySession(p.id), false
+		var listErr error
+		if !found {
+			found, place, listErr = v.listLine(ctx, p.id)
+			if err := v.ended(ctx); err != nil {
+				return err
+			}
+		}
+		switch {
+		case found:
+			own.resolve(p, state.OwnPublished)
+			resolved = true
+		case listErr == nil && !place && !doubtful && !v.linePlace(p.id, false):
+			own.resolve(p, state.OwnAbandoned)
+			resolved = true
+		case wait == nil:
+			wait = lineWaits(own.chain.Tag, p.seq, listErr)
+		}
+	}
+	if resolved {
+		if err := v.repairChain(false); err != nil {
+			return err
+		}
+		if err := v.saveOwn(false); err != nil {
+			return err
+		}
+	}
+	return wait
+}
+
+// lineWaits returns the error with which Commit waits, writing nothing,
+// for the pending own line of tag at seq that no listing resolves (the
+// slice 5 plan's S5-5; the main Claude session's decision J90): of class
+// wire.Waiting, naming the line's tag and number, and wrapping listErr,
+// the error of the listing of its shard folder when it could not be
+// listed whole, so that errors.Is finds it too (C5-6).
+func lineWaits(tag [16]byte, seq uint64, listErr error) error {
+	msg := fmt.Sprintf("engine: committing: this device's own segment of tag %x at sequence %d may be in the vault folder, and no listing has found it there or shown that it never reached it (F-228)", tag, seq)
+	if listErr != nil {
+		return waiting(fmt.Errorf("%s; its shard folder could not be listed: %w", msg, listErr))
+	}
+	return waiting(errors.New(msg))
 }
 
 // listingDoubtful reports whether what the session's listings show cannot
@@ -381,7 +532,8 @@ func (v *Vault) foundBySession(id wire.ObjectID) bool {
 
 // linePlace reports whether a place that could hold the segment of object
 // id id remains by the sentinel's rule D1, as the session's listings left
-// what they know (lister.verdict's places): a file under another
+// what they know (lister.verdict's places): a file of log/ passed over
+// past S4-10's share that could hold it (markOver); a file under another
 // name, not ready, whose file name begins with its object id, or a visible
 // placeholder of its name, not ready or refused (places.named); or a shard
 // folder of log/ that cannot be listed now whose name begins with its
@@ -391,6 +543,9 @@ func (v *Vault) foundBySession(id wire.ObjectID) bool {
 // (lister.ownArriving); without, in a commit's step 6, whose own listing
 // of that folder is newer, its entries in that folder are not read.
 func (v *Vault) linePlace(id wire.ObjectID, ownFolder bool) bool {
+	if v.ss.own.over[id] != 0 {
+		return true
+	}
 	l := &lister{v: v, ls: v.list, set: v.seen}
 	if ownFolder && l.ownArriving(id) {
 		return true
@@ -408,6 +563,69 @@ func (v *Vault) linePlace(id wire.ObjectID, ownFolder bool) bool {
 		}
 	}
 	return l.foldersOut(p, id[0])
+}
+
+// listLine lists the shard folder of log/ of the segment id whole, on
+// ctx, through store.BatchLister when the store has it and List otherwise
+// (lister.listEach), and looks at every name it gives, with no share of
+// unknown names (the slice 5 plan's 3.6; C5-1): the file at the segment's
+// correct name and each file whose name begins with its hash32 is read and
+// identified (format.IdentifySegment; F-018, F-019). It reports whether one
+// holds the segment, its bytes hashing to id (found); whether one could
+// hold it by the sentinel's rule D1 (place): the file at its correct name
+// not delivered, a placeholder of its name, whatever it reads as, or a
+// file of either kind that cannot be read now; and the store's error when
+// it could not list the folder whole. A file listed past the segment cap
+// is not read and is no place but as a placeholder (F-007); one gone since
+// the listing is none. The session's end, or ctx's, ends it between two
+// files with its error.
+func (v *Vault) listLine(ctx context.Context, id wire.ObjectID) (found, place bool, err error) {
+	l := &lister{ctx: ctx, v: v, s: v.s}
+	correct, prefix := format.SegmentPath(id), id.String()
+	err = l.listEach(store.KindSegment, id.Shard(), func(it store.Item) error {
+		if err := v.ended(ctx); err != nil {
+			return err
+		}
+		rel := "log/" + it.Name
+		base := rel[strings.LastIndexByte(rel, '/')+1:]
+		if found || rel != correct && !strings.HasPrefix(base, prefix) {
+			return nil
+		}
+		held, isHolder := placeholderOf(rel)
+		holder := isHolder && held == id
+		if it.Size > format.SegmentMaxSize {
+			place = place || holder
+			return nil
+		}
+		b, rerr := readSegment(ctx, v.s, it.Name, format.SegmentMaxSize)
+		switch {
+		case rerr == nil:
+		case ctx.Err() != nil:
+			return ctx.Err()
+		case errors.Is(rerr, fs.ErrNotExist):
+			return nil
+		case wire.ClassOf(rerr) == wire.TooLarge:
+			place = place || holder
+			return nil
+		default:
+			// It cannot be read now: not ready, a place that could hold it.
+			place = true
+			return nil
+		}
+		got, _, ierr := format.IdentifySegment(rel, b)
+		switch {
+		case ierr == nil && got == id:
+			found = true
+		case rel == correct && wire.ClassOf(ierr) == wire.NotDelivered, holder:
+			place = true
+		}
+		return nil
+	})
+	var lf *listFailure
+	if errors.As(err, &lf) {
+		return false, false, lf.err
+	}
+	return found, place, err
 }
 
 // repairChain repairs own/chain in the record from the latest published

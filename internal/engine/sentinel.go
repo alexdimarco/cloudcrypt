@@ -632,8 +632,10 @@ func (l *lister) admitted(p *pendingSeg) uint16 {
 // endCopies makes, at the end of a full listing of log/, the copies past the
 // budget of S4-11 that it identified (rowCopyNow) the ones that count until
 // the next (rowCopy), and so the files past S4-10's share of unknown names
-// that it passed over (rowOverNow, rowOver).
+// that it passed over (rowOverNow, rowOver), for the seen rows and for this
+// device's pending own lines (ownSession.endFull).
 func (l *lister) endCopies() {
+	l.v.ss.own.endFull()
 	l.set.each(func(r *seenRow) {
 		f := r.flags &^ (rowCopy | rowCopyNow | rowOver | rowOverNow)
 		if r.flags&rowCopyNow != 0 {

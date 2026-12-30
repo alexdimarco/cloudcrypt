@@ -1177,6 +1177,9 @@ func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha
 	v.list = newListSession(ss.timers, op.o.tableCaps().segBytes, op.o.timerShares(), ss.keyUse)
 	v.list.startOrphans(op.now, op.o.Limits)
 	v.sent = newSentinel(op.o, ss)
+	// A failure of the history file that the steps below record and go on
+	// past keeps Open from resolving the pending own lines (resolveAtOpen).
+	failure := v.failure.Load()
 	if err := v.repairSeenTags(op.ctx); err != nil {
 		v.abandon()
 		return nil, err
@@ -1220,11 +1223,14 @@ func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha
 	}
 	// Once the listing of log/ has ended, the current tag's pending own
 	// lines are resolved and own/chain is repaired, before Open publishes
-	// (resolveAtOpen; the slice 5 plan's 3.6, S5-5, S5-12 and S5-28). A
-	// listing that a failure of the history file stopped resolves nothing:
-	// the lines stay pending for the first commit's step 6 [judgement, the
-	// plan's].
-	if listed {
+	// (resolveAtOpen; the slice 5 plan's 3.6, S5-5, S5-12 and S5-28). When
+	// Open goes on past a failure of the history file, recorded by the
+	// catch-up's steps, the listing's merges or a first sync's build
+	// rather than returned (decisions G7 and J80), or returned by the
+	// listing, nothing is resolved: the lines stay pending for the first
+	// commit's step 6, as the plan's 3.6 says [judgement: from the cache
+	// to the listing's end, Open records no other failure and goes on].
+	if listed && v.failure.Load() == failure {
 		if err := v.resolveAtOpen(op.ctx, &res.facts); err != nil {
 			v.abandon()
 			return nil, err

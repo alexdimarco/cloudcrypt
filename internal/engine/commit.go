@@ -44,24 +44,27 @@ import (
 // Close, ErrClosed (S5-25). A nil or empty batch gives ErrEmptyBatch
 // (P-18). M3 commits through SplitBatch (S5-17).
 //
-// Built so far, by the first two parts of the plan's sub-step 3 (its
+// Built so far, by the first three parts of the plan's sub-step 3 (its
 // section 7, item 3), for a batch whose new chunks all go inline: the
 // refusal of an empty batch and the checks of each op (its 3.1 step 0),
 // the refresh under Commit's hold of the gate (step 2; S5-21), nothing
 // written while S4-7 holds, with an error that is not yet the *WriteStop
 // of sub-step 4's refusals (stateHeld; the main Claude session's decision
-// J94), the ids of new nodes (step 6), the chunks of each file in the
-// segment's inline table (step 7), the records with the caller's bases
-// (step 8), a fresh tag when this device has none (step 9), the seal under
-// the key KeyForKeychain gives (step 10; S5-16), and the write (step 11):
-// the facts file, the pending line, the segment, the published line,
-// own/chain, the seen row and the merge, then the receipt. A batch whose
-// new chunks pass the inline caps gives an error that says packs are not
-// built. Not built yet: step 3's refusals and the stale check, the bases of
-// whole groups, the estimate and the floor, the resolution of pending
-// lines, the handling of a failed save or merge after the segment's PutNew,
-// the re-seal after store.ErrNameTaken, and the comparison of a file's
-// bytes with Op.Size and Op.Stable.
+// J94), step 6: the own lines and own/chain the session holds as resolved
+// whose saves failed saved again (saveOwn; S5-28), the current tag's
+// pending lines resolved on F-228 as written, Commit waiting while one
+// cannot be (resolveLines; S5-5, decision J90), and the ids of new nodes;
+// the chunks of each file in the segment's inline table (step 7), the
+// records with the caller's bases (step 8), a fresh tag when this device
+// has none (step 9), the seal under the key KeyForKeychain gives (step 10;
+// S5-16), and the write (step 11): the facts file, the pending line, the
+// segment, the published line, own/chain, the seen row and the merge, then
+// the receipt. A batch whose new chunks pass the inline caps gives an error
+// that says packs are not built. Not built yet: step 3's refusals and the
+// stale check, the bases of whole groups, the estimate and the floor, the
+// handling of a failed save or merge after the segment's PutNew, the
+// re-seal after store.ErrNameTaken, and the comparison of a file's bytes
+// with Op.Size and Op.Stable.
 func (v *Vault) Commit(ctx context.Context, b *Batch, planned *Snapshot) (rc Receipt, err error) {
 	v.gate.Lock()
 	defer v.gate.Unlock()
@@ -100,6 +103,16 @@ func (v *Vault) Commit(ctx context.Context, b *Batch, planned *Snapshot) (rc Rec
 		return Receipt{}, fmt.Errorf("engine: committing: %w", err)
 	}
 	defer idk.Wipe()
+	// Step 6, its own lines first: what the session holds as resolved and
+	// has not saved is saved again, and the current tag's pending lines
+	// are resolved, before anything is written to the vault (the plan's
+	// 3.6; S5-5, S5-28).
+	if err := v.saveOwn(false); err != nil {
+		return Receipt{}, err
+	}
+	if err := v.resolveLines(ctx); err != nil {
+		return Receipt{}, err
+	}
 	nodes, err := v.newNodes(b.Ops)
 	if err != nil {
 		return Receipt{}, err
@@ -251,10 +264,10 @@ func baseOf(base []format.VersionID) []format.VersionID {
 	return slices.Compact(out)
 }
 
-// newNodes is step 6 of the slice 5 plan's 3.1, but for the own lines it
-// saves again and resolves first: it returns each op's node, an op that
-// creates a node with Node zero getting an id from Options.Source, never
-// all zero (F-125).
+// newNodes is step 6 of the slice 5 plan's 3.1 after the own lines, which
+// Commit saves again and resolves first (saveOwn, resolveLines): it returns
+// each op's node, an op that creates a node with Node zero getting an id
+// from Options.Source, never all zero (F-125).
 func (v *Vault) newNodes(ops []Op) ([]format.NodeID, error) {
 	nodes := make([]format.NodeID, len(ops))
 	for i := range ops {

@@ -745,6 +745,8 @@ func (v *Vault) listFolder(ctx context.Context, now time.Time, atOpen bool, asid
 	marks := rowHere
 	if full {
 		marks |= rowCopyNow | rowOverNow
+		// So for the marks of this device's pending own lines (markOver).
+		v.ss.own.startFull()
 	}
 	v.seen.each(func(r *seenRow) { r.flags &^= marks })
 	// No first sync's Builder outlives Open's listing, whichever way it
@@ -2805,7 +2807,11 @@ func (l *lister) arrive(rel string, sig fileSig, claimed wire.ObjectID, fits boo
 // missing up to Limits.FullListing late, as a copy past S4-11's budget is
 // (rowCopy); no other row is held back by it, so junk elsewhere never
 // delays a deletion's report (finding timers-overflow-global-unknown-place
-// of the check of the design of the plan's sub-step 8).
+// of the check of the design of the plan's sub-step 8). It marks the same
+// way this device's pending own line of the current tag of that object id,
+// whose segment has no seen row, so that no whole listing gives the line's
+// number up while that file stands (ownSession.markOver; the slice 5 plan's
+// S5-5, finding C5-1 of the check of its draft 5).
 func (l *lister) passOver(rel string, claimed wire.ObjectID, fits bool) {
 	l.ls.forget(rel, claimed, fits)
 	l.overflowTimers()
@@ -2819,6 +2825,10 @@ func (l *lister) passOver(rel string, claimed wire.ObjectID, fits bool) {
 	if !ok {
 		return
 	}
+	// A pending own line of the current tag of that object id, whose
+	// segment has no seen row, is marked the same way (the slice 5 plan's
+	// S5-5; finding C5-1 of the check of its draft 5).
+	l.v.ss.own.markOver(id, l.full)
 	if r := l.set.row(id); r != nil && r.flags&rowGone == 0 {
 		r.flags |= rowOver
 		if l.full {
