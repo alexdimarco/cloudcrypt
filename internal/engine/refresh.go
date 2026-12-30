@@ -153,6 +153,9 @@ func (v *Vault) Refresh(ctx context.Context) (changed bool, err error) {
 	if v.closed {
 		return false, ErrClosed
 	}
+	// A merge can take a segment of the session that Commit waits for
+	// (Status.Waiting.Own; the slice 5 plan's S5-33).
+	defer v.publishOwnWaits()
 	return v.refreshLocked(ctx, true)
 }
 
@@ -548,7 +551,7 @@ var errOverlayHeld = errors.New("engine: the tree's overlay is held at its bound
 // L-5; rebuildDue; the plan's 3.3 and 3.4, "When"; decision G7). It
 // reports whether it published a view.
 func (v *Vault) merge(ctx context.Context, pend map[wire.ObjectID]*pendingSeg, now time.Time, atOpen bool) (published bool, err error) {
-	return v.mergeUntil(ctx, pend, now, atOpen, v.ended)
+	return v.mergeUntil(ctx, pend, now, atOpen, v.ended, nil)
 }
 
 // mergeUntil is merge, with ended in place of Vault.ended for its checks
@@ -556,8 +559,11 @@ func (v *Vault) merge(ctx context.Context, pend map[wire.ObjectID]*pendingSeg, n
 // segment, once that segment's PutNew has succeeded, runs to its end
 // whatever the caller's context or Close say (the slice 5 plan's S5-22 and
 // its 3.1 step 11.6): Commit gives an ended that never ends the merge, and
-// the records of its segment, so nothing is read on ctx.
-func (v *Vault) mergeUntil(ctx context.Context, pend map[wire.ObjectID]*pendingSeg, now time.Time, atOpen bool, ended func(context.Context) error) (published bool, err error) {
+// the records of its segment, so nothing is read on ctx. When lost is not
+// nil, the first failure of the history file that the merge records and
+// goes on past, a merge step's or a spill's, is kept there too, so that
+// Commit can return the failure that left its segment unmerged (S5-22).
+func (v *Vault) mergeUntil(ctx context.Context, pend map[wire.ObjectID]*pendingSeg, now time.Time, atOpen bool, ended func(context.Context) error, lost *error) (published bool, err error) {
 	if len(pend) == 0 {
 		return false, nil
 	}
@@ -621,10 +627,18 @@ func (v *Vault) mergeUntil(ctx context.Context, pend map[wire.ObjectID]*pendingS
 		}
 		return nil
 	}
+	// keep keeps err, a failure of the history file that the merge records
+	// and goes on past, in lost when the caller asks for it, the first only.
+	keep := func(err error) {
+		if lost != nil && *lost == nil {
+			*lost = err
+		}
+	}
 	// fail records a failure of the history file that the merge of p meets
 	// alone: p stays unmerged, marked stopped.
 	fail := func(p *pendingSeg, err error) {
 		v.noteFailure(err)
+		keep(err)
 		v.stopped[p.id] = p.rel
 	}
 	// spill spills cur's overlay once it has reached tree.OverlayCap, and
@@ -642,6 +656,7 @@ func (v *Vault) mergeUntil(ctx context.Context, pend map[wire.ObjectID]*pendingS
 				return err
 			}
 			v.noteFailure(err)
+			keep(err)
 			spillFailed = true
 			return nil
 		}
@@ -675,6 +690,7 @@ func (v *Vault) mergeUntil(ctx context.Context, pend map[wire.ObjectID]*pendingS
 			fail(segs[0], err)
 		case errors.Is(err, tree.ErrStore):
 			v.noteFailure(err)
+			keep(err)
 			start := 0
 			for i, p := range segs {
 				if i > 0 {

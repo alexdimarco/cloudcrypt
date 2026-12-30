@@ -533,6 +533,9 @@ func (v *Vault) rebuildOwn(d *stateDamage) error {
 	// held as loaded empty (decision J94, point 3).
 	v.ss.own = &ownSession{}
 	v.ss.own.drawn(chain)
+	// The record replaced, nothing of the old one waits (Status.Waiting.Own;
+	// the slice 5 plan's S5-33).
+	v.publishOwnWaits()
 	for _, n := range d.ownShards {
 		tag, k, _ := parseOwnShardName(n)
 		if err := v.ss.dir.SaveOwnTag(tag, k, &state.OwnShard{}); err != nil {

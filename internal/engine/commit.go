@@ -12,6 +12,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/alexdimarco/cloudcrypt/internal/seal"
 	"github.com/alexdimarco/cloudcrypt/internal/state"
 	"github.com/alexdimarco/cloudcrypt/internal/store"
+	"github.com/alexdimarco/cloudcrypt/internal/tree"
 	"github.com/alexdimarco/cloudcrypt/internal/wire"
 )
 
@@ -36,35 +38,37 @@ import (
 // reached the vault folder leaves it there, and the next refresh admits
 // it as this device's (the slice 5 plan's S5-11); until the view holds
 // it, for at most Limits.Grace, Commit refuses with an error of class
-// wire.Waiting (S5-24). A pending own line of this device that no listing
-// resolves also makes Commit refuse with an error of class wire.Waiting,
-// with no time limit, wrapping the listing's error when the line's shard
-// could not be listed whole (S5-5). A Commit that Close cuts short, during
-// the floor's wait included, gives context.Canceled; one that starts after
-// Close, ErrClosed (S5-25). A nil or empty batch gives ErrEmptyBatch
-// (P-18). M3 commits through SplitBatch (S5-17).
+// wire.Waiting, and Status.Waiting.Own counts it (S5-24, S5-33). A pending
+// own line of this device that no listing resolves also makes Commit
+// refuse with an error of class wire.Waiting, with no time limit, wrapping
+// the listing's error when the line's shard could not be listed whole,
+// and Status.Waiting.Own counts it too (S5-5). A Commit that Close cuts
+// short, during the floor's wait included, gives context.Canceled; one
+// that starts after Close, ErrClosed (S5-25). A nil or empty batch gives
+// ErrEmptyBatch (P-18). M3 commits through SplitBatch (S5-17).
 //
-// Built so far, by the first three parts of the plan's sub-step 3 (its
-// section 7, item 3), for a batch whose new chunks all go inline: the
-// refusal of an empty batch and the checks of each op (its 3.1 step 0),
-// the refresh under Commit's hold of the gate (step 2; S5-21), nothing
-// written while S4-7 holds, with an error that is not yet the *WriteStop
-// of sub-step 4's refusals (stateHeld; the main Claude session's decision
-// J94), step 6: the own lines and own/chain the session holds as resolved
-// whose saves failed saved again (saveOwn; S5-28), the current tag's
-// pending lines resolved on F-228 as written, Commit waiting while one
-// cannot be (resolveLines; S5-5, decision J90), and the ids of new nodes;
-// the chunks of each file in the segment's inline table (step 7), the
-// records with the caller's bases (step 8), a fresh tag when this device
-// has none (step 9), the seal under the key KeyForKeychain gives (step 10;
-// S5-16), and the write (step 11): the facts file, the pending line, the
-// segment, the published line, own/chain, the seen row and the merge, then
-// the receipt. A batch whose new chunks pass the inline caps gives an error
-// that says packs are not built. Not built yet: step 3's refusals and the
-// stale check, the bases of whole groups, the estimate and the floor, the
-// handling of a failed save or merge after the segment's PutNew, the
-// re-seal after store.ErrNameTaken, and the comparison of a file's bytes
-// with Op.Size and Op.Stable.
+// Built so far, by the plan's sub-step 3 (its section 7, item 3), for a
+// batch whose new chunks all go inline: the refusal of an empty batch and
+// the checks of each op (its 3.1 step 0), the refresh under Commit's hold
+// of the gate (step 2; S5-21), nothing written while S4-7 holds, with an
+// error that is not yet the *WriteStop of sub-step 4's refusals
+// (stateHeld; the main Claude session's decision J94), the two waits of
+// S5-24 (ownWait), step 6: the own lines and own/chain the session holds
+// as resolved whose saves failed saved again (saveOwn; S5-11, S5-28), the
+// current tag's pending lines resolved on F-228 as written, Commit waiting
+// while one cannot be (resolveLines; S5-5, decision J90), S5-24's wait for
+// a segment of the session checked again, and the ids of new nodes; the
+// chunks of each file in the segment's inline table (step 7), the records
+// with the caller's bases (step 8), a fresh tag when this device has none
+// (step 9), the seal under the key KeyForKeychain gives (step 10; S5-16),
+// and the write (step 11): the facts file, the pending line, the segment,
+// the published line, own/chain, the seen row and the merge, then the
+// receipt, and what a failed save or merge after the segment's PutNew
+// keeps (writeSegment; S5-11, S5-22). A batch whose new chunks pass the
+// inline caps gives an error that says packs are not built. Not built yet:
+// step 3's refusals and the stale check, the bases of whole groups, the
+// estimate and the floor, the re-seal after store.ErrNameTaken, and the
+// comparison of a file's bytes with Op.Size and Op.Stable.
 func (v *Vault) Commit(ctx context.Context, b *Batch, planned *Snapshot) (rc Receipt, err error) {
 	v.gate.Lock()
 	defer v.gate.Unlock()
@@ -82,6 +86,9 @@ func (v *Vault) Commit(ctx context.Context, b *Batch, planned *Snapshot) (rc Rec
 	if err := checkOps(b.Ops); err != nil {
 		return Receipt{}, err
 	}
+	// What the session waits for of its own segments is published for
+	// Status as Commit returns (Status.Waiting.Own; S5-33).
+	defer v.publishOwnWaits()
 	if _, err := v.refreshLocked(ctx, false); err != nil {
 		return Receipt{}, err
 	}
@@ -93,6 +100,10 @@ func (v *Vault) Commit(ctx context.Context, b *Batch, planned *Snapshot) (rc Rec
 	// The store calls run on a context that ends with the session too.
 	ctx, stop := v.living(ctx)
 	defer stop()
+	// S5-24's two waits, before anything of the batch is read or written.
+	if err := v.ownWait(ctx); err != nil {
+		return Receipt{}, err
+	}
 	key := v.KeyForKeychain()
 	defer key.Key.Wipe()
 	if key.KeyID == ([16]byte{}) {
@@ -111,6 +122,12 @@ func (v *Vault) Commit(ctx context.Context, b *Batch, planned *Snapshot) (rc Rec
 		return Receipt{}, err
 	}
 	if err := v.resolveLines(ctx); err != nil {
+		return Receipt{}, err
+	}
+	// A line that step 6 published, whose segment the view does not hold,
+	// joined the session's written segments: S5-24's wait is checked again
+	// (the plan's S5-24 [judgement, the plan's]).
+	if err := v.writtenWait(ctx); err != nil {
 		return Receipt{}, err
 	}
 	nodes, err := v.newNodes(b.Ops)
@@ -174,6 +191,96 @@ func (v *Vault) stateHeld() error {
 		return fmt.Errorf("engine: committing: a durable file of this device's state is damaged in both copies, so nothing is written until accepting the folder rebuilds it (S4-7): %w", state.ErrDamaged)
 	}
 	return nil
+}
+
+// errCommitAwaitsRebuild: the session holds no tree, as after a rebuild of
+// the tree during the session that failed on the history file and waits
+// out Limits.FullListing, the placeholder staying the view (decisions G6
+// and G26), so Commit writes nothing (the slice 5 plan's S5-24), as
+// PlanAcceptFolder refuses the same state (errPlanAwaitsRebuild).
+var errCommitAwaitsRebuild = errors.New("engine: committing waits for the tree's rebuild after a failure of this device's history file; try again later")
+
+// ownWait is the refusal of the slice 5 plan's S5-24, after step 2's
+// refresh and before anything of the batch is read or written, in the two
+// states that slice 4's code makes reachable: while the session holds no
+// tree, the placeholder of a rebuild the view (errCommitAwaitsRebuild),
+// which Status shows as Rebuilding; and while a segment of this session
+// is in the vault folder and the published view does not hold it
+// (writtenWait). Each gives an error of class wire.Waiting, which is not a
+// stop: Status.Stops lists neither (the plan's S5-33).
+func (v *Vault) ownWait(ctx context.Context) error {
+	if v.tree == nil {
+		return waiting(errCommitAwaitsRebuild)
+	}
+	return v.writtenWait(ctx)
+}
+
+// writtenWait is the wait of the slice 5 plan's S5-24 for the segments of
+// this session that reached the vault folder, their PutNew having
+// succeeded or their pending line published by a listing, and whose
+// records the published view does not hold (ownSession.written): without
+// it, a retry of the batch that got no receipt would pass the stale check
+// against a view that lacks its first write, and write the change twice.
+// A segment's wait ends, its number kept for good (S5-11), once the view
+// holds it, a merge or the rebuild having taken it; once a whole listing
+// of its shard folder of log/, which can be taken for the real folder,
+// finds neither a file with its object id nor another place that could
+// hold it by the sentinel's rule D1, the listing Commit's step 6 makes for
+// a pending line (listLine, linePlace, listingDoubtful); or once
+// Limits.Grace has passed since the session first found it so, whatever
+// keeps it out of the view, so that a retry past the grace writes the
+// change again while it stays out (S5-24's stated repeat; the check of the
+// plan's draft 4, FC-5). A first-seen time ahead of now, the clock having
+// gone back, is set to now (design 6.4). While one waits, Commit writes
+// nothing and fails with an error of class wire.Waiting naming the
+// segment's tag and number, which wraps the listing's error when its shard
+// folder could not be listed whole; the end of ctx, or of the session,
+// gives its own error (S5-25).
+func (v *Vault) writtenWait(ctx context.Context) error {
+	own := v.ss.own
+	if own == nil || len(own.written) == 0 {
+		return nil
+	}
+	now := v.o.Clock.Now()
+	doubtful := v.listingDoubtful(v.facts.Load())
+	ids := slices.SortedFunc(maps.Keys(own.written), func(a, b wire.ObjectID) int { return bytes.Compare(a[:], b[:]) })
+	var wait error
+	for _, id := range ids {
+		w := own.written[id]
+		if w.since.After(now) {
+			w.since = now
+			own.written[id] = w
+		}
+		if v.viewHolds(id) || now.Sub(w.since) >= v.o.Limits.Grace {
+			delete(own.written, id)
+			continue
+		}
+		found, place, listErr := v.listLine(ctx, id)
+		if err := v.ended(ctx); err != nil {
+			return err
+		}
+		if !found && !place && listErr == nil && !doubtful && !v.linePlace(id, false) {
+			delete(own.written, id)
+			continue
+		}
+		if wait == nil {
+			wait = writtenWaits(w, listErr)
+		}
+	}
+	return wait
+}
+
+// writtenWaits returns the error with which Commit waits, writing nothing,
+// for w, a segment of this session in the vault folder that the view does
+// not hold (the slice 5 plan's S5-24): of class wire.Waiting, naming its
+// tag and number, and wrapping listErr, the error of the listing of its
+// shard folder when it could not be listed whole.
+func writtenWaits(w ownWritten, listErr error) error {
+	msg := fmt.Sprintf("engine: committing: this device's own segment of tag %x at sequence %d is in the vault folder and the view does not hold it yet, so committing now could write the same change twice (S5-24)", w.tag, w.seq)
+	if listErr != nil {
+		return waiting(fmt.Errorf("%s; its shard folder could not be listed: %w", msg, listErr))
+	}
+	return waiting(errors.New(msg))
 }
 
 // checkOps is step 0 of the slice 5 plan's 3.1 after the check of an empty
@@ -318,14 +425,27 @@ func records(ops []Op, nodes []format.NodeID, written int64, p *placements, list
 // modification time, which the next listing of its shard records, and its
 // records merged on the path that runs to its end (mergeUntil; S5-22), the
 // view published. A failed PutNew sets the stop its error gives, as of now
-// (noteWriteStop; S5-18), and leaves the line pending; a failed save
-// returns its error, the session's own record holding what was saved. Not
-// built yet, each after its test: what a failure after the PutNew keeps
-// and refuses (the plan's S5-11, S5-24), including the merge's recorded
-// failure of the history file, which leaves the segment unmerged and still
-// gives the receipt here (S5-22), and what a commit does when saveSeen
-// finds a seen shard damaged or newer and S4-7 starts, which it does not
-// read here (S5-26).
+// (noteWriteStop; S5-18), and leaves the line pending (F-228).
+//
+// Once the PutNew has succeeded, the session's own record holds the line
+// as published and own/chain at the next number at once, whatever their
+// saves then give, so that the session never seals at that number again,
+// even once a listing shows the segment absent, the number then a gap
+// (the plan's S5-11; F-228: "it marks the segment published once the
+// segment is in the folder"); the segment is among the session's written
+// segments until the view holds it (ownSession.written; S5-24). A save or
+// the merge that fails from then on returns its error and no receipt: a
+// failed save of the published line or own/chain stays unsaved in the
+// record, saved again by the next commit's step 6 before it writes
+// anything (saveOwn); a merge that recorded a failure of the history file
+// and left the segment unmerged, which slice 4's merge gives no error for
+// (decisions G4 and G25), returns that recorded failure, as failed classes
+// it, read from the segment's seen row (S5-22). Either way the segment
+// keeps Commit waiting until the view holds it, for at most Limits.Grace
+// (writtenWait), and Status.LastStateWriteFailure records the failure
+// (noteFailure). Not built yet, after its test in the plan's sub-step 4:
+// what a commit does when saveSeen finds a seen shard damaged or newer and
+// S4-7 starts, which it does not read here (S5-26).
 func (v *Vault) writeSegment(ctx context.Context, sealed []byte, rc *Receipt, facts *state.Facts, chain *state.OwnChain, k uint32, shard *state.OwnShard, key *seal.Key, now time.Time) error {
 	own := v.ss.own
 	if err := v.ss.dir.SaveFacts(rc.Segment, facts); err != nil {
@@ -341,17 +461,18 @@ func (v *Vault) writeSegment(ctx context.Context, sealed []byte, rc *Receipt, fa
 		v.noteWriteStop(err, now)
 		return fmt.Errorf("engine: writing the segment: %w", err)
 	}
+	// The segment is in the folder: the record holds its line published and
+	// own/chain at the next number before either is saved (S5-11), and the
+	// segment among those the view does not hold yet (S5-24).
 	line.State = state.OwnPublished
-	published := &state.OwnShard{Lines: append(slices.Clone(shard.Lines), line)}
-	if err := v.ss.dir.SaveOwnTag(chain.Tag, k, published); err != nil {
-		return failed(fmt.Errorf("engine: saving %s: %w", ownShardName(chain.Tag, k), err), false)
+	own.keep(k, &state.OwnShard{Lines: append(slices.Clone(shard.Lines), line)})
+	own.markUnsaved(k)
+	own.chain = &state.OwnChain{Tag: chain.Tag, NextSeq: chain.NextSeq + 1, Prev: rc.SHA256, OldTags: slices.Clone(chain.OldTags)}
+	own.chainUnsaved = true
+	own.wrote(rc.Segment, chain.Tag, chain.NextSeq, v.o.Clock.Now())
+	if err := v.saveOwn(false); err != nil {
+		return err
 	}
-	own.keep(k, published)
-	next := &state.OwnChain{Tag: chain.Tag, NextSeq: chain.NextSeq + 1, Prev: rc.SHA256, OldTags: slices.Clone(chain.OldTags)}
-	if err := v.ss.dir.SaveOwnChain(next); err != nil {
-		return failed(fmt.Errorf("engine: saving own/chain: %w", err), false)
-	}
-	own.chain = next
 	seg, err := format.OpenSegment(sealed, key)
 	if err != nil {
 		return fmt.Errorf("engine: opening the segment it sealed: %w", err)
@@ -366,13 +487,25 @@ func (v *Vault) writeSegment(ctx context.Context, sealed []byte, rc *Receipt, fa
 		return err
 	}
 	if v.tree == nil {
-		// Only the rebuild's placeholder leaves no tree, which the plan's
-		// sub-step 4 refuses before anything is written (S5-24).
+		// Only the rebuild's placeholder leaves no tree, which Commit refused
+		// before anything was written (ownWait; S5-24): a guard only.
 		return errors.New("engine: the session holds no tree to merge the segment into")
 	}
 	p.ents = entriesOf(rc.Segment, seg)
-	_, err = v.mergeUntil(ctx, map[wire.ObjectID]*pendingSeg{rc.Segment: p}, now, false, func(context.Context) error { return nil })
-	return err
+	var lost error
+	if _, err := v.mergeUntil(ctx, map[wire.ObjectID]*pendingSeg{rc.Segment: p}, now, false, func(context.Context) error { return nil }, &lost); err != nil {
+		return err
+	}
+	// Slice 4's merge gives no error for a failure of the history file: it
+	// records it and leaves the segment unmerged (S5-22).
+	if !v.viewHolds(rc.Segment) {
+		if lost == nil {
+			lost = failed(fmt.Errorf("engine: merging the segment: its records are not in the view: %w", tree.ErrStore), true)
+		}
+		return lost
+	}
+	delete(own.written, rc.Segment)
+	return nil
 }
 
 // Receipt is returned only once the segment is in the vault folder and

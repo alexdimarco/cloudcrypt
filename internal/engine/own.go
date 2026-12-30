@@ -14,6 +14,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
 	"github.com/alexdimarco/cloudcrypt/internal/seal"
@@ -63,9 +64,19 @@ import (
 // also holds the marks that a listing's passOver gives a pending line of
 // the current tag whose segment's file it passed over past S4-10's share,
 // kept until the next full listing, as rowOver is kept for a seen row
-// (over; the plan's S5-5, finding C5-1 of the check of its draft 5). The
-// later sub-steps of slice 5 add the rest of the plan's 2.3 as they build
-// what reads and changes it.
+// (over; the plan's S5-5, finding C5-1 of the check of its draft 5).
+//
+// Once a commit's segment is in the folder, its PutNew having succeeded,
+// the record holds its line as published and own/chain at the next
+// number at once, whatever their saves then give, so the session never
+// uses that number again (the plan's S5-11; F-228). It holds the waits
+// that Commit makes for this device's own segments, each with the first
+// time the session found it so, which Status gives as Waiting.Own (the
+// plan's S5-33): the current tag's pending lines that no listing resolves
+// (waits; S5-5), and the segments of this session in the folder whose
+// records the published view does not hold yet (written; S5-24). The later
+// sub-steps of slice 5 add the rest of the plan's 2.3 as they build what
+// reads and changes it.
 type ownSession struct {
 	chain  *state.OwnChain
 	shards map[uint32]*state.OwnShard
@@ -76,6 +87,49 @@ type ownSession struct {
 	// over holds, by object id, the marks ownOver and ownOverNow of the
 	// pending lines of the current tag (markOver).
 	over map[wire.ObjectID]uint8
+	// waits holds, by object id, the first time the session found each
+	// pending line of the current tag that no listing resolves (waitSince).
+	waits map[wire.ObjectID]time.Time
+	// written holds, by object id, each segment of this session that
+	// reached the vault folder and whose records the published view does
+	// not hold yet (wrote; Vault.writtenWait).
+	written map[wire.ObjectID]ownWritten
+}
+
+// ownWritten is a segment of ownSession.written: its device tag and
+// sequence number, and the first time the session found it in the folder
+// and not in the view, from which its wait lasts at most Limits.Grace (the
+// slice 5 plan's S5-24).
+type ownWritten struct {
+	tag   [16]byte
+	seq   uint64
+	since time.Time
+}
+
+// waitSince records that no listing resolved the pending line of object
+// id id at now, unless an earlier time is held (the slice 5 plan's S5-5
+// and S5-33).
+func (o *ownSession) waitSince(id wire.ObjectID, now time.Time) {
+	if _, ok := o.waits[id]; ok {
+		return
+	}
+	if o.waits == nil {
+		o.waits = map[wire.ObjectID]time.Time{}
+	}
+	o.waits[id] = now
+}
+
+// wrote records that the segment of object id id, of tag at seq, reached
+// the vault folder at now and that the view does not hold it yet, unless
+// the record holds it already (the slice 5 plan's S5-24).
+func (o *ownSession) wrote(id wire.ObjectID, tag [16]byte, seq uint64, now time.Time) {
+	if _, ok := o.written[id]; ok {
+		return
+	}
+	if o.written == nil {
+		o.written = map[wire.ObjectID]ownWritten{}
+	}
+	o.written[id] = ownWritten{tag: tag, seq: seq, since: now}
 }
 
 // The marks of a pending own line that a listing passed over (markOver):
@@ -90,10 +144,67 @@ const (
 // drawn records that own/chain was saved as chain, with a tag just drawn:
 // its shard 0 is held as loaded empty, since no file can exist under that
 // tag, and no other shard (decision J94 of the main Claude session, point
-// 3); nothing of an earlier tag is left unsaved or marked.
+// 3); nothing of an earlier tag is left unsaved or marked, and no pending
+// line of an earlier tag waits, since its number can no longer be used
+// again (the slice 5 plan's S5-5). The segments of written are kept: a
+// segment of an earlier tag that the view does not hold still makes a
+// retry of its batch write the change twice (S5-24).
 func (o *ownSession) drawn(chain *state.OwnChain) {
 	o.chain, o.shards = chain, map[uint32]*state.OwnShard{0: {}}
-	o.unsaved, o.chainUnsaved, o.over = nil, false, nil
+	o.unsaved, o.chainUnsaved, o.over, o.waits = nil, false, nil, nil
+}
+
+// viewHolds reports whether the published view holds the records of the
+// segment of object id id: the session holds a tree, and the segment's
+// seen row is merged and not gone (the slice 5 plan's S5-24).
+func (v *Vault) viewHolds(id wire.ObjectID) bool {
+	r := v.seen.row(id)
+	return v.tree != nil && r != nil && r.flags&(rowUnmerged|rowGone) == 0
+}
+
+// ownWaitFacts is what the session waits for of its own segments, as the
+// gate last left it, which Status gives as Waiting.Own (the slice 5 plan's
+// S5-33): the first-seen times of the current tag's pending lines that no
+// listing resolves, and those of the segments of the session in the vault
+// folder that the view does not hold. It is published whole and never
+// changed.
+type ownWaitFacts struct {
+	pending, written []time.Time
+}
+
+// count returns Waiting.Own at now: every pending line, and each written
+// segment within grace of its first-seen time, since its wait ends then
+// (S5-24), so that only pending lines can count past the grace.
+func (f *ownWaitFacts) count(now time.Time, grace time.Duration) WaitCount {
+	times := slices.Clone(f.pending)
+	for _, t := range f.written {
+		if now.Sub(t) < grace {
+			times = append(times, t)
+		}
+	}
+	return waitCount(times, now, grace)
+}
+
+// publishOwnWaits publishes for Status what the session waits for of its
+// own segments, under the gate (ownWaitFacts; the slice 5 plan's S5-33,
+// FC-4 (b): Status never takes the gate, and ownSession is read under it),
+// dropping first each written segment that the view now holds, which no
+// longer waits.
+func (v *Vault) publishOwnWaits() {
+	f := &ownWaitFacts{}
+	if own := v.ss.own; own != nil {
+		for id, w := range own.written {
+			if v.viewHolds(id) {
+				delete(own.written, id)
+				continue
+			}
+			f.written = append(f.written, w.since)
+		}
+		for _, t := range own.waits {
+			f.pending = append(f.pending, t)
+		}
+	}
+	v.ownWaits.Store(f)
 }
 
 // ownPending is a pending own line of the current tag that the record
@@ -128,7 +239,8 @@ func (o *ownSession) pending() []ownPending {
 }
 
 // resolve records the pending line p as published or abandoned (st): a new
-// shard in the record, marked unsaved until saveOwn saves it.
+// shard in the record, marked unsaved until saveOwn saves it. The line no
+// longer waits.
 func (o *ownSession) resolve(p ownPending, st state.OwnState) {
 	s := o.shards[p.k]
 	lines := slices.Clone(s.Lines)
@@ -138,11 +250,18 @@ func (o *ownSession) resolve(p ownPending, st state.OwnState) {
 		}
 	}
 	o.keep(p.k, &state.OwnShard{Lines: lines})
+	o.markUnsaved(p.k)
+	delete(o.over, p.id)
+	delete(o.waits, p.id)
+}
+
+// markUnsaved records that the record holds the own shard k as it must be
+// saved, and has not saved it (saveOwn).
+func (o *ownSession) markUnsaved(k uint32) {
 	if o.unsaved == nil {
 		o.unsaved = map[uint32]bool{}
 	}
-	o.unsaved[p.k] = true
-	delete(o.over, p.id)
+	o.unsaved[k] = true
 }
 
 // markOver marks, for a listing that passed over past S4-10's share a file
@@ -371,7 +490,10 @@ func freshTag(src *seal.Source, inUse [][16]byte) ([16]byte, error) {
 // taken for the real folder (listingDoubtful) and no place that could
 // hold its segment by the sentinel's rule D1 remains (linePlace), Open's
 // own listing having applied S4-10's share, past which passOver marks the
-// line (markOver); otherwise it stays pending, with no time limit. Then own/chain is
+// line (markOver); otherwise it stays pending, with no time limit, and
+// waits from Open's time (waitSince; Status.Waiting.Own, S5-33). A line
+// published whose segment the view does not hold joins the session's
+// written segments, which Commit waits for (S5-24). Then own/chain is
 // repaired from the latest published line, read forward (repairChain).
 // What it resolved or repaired is saved, each shard and then own/chain
 // (saveOwn): a save that fails is recorded (Status.LastStateWriteFailure)
@@ -385,7 +507,7 @@ func (v *Vault) resolveAtOpen(ctx context.Context, facts *keyFacts) error {
 	if v.ss.durableBad || own == nil || own.chain == nil || own.chain.Tag == ([16]byte{}) {
 		return nil
 	}
-	doubtful := v.listingDoubtful(facts)
+	doubtful, now := v.listingDoubtful(facts), v.o.Clock.Now()
 	for _, p := range own.pending() {
 		found := v.foundBySession(p.id)
 		if !found {
@@ -398,8 +520,13 @@ func (v *Vault) resolveAtOpen(ctx context.Context, facts *keyFacts) error {
 		switch {
 		case found:
 			own.resolve(p, state.OwnPublished)
+			if !v.viewHolds(p.id) {
+				own.wrote(p.id, own.chain.Tag, p.seq, now)
+			}
 		case !doubtful && v.list.unlisted[logFolders[p.id[0]]] == nil && !v.linePlace(p.id, true):
 			own.resolve(p, state.OwnAbandoned)
+		default:
+			own.waitSince(p.id, now)
 		}
 	}
 	if err := v.repairChain(true); err != nil {
@@ -433,8 +560,12 @@ func (v *Vault) resolveAtOpen(ctx context.Context, facts *keyFacts) error {
 // time limit and no fresh tag, and Commit fails, writing nothing, with an
 // error of class wire.Waiting that names the line's tag and number and
 // wraps the listing's error when its shard folder could not be listed
-// whole (lineWaits; C5-6); the end of ctx, or of the session, gives its
-// own error (S5-25). Then own/chain is repaired from the latest published
+// whole (lineWaits; C5-6), each such line waiting from the first time the
+// session found it so (waitSince; Status.Waiting.Own, S5-33); the end of
+// ctx, or of the session, gives its own error (S5-25). A line published
+// whose segment the view does not hold joins the session's written
+// segments, so that Commit, checking S5-24's wait again after this step,
+// refuses (writtenWait). Then own/chain is repaired from the latest published
 // line (repairChain), in every commit, since an Open under S4-7, or past a
 // failure of the history file, neither resolved nor repaired, and what
 // changed is saved, each shard and then own/chain (saveOwn): a save that
@@ -445,7 +576,7 @@ func (v *Vault) resolveLines(ctx context.Context) error {
 	if own == nil || own.chain == nil || own.chain.Tag == ([16]byte{}) {
 		return nil
 	}
-	doubtful := v.listingDoubtful(v.facts.Load())
+	doubtful, now := v.listingDoubtful(v.facts.Load()), v.o.Clock.Now()
 	var wait error
 	for _, p := range own.pending() {
 		found, place := v.foundBySession(p.id), false
@@ -459,10 +590,16 @@ func (v *Vault) resolveLines(ctx context.Context) error {
 		switch {
 		case found:
 			own.resolve(p, state.OwnPublished)
+			if !v.viewHolds(p.id) {
+				own.wrote(p.id, own.chain.Tag, p.seq, now)
+			}
 		case listErr == nil && !place && !doubtful && !v.linePlace(p.id, false):
 			own.resolve(p, state.OwnAbandoned)
-		case wait == nil:
-			wait = lineWaits(own.chain.Tag, p.seq, listErr)
+		default:
+			own.waitSince(p.id, now)
+			if wait == nil {
+				wait = lineWaits(own.chain.Tag, p.seq, listErr)
+			}
 		}
 	}
 	// The repair runs in every commit, not only after a resolution, so that

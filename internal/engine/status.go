@@ -36,7 +36,14 @@ type Status struct {
 	// NewerFiles counts the files of the vault folder refused by F-028 or
 	// F-030. It is warn-only: writes go on (5.5, M2-D51).
 	NewerFiles int
-	// Stops lists every reason Commit would refuse now (4.2).
+	// Stops lists every reason Commit would refuse now (4.2), but Commit's
+	// three waits, which are not stops and give an error of class
+	// wire.Waiting (the slice 5 plan's S5-24, S5-5 and S5-33, the check of
+	// its draft 4, FC-4 (c)): the session holding no tree, the placeholder
+	// of a rebuild the view, which Rebuilding shows; a segment of this
+	// session in the vault folder that the view does not hold yet; and a
+	// pending own line of this device that no listing resolves. Waiting.Own
+	// counts the last two.
 	Stops []WriteStop
 	// Waiting counts what the device waits for.
 	Waiting WaitingFacts
@@ -99,8 +106,13 @@ type Status struct {
 	// main Claude session's decision C2 of 2026-12-14), or a failed save
 	// at Open of a pending own line that Open resolved or of own/chain's
 	// repair, which Open goes on past and the next commit saves again
-	// before it writes anything (the slice 5 plan's S5-28), so M4 sees a
-	// failing disk either way; nil when there was none.
+	// before it writes anything (the slice 5 plan's S5-28), or a failure
+	// once a commit's segment is in the vault folder, which stops nothing
+	// before it acted: a failed save of its published line, own/chain or
+	// seen row, or a merge's failure of the history file that left the
+	// segment unmerged, the commit then giving that error and no receipt
+	// (S5-11, S5-22), so M4 sees a failing disk either way; nil when there
+	// was none.
 	LastStateWriteFailure *StateWriteFailure
 	// Rebuilding is true while the tree is rebuilt in the session: the
 	// published snapshot is then a placeholder that is report-only (layout
@@ -238,6 +250,21 @@ type WaitingFacts struct {
 	// segments of location-0x03 entries, which the listing of log/ checks
 	// by name (presence.go).
 	DataMissing WaitCount
+	// Own: this device's own segments that Commit waits for, so that M4 can
+	// say why writes wait (the slice 5 plan's S5-33): the current tag's
+	// pending own lines that no listing resolves, which wait with no time
+	// limit until the owner answers the plan's question P-35 (S5-5; the
+	// main Claude session's decision J90), and the segments of this session
+	// that reached the vault folder and whose records the published view
+	// does not hold yet, whose wait ends at Limits.Grace (S5-24), so that
+	// PastGrace counts pending lines alone. Each is counted from the first
+	// time this session found it so. Unlike the other counts of Waiting,
+	// whose first-seen times timers keeps across restarts, these times are
+	// held in memory for the session, so a restart starts them again: on a
+	// device whose sessions last less than Limits.Grace, PastGrace never
+	// counts a pending line that waits with no limit (the check of the
+	// plan's draft 5, C5-9).
+	Own WaitCount
 }
 
 // MissingDataFact is one pack, or one segment of a location-0x03 entry,
@@ -344,8 +371,10 @@ type OverflowFacts struct {
 // an operation before it acted (6.3, M2R-55), or a failed write of the
 // tree's cache, which stops nothing, or a failed save at Open of an own
 // line it resolved or of own/chain's repair, which Open goes on past (the
-// slice 5 plan's S5-28) (Status.LastStateWriteFailure): when it happened,
-// and its class. It names no file.
+// slice 5 plan's S5-28), or a failed save or merge once a commit's segment
+// is in the vault folder, which stops nothing before it acted (S5-11,
+// S5-22) (Status.LastStateWriteFailure): when it happened, and its class.
+// It names no file.
 type StateWriteFailure struct {
 	Time  time.Time
 	Class StateFailureClass
@@ -395,8 +424,9 @@ func failed(err error, read bool) error {
 
 // noteFailure records err, when it is a failed access to this device's
 // state (stateFailure), as the session's last one, at the time the clock
-// gives now (M2R-55). Refresh and Unlock call it as they return; a failure
-// at Open ends Open, so no session reports it.
+// gives now (M2R-55). Refresh, Commit and Unlock call it as they return; a
+// failure at Open ends Open, so no session reports it, but for the failed
+// saves Open goes on past (S5-28).
 func (v *Vault) noteFailure(err error) {
 	var f *stateFailure
 	if errors.As(err, &f) {
@@ -460,6 +490,9 @@ func (v *Vault) Status() Status {
 			m.Versions = slices.Clone(m.Versions)
 			st.MissingData = append(st.MissingData, m)
 		}
+	}
+	if w := v.ownWaits.Load(); w != nil {
+		st.Waiting.Own = w.count(v.o.Clock.Now(), v.o.Limits.Grace)
 	}
 	seen, hidden := v.provisional.Load(), false
 	if sf := v.sfacts.Load(); sf != nil {

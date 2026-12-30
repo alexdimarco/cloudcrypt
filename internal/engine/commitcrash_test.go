@@ -228,21 +228,29 @@ func (x *crashFixture) wantInView(t *testing.T, when string, n byte) {
 //   - a load in the commit that finds S4-7, the manifest damaged as the
 //     commit loads it to cross into own shard 1: nothing written, S4-7
 //     after the reopen, nothing written then either, and after accepting
-//     the folder the commit takes a fresh tag at 1.
+//     the folder the commit takes a fresh tag at 1;
+//   - a save that fails after the segment's PutNew with no crash,
+//     own/chain's: in the session the number is kept, and while the view
+//     does not hold the segment, its shard folder of log/ unlistable,
+//     Commit refuses with an error of class wire.Waiting, writing nothing
+//     (S5-11, S5-24); once the folder lists again, the next commit's
+//     refresh admits and merges the segment, and the commit takes the next
+//     number.
 //
 // Its other rows are later sub-steps' (the plan's 6.2 row): the packs'
 // rows sub-step 7's, the fresh tag saved at a foreign segment's admission
-// sub-step 9's, and, with their guards, a failed save or merge after the
-// segment's PutNew in the session (S5-11) and the re-seal after a name
-// already taken, part 4 of sub-step 3's; and S5-26's case, a seen shard
-// that a commit's load finds damaged after the segment's PutNew, is
-// sub-step 4's. That a commit writes nothing while S4-7 holds is no rule's
-// (design 6.1; the slice 4 plan's decision Q15), and neither is how the
-// orphan clock shows a root (F-210 brings it home).
+// sub-step 9's, and, with its guard, the re-seal after a name already
+// taken, part 4 of sub-step 3's; and S5-26's case, a seen shard that a
+// commit's load finds damaged after the segment's PutNew, is sub-step 4's.
+// That a commit writes nothing while S4-7 holds is no rule's (design 6.1;
+// the slice 4 plan's decision Q15), and neither is how the orphan clock
+// shows a root (F-210 brings it home), nor that a commit waits.
 //
 // Rules: F-228, F-103, F-104.
 // Break it by: reuse a pending line's number without listing its shard;
-// or, in a commit, repair own/chain only after a resolution.
+// or, in a commit, repair own/chain only after a resolution; or let a
+// commit run while a segment of the session is in the folder and not in
+// the view.
 func TestCommitCrashTable(t *testing.T) {
 	t.Run("nothing written", func(t *testing.T) {
 		x := newCrashFixture(t, "nothing written")
@@ -554,6 +562,20 @@ func TestCommitCrashTable(t *testing.T) {
 		if chain.Tag == ([16]byte{9}) {
 			t.Errorf("after accepting the folder under a damaged manifest, own/chain keeps tag {9}; want a fresh tag")
 		}
+	})
+	t.Run("a failed save after the segment's PutNew, with no crash", func(t *testing.T) {
+		x := newCrashFixture(t, "a failed save in the session")
+		failNth(x.fd, "SaveOwnChain", 1)
+		line, at := x.failedAfterSegment(t, StateWriteFailed)
+		x.unlistable(wire.ObjectID(line.ObjectID()).Shard())
+		x.wantWrittenWait(t, "in the session, the view not holding the segment", line, at)
+		x.s.failCalls(nil)
+		// A full listing, due once Limits.FullListing has passed, lists the
+		// folder whatever its tries before.
+		x.clock.Advance(x.o.Limits.FullListing)
+		r3 := x.after(t, 3, line.SHA256)
+		x.wantInView(t, "after the commit at 3", 2)
+		x.wantChainOnDisk(t, "after the commit at 3", 4, r3.SHA256)
 	})
 }
 

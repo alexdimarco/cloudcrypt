@@ -1272,6 +1272,9 @@ func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha
 	}
 	v.publishView(v.tree)
 	v.publishKeys(res)
+	// What the session waits for of its own segments, as Open's resolution
+	// left it (Status.Waiting.Own; the slice 5 plan's S5-33).
+	v.publishOwnWaits()
 	return v, nil
 }
 

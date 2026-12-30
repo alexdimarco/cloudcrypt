@@ -42,6 +42,9 @@ type pendingFixture struct {
 	seg []byte
 	id  wire.ObjectID
 	sha [32]byte
+	// waitOldest is the first-seen time Status.Waiting.Own gave the line
+	// at the first commit that waited for it (wantWaits).
+	waitOldest time.Time
 }
 
 // newPendingFixture returns the fixture of the case name, the segment's
@@ -108,7 +111,9 @@ func (x *pendingFixture) failListingOnce() {
 // wait for the line at 2, writing nothing: an error of class wire.Waiting
 // that names the line's tag and number (decision J90), wrapping want when
 // it is set (C5-6), no PutNew and no save of a facts file, an own line or
-// own/chain; and the line still pending.
+// own/chain; the line still pending; and Status.Waiting.Own counting the
+// one line, from the first time a commit or Open found it so, the same at
+// each later wait (S5-33).
 func (x *pendingFixture) wantWaits(t *testing.T, when string, want error) {
 	t.Helper()
 	calls, puts := len(x.fd.Calls()), x.puts()
@@ -126,6 +131,18 @@ func (x *pendingFixture) wantWaits(t *testing.T, when string, want error) {
 	if got := ownLineRead(t, x.o.StateRoot, x.tv.ID, x.r1.Tag, 2); got.SHA256 != x.sha || got.State != state.OwnPending {
 		t.Errorf("%s, the last line at 2 is %x in state %d; want the pending line %x, still pending", when, got.SHA256[:4], got.State, x.sha[:4])
 	}
+	own := x.v.Status().Waiting.Own
+	switch {
+	case own.Count != 1:
+		t.Errorf("%s, Status.Waiting.Own is %+v; want the one pending line counted (S5-33)", when, own)
+	case x.waitOldest.IsZero():
+		x.waitOldest = own.Oldest
+		if own.Oldest.IsZero() || own.Oldest.After(x.clock.Now()) || own.PastGrace != 0 {
+			t.Errorf("%s, Status.Waiting.Own is %+v at %v; want the line counted from a time no later than now, not past the grace (S5-33)", when, own, x.clock.Now())
+		}
+	case !own.Oldest.Equal(x.waitOldest):
+		t.Errorf("%s, Status.Waiting.Own counts the line from %v; want %v, the first time the session found it so (S5-33)", when, own.Oldest, x.waitOldest)
+	}
 }
 
 // wantReused commits the batch of the node {0x0c, 3} and wants it sealed
@@ -142,30 +159,58 @@ func (x *pendingFixture) wantReused(t *testing.T, when string) {
 	if st := x.lineState(t); st != state.OwnAbandoned {
 		t.Errorf("%s, the pending line at 2 is in state %d; want abandoned (S5-5)", when, st)
 	}
+	if own := x.v.Status().Waiting.Own; own != (WaitCount{}) {
+		t.Errorf("%s, Status.Waiting.Own is %+v; want nothing waited for once the line is abandoned (S5-33)", when, own)
+	}
 }
 
 // wantNext commits the batch of the node {0x0c, 3} after the line at 2 was
 // found, and wants the line published and the commit sealed at 3 after the
-// segment at 2, or, with orWait, which the plan's sub-step 4 makes the only
-// answer while the view does not hold the segment at 2, an error of class
-// wire.Waiting writing nothing (S5-24); either way no number is used twice.
-func (x *pendingFixture) wantNext(t *testing.T, when string, orWait bool) {
+// segment at 2, no number used twice, and Status.Waiting.Own counting
+// nothing then. With written, the segment at 2 found by the commit's own
+// listing of step 6 alone, which the view does not hold, the first commit
+// is instead refused with an error of class wire.Waiting, writing nothing
+// to the vault folder and no facts file, the line saved published, and
+// own/chain repaired after it, and the segment counted by
+// Status.Waiting.Own (S5-24, S5-33); and the commit after it, a full
+// listing due by then, whose refresh admits the segment, is the one sealed
+// at 3.
+func (x *pendingFixture) wantNext(t *testing.T, when string, written bool) {
 	t.Helper()
-	puts := x.puts()
+	if written {
+		calls, puts := len(x.fd.Calls()), x.puts()
+		r, err := commitNow(t, x.v, x.clock, &Batch{Ops: []Op{crashOp(3)}})
+		if !errors.Is(err, wire.Waiting) || r.Segment != (wire.ObjectID{}) {
+			t.Errorf("%s, Commit gives %v, %v; want an error of class wire.Waiting, the line published by its own listing while the view does not hold the segment (S5-24)", when, tagSeq{r.Tag, r.Seq}, err)
+		}
+		if got := x.fd.Calls()[calls:]; x.puts() != puts || countOf(got, "SaveFacts") > 0 {
+			t.Errorf("%s, Commit saved %v and made %d PutNew; want the published line and own/chain's repair alone saved, nothing written to the vault folder and no facts file (S5-24)", when, ownWrites(got), x.puts()-puts)
+		}
+		if st := x.lineState(t); st != state.OwnPublished {
+			t.Errorf("%s, the line at 2 is in state %d; want it saved published before Commit refused (F-228)", when, st)
+		}
+		if own := x.v.Status().Waiting.Own; own.Count != 1 || own.PastGrace != 0 {
+			t.Errorf("%s, Status.Waiting.Own is %+v; want the segment at 2 counted (S5-33)", when, own)
+		}
+		when += ", then the next commit"
+		// A full listing, due once Limits.FullListing has passed, lists the
+		// shard folder whatever its tries before.
+		x.clock.Advance(x.o.Limits.FullListing)
+	}
 	r, err := commitNow(t, x.v, x.clock, &Batch{Ops: []Op{crashOp(3)}})
-	switch {
-	case err == nil:
-		wantChainAfter(t, x.acceptFixture, r, x.r1.Tag, 3, x.sha)
-	case orWait && errors.Is(err, wire.Waiting) && x.puts() == puts:
-		t.Logf("%s, Commit waits: %v", when, err)
-	default:
+	if err != nil {
 		t.Errorf("%s, Commit: %v; want it sealed at 3 after the segment at 2, found", when, err)
+	} else {
+		wantChainAfter(t, x.acceptFixture, r, x.r1.Tag, 3, x.sha)
 	}
 	if st := x.lineState(t); st != state.OwnPublished {
 		t.Errorf("%s, the line at 2 is in state %d; want published, a file with its object id found (F-228)", when, st)
 	}
 	if twice := usedTwice(segmentNumbers(t, x.acceptFixture)); len(twice) > 0 {
 		t.Errorf("%s, two segments carry %v; want no number used twice (F-228, F-103)", when, twice)
+	}
+	if own := x.v.Status().Waiting.Own; own != (WaitCount{}) {
+		t.Errorf("%s, Status.Waiting.Own is %+v; want nothing waited for (S5-33)", when, own)
 	}
 }
 
@@ -186,11 +231,15 @@ func (x *pendingFixture) lineState(t *testing.T) state.OwnState {
 }
 
 // pastGrace moves the clock past Limits.Grace, the 24 hours after which
-// draft 4 of the plan gave a number up, and wants Commit to wait still.
+// draft 4 of the plan gave a number up, and wants Commit to wait still,
+// Status.Waiting.Own counting the line past the grace (S5-33).
 func (x *pendingFixture) pastGrace(t *testing.T) {
 	t.Helper()
 	x.clock.Advance(x.o.Limits.Grace + time.Minute)
 	x.wantWaits(t, "past Limits.Grace", nil)
+	if own := x.v.Status().Waiting.Own; own.PastGrace != 1 {
+		t.Errorf("past Limits.Grace, Status.Waiting.Own is %+v; want the line counted past the grace, since it waits with no time limit (S5-33)", own)
+	}
 }
 
 // TestPendingLineResolved checks how this device resolves a pending own
@@ -209,14 +258,15 @@ func (x *pendingFixture) pastGrace(t *testing.T) {
 //   - after a PutNew error once the segment is at its name (the folder's
 //     flush after the rename failing, F-182), the line stays pending, and
 //     the next commit finds the segment, publishes the line and takes the
-//     next number, after the segment at 2; so it does when only the
-//     commit's own listing of the line's shard folder finds the segment,
-//     its refresh having failed to list that folder, or a copy beside it
-//     whose name begins with its hash32 (F-019, F-021), which from the
-//     plan's sub-step 4 may instead refuse with S5-24's error while the
-//     view does not hold the segment; and so it does when an earlier
-//     listing of the session identified a copy under another name whose
-//     folder cannot be listed now (C5-10);
+//     next number, after the segment at 2; when only the commit's own
+//     listing of the line's shard folder finds the segment, its refresh
+//     having failed to list that folder, or a copy beside it whose name
+//     begins with its hash32 (F-019, F-021), the commit publishes the
+//     line and then refuses with S5-24's error of class wire.Waiting while
+//     the view does not hold the segment, and the commit after it, whose
+//     refresh admits the segment, takes the next number; and so it does at
+//     once when an earlier listing of the session identified a copy under
+//     another name whose folder cannot be listed now (C5-10);
 //   - with the line's shard folder unlistable, Commit waits, its error
 //     wrapping the listing's (C5-6);
 //   - at Open, the listing of log/ resolves the line before Open publishes,
@@ -244,11 +294,13 @@ func (x *pendingFixture) pastGrace(t *testing.T) {
 // From the plan's sub-step 4, while the view is report-only or another
 // stop holds, Commit refuses before any listing (Open's half, that it
 // abandons nothing then, is in TestCommitCrashTable), and the stale check
-// refuses the same batch committed again; from its sub-step 9, a pending
-// line of an old tag does not stop Commit, and the reopen's Open adopts no
-// fresh tag; Status.Waiting.Own's count of a waiting line comes with its
-// field in part 4 of this sub-step (the plan's 6.2 row; S5-33). That a
-// commit waits is no rule's; F-228 is the rule its cases check.
+// refuses the same batch committed again; and from its sub-step 9, a
+// pending line of an old tag does not stop Commit, and the reopen's Open
+// adopts no fresh tag (the plan's 6.2 row). Each wait is counted by
+// Status.Waiting.Own from the first time the session found it so, past
+// Limits.Grace as well, and nothing is counted once the line is resolved
+// (S5-33). That a commit waits, and what Status counts, are no rule's;
+// F-228 is the rule its cases check.
 //
 // Rules: F-228.
 // Break it by: mark a pending line abandoned without listing its shard; or
@@ -256,7 +308,9 @@ func (x *pendingFixture) pastGrace(t *testing.T) {
 // Limits.Grace has passed while one is; or publish it on a placeholder or
 // partial copy of its name, as draft 4 did; or, at Open, fail on the
 // resolution's failed save; or let passOver leave a pending line unmarked
-// (C5-1).
+// (C5-1); or let a commit write once its own listing published a line
+// whose segment the view does not hold (the cases where only that listing
+// finds the segment).
 func TestPendingLineResolved(t *testing.T) {
 	t.Run("a PutNew error once the segment is at its name", func(t *testing.T) {
 		x := newPendingFixture(t, "at its name", true, nil)

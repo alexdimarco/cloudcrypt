@@ -430,6 +430,10 @@ type Vault struct {
 	// gate (writeStops; the slice 5 plan's S5-13 and S5-18).
 	layout atomic.Bool
 	wstops atomic.Pointer[writeStops]
+	// ownWaits is what the session waits for of its own segments, which
+	// Status gives as Waiting.Own, published whole under the gate
+	// (publishOwnWaits; the slice 5 plan's S5-33).
+	ownWaits atomic.Pointer[ownWaitFacts]
 	// merged is Status.Merged: set as each listing ends, with the merges
 	// that end it (refreshFolder), from what it left; cleared when it fails,
 	// when a refresh or an acceptance's plan fails before its listing ends
