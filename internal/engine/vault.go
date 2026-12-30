@@ -514,6 +514,24 @@ func (v *Vault) KeyForKeychain() KeychainItem {
 // what it holds in memory.
 func (v *Vault) Snapshot() *Snapshot { return v.snap.Load() }
 
+// NewNodeID draws a node id for a node a batch creates (F-125), from
+// Options.Source, under the gate, so that ops of one batch, and of the
+// parts SplitBatch makes, can name it as their parent (M2R-29; the slice 5
+// plan's S5-2): a Source from seal.TestOnlySource is not safe for
+// concurrent use, so no draw may run beside a Commit's. It waits while a
+// Commit holds the gate: draw a batch's ids before committing it. Never
+// call it from an Op's Stable or Content, nor while holding a lock that
+// either needs: Commit calls both under the gate, a sync.Mutex, which the
+// same caller cannot take twice, so such a call never returns (the plan's
+// question P-2, as the main Claude session's decision J89 of 2026-12-30
+// answered it).
+//
+// Not built yet: it draws nothing, takes no lock and gives an error that
+// says so (the plan's sub-step 2).
+func (v *Vault) NewNodeID() (format.NodeID, error) {
+	return format.NodeID{}, notBuilt("NewNodeID")
+}
+
 // Close ends the session: later calls of the methods that take the gate
 // return ErrClosed. It closes this device's state of the vault and wipes
 // the keys the session held (design 5.3, best effort). It ends the session
