@@ -20,6 +20,16 @@ import (
 // concurrent use.
 type Snapshot struct {
 	*tree.Snapshot
+	// session is the session that published the view (publishView,
+	// publishPlaceholder; the slice 5 plan's S5-31): SealedByThisDevice reads
+	// this device's state and sees Close through it, and Commit's stale
+	// check compares it with its own, a view of another session being
+	// stale (the plan's 3.3). A view's tree reaches the session already,
+	// through its history store (sessionStore, whose heldDir holds the
+	// Vault), so the reference keeps no more of a session alive than its
+	// views did; the placeholder's tree, over a store that holds no block,
+	// reaches nothing.
+	session                *Vault
 	reportOnly, rebuilding bool
 	// counts guards conflicts and losingFolders, which the first call of
 	// conflictCounts counts for the view, once.

@@ -740,18 +740,20 @@ func (v *Vault) viewReportOnly() bool {
 }
 
 // publishView publishes the view of the tree t, report-only as
-// viewReportOnly says now.
+// viewReportOnly says now, with its reference to the session (the slice 5
+// plan's S5-31).
 func (v *Vault) publishView(t *tree.Snapshot) {
-	v.publish(&Snapshot{Snapshot: t, reportOnly: v.viewReportOnly()})
+	v.publish(&Snapshot{Snapshot: t, session: v, reportOnly: v.viewReportOnly()})
 }
 
 // publishPlaceholder publishes the placeholder of a rebuild during the
 // session (layout LR-13; the plan's 3.4, "Unpublish first"): an empty tree
 // over a store that holds no block, Rebuilding and report-only, whose
 // Entry waits, so that the views of the old tree go once M3 lets go of
-// them, and only the Builder is alive.
+// them, and only the Builder is alive. It too refers to the session (the
+// slice 5 plan's S5-31).
 func (v *Vault) publishPlaceholder() {
-	v.publish(&Snapshot{Snapshot: tree.Empty(placeholderStore{}), reportOnly: true, rebuilding: true})
+	v.publish(&Snapshot{Snapshot: tree.Empty(placeholderStore{}), session: v, reportOnly: true, rebuilding: true})
 }
 
 // publish makes s the session's view, given to the tests' seam when set.
