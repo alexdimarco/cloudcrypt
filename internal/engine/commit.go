@@ -7,11 +7,18 @@
 package engine
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"slices"
+	"time"
 
 	"github.com/alexdimarco/cloudcrypt/internal/format"
+	"github.com/alexdimarco/cloudcrypt/internal/seal"
+	"github.com/alexdimarco/cloudcrypt/internal/state"
+	"github.com/alexdimarco/cloudcrypt/internal/store"
 	"github.com/alexdimarco/cloudcrypt/internal/wire"
 )
 
@@ -20,7 +27,8 @@ import (
 // (the plan's section 7). Its sub-step 2 declares the API of the plan's
 // 2.2, each call that is not built yet giving an error that says so
 // (notBuilt), so that a test of a behaviour not yet built fails on that
-// behaviour, not on compiling (design 11.2).
+// behaviour, not on compiling (design 11.2); its sub-step 3 builds the
+// commit's path for a batch whose new chunks all go inline.
 
 // Commit writes b as one segment, after refreshing, and returns what it
 // wrote; planned is the snapshot the caller planned b from (design 4.1).
@@ -36,10 +44,286 @@ import (
 // Close, ErrClosed (S5-25). A nil or empty batch gives ErrEmptyBatch
 // (P-18). M3 commits through SplitBatch (S5-17).
 //
-// Not built yet: it writes nothing, takes no lock and gives an error that
-// says so (the plan's sub-step 2).
-func (v *Vault) Commit(ctx context.Context, b *Batch, planned *Snapshot) (Receipt, error) {
-	return Receipt{}, notBuilt("Commit")
+// Built so far, by the first part of the plan's sub-step 3 (its section 7,
+// item 3), for a batch whose new chunks all go inline: the checks of each
+// op (its 3.1 step 0), the refresh under Commit's hold of the gate (step 2;
+// S5-21), the ids of new nodes (step 6), the chunks of each file in the
+// segment's inline table (step 7), the records with the caller's bases
+// (step 8), a fresh tag when this device has none (step 9), the seal under
+// the key KeyForKeychain gives (step 10; S5-16), and the write (step 11):
+// the facts file, the pending line, the segment, the published line,
+// own/chain, the seen row and the merge, then the receipt. A batch whose
+// new chunks pass the inline caps gives an error that says packs are not
+// built. Not built yet: the refusals and the stale check, the bases of
+// whole groups, the estimate and the floor, the resolution of pending
+// lines, the handling of a failed save or merge after the segment's PutNew,
+// the re-seal after store.ErrNameTaken, and the comparison of a file's
+// bytes with Op.Size and Op.Stable.
+func (v *Vault) Commit(ctx context.Context, b *Batch, planned *Snapshot) (rc Receipt, err error) {
+	v.gate.Lock()
+	defer v.gate.Unlock()
+	if v.closed {
+		return Receipt{}, ErrClosed
+	}
+	// A failed access to this device's state is recorded as a refresh
+	// records it (Status.LastStateWriteFailure; the plan's 2.2).
+	defer func() { v.noteFailure(err) }()
+	if err := checkOps(b.Ops); err != nil {
+		return Receipt{}, err
+	}
+	if _, err := v.refreshLocked(ctx, false); err != nil {
+		return Receipt{}, err
+	}
+	// The store calls run on a context that ends with the session too.
+	ctx, stop := v.living(ctx)
+	defer stop()
+	key := v.KeyForKeychain()
+	defer key.Key.Wipe()
+	if key.KeyID == ([16]byte{}) {
+		return Receipt{}, errors.New("engine: committing: this session holds no key to seal under (KeyForKeychain)")
+	}
+	idk, err := seal.ChunkIDKey(&key.Key)
+	if err != nil {
+		return Receipt{}, fmt.Errorf("engine: committing: %w", err)
+	}
+	defer idk.Wipe()
+	nodes, err := v.newNodes(b.Ops)
+	if err != nil {
+		return Receipt{}, err
+	}
+	var p placements
+	lists, sizes, err := v.chunkFiles(b.Ops, &idk, &p)
+	if err != nil {
+		return Receipt{}, err
+	}
+	now := v.o.Clock.Now()
+	recs, raws, err := records(b.Ops, nodes, now.UnixNano(), &p, lists, sizes)
+	if err != nil {
+		return Receipt{}, err
+	}
+	chain, err := v.commitTag()
+	if err != nil {
+		return Receipt{}, err
+	}
+	k, shard, err := v.nextShard(chain)
+	if err != nil {
+		return Receipt{}, err
+	}
+	sealed, err := format.EncodeSegment(v.o.Source, &key.Key, key.KeyID, v.segmentBody(chain, now.UnixNano(), p.inline), recs)
+	if err != nil {
+		return Receipt{}, fmt.Errorf("engine: sealing the segment: %w", err)
+	}
+	rc = Receipt{
+		Segment: wire.ObjectIDOf(sealed), SHA256: sha256.Sum256(sealed), Tag: chain.Tag, Seq: chain.NextSeq,
+		Versions: make([]format.VersionID, len(recs)), Nodes: nodes, KeyID: key.KeyID, Chunks: make([][]format.ChunkRef, len(recs)),
+	}
+	for i := range recs {
+		rc.Versions[i] = sha256.Sum256(raws[i])
+		rc.Chunks[i] = recs[i].Chunks
+	}
+	if err := v.writeSegment(ctx, sealed, &rc, ownFacts(recs, raws, rc.Versions), chain, k, shard, &key.Key, now); err != nil {
+		return Receipt{}, err
+	}
+	return rc, nil
+}
+
+// checkOps is step 0 of the slice 5 plan's 3.1, but for its check of an
+// empty batch: each op is checked against its kind, and its record is then
+// encoded once with an empty chunk list and, for a file, a size of 0, as
+// F-135 asks of an empty list, so that format refuses a bad name, kind or
+// level (F-131, F-134, F-136, F-177) before anything else runs. The first
+// op that fails gives an *OpError naming it.
+func checkOps(ops []Op) error {
+	for i := range ops {
+		op := &ops[i]
+		if err := op.problem(); err != nil {
+			return &OpError{Index: i, Err: err}
+		}
+		node := op.Node
+		if node == (format.NodeID{}) && op.creates() {
+			// A stand-in for the id step 6 draws, which a record needs.
+			node = format.NodeID{1}
+		}
+		rec := op.record(node, 1)
+		if _, err := format.EncodeRecord(&rec); err != nil {
+			return &OpError{Index: i, Err: err}
+		}
+	}
+	return nil
+}
+
+// creates reports whether op's kind creates a node when its Node is zero:
+// a put (design 4.1).
+func (op *Op) creates() bool { return op.Kind == OpPutFile || op.Kind == OpPutFolder }
+
+// problem returns what is wrong with op for its kind (the slice 5 plan's
+// 3.1 step 0), nil when nothing is: a kind design 4.1 does not define, a
+// move with other than one base, a discard with no target, a level above
+// this build's (F-184), a New op whose kind creates nothing (S5-2), or a
+// put of a file with no Content.
+func (op *Op) problem() error {
+	switch {
+	case op.Kind < OpPutFile || op.Kind > OpRaiseMinWriter:
+		return fmt.Errorf("engine: op kind %d is none of design 4.1's", op.Kind)
+	case op.Kind == OpMove && len(op.Base) != 1:
+		return fmt.Errorf("engine: a move names %d bases; it names exactly one", len(op.Base))
+	case op.Kind == OpDiscard && op.Target == (format.VersionID{}):
+		return errors.New("engine: a discard names no version to discard")
+	case op.Kind == OpRaiseMinWriter && op.Level > format.BuildLevel:
+		return fmt.Errorf("engine: a raise-min-writer to level %d, above this build's level %d (F-184)", op.Level, format.BuildLevel)
+	case op.New && !op.creates():
+		return errors.New("engine: only a put creates a node, so only a put may be New")
+	case op.Kind == OpPutFile && op.Content == nil:
+		return errors.New("engine: a put of a file has no Content")
+	}
+	return nil
+}
+
+// record returns the record of op, of node, written at written (F-128),
+// with the fields its kind takes (F-172) and its base in ascending order
+// with no repeat, as F-172's base field holds it: a file's with no chunk
+// list and a size of 0, which step 8 fills (the slice 5 plan's 3.1).
+func (op *Op) record(node format.NodeID, written int64) format.Record {
+	r := format.Record{NodeID: node, Written: written}
+	switch op.Kind {
+	case OpPutFile:
+		r.Kind, r.NodeKind, r.ParentID, r.Name = format.KindPut, format.NodeFile, op.Parent, op.Name
+		r.Modified, r.Executable, r.Base = op.Modified, op.Executable, baseOf(op.Base)
+	case OpPutFolder:
+		r.Kind, r.NodeKind, r.ParentID, r.Name = format.KindPut, format.NodeFolder, op.Parent, op.Name
+		r.Modified, r.Base = op.Modified, baseOf(op.Base)
+	case OpMove:
+		r.Kind, r.ParentID, r.Name, r.Base = format.KindMove, op.Parent, op.Name, baseOf(op.Base)
+	case OpDelete:
+		r.Kind, r.Base = format.KindDelete, baseOf(op.Base)
+	case OpDiscard:
+		r.Kind, r.Target = format.KindDiscard, op.Target
+	case OpRaiseMinWriter:
+		r = format.Record{Kind: format.KindRaiseMinWriter, Level: op.Level}
+	}
+	return r
+}
+
+// baseOf returns the version ids of base in ascending byte order with no
+// repeat, nil for none.
+func baseOf(base []format.VersionID) []format.VersionID {
+	if len(base) == 0 {
+		return nil
+	}
+	out := slices.Clone(base)
+	slices.SortFunc(out, func(a, b format.VersionID) int { return bytes.Compare(a[:], b[:]) })
+	return slices.Compact(out)
+}
+
+// newNodes is step 6 of the slice 5 plan's 3.1, but for the own lines it
+// saves again and resolves first: it returns each op's node, an op that
+// creates a node with Node zero getting an id from Options.Source, never
+// all zero (F-125).
+func (v *Vault) newNodes(ops []Op) ([]format.NodeID, error) {
+	nodes := make([]format.NodeID, len(ops))
+	for i := range ops {
+		nodes[i] = ops[i].Node
+		if nodes[i] == (format.NodeID{}) && ops[i].creates() {
+			id, err := v.o.Source.ID()
+			if err != nil {
+				return nil, fmt.Errorf("engine: drawing a node id: %w", err)
+			}
+			nodes[i] = id
+		}
+	}
+	return nodes, nil
+}
+
+// records is step 8 of the slice 5 plan's 3.1 with the caller's bases: each
+// op's record, of its node, written at written from the engine's clock
+// (F-128, F-179), a file's with the chunk list the placements p give its
+// places in lists and its size, encoded with format.EncodeRecord, whose
+// bytes' SHA-256 is its version id (F-129). A record the encoder refuses
+// gives an *OpError naming its op.
+func records(ops []Op, nodes []format.NodeID, written int64, p *placements, lists [][]int, sizes []uint64) ([]format.Record, [][]byte, error) {
+	recs, raws := make([]format.Record, len(ops)), make([][]byte, len(ops))
+	for i := range ops {
+		rec := ops[i].record(nodes[i], written)
+		if ops[i].Kind == OpPutFile {
+			rec.Size, rec.Chunks = sizes[i], make([]format.ChunkRef, len(lists[i]))
+			for j, at := range lists[i] {
+				rec.Chunks[j] = p.refs[at]
+			}
+		}
+		raw, err := format.EncodeRecord(&rec)
+		if err != nil {
+			return nil, nil, &OpError{Index: i, Err: err}
+		}
+		recs[i], raws[i] = rec, raw
+	}
+	return recs, raws, nil
+}
+
+// writeSegment is step 11 of the slice 5 plan's 3.1 for a commit with no
+// pack (design 4.9 with M2R-12 and M2R-23; the plan's 3.5): the segment's
+// facts file, two copies; the pending line in the own shard k of chain's
+// tag, which holds shard's lines; the segment's PutNew; the published
+// line, then own/chain at the next sequence number with the segment's
+// SHA-256 as its previous hash; then the segment, opened once under key
+// (S5-30), added to the seen set through saveSeen, its row with no
+// modification time, which the next listing of its shard records, and its
+// records merged on the path that runs to its end (mergeUntil; S5-22), the
+// view published. A failed PutNew sets the stop its error gives, as of now
+// (noteWriteStop; S5-18), and leaves the line pending; a failed save
+// returns its error, the session's own record holding what was saved. Not
+// built yet, each after its test: what a failure after the PutNew keeps
+// and refuses (the plan's S5-11, S5-24), including the merge's recorded
+// failure of the history file, which leaves the segment unmerged and still
+// gives the receipt here (S5-22), and what a commit does when saveSeen
+// finds a seen shard damaged or newer and S4-7 starts, which it does not
+// read here (S5-26).
+func (v *Vault) writeSegment(ctx context.Context, sealed []byte, rc *Receipt, facts *state.Facts, chain *state.OwnChain, k uint32, shard *state.OwnShard, key *seal.Key, now time.Time) error {
+	own := v.ss.own
+	if err := v.ss.dir.SaveFacts(rc.Segment, facts); err != nil {
+		return failed(fmt.Errorf("engine: saving the facts of the segment: %w", err), false)
+	}
+	line := state.OwnLine{Seq: chain.NextSeq, SHA256: rc.SHA256, KeyID: rc.KeyID, State: state.OwnPending}
+	pending := &state.OwnShard{Lines: append(slices.Clone(shard.Lines), line)}
+	if err := v.ss.dir.SaveOwnTag(chain.Tag, k, pending); err != nil {
+		return failed(fmt.Errorf("engine: saving %s: %w", ownShardName(chain.Tag, k), err), false)
+	}
+	own.keep(k, pending)
+	if err := v.s.PutNew(ctx, store.KindSegment, trimLog(format.SegmentPath(rc.Segment)), bytes.NewReader(sealed)); err != nil {
+		v.noteWriteStop(err, now)
+		return fmt.Errorf("engine: writing the segment: %w", err)
+	}
+	line.State = state.OwnPublished
+	published := &state.OwnShard{Lines: append(slices.Clone(shard.Lines), line)}
+	if err := v.ss.dir.SaveOwnTag(chain.Tag, k, published); err != nil {
+		return failed(fmt.Errorf("engine: saving %s: %w", ownShardName(chain.Tag, k), err), false)
+	}
+	own.keep(k, published)
+	next := &state.OwnChain{Tag: chain.Tag, NextSeq: chain.NextSeq + 1, Prev: rc.SHA256, OldTags: slices.Clone(chain.OldTags)}
+	if err := v.ss.dir.SaveOwnChain(next); err != nil {
+		return failed(fmt.Errorf("engine: saving own/chain: %w", err), false)
+	}
+	own.chain = next
+	seg, err := format.OpenSegment(sealed, key)
+	if err != nil {
+		return fmt.Errorf("engine: opening the segment it sealed: %w", err)
+	}
+	p := &pendingSeg{
+		id: rc.Segment, rel: format.SegmentPath(rc.Segment), key: rc.KeyID, fresh: true, size: uint32(len(sealed)),
+		entry: seenEntryOf(sealed, rc.Segment, seg, 0),
+	}
+	var fold tagFold
+	fold.add(rc.Segment, &p.entry, seg.Seen)
+	if _, err := v.saveSeen([]*pendingSeg{p}, nil, nil, &fold); err != nil {
+		return err
+	}
+	if v.tree == nil {
+		// Only the rebuild's placeholder leaves no tree, which the plan's
+		// sub-step 4 refuses before anything is written (S5-24).
+		return errors.New("engine: the session holds no tree to merge the segment into")
+	}
+	p.ents = entriesOf(rc.Segment, seg)
+	_, err = v.mergeUntil(ctx, map[wire.ObjectID]*pendingSeg{rc.Segment: p}, now, false, func(context.Context) error { return nil })
+	return err
 }
 
 // Receipt is returned only once the segment is in the vault folder and

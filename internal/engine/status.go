@@ -472,6 +472,11 @@ func (v *Vault) Status() Status {
 	if v.layout.Load() {
 		st.Stops = append(st.Stops, WriteStop{Reason: StopLayout, Detail: "an entry stands in the place of the vault folder's keys/, packs/ or log/"})
 	}
+	// The stops that only a failed write sets, each with the time of that
+	// write (writeStops; the slice 5 plan's S5-13 and S5-18).
+	if w := v.wstops.Load(); w != nil {
+		st.Stops = append(st.Stops, w.stops()...)
+	}
 	slices.SortStableFunc(st.Stops, func(a, b WriteStop) int { return cmp.Compare(a.Reason, b.Reason) })
 	return st
 }

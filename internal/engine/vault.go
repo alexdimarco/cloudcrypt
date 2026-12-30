@@ -424,8 +424,12 @@ type Vault struct {
 	lfacts   atomic.Pointer[listFacts]
 	keychain atomic.Pointer[KeychainItem]
 	// layout is set while the last refresh found an entry standing in the
-	// place of keys/, packs/ or log/ (StopLayout; F-198).
+	// place of keys/, packs/ or log/ (StopLayout; F-198), or a write of the
+	// vault folder gave store.ErrLayout since (noteWriteStop). wstops holds
+	// the stops that only a failed write sets, replaced whole under the
+	// gate (writeStops; the slice 5 plan's S5-13 and S5-18).
 	layout atomic.Bool
+	wstops atomic.Pointer[writeStops]
 	// merged is Status.Merged: set as each listing ends, with the merges
 	// that end it (refreshFolder), from what it left; cleared when it fails,
 	// when a refresh or an acceptance's plan fails before its listing ends

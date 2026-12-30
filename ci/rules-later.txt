@@ -42,7 +42,6 @@ F-224 M2 Locked by a higher key generation is M2's slice 4, its Commit refusal s
 F-225 M2 Setting aside is the engine's reading, M2's slice 4; that writes then resume is slice 5's, and the lapse of an absent trigger's entry is slice 6's (TestHoldEnds), so the line stays until slice 6 (M2R-15).
 F-226 M2 Accepting the folder is M2's slice 4 (the write-back and the rebuild), slice 5 (nothing sealed under a key no key file holds) and slice 6 (vanished hold triggers, TestHoldEnds), so the line stays until slice 6 (M2R-15).
 F-227 M2 Packs before the segment, each found at its full size, is the engine's commit path, M2's slice 5 (TestCommitWriteOrder).
-F-228 M2 The record of own segments and the fresh tag are the engine's commit path, M2's slice 5 (TestCommitCrashTable, TestLostStateRejoin; M2R-44).
 F-229 M2 No write against a stale view is the engine's commit path, M2's slice 5 (TestCommitStale).
 F-230 M2 A new version ending its base's whole group is the engine's commit path, M2's slice 5 (TestCommitNamesWholeGroup, TestCommitDiscardsAllIsDelete).
 F-231 M2 The batching floor is the engine's commit path, M2's slice 5 (TestCommitFloor).
