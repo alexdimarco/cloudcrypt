@@ -471,26 +471,31 @@ func (v *Vault) topHashes(top map[uint32]*seenRow) (map[wire.ObjectID][32]byte, 
 }
 
 // rebuildOwn is the own row of step 7 (design 7.7's table; the plan's 4.8
-// step 7): each damaged own shard is written again with no line, its lines
-// being lost, so that no later load of it stops the vault again; then
-// own/chain with a fresh tag from Options.Source, not all zero and not one
-// sealed under before, at sequence 1 with a zero previous hash (F-102 to
-// F-104), the tags this device sealed under before kept in OldTags (R7-1,
-// step 8's "keep every own record"): own/chain's, with its tag, when it
-// loaded whole, else those the own shards name [judgement]. The shards come
-// first, so a crash before own/chain leaves a whole state that continues
-// the old tag, whose next sequence number own/chain still records
-// [judgement]. The session's own record follows each save (ownSession; the
-// slice 5 plan's S5-32): it is what was saved.
+// step 7): own/chain with a fresh tag from Options.Source, not all zero and
+// not one sealed under before, at sequence 1 with a zero previous hash
+// (F-102 to F-104), the tags this device sealed under before kept in
+// OldTags (R7-1, step 8's "keep every own record"): own/chain's, with its
+// tag, when it loaded whole, else those the own shards name [judgement];
+// then each damaged own shard written again with no line, its lines being
+// lost, so that no later load of it stops the vault again.
+//
+// own/chain comes first (the main Claude session's decision J94 of
+// 2026-12-30, on finding J93-1 of the adversarial check of its decision
+// J93; the slice 5 plan's note of that date beside S5-32). A damaged shard
+// can be the one that holds own/chain's next number, whose line can name a
+// segment that reached the folder; written again empty before own/chain, a
+// crash or a failed save between the two would leave a whole state that
+// goes on under the old tag at that number, and the next commit would seal
+// a second segment at it. Slice 4 wrote the shards first, judging that a
+// crash before own/chain left a whole state that continued the old tag,
+// which held while no own line was real. With own/chain first, a crash
+// between the two leaves a damaged shard of an old tag, which Open does
+// not load, since it loads only the current tag's shards, and which the
+// next plan of accepting finds and lists (loadOwnAndRefused); no number
+// can be used twice meanwhile, the tag being fresh. The session's own
+// record is set right after own/chain's save (ownSession; the slice 5
+// plan's S5-32): it is what was saved.
 func (v *Vault) rebuildOwn(d *stateDamage) error {
-	for _, n := range d.ownShards {
-		tag, k, _ := parseOwnShardName(n)
-		empty := &state.OwnShard{}
-		if err := v.ss.dir.SaveOwnTag(tag, k, empty); err != nil {
-			return failed(fmt.Errorf("engine: saving %s: %w", n, err), false)
-		}
-		v.ss.own.savedShard(tag, k, empty)
-	}
 	var old [][16]byte
 	if !d.chain {
 		c, err := v.ss.dir.LoadOwnChain()
@@ -524,6 +529,12 @@ func (v *Vault) rebuildOwn(d *stateDamage) error {
 	}
 	// The fresh tag, at sequence 1, has no own shard yet.
 	v.ss.own = &ownSession{chain: chain}
+	for _, n := range d.ownShards {
+		tag, k, _ := parseOwnShardName(n)
+		if err := v.ss.dir.SaveOwnTag(tag, k, &state.OwnShard{}); err != nil {
+			return failed(fmt.Errorf("engine: saving %s: %w", n, err), false)
+		}
+	}
 	return nil
 }
 

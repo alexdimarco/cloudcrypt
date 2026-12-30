@@ -41,15 +41,6 @@ type ownSession struct {
 	shards map[uint32]*state.OwnShard
 }
 
-// savedShard records that the own shard k of tag was saved holding s, when
-// o holds that shard, so that o stays what this device's state holds.
-func (o *ownSession) savedShard(tag [16]byte, k uint32, s *state.OwnShard) {
-	if o == nil || o.chain == nil || o.chain.Tag != tag || o.shards[k] == nil {
-		return
-	}
-	o.shards[k] = s
-}
-
 // keep records that this device's state holds the own shard k of the
 // current tag as s, saved or loaded whole.
 func (o *ownSession) keep(k uint32, s *state.OwnShard) {
