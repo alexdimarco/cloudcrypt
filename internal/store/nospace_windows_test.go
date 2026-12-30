@@ -12,8 +12,12 @@ import "golang.org/x/sys/windows"
 // of lack of space, which PutNew wraps with ErrNoSpace, and another, which
 // it does not.
 var (
-	noSpaceTestCodes = []noSpaceCode{{"ERROR_DISK_FULL", windows.ERROR_DISK_FULL}, {"ERROR_HANDLE_DISK_FULL", windows.ERROR_HANDLE_DISK_FULL}}
-	otherTestCodes   = []noSpaceCode{{"ERROR_WRITE_FAULT", windows.ERROR_WRITE_FAULT}}
+	noSpaceTestCodes = []noSpaceCode{
+		{"ERROR_DISK_FULL", windows.ERROR_DISK_FULL},
+		{"ERROR_HANDLE_DISK_FULL", windows.ERROR_HANDLE_DISK_FULL},
+		{"ERROR_DISK_QUOTA_EXCEEDED", windows.ERROR_DISK_QUOTA_EXCEEDED},
+	}
+	otherTestCodes = []noSpaceCode{{"ERROR_WRITE_FAULT", windows.ERROR_WRITE_FAULT}}
 )
 
 // noSpaceSystemSteps is empty on Windows, which has no hard link to stand

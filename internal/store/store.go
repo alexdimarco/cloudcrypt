@@ -173,7 +173,8 @@ var (
 
 	// ErrNoSpace says that PutNew failed because the system gave an error
 	// for lack of space: ENOSPC or EDQUOT on Linux, macOS and the other
-	// Unix systems, ERROR_DISK_FULL or ERROR_HANDLE_DISK_FULL on Windows.
+	// Unix systems, ERROR_DISK_FULL, ERROR_HANDLE_DISK_FULL or
+	// ERROR_DISK_QUOTA_EXCEEDED on Windows.
 	// Folder's PutNew gives it for such a failure in any of its steps: the
 	// temporary file's creation, write, flush or rename, a folder it makes
 	// or the flush of that folder's parent, and the flush of the final
