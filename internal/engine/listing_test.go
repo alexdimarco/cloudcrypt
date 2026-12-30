@@ -1553,7 +1553,8 @@ func unlistableFolderNewFile(t *testing.T, lv *listingVault) {
 // shard of log/, while partial is set, hands over only the file named only
 // in it, when it is there, and then fails as a folder that cannot be listed
 // does, as a listing cut short by a folder whose permissions change during
-// it gives.
+// it gives. As every recording store, it can also hide one file from its
+// listings (recordingStore.hide; the slice 5 plan's 2.1).
 type partialFolder struct {
 	*recordingFolder
 	shard, only string
@@ -2950,13 +2951,16 @@ func holdCall(ctx context.Context) bool {
 // ended or heldCallFallback has passed (holdCall), and then lets it go on:
 // started is closed as the hold begins, and released then gives whether the
 // end of the call's context let it go. hold is set while no call is in
-// flight.
+// flight. It also holds a PutNew until the test releases it (holdPutNew;
+// the slice 5 plan's 2.1), which no test that sets only hold sees.
 type holdFolder struct {
 	*recordingFolder
 	hold     func(storeCall) bool
 	started  chan struct{}
 	released chan bool
 	once     sync.Once
+	// put is the hold of a PutNew that holdPutNew armed, nil for none.
+	put atomic.Pointer[putHold]
 }
 
 var _ interface {
@@ -3009,6 +3013,73 @@ func (h *holdFolder) Get(ctx context.Context, kind store.Kind, name string) (io.
 func (h *holdFolder) ListEach(ctx context.Context, kind store.Kind, shard string, fn func([]store.Item) error) error {
 	h.wait(ctx, storeCall{Method: "ListEach", Kind: kind, Name: shard})
 	return h.recordingFolder.ListEach(ctx, kind, shard, fn)
+}
+
+// putHold is a hold of one PutNew of a holdFolder that the test releases
+// (holdPutNew; the slice 5 plan's 2.1): the first PutNew that match accepts
+// waits, before the wrapped call or, with after set, once it has returned,
+// until release is called or heldCallFallback has passed, and then goes
+// on, giving what the wrapped call gave. started is closed as the hold
+// begins, and released then gives whether release, not the fallback, let
+// it go. store.Folder's PutNew checks its context just before its rename,
+// so a test of what Close does once a segment is in the folder holds after
+// (the plan's S5-25; TestCommitCloseAfterSegment).
+type putHold struct {
+	match    func(storeCall) bool
+	after    bool
+	started  chan struct{}
+	released chan bool
+	free     chan struct{}
+	take     sync.Once
+	let      sync.Once
+}
+
+// release lets the held PutNew go on, or the one the hold takes later pass
+// at once; a second call does nothing.
+func (p *putHold) release() { p.let.Do(func() { close(p.free) }) }
+
+// wait holds c, a PutNew, when it is the first that p accepts.
+func (p *putHold) wait(c storeCall) {
+	if !p.match(c) {
+		return
+	}
+	p.take.Do(func() {
+		close(p.started)
+		fallback := time.NewTimer(heldCallFallback)
+		defer fallback.Stop()
+		select {
+		case <-p.free:
+			p.released <- true
+		case <-fallback.C:
+			p.released <- false
+		}
+	})
+}
+
+// holdPutNew arms h to hold the first PutNew that match accepts, once the
+// wrapped call has returned when after is set, and before it otherwise,
+// and returns the hold; tb's cleanup releases it, so that a test that fails
+// never leaves the call held. It is called while no call of the session is
+// in flight, as hold is set.
+func (h *holdFolder) holdPutNew(tb testing.TB, match func(storeCall) bool, after bool) *putHold {
+	tb.Helper()
+	p := &putHold{match: match, after: after, started: make(chan struct{}), released: make(chan bool, 1), free: make(chan struct{})}
+	h.put.Store(p)
+	tb.Cleanup(p.release)
+	return p
+}
+
+func (h *holdFolder) PutNew(ctx context.Context, kind store.Kind, name string, rd io.Reader) error {
+	c := storeCall{Method: "PutNew", Kind: kind, Name: name}
+	p := h.put.Load()
+	if p != nil && !p.after {
+		p.wait(c)
+	}
+	err := h.recordingFolder.PutNew(ctx, kind, name, rd)
+	if p != nil && p.after {
+		p.wait(c)
+	}
+	return err
 }
 
 // keyedState is what an Unlock that Close or its context cut short leaves

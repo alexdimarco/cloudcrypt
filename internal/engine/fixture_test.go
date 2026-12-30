@@ -9,7 +9,11 @@ package engine
 // The fixtures of the engine's tests (the slice 4 plan's 2.1): a vault
 // folder through store.Folder, key files at the test floor, a fake clock,
 // a store that records its calls and fails chosen ones, and a state folder
-// that fails the n-th write or a chosen call.
+// that fails the n-th write or a chosen call. The slice 5 plan's 2.1 adds
+// a store that fails a PutNew after the wrapped call, or hides one file
+// from its listings, the errors a store's PutNew gives, a store whose shard
+// folders' times stay still, a file whose bytes change while it is read,
+// and the helpers that commit.
 
 import (
 	"bytes"
@@ -20,6 +24,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -400,11 +405,25 @@ type storeCall struct {
 // so a failed PutNew writes nothing. It has none of the optional interfaces
 // of the store it wraps, as a store without them would be;
 // recordingFolder adds them. It is safe for concurrent use.
+//
+// Two modes that the slice 5 plan's 2.1 adds stay off until a test sets
+// them, so a test that sets neither sees the store as before:
+// failAfterCalls fails a PutNew once the wrapped call has returned without
+// error, as the folder's flush after the rename fails, the file at its
+// name; and hide leaves one file out of every listing of its kind, by List
+// and by ListEach.
 type recordingStore struct {
 	inner store.Store
 	mu    sync.Mutex
 	calls []storeCall
 	fail  func(storeCall) error
+	// failAfter chooses the calls of PutNew that fail once the wrapped call
+	// has returned without error (failAfterCalls).
+	failAfter func(storeCall) error
+	// hidden is the file of kind hiddenKind, named as store.Item names it,
+	// that the listings leave out while it is not "" (hide).
+	hidden     string
+	hiddenKind store.Kind
 }
 
 var _ store.Store = (*recordingStore)(nil)
@@ -417,6 +436,62 @@ func (r *recordingStore) failCalls(fail func(storeCall) error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.fail = fail
+}
+
+// failAfterCalls sets the function that chooses the calls of PutNew to
+// fail once the wrapped PutNew has returned without error, with the error
+// it gives, as store.Folder's PutNew fails when only the folder's flush
+// after the rename failed (F-182): the file is at its final name, whole,
+// and the call fails (the slice 5 plan's 2.1); nil fails none.
+func (r *recordingStore) failAfterCalls(fail func(storeCall) error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.failAfter = fail
+}
+
+// hide makes the store's listings of kind, by List and by ListEach, leave
+// out the file rel, named relative to the kind's folder as store.Item names
+// it, as a provider whose listing does not show a file yet gives, until
+// hide is called again; rel "" hides nothing. The slice 5 plan's 2.1 gives
+// partialFolder this filter; every recording store has it, partialFolder
+// among them, so that a test can hide a file from a store without
+// store.BatchLister too.
+func (r *recordingStore) hide(kind store.Kind, rel string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.hidden, r.hiddenKind = rel, kind
+}
+
+// hiding returns the file the listings of kind leave out, "" for none.
+func (r *recordingStore) hiding(kind store.Kind) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.hiddenKind != kind {
+		return ""
+	}
+	return r.hidden
+}
+
+// shown returns fn as ListEach gives it each batch of a listing of kind:
+// fn itself while no file of kind is hidden (hide), and otherwise fn given
+// each batch without the hidden file, a batch that held that file alone
+// not given at all, since a batch holds at least one item
+// (store.BatchLister).
+func (r *recordingStore) shown(kind store.Kind, fn func([]store.Item) error) func([]store.Item) error {
+	h := r.hiding(kind)
+	if h == "" {
+		return fn
+	}
+	is := func(it store.Item) bool { return it.Name == h }
+	return func(items []store.Item) error {
+		if !slices.ContainsFunc(items, is) {
+			return fn(items)
+		}
+		if kept := slices.DeleteFunc(slices.Clone(items), is); len(kept) > 0 {
+			return fn(kept)
+		}
+		return nil
+	}
 }
 
 // record records c and returns the error its call fails with, if any.
@@ -455,7 +530,11 @@ func (r *recordingStore) List(ctx context.Context, kind store.Kind, shard string
 	if err := r.record(storeCall{Method: "List", Kind: kind, Name: shard}); err != nil {
 		return nil, err
 	}
-	return r.inner.List(ctx, kind, shard)
+	items, err := r.inner.List(ctx, kind, shard)
+	if h := r.hiding(kind); h != "" {
+		items = slices.DeleteFunc(items, func(it store.Item) bool { return it.Name == h })
+	}
+	return items, err
 }
 
 func (r *recordingStore) Get(ctx context.Context, kind store.Kind, name string) (io.ReadCloser, error) {
@@ -473,10 +552,20 @@ func (r *recordingStore) GetRange(ctx context.Context, kind store.Kind, name str
 }
 
 func (r *recordingStore) PutNew(ctx context.Context, kind store.Kind, name string, rd io.Reader) error {
-	if err := r.record(storeCall{Method: "PutNew", Kind: kind, Name: name}); err != nil {
+	c := storeCall{Method: "PutNew", Kind: kind, Name: name}
+	if err := r.record(c); err != nil {
 		return err
 	}
-	return r.inner.PutNew(ctx, kind, name, rd)
+	if err := r.inner.PutNew(ctx, kind, name, rd); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	after := r.failAfter
+	r.mu.Unlock()
+	if after == nil {
+		return nil
+	}
+	return after(c)
 }
 
 // recordingFolder is a recordingStore over a *store.Folder that also has
@@ -523,7 +612,7 @@ func (r *recordingFolder) ListEach(ctx context.Context, kind store.Kind, shard s
 	if err := r.record(storeCall{Method: "ListEach", Kind: kind, Name: shard}); err != nil {
 		return err
 	}
-	return r.folder.ListEach(ctx, kind, shard, fn)
+	return r.folder.ListEach(ctx, kind, shard, r.shown(kind, fn))
 }
 
 // shardStore is a recordingStore over a *store.Folder that also has the
@@ -572,7 +661,82 @@ func (r *batchStore) ListEach(ctx context.Context, kind store.Kind, shard string
 	if err := r.record(storeCall{Method: "ListEach", Kind: kind, Name: shard}); err != nil {
 		return err
 	}
-	return r.folder.ListEach(ctx, kind, shard, fn)
+	return r.folder.ListEach(ctx, kind, shard, r.shown(kind, fn))
+}
+
+// storePutErr returns err as store.Folder's PutNew gives it for the call c
+// (the slice 5 plan's 2.1): wrapped with the call's kind and name, and, for
+// store.ErrNoSpace, with errInjected beside it, standing for the system's
+// error that the folder's error wraps too, so that a test fails a call of
+// a recordingStore (failCalls, failAfterCalls) with the error the folder
+// would give: store.ErrNoSpace, store.ErrNameTaken,
+// store.ErrCreateOnlyUnsupported or store.ErrLayout.
+func storePutErr(c storeCall, err error) error {
+	if errors.Is(err, store.ErrNoSpace) {
+		err = fmt.Errorf("%w: %w", err, errInjected)
+	}
+	return fmt.Errorf("store: put %v %s: %w", c.Kind, c.Name, err)
+}
+
+// stillFolder is a recordingFolder whose shard folders' times, once still
+// has been called, stay as they were then (ShardTimes, ShardTimesEach), as
+// a provider whose folder times lag behind its writes gives, so that a
+// refresh lists a shard folder written since only when something else asks
+// for it, no full listing being due (the slice 5 plan's 2.1 and S5-23). A
+// shard folder made since shows its own time. Its calls are recorded as a
+// recordingFolder's.
+type stillFolder struct {
+	*recordingFolder
+	mu    sync.Mutex
+	times map[store.Kind]map[string]time.Time
+}
+
+var _ store.ShardTimer = (*stillFolder)(nil)
+
+func newStillFolder(f *store.Folder) *stillFolder {
+	return &stillFolder{recordingFolder: newRecordingFolder(f)}
+}
+
+// still keeps the times that the shard folders of log/ and packs/ have now,
+// which the store gives from then on for each folder that existed now.
+func (s *stillFolder) still(ctx context.Context) error {
+	times := map[store.Kind]map[string]time.Time{}
+	for _, kind := range []store.Kind{store.KindSegment, store.KindPack} {
+		m, err := s.folder.ShardTimes(ctx, kind)
+		if err != nil {
+			return err
+		}
+		times[kind] = m
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.times = times
+	return nil
+}
+
+// kept returns the time the store gives the shard folder shard of kind,
+// whose time is t now.
+func (s *stillFolder) kept(kind store.Kind, shard string, t time.Time) time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if old, ok := s.times[kind][shard]; ok {
+		return old
+	}
+	return t
+}
+
+func (s *stillFolder) ShardTimes(ctx context.Context, kind store.Kind) (map[string]time.Time, error) {
+	m, err := s.recordingFolder.ShardTimes(ctx, kind)
+	for shard, t := range m {
+		m[shard] = s.kept(kind, shard, t)
+	}
+	return m, err
+}
+
+func (s *stillFolder) ShardTimesEach(ctx context.Context, kind store.Kind, fn func(string, time.Time) error) error {
+	return s.recordingFolder.ShardTimesEach(ctx, kind, func(shard string, t time.Time) error {
+		return fn(shard, s.kept(kind, shard, t))
+	})
 }
 
 // faultDir wraps a stateDir (the slice 4 plan's 2.5) for tests: it records
@@ -922,4 +1086,111 @@ func (v *testVault) held(k testKey, tag byte, seq uint64, prev [32]byte, recs ..
 		v.tb.Fatalf("the fixture's segment is not held: %v, held %v, %v", s, held, err)
 	}
 	return out
+}
+
+// changingContent is an Op.Content whose bytes change as a read reaches a
+// chosen offset, as a file written while it is read (the slice 5 plan's
+// 2.1): it reads as b until a read reaches at, and as then from there on,
+// in that pass and in every later one, its length then then's (S5-1's
+// counting pass reads a file twice); then nil changes no byte, for a
+// reader that only calls hook. hook, when set, is called once, as the
+// first read reaches at, so that a test can change keys/ during a read
+// (S5-9). stable is its Op.Stable, which reports a change once the bytes
+// changed, as a check of a file's size and time would (M2R-10). Commit
+// reads an op from one goroutine, so it is not safe for concurrent use.
+type changingContent struct {
+	b, then []byte
+	at      int64
+	hook    func()
+	pos     int64
+	reached bool
+}
+
+var _ io.ReadSeeker = (*changingContent)(nil)
+
+// errChanged is what changingContent's stable gives once its bytes have
+// changed.
+var errChanged = errors.New("engine test: the file changed while it was read")
+
+// bytesNow returns the bytes c reads as now.
+func (c *changingContent) bytesNow() []byte {
+	if c.reached && c.then != nil {
+		return c.then
+	}
+	return c.b
+}
+
+func (c *changingContent) Read(p []byte) (int, error) {
+	if !c.reached && c.pos >= c.at {
+		c.reached = true
+		if c.hook != nil {
+			c.hook()
+		}
+	}
+	b := c.bytesNow()
+	if c.pos >= int64(len(b)) {
+		return 0, io.EOF
+	}
+	end := int64(len(b))
+	if !c.reached && c.at < end {
+		end = c.at
+	}
+	n := copy(p, b[c.pos:end])
+	c.pos += int64(n)
+	return n, nil
+}
+
+func (c *changingContent) Seek(off int64, whence int) (int64, error) {
+	var base int64
+	switch whence {
+	case io.SeekStart:
+	case io.SeekCurrent:
+		base = c.pos
+	case io.SeekEnd:
+		base = int64(len(c.bytesNow()))
+	default:
+		return c.pos, fmt.Errorf("engine test: seek whence %d", whence)
+	}
+	if base+off < 0 {
+		return c.pos, errors.New("engine test: seek before the start")
+	}
+	c.pos = base + off
+	return c.pos, nil
+}
+
+// stable is c's Op.Stable: errChanged once its bytes have changed.
+func (c *changingContent) stable() error {
+	if c.reached && c.then != nil {
+		return errChanged
+	}
+	return nil
+}
+
+// commitWait bounds a test's Commit, so that a commit that waits on the
+// fake clock, or on a hold that a failed test never releases, fails that
+// test, not the whole test binary at its time limit (the slice 5 plan's
+// section 6) [judgement: far below the binary's 30 minutes].
+const commitWait = 2 * time.Minute
+
+// commitNow commits b through v on the view v published last
+// (Vault.Snapshot), within commitWait, the fake clock moved past the
+// batching floor first (Limits.Floor), so that a test that never moves the
+// clock itself never waits on the floor once it is built (the slice 5
+// plan's section 6: TestCommitFloor alone drives the clock by hand).
+func commitNow(tb testing.TB, v *Vault, clock *fakeClock, b *Batch) (Receipt, error) {
+	tb.Helper()
+	clock.Advance(v.o.Limits.Floor + time.Second)
+	ctx, cancel := context.WithTimeout(tb.Context(), commitWait)
+	defer cancel()
+	return v.Commit(ctx, b, v.Snapshot())
+}
+
+// mustCommit is commitNow, failing tb on an error.
+func mustCommit(tb testing.TB, v *Vault, clock *fakeClock, b *Batch) Receipt {
+	tb.Helper()
+	r, err := commitNow(tb, v, clock, b)
+	if err != nil {
+		tb.Fatalf("Commit: %v", err)
+	}
+	return r
 }
