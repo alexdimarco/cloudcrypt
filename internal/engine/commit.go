@@ -102,7 +102,7 @@ type StaleError struct {
 
 // Error gives ErrStale's text, with how many nodes e names and its cause.
 func (e *StaleError) Error() string {
-	return fmt.Sprintf("%v (%d nodes changed, cause %d)", ErrStale, len(e.Nodes), e.Cause)
+	return fmt.Sprintf("%v (nodes named: %d; cause %d)", ErrStale, len(e.Nodes), e.Cause)
 }
 
 // Unwrap returns ErrStale, so that errors.Is(err, ErrStale) holds.
