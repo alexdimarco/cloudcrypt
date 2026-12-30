@@ -142,6 +142,74 @@ func (e *OpError) Error() string {
 // Unwrap returns Err.
 func (e *OpError) Unwrap() error { return e.Err }
 
+// commitBounds holds the bounds of a commit that the seams of Options of
+// the same names lower in tests (the slice 5 plan's 2.1); outside tests
+// each is the number below (defaultCommitBounds).
+type commitBounds struct {
+	// packTarget: a pack is closed before the next chunk would take it past
+	// 4 MiB (the plan's S5-17 [judgement], until the owner's answer to its
+	// question P-14), well within F-098's cap of 32 MiB.
+	packTarget int
+	// splitTarget, splitRecords and splitEntries are the part limits of
+	// SplitBatch: at most 4 MiB estimated, 16,384 records and 16,384
+	// chunk-list entries in one part (S5-17 [judgement]), within F-232's
+	// 14 MiB for one commit.
+	splitTarget, splitRecords, splitEntries int
+	// verifiedBytes bounds what one commit keeps of the footers of the packs
+	// and the inline tables of the segments it verified, 4 MiB of entries,
+	// the oldest dropped first and checked again if needed; retryChunks
+	// bounds the retry map of M2R-10, 16,384 chunks (S5-6 [judgement]).
+	verifiedBytes, retryChunks int
+	// inlineSourceMax is the largest segment, 2 MiB, from which a commit
+	// reuses an inline chunk (F-114); from a larger one the chunk is stored
+	// again (S5-8 [judgement]).
+	inlineSourceMax int
+	// seenListMax is the most tags a segment's seen list names, F-108's
+	// 1,024; baseIDsMax the most version ids a base holds, the record field
+	// table's 256 (F-172; F-230's "up to the 256 ids a base holds"), a
+	// move's added discards being cut at one less (addedDiscards).
+	seenListMax, baseIDsMax int
+}
+
+// defaultCommitBounds returns the bounds of a commit outside tests.
+func defaultCommitBounds() commitBounds {
+	return commitBounds{
+		packTarget: 4 << 20, splitTarget: 4 << 20, splitRecords: 16384, splitEntries: 16384,
+		verifiedBytes: 4 << 20, retryChunks: 16384, inlineSourceMax: 2 << 20,
+		seenListMax: 1024, baseIDsMax: 256,
+	}
+}
+
+// addedDiscards is the most discards F-230 adds to one move, or to one
+// discard of a member of a group: one less than a base holds, F-232's "up
+// to 255 more discards" (the plan's S5-15).
+func (b commitBounds) addedDiscards() int { return b.baseIDsMax - 1 }
+
+// commitBounds returns the bounds of a commit this session keeps to: each
+// seam of o that is set, and the default for the others.
+func (o *Options) commitBounds() commitBounds {
+	b := defaultCommitBounds()
+	for _, s := range []struct {
+		seam  int
+		bound *int
+	}{
+		{o.packTarget, &b.packTarget},
+		{o.splitTarget, &b.splitTarget},
+		{o.splitRecords, &b.splitRecords},
+		{o.splitEntries, &b.splitEntries},
+		{o.verifiedBytes, &b.verifiedBytes},
+		{o.retryChunks, &b.retryChunks},
+		{o.inlineSourceMax, &b.inlineSourceMax},
+		{o.seenListMax, &b.seenListMax},
+		{o.baseIDsMax, &b.baseIDsMax},
+	} {
+		if s.seam > 0 {
+			*s.bound = s.seam
+		}
+	}
+	return b
+}
+
 // notBuilt returns the error of a call of the slice 5 plan's 2.2 that is
 // not built yet, naming the call (the plan's sub-step 2): such a call
 // writes nothing and takes no lock before it gives it, so that a test of a

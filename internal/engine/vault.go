@@ -135,6 +135,15 @@ type Options struct {
 	// a test reaches it with a few versions; nil gives the default (the
 	// revision of sub-step 11).
 	acceptCaps *acceptedBudget
+	// packTarget, splitTarget, splitRecords, splitEntries, verifiedBytes,
+	// retryChunks, inlineSourceMax, seenListMax and baseIDsMax lower the
+	// bounds of a commit of the same names (commitBounds; the slice 5 plan's
+	// 2.1), so that a test reaches each with a few files; 0 gives the
+	// default, the specification's or the plan's number
+	// (defaultCommitBounds).
+	packTarget, splitTarget, splitRecords, splitEntries int
+	verifiedBytes, retryChunks, inlineSourceMax         int
+	seenListMax, baseIDsMax                             int
 }
 
 // unicodeTables returns what the cache key records of the Unicode tables
