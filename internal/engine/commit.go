@@ -444,7 +444,8 @@ func records(ops []Op, nodes []format.NodeID, written int64, p *placements, list
 // shard folder listed at the next refresh whatever its store time says
 // (listSession.recheck; S5-23), and its records merged on the path that
 // runs to its end (mergeUntil; S5-22), the view published. A failed PutNew
-// sets the stop its error gives, as of now (noteWriteStop; S5-18), and
+// sets the stop its error gives, as of the clock read once it has failed
+// (noteWriteStop; S5-18), and
 // leaves the line pending (F-228), the shard folder rechecked too unless
 // the name was taken. A name already taken (store.ErrNameTaken) abandons
 // the line and seals the segment again with a fresh salt, through reseal,
@@ -499,7 +500,8 @@ func (v *Vault) writeSegment(ctx context.Context, sealed []byte, reseal func() (
 			break
 		}
 		if !errors.Is(err, store.ErrNameTaken) {
-			v.noteWriteStop(err, now)
+			// The stop's Since is the time the write failed (S5-18).
+			v.noteWriteStop(err, v.o.Clock.Now())
 			return fmt.Errorf("engine: writing the segment: %w", err)
 		}
 		// Other bytes hold the segment's name, which the folder leaves as

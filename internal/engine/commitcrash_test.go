@@ -200,7 +200,11 @@ func (x *crashFixture) wantInView(t *testing.T, when string, n byte) {
 //     could hold it, so the line becomes abandoned, its hash staying own,
 //     and the next commit takes the number again with the same previous
 //     hash; with a seen segment missing, the view report-only, Open
-//     abandons nothing and the line stays pending (S5-5);
+//     abandons nothing and the line stays pending (S5-5); and with the
+//     PutNew failing for lack of space, a minute after the commit began,
+//     Status lists StopProviderFull since the time of that failed write
+//     (S5-18), and after the reopen no longer, the session keeping it in
+//     memory (S5-13);
 //   - the segment's PutNew, the published line's save failing, and an
 //     error of the PutNew after its rename (M2R-23): Open's listing finds
 //     the segment, publishes the line and repairs own/chain, the view
@@ -255,7 +259,9 @@ func (x *crashFixture) wantInView(t *testing.T, when string, n byte) {
 // Break it by: reuse a pending line's number without listing its shard;
 // or, in a commit, repair own/chain only after a resolution; or let a
 // commit run while a segment of the session is in the folder and not in
-// the view; or return ErrNameTaken without sealing again.
+// the view; or return ErrNameTaken without sealing again; or set no stop
+// for a PutNew that fails for lack of space, or give that stop a time the
+// commit read before its write.
 func TestCommitCrashTable(t *testing.T) {
 	t.Run("nothing written", func(t *testing.T) {
 		x := newCrashFixture(t, "nothing written")
@@ -316,6 +322,43 @@ func TestCommitCrashTable(t *testing.T) {
 		}
 		if !slices.Contains(ownFactsIDs(t, x.acceptFixture), wire.ObjectID(line.ObjectID())) {
 			t.Errorf("after Open, the facts file of the abandoned line is not own; want its hash to stay own (design 4.9)")
+		}
+		x.after(t, 2, x.r1.SHA256)
+	})
+	t.Run("the pending line, the segment's PutNew failing for lack of space", func(t *testing.T) {
+		x := newCrashFixture(t, "the pending line, no space")
+		var failedAt time.Time
+		x.s.failCalls(func(c storeCall) error {
+			if c.Method == "PutNew" && c.Kind == store.KindSegment {
+				// The write fails a minute after the commit began, so that its
+				// time and the commit's first reading of the clock differ.
+				x.clock.Advance(time.Minute)
+				failedAt = x.clock.Now()
+				return storePutErr(c, store.ErrNoSpace)
+			}
+			return nil
+		})
+		r, err := commitNow(t, x.v, x.clock, &Batch{Ops: []Op{crashOp(2)}})
+		x.s.failCalls(nil)
+		if !errors.Is(err, store.ErrNoSpace) || r.Segment != (wire.ObjectID{}) {
+			t.Fatalf("the commit whose segment's PutNew fails for lack of space gives %v, %v; want store.ErrNoSpace and no receipt", tagSeq{r.Tag, r.Seq}, err)
+		}
+		var full *WriteStop
+		for _, s := range x.v.Status().Stops {
+			if s.Reason == StopProviderFull {
+				full = &s
+			}
+		}
+		if full == nil || !full.Since.Equal(failedAt) {
+			t.Errorf("after that commit, Status.Stops is %+v; want StopProviderFull since %v, the time of the failed write (S5-18)", x.v.Status().Stops, failedAt)
+		}
+		x.v.Close()
+		x.reopen()
+		if hasStop(x.v.Status(), StopProviderFull) {
+			t.Errorf("after the reopen, Status.Stops is %+v; want no StopProviderFull, which the session keeps in memory (S5-13)", x.v.Status().Stops)
+		}
+		if got := ownLineRead(t, x.o.StateRoot, x.tv.ID, x.r1.Tag, 2); got.State != state.OwnAbandoned {
+			t.Errorf("after Open, the line at 2 is in state %d; want abandoned, its segment never written (S5-5)", got.State)
 		}
 		x.after(t, 2, x.r1.SHA256)
 	})
