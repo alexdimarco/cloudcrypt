@@ -422,10 +422,13 @@ func records(ops []Op, nodes []format.NodeID, written int64, p *placements, list
 // line, then own/chain at the next sequence number with the segment's
 // SHA-256 as its previous hash; then the segment, opened once under key
 // (S5-30), added to the seen set through saveSeen, its row with no
-// modification time, which the next listing of its shard records, and its
-// records merged on the path that runs to its end (mergeUntil; S5-22), the
-// view published. A failed PutNew sets the stop its error gives, as of now
-// (noteWriteStop; S5-18), and leaves the line pending (F-228).
+// modification time, which the next listing of its shard records, that
+// shard folder listed at the next refresh whatever its store time says
+// (listSession.recheck; S5-23), and its records merged on the path that
+// runs to its end (mergeUntil; S5-22), the view published. A failed PutNew
+// sets the stop its error gives, as of now (noteWriteStop; S5-18), and
+// leaves the line pending (F-228), the shard folder rechecked too unless
+// the name was taken.
 //
 // Once the PutNew has succeeded, the session's own record holds the line
 // as published and own/chain at the next number at once, whatever their
@@ -457,7 +460,17 @@ func (v *Vault) writeSegment(ctx context.Context, sealed []byte, rc *Receipt, fa
 		return failed(fmt.Errorf("engine: saving %s: %w", ownShardName(chain.Tag, k), err), false)
 	}
 	own.keep(k, pending)
-	if err := v.s.PutNew(ctx, store.KindSegment, trimLog(format.SegmentPath(rc.Segment)), bytes.NewReader(sealed)); err != nil {
+	err := v.s.PutNew(ctx, store.KindSegment, trimLog(format.SegmentPath(rc.Segment)), bytes.NewReader(sealed))
+	// The segment's shard folder of log/ is listed at the next refresh
+	// whatever its store time says, once the PutNew has succeeded or failed
+	// with any error but a name already taken, after which the segment may
+	// be at its name (the plan's S5-23; F-228; M2R-23): its row, if saved,
+	// records no modification time, and only a listing that reads it at
+	// its correct name makes it present (rowAtName).
+	if !errors.Is(err, store.ErrNameTaken) {
+		v.list.recheck[rc.Segment.Shard()] = true
+	}
+	if err != nil {
 		v.noteWriteStop(err, now)
 		return fmt.Errorf("engine: writing the segment: %w", err)
 	}
