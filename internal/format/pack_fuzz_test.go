@@ -28,11 +28,22 @@ const packFuzzMaxFrames = 64 << 10
 // input exactly and its header is the one ReadPackHeader gives, that
 // OpenPackFooter gives OpenPack's header and entries, refuses as OpenPack
 // does outside the frames and accepts a pack whose only fault is in a
-// frame, and that none allocates beyond a bound of its input.
+// frame, and that none allocates beyond a bound of its input. It then gives
+// OpenPackFooterTail the input's first 42 bytes, or all of a shorter input,
+// its size and tails of up to four lengths (packFuzzPackTails), so that
+// that function's checks of the header, the size and the trailer meet any
+// bytes. It checks that a refusal is typed and comes with no entries, and
+// that each tail gets what packTailWant says: OpenPackFooter's header,
+// entries and refusal, of the same class and text, unless the tail is too
+// short for a check that the input passes, which OpenPackFooterTail then
+// refuses as a malformed end of input.
 // Rules: F-007, F-087, F-089, F-090, F-093, F-098, F-159, F-160, F-161, F-178.
 // Break it by: in ParsePack, drop the check that the footer length leaves
 // room for a frame (the seed whose trailer is longer than the pack then
-// asks wire for a negative length and gets an untyped error).
+// asks wire for a negative length and gets an untyped error); or, in
+// OpenPackFooterTail, check that the tail holds the trailer before the
+// header is decoded (the seeds shorter than a header then get an end of
+// input, not the header's refusal).
 func FuzzPack(f *testing.F) {
 	f.Add(packTestSmall(f))
 	f.Add(packTestBuild(f, []packTestFrame{packTestFrameOf(f, []byte("x"))}, nil))
@@ -100,7 +111,67 @@ func FuzzPack(f *testing.F) {
 		case p == nil && !packFuzzFrameRefusal(err, ObjectHeaderSize+len(lay.Frames)):
 			t.Fatalf("OpenPackFooter accepted a pack OpenPack refused outside its frames: %v", err)
 		}
+
+		head := data[:min(ObjectHeaderSize, len(data))]
+		for _, k := range packFuzzPackTails(data) {
+			th, te, terr := OpenPackFooterTail(head, data[len(data)-k:], int64(len(data)), vk)
+			if terr != nil {
+				wantDecoderRefusal(t, terr)
+			}
+			wh, we, werr := packTailWant(data, k, fh, fe, ferr)
+			if (terr == nil) != (werr == nil) || (terr != nil && (te != nil || wire.ClassOf(terr) != wire.ClassOf(werr) || terr.Error() != werr.Error())) ||
+				th != wh || !slices.Equal(te, we) {
+				t.Fatalf("OpenPackFooterTail given a tail of %d bytes of %d: %+v, %d entries, %v; want %+v, %d entries, %v", k, len(data), th, len(te), terr, wh, len(we), werr)
+			}
+		}
 	})
+}
+
+// packFuzzPackTails returns the tail lengths FuzzPack gives
+// OpenPackFooterTail for data: all of it, and 3 bytes, short of the
+// trailer, or all of a shorter input; and, when the trailer names a footer
+// that the input holds, the trailer and that footer, and a byte less.
+func packFuzzPackTails(data []byte) []int {
+	ks := []int{len(data), min(3, len(data))}
+	if len(data) >= packTrailerSize {
+		least := int64(binary.BigEndian.Uint32(data[len(data)-packTrailerSize:])) + packTrailerSize
+		if least <= int64(len(data)) {
+			ks = append(ks, int(least), int(least)-1)
+		}
+	}
+	return ks
+}
+
+// packTailWant returns what OpenPackFooterTail must give for the last k
+// bytes of file, given its first 42 bytes and its size, when OpenPackFooter
+// gives h, e and err for file whole. The checks come in OpenPackFooter's
+// order (F-007, F-161 step 3, F-089): the size cap, the header, the size
+// against the header and trailer, the trailer's footer length, then the
+// footer. One that refuses before the tail is needed refuses here too, and
+// a tail that holds the trailer and the footer it names gets OpenPackFooter's
+// answer. A tail too short for a check the file passes is refused as
+// malformed, an end of input: at the trailer's start if the tail is shorter
+// than the trailer, else at the footer's.
+func packTailWant(file []byte, k int, h ObjectHeader, e []PackEntry, err error) (ObjectHeader, []PackEntry, error) {
+	size := len(file)
+	if size > PackMaxSize || size < ObjectHeaderSize+packTrailerSize {
+		return h, e, err
+	}
+	if _, herr := decodeObjectHeader(file, packMagic); herr != nil {
+		return h, e, err
+	}
+	trailerAt := size - packTrailerSize
+	if k < packTrailerSize {
+		return ObjectHeader{}, nil, refusal(wire.Malformed, trailerAt, wire.ErrEndOfInput)
+	}
+	n := int64(binary.BigEndian.Uint32(file[trailerAt:]))
+	if n < packMinFooter || n > packMaxFooter || int64(size-ObjectHeaderSize-packTrailerSize)-n < packMinFrame {
+		return h, e, err
+	}
+	if int64(k) < packTrailerSize+n {
+		return ObjectHeader{}, nil, refusal(wire.Malformed, trailerAt-int(n), wire.ErrEndOfInput)
+	}
+	return h, e, err
 }
 
 // packFuzzTails returns the tail lengths FuzzPackFooter gives
