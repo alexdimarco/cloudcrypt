@@ -15,6 +15,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -169,11 +170,15 @@ func TestCommitDeterministic(t *testing.T) {
 // in the seen set, and writes its second copy again (S5-19), where slice 4's
 // cleanFacts removed a facts file that has no second copy and that no seen
 // row names, Open's listing then writing another device's facts file in its
-// place.
+// place; and the same once more with an Open whose LoadFacts fails, as a
+// copy that cannot be read now or a write of the second copy that fails on
+// a full disk gives it: Open keeps the file, and its listing, admitting the
+// segment, keeps it as it is, the delete's bytes and the Own flag in it.
 //
 // Rules: F-228, F-129.
 // Break it by: write the facts without the records' bytes; or let cleanFacts
-// remove an own facts file whose second copy is missing.
+// remove an own facts file whose second copy is missing; or let it remove
+// one that LoadFacts cannot read now.
 func TestCommitWritesOwnFacts(t *testing.T) {
 	a := newAcceptFixture(t, "commit writes own facts")
 	a.v.Close()
@@ -263,6 +268,64 @@ func TestCommitWritesOwnFacts(t *testing.T) {
 	after, own := factsRead(t, a.o.StateRoot, a.tv.ID, lost)
 	if !own || !reflect.DeepEqual(after, before) {
 		t.Errorf("after Open, the facts file whose second copy a crash cut: own %v, Own %v, %d facts; want it kept, its second copy written again, the same facts (S5-19)", own, after.Own, len(after.Records))
+	}
+
+	// Once more, with an Open whose LoadFacts cannot read the file for now,
+	// as when a copy cannot be read or the write of its second copy again
+	// fails on a full disk: Open keeps it (S5-19), and its listing, which
+	// admits the segment, finds the file holding other facts than another
+	// device's and keeps it as it is (classify's saveFacts), so that the
+	// delete's bytes and the Own flag stay.
+	a.v.Close()
+	fd = a.faultOpen()
+	put.Store(false)
+	a.s.failAfterCalls(func(c storeCall) error {
+		put.Store(put.Load() || c.Kind == store.KindSegment)
+		return nil
+	})
+	fd.failCalls(func(call string) error {
+		if call == "SaveSeenShard" && put.Load() {
+			return errInjected
+		}
+		return nil
+	})
+	_, err = commitNow(t, a.v, a.clock, &Batch{Ops: []Op{{Kind: OpDelete, Node: r.Nodes[1], Base: []format.VersionID{r.Versions[1]}}}})
+	fd.failCalls(nil)
+	a.s.failAfterCalls(nil)
+	if !errors.Is(err, errInjected) {
+		t.Fatalf("Commit at 6, with the save of its seen row failing: %v; want that failure", err)
+	}
+	line = ownLineRead(t, a.o.StateRoot, a.tv.ID, chain.Tag, 6)
+	lost = wire.ObjectID(line.ObjectID())
+	a.v.Close()
+	before, _ = factsRead(t, a.o.StateRoot, a.tv.ID, lost)
+	second = filepath.Join(stateFolderOf(a.o.StateRoot, a.tv.ID), "facts", lost.Shard(), lost.String()+".2")
+	if err := os.Remove(second); err != nil {
+		t.Fatal(err)
+	}
+	var loads atomic.Int64
+	a.o.openDir = func(root string, vault [16]byte) (stateDir, error) {
+		d, err := state.Open(root, vault)
+		if err != nil {
+			return nil, err
+		}
+		fd := newFaultDir(d)
+		fd.failCalls(func(call string) error {
+			if call == "LoadFacts" {
+				loads.Add(1)
+				return fmt.Errorf("%w: the facts file cannot be read now", errInjected)
+			}
+			return nil
+		})
+		return fd, nil
+	}
+	a.open()
+	a.v.Close()
+	if loads.Load() == 0 {
+		t.Fatal("setup: that Open loaded no facts file")
+	}
+	if kept, _ := factsRead(t, a.o.StateRoot, a.tv.ID, lost); !reflect.DeepEqual(kept, before) {
+		t.Errorf("after an Open whose LoadFacts failed, the facts file whose second copy is gone holds Own %v, %d facts, %d bytes in its first; want its first copy kept as it was, Own set, %d facts, %d bytes (S5-19)", kept.Own, len(kept.Records), len(kept.Records[0].Bytes), len(before.Records), len(before.Records[0].Bytes))
 	}
 }
 
