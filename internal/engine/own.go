@@ -434,20 +434,20 @@ func (v *Vault) resolveAtOpen(ctx context.Context, facts *keyFacts) error {
 // error of class wire.Waiting that names the line's tag and number and
 // wraps the listing's error when its shard folder could not be listed
 // whole (lineWaits; C5-6); the end of ctx, or of the session, gives its
-// own error (S5-25). What a resolution changed is repaired into own/chain
-// (repairChain) and saved, each shard and then own/chain (saveOwn): a
-// save that fails fails the commit, writing nothing, the record holding
-// it as resolved for the next commit's step 6.
+// own error (S5-25). Then own/chain is repaired from the latest published
+// line (repairChain), in every commit, since an Open under S4-7, or past a
+// failure of the history file, neither resolved nor repaired, and what
+// changed is saved, each shard and then own/chain (saveOwn): a save that
+// fails fails the commit, writing nothing, the record holding it as
+// resolved for the next commit's step 6.
 func (v *Vault) resolveLines(ctx context.Context) error {
 	own := v.ss.own
-	lines := own.pending()
-	if len(lines) == 0 {
+	if own == nil || own.chain == nil || own.chain.Tag == ([16]byte{}) {
 		return nil
 	}
 	doubtful := v.listingDoubtful(v.facts.Load())
 	var wait error
-	resolved := false
-	for _, p := range lines {
+	for _, p := range own.pending() {
 		found, place := v.foundBySession(p.id), false
 		var listErr error
 		if !found {
@@ -459,21 +459,22 @@ func (v *Vault) resolveLines(ctx context.Context) error {
 		switch {
 		case found:
 			own.resolve(p, state.OwnPublished)
-			resolved = true
 		case listErr == nil && !place && !doubtful && !v.linePlace(p.id, false):
 			own.resolve(p, state.OwnAbandoned)
-			resolved = true
 		case wait == nil:
 			wait = lineWaits(own.chain.Tag, p.seq, listErr)
 		}
 	}
-	if resolved {
-		if err := v.repairChain(false); err != nil {
-			return err
-		}
-		if err := v.saveOwn(false); err != nil {
-			return err
-		}
+	// The repair runs in every commit, not only after a resolution, so that
+	// a commit after an Open that neither resolved nor repaired, under S4-7
+	// or past a failure of the history file, takes the number after the
+	// latest published line: with the shard of own/chain's next number held,
+	// it costs one look at that shard's lines.
+	if err := v.repairChain(false); err != nil {
+		return err
+	}
+	if err := v.saveOwn(false); err != nil {
+		return err
 	}
 	return wait
 }

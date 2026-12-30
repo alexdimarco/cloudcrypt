@@ -206,10 +206,13 @@ func (x *crashFixture) wantInView(t *testing.T, when string, n byte) {
 //     the segment, publishes the line and repairs own/chain, the view
 //     holds the change, and the next commit takes the next number;
 //   - the published line, own/chain's save failing: Open repairs
-//     own/chain from the latest published line (S5-12), and at the end of
-//     an own shard, own/chain at 256, reads forward into own shard 1,
-//     loading the manifest first (the main Claude session's decision J94,
-//     point 3);
+//     own/chain from the latest published line (S5-12); with S4-7 at the
+//     reopen, a seen shard damaged, Open repairs nothing, and the first
+//     commit after accepting the folder ends S4-7 repairs it, so a commit
+//     whose session's Open did not repair still takes the next number;
+//     and at the end of an own shard, own/chain at 256, Open reads forward
+//     into own shard 1, loading the manifest first (the main Claude
+//     session's decision J94, point 3);
 //   - own/chain, the seen shard's save failing: Open's listing admits the
 //     segment as a new one, keeps its own facts file as it is, and merges
 //     it;
@@ -238,7 +241,8 @@ func (x *crashFixture) wantInView(t *testing.T, when string, n byte) {
 // orphan clock shows a root (F-210 brings it home).
 //
 // Rules: F-228, F-103, F-104.
-// Break it by: reuse a pending line's number without listing its shard.
+// Break it by: reuse a pending line's number without listing its shard;
+// or, in a commit, repair own/chain only after a resolution.
 func TestCommitCrashTable(t *testing.T) {
 	t.Run("nothing written", func(t *testing.T) {
 		x := newCrashFixture(t, "nothing written")
@@ -361,6 +365,27 @@ func TestCommitCrashTable(t *testing.T) {
 		x.wantChainOnDisk(t, "after the crash", 2, x.r1.SHA256)
 		x.reopen()
 		x.wantChainOnDisk(t, "after Open", 3, line.SHA256)
+		x.after(t, 3, line.SHA256)
+	})
+	t.Run("the published line, then S4-7 at the reopen, ended by accepting", func(t *testing.T) {
+		x := newCrashFixture(t, "the published line, then S4-7")
+		failNth(x.fd, "SaveOwnChain", 1)
+		x.crash(t)
+		line := ownLineRead(t, x.o.StateRoot, x.tv.ID, x.r1.Tag, 2)
+		// A durable file that is not own, damaged in both copies: Open notes
+		// it, S4-7 holds, and Open neither resolves nor repairs (the plan's
+		// 2.4); accepting the folder rebuilds it and keeps own, which loaded
+		// whole, so S4-7 ends in the session.
+		spoilState(t, x.o.StateRoot, x.tv.ID, fmt.Sprintf("seen/%02x", x.r1.Segment[0]))
+		x.reopen()
+		if !x.v.ss.durableBad {
+			t.Fatal("after the reopen with a seen shard damaged, S4-7 does not hold")
+		}
+		x.wantChainOnDisk(t, "after that Open", 2, x.r1.SHA256)
+		x.accept(x.pw(x.p1))
+		if x.v.ss.durableBad {
+			t.Fatal("after accepting the folder, S4-7 still holds")
+		}
 		x.after(t, 3, line.SHA256)
 	})
 	t.Run("the published line at the end of an own shard", func(t *testing.T) {

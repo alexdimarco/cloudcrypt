@@ -203,7 +203,9 @@ func (x *pendingFixture) pastGrace(t *testing.T) {
 // place that could hold its segment by the sentinel's rule D1; otherwise
 // Commit waits, writing nothing, with an error of class wire.Waiting that
 // names the line's tag and number, with no time limit. Each case's session
-// commits once, at 1, then at 2 with its segment's PutNew failing:
+// commits once, at 1, then at 2 with its segment's PutNew failing, but for
+// the case of the history file's failure at Open, whose first commit's
+// PutNew fails:
 //   - after a PutNew error once the segment is at its name (the folder's
 //     flush after the rename failing, F-182), the line stays pending, and
 //     the next commit finds the segment, publishes the line and takes the
