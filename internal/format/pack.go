@@ -222,7 +222,10 @@ func openPackFooter(vaultKey *seal.Key, h ObjectHeader, header, footer []byte, f
 // at that start. A head shorter than 42 bytes gets the header's refusal of
 // those bytes, even where size holds a header. A negative size, a size
 // below either slice's length, or a head longer than 42 bytes cannot be
-// one pack's, and is refused as malformed. It checks every length and
+// one pack's, and is refused as malformed, not as a caller's mistake: a
+// size and a tail that disagree can be those of a file that changed
+// between the reading of its size and of its bytes, and on any refusal
+// the writer stores the chunk again (F-096). It checks every length and
 // offset against size and len(tail) before it slices, so no input makes it
 // panic.
 func OpenPackFooterTail(head []byte, tail []byte, size int64, vaultKey *seal.Key) (ObjectHeader, []PackEntry, error) {

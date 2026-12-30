@@ -138,7 +138,7 @@ func sameRefusal(err, want error) bool {
 // does given the whole pack, so it holds no buffer of the pack's size:
 // that is the memory the streamed check exists to save (the M2 slice 5
 // plan's S5-7), which no rule covers.
-// Rules: F-089, F-090, F-048.
+// Rules: F-089, F-090, F-048, F-098.
 // Break it by: in OpenPackFooterTail, take the footer's length from the
 // tail's length instead of the trailer (a good pack given a longer tail is
 // then refused); or let it allocate a buffer of the pack's size.
