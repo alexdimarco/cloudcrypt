@@ -62,13 +62,15 @@ import (
 // with the caller's bases (step 8), a fresh tag when this device has none
 // (step 9), the seal under the key KeyForKeychain gives (step 10; S5-16),
 // and the write (step 11): the facts file, the pending line, the segment,
-// the published line, own/chain, the seen row and the merge, then the
-// receipt, and what a failed save or merge after the segment's PutNew
-// keeps (writeSegment; S5-11, S5-22). A batch whose new chunks pass the
-// inline caps gives an error that says packs are not built. Not built yet:
-// step 3's refusals and the stale check, the bases of whole groups, the
-// estimate and the floor, the re-seal after store.ErrNameTaken, and the
-// comparison of a file's bytes with Op.Size and Op.Stable.
+// sealed again on a name already taken (F-156), its shard folder listed
+// at the next refresh (S5-23), the published line, own/chain, the seen row
+// and the merge, then the receipt, and what a failed save or merge after
+// the segment's PutNew keeps (writeSegment; S5-11, S5-22). Each file's
+// bytes are counted against Op.Size and Op.Stable is called at the end of
+// its read (chunkFiles; F-232). A batch whose new chunks pass the inline
+// caps gives an error that says packs are not built. Not built yet: step
+// 3's refusals and the stale check, the bases of whole groups, the
+// estimate and the floor.
 func (v *Vault) Commit(ctx context.Context, b *Batch, planned *Snapshot) (rc Receipt, err error) {
 	v.gate.Lock()
 	defer v.gate.Unlock()
