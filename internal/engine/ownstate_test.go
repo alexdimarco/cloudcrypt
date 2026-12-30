@@ -248,15 +248,22 @@ func ownWrites(calls []string) []string {
 // reached the folder gives its number up again): under a damaged manifest
 // at 257, whose own shard 1 Open does not load, and at 258, whose own
 // shard 1 Open holds whole; with the manifest whole and own shard 1, which
-// it names written, lost in both copies, at 257; and under a newer
-// manifest at 258. In each, Commit saves no facts file, no own line and
-// no own/chain, makes no PutNew, and own shard 1 keeps what it held. In
-// the cases at 257 the session holds no own shard 1, and its load at the
-// commit fails too, writing nothing (nextShard), so the break shows in the
-// cases at 258, whose own shard 1 the session holds. That a commit writes
-// nothing under S4-7 is no rule's (design 6.1; the slice 4 plan's decision
-// Q15); F-228 is the rule its cases check, the number of a segment that
-// reached the folder never sealed again.
+// it names written, lost in both copies, at 257; under a newer manifest at
+// 258; and with the manifest and the own record whole, S4-7 coming from
+// another durable file damaged in both copies, refused or seen/tags, at
+// 258. In each, Commit saves no facts file, no own line and no own/chain,
+// makes no PutNew, and own shard 1 keeps what it held. Under a damaged or
+// newer manifest, or with own shard 1 lost, step 6's resolution and its
+// repair of own/chain would also stop the commit before any write, since
+// each loads, after the manifest, an own shard the session does not hold
+// (loadOwnShard), and that load fails: at 257 own shard 1, at 258 the
+// repair's read forward into own shard 2. So the break shows in the cases
+// of refused and seen/tags, in which every own shard the commit needs
+// loads whole, and Commit would publish the line of 258 and save own
+// shard 1 and own/chain while S4-7 holds. That a commit writes nothing
+// under S4-7 is no rule's (design 6.1; the slice 4 plan's decision Q15);
+// F-228 is the rule its cases check, the number of a segment that reached
+// the folder never sealed again.
 //
 // Rules: F-228.
 // Break it by: let Commit write while S4-7 holds.
@@ -275,6 +282,8 @@ func TestCommitWritesNothingUnderDamagedState(t *testing.T) {
 			loseState(t, a.o.StateRoot, a.tv.ID, ownShardOf([16]byte{9}, 1))
 		}, true, state.ErrDamaged, StopStateDamaged},
 		{"a newer manifest, own/chain at 258", 258, func(a *acceptFixture) { newerState(t, a.o.StateRoot, a.tv.ID, "manifest") }, false, state.ErrNewer, StopStateNewer},
+		{"refused damaged, the manifest whole, own/chain at 258", 258, func(a *acceptFixture) { spoilState(t, a.o.StateRoot, a.tv.ID, "refused") }, false, state.ErrDamaged, StopStateDamaged},
+		{"seen/tags damaged, the manifest whole, own/chain at 258", 258, func(a *acceptFixture) { spoilState(t, a.o.StateRoot, a.tv.ID, "seen/tags") }, false, state.ErrDamaged, StopStateDamaged},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			a := newAcceptFixture(t, "commit under damaged state, "+c.name)
@@ -443,6 +452,20 @@ func TestNextOwnShardLoad(t *testing.T) {
 			a.open()
 			if !slices.Contains(a.v.ss.damaged, shard) || !hasStop(a.v.Status(), StopStateDamaged) {
 				t.Errorf("Open notes %v damaged, Status lists %+v; want %s noted damaged and StopStateDamaged, the manifest naming it written (F-228)", a.v.ss.damaged, a.v.Status().Stops, shard)
+			}
+		})
+		t.Run(fmt.Sprintf("a whole manifest, own/chain at %d, the next shard lost, refused damaged", next), func(t *testing.T) {
+			// S4-7 from another durable file: Open's resolution and repair
+			// do not run (resolveAtOpen), so only loadState's load of the
+			// next shard can note it.
+			a := newAcceptFixture(t, fmt.Sprintf("next own shard, whole manifest at %d, refused damaged", next))
+			a.v.Close()
+			plantOwnAt(t, a, next, true)
+			loseState(t, a.o.StateRoot, a.tv.ID, shard)
+			spoilState(t, a.o.StateRoot, a.tv.ID, "refused")
+			a.open()
+			if !slices.Contains(a.v.ss.damaged, shard) || !slices.Contains(a.v.ss.damaged, "refused") {
+				t.Errorf("Open notes %v damaged; want %s and refused, the manifest naming the shard written though Open's resolution does not run while S4-7 holds (F-228)", a.v.ss.damaged, shard)
 			}
 		})
 	}
