@@ -94,7 +94,8 @@ func (s *Snapshot) SealedByThisDevice(n format.NodeID, v format.VersionID) (bool
 // plan's S5-4).
 //
 // Not built yet: it reads nothing and gives an error that says so (the
-// plan's sub-step 2).
+// plan's sub-step 2). Until then both forms give one text, which names
+// Snapshot.SealedByThisDevice.
 func (s *Snapshot) SealedByThisDeviceContext(ctx context.Context, n format.NodeID, v format.VersionID) (bool, error) {
 	return false, notBuilt("Snapshot.SealedByThisDevice")
 }
