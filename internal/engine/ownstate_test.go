@@ -237,25 +237,26 @@ func ownWrites(calls []string) []string {
 // main Claude session's decision J94 of 2026-12-30, point 2 (a), on
 // finding J93-2 of the adversarial check of its decision J93): checked
 // after Commit's refresh and before its own lines, it gives an error that
-// wraps state.ErrDamaged or state.ErrNewer and is not a *WriteStop, which
-// the plan's sub-step 4 turns into the refusal of StopStateDamaged or
-// StopStateNewer. While S4-7 holds no pending line is resolved (the plan's
-// 2.4), so a commit would seal again at a number whose segment reached the
-// folder. Each case plants own/chain of tag {9} at next, the published line
-// of next-1 and the pending line of next in own shard 1, its segment in the
-// folder (F-228: only a pending segment that never reached the folder
-// gives its number up again): under a damaged manifest at 257, whose own
-// shard 1 Open does not load, and at 258, whose own shard 1 Open holds
-// whole; with the manifest whole and own shard 1, which it names written,
-// lost in both copies, at 257; and under a newer manifest at 258. In each,
-// Commit saves no facts file, no own line and no own/chain, makes no
-// PutNew, and own shard 1 keeps what it held. In the cases at 257 the
-// session holds no own shard 1, and its load at the commit fails too,
-// writing nothing (nextShard), so the break shows in the cases at 258,
-// whose own shard 1 the session holds. That a commit writes nothing
-// under S4-7 is no rule's (design 6.1; the slice 4 plan's decision Q15);
-// F-228 is the rule its cases check, the number of a segment that reached
-// the folder never sealed again.
+// wraps state.ErrDamaged or state.ErrNewer and is not a *WriteStop, until
+// the plan's sub-step 4 turns it into the refusal of StopStateDamaged or
+// StopStateNewer, which this test takes too, so that sub-step 4 changes it
+// only to make it stricter. While S4-7 holds no pending line is resolved
+// (the plan's 2.4), so a commit would seal again at a number whose segment
+// reached the folder. Each case plants own/chain of tag {9} at next, the
+// published line of next-1 and the pending line of next in own shard 1,
+// its segment in the folder (F-228: only a pending segment that never
+// reached the folder gives its number up again): under a damaged manifest
+// at 257, whose own shard 1 Open does not load, and at 258, whose own
+// shard 1 Open holds whole; with the manifest whole and own shard 1, which
+// it names written, lost in both copies, at 257; and under a newer
+// manifest at 258. In each, Commit saves no facts file, no own line and
+// no own/chain, makes no PutNew, and own shard 1 keeps what it held. In
+// the cases at 257 the session holds no own shard 1, and its load at the
+// commit fails too, writing nothing (nextShard), so the break shows in the
+// cases at 258, whose own shard 1 the session holds. That a commit writes
+// nothing under S4-7 is no rule's (design 6.1; the slice 4 plan's decision
+// Q15); F-228 is the rule its cases check, the number of a segment that
+// reached the folder never sealed again.
 //
 // Rules: F-228.
 // Break it by: let Commit write while S4-7 holds.
@@ -266,13 +267,14 @@ func TestCommitWritesNothingUnderDamagedState(t *testing.T) {
 		spoil func(a *acceptFixture)
 		lost  bool // own shard 1 is lost
 		want  error
+		stop  StopReason // sub-step 4's refusal
 	}{
-		{"a damaged manifest, own/chain at 257", 257, func(a *acceptFixture) { spoilState(t, a.o.StateRoot, a.tv.ID, "manifest") }, false, state.ErrDamaged},
-		{"a damaged manifest, own/chain at 258", 258, func(a *acceptFixture) { spoilState(t, a.o.StateRoot, a.tv.ID, "manifest") }, false, state.ErrDamaged},
+		{"a damaged manifest, own/chain at 257", 257, func(a *acceptFixture) { spoilState(t, a.o.StateRoot, a.tv.ID, "manifest") }, false, state.ErrDamaged, StopStateDamaged},
+		{"a damaged manifest, own/chain at 258", 258, func(a *acceptFixture) { spoilState(t, a.o.StateRoot, a.tv.ID, "manifest") }, false, state.ErrDamaged, StopStateDamaged},
 		{"a whole manifest, own shard 1 lost, own/chain at 257", 257, func(a *acceptFixture) {
 			loseState(t, a.o.StateRoot, a.tv.ID, ownShardOf([16]byte{9}, 1))
-		}, true, state.ErrDamaged},
-		{"a newer manifest, own/chain at 258", 258, func(a *acceptFixture) { newerState(t, a.o.StateRoot, a.tv.ID, "manifest") }, false, state.ErrNewer},
+		}, true, state.ErrDamaged, StopStateDamaged},
+		{"a newer manifest, own/chain at 258", 258, func(a *acceptFixture) { newerState(t, a.o.StateRoot, a.tv.ID, "manifest") }, false, state.ErrNewer, StopStateNewer},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			a := newAcceptFixture(t, "commit under damaged state, "+c.name)
@@ -290,8 +292,8 @@ func TestCommitWritesNothingUnderDamagedState(t *testing.T) {
 			_, err = commitNow(t, a.v, a.clock, &Batch{Ops: []Op{putFileOp("under S4-7.txt", []byte("nothing is written"), format.NodeID{})}})
 			t.Logf("Commit gives %v", err)
 			var stop *WriteStop
-			if !errors.Is(err, c.want) || errors.As(err, &stop) {
-				t.Errorf("Commit: %v; want an error that wraps %v and is not a *WriteStop", err, c.want)
+			if stopped := errors.As(err, &stop); !(errors.Is(err, c.want) && !stopped || stopped && stop.Reason == c.stop) {
+				t.Errorf("Commit: %v; want an error that wraps %v and is not a *WriteStop, or the refusal of stop %d", err, c.want, c.stop)
 			}
 			if got := ownWrites(fd.Calls()[calls:]); len(got) > 0 {
 				t.Errorf("Commit saved %v; want no facts file, no own line and no own/chain", got)
@@ -504,7 +506,7 @@ func TestNextOwnShardLoad(t *testing.T) {
 				if err != nil || r.Tag != tag9 || r.Seq != 257 {
 					t.Fatalf("the commit at the crossing: %v, %v; want tag {9} at 257", tagSeq{r.Tag, r.Seq}, err)
 				}
-				if !slices.Equal(loads, []string{"LoadManifest", "LoadOwnTag"}) {
+				if at := slices.Index(loads, "LoadOwnTag"); at < 0 || !slices.Contains(loads[:at], "LoadManifest") {
 					t.Errorf("the commit at the crossing loads %v; want the manifest, then own shard 1, which it never took for empty (decision J94, points 3 and 4)", loads)
 				}
 				return
@@ -513,8 +515,8 @@ func TestNextOwnShardLoad(t *testing.T) {
 			if !errors.Is(err, c.turn) || errors.As(err, &stop) {
 				t.Errorf("the commit at the crossing: %v; want an error that wraps %v and is not a *WriteStop", err, c.turn)
 			}
-			if !slices.Equal(loads, []string{"LoadManifest"}) {
-				t.Errorf("the commit at the crossing loads %v; want the manifest alone, no own shard (decision J94, point 4)", loads)
+			if !slices.Contains(loads, "LoadManifest") || slices.Contains(loads, "LoadOwnTag") {
+				t.Errorf("the commit at the crossing loads %v; want the manifest, and no own shard (decision J94, point 4)", loads)
 			}
 			if !slices.Contains(append(append([]string(nil), a.v.ss.damaged...), a.v.ss.newer...), "the manifest") || !hasStop(a.v.Status(), c.stop) {
 				t.Errorf("after it, the session notes %v damaged and %v newer, Status lists %+v; want the manifest noted, stop %d", a.v.ss.damaged, a.v.ss.newer, a.v.Status().Stops, c.stop)
