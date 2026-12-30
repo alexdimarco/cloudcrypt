@@ -56,6 +56,7 @@ var (
 	errPackDuplicate   = errors.New("chunk id twice in one pack")
 	errPackLength      = errors.New("frames do not end where the footer starts")
 	errPackFinished    = errors.New("format: pack builder already finished")
+	errPackTailArgs    = errors.New("head, tail and size cannot be one pack's")
 )
 
 // ChunkID is a chunk's id: HMAC-SHA256 of its plaintext under the chunk-id
@@ -180,21 +181,90 @@ func OpenPackFooter(file []byte, vaultKey *seal.Key) (ObjectHeader, []PackEntry,
 	if err != nil {
 		return ObjectHeader{}, nil, err
 	}
-	fk, err := seal.FileKey(vaultKey, lay.Header.Salt[:], seal.PurposeFooter)
-	if err != nil {
-		return ObjectHeader{}, nil, fmt.Errorf("format: %w", err)
-	}
-	defer fk.Wipe()
-	footerAt := ObjectHeaderSize + len(lay.Frames)
-	plain, err := seal.Open(&fk, lay.Footer, headerAD(packFooterADLabel, file[:ObjectHeaderSize]))
-	if err != nil {
-		return ObjectHeader{}, nil, openRefusal(footerAt, err)
-	}
-	entries, err := decodePackFooter(plain, len(lay.Frames))
+	entries, err := openPackFooter(vaultKey, lay.Header, file[:ObjectHeaderSize], lay.Footer, ObjectHeaderSize+len(lay.Frames))
 	if err != nil {
 		return ObjectHeader{}, nil, err
 	}
 	return lay.Header, entries, nil
+}
+
+// openPackFooter opens footer, a pack's sealed footer that starts at offset
+// footerAt, under the footer key of h's salt, with the associated data that
+// binds header, the pack's first 42 bytes (F-048, F-090), and decodes its
+// entries for frames that take the bytes from 42 to footerAt (F-089).
+func openPackFooter(vaultKey *seal.Key, h ObjectHeader, header, footer []byte, footerAt int) ([]PackEntry, error) {
+	fk, err := seal.FileKey(vaultKey, h.Salt[:], seal.PurposeFooter)
+	if err != nil {
+		return nil, fmt.Errorf("format: %w", err)
+	}
+	defer fk.Wipe()
+	plain, err := seal.Open(&fk, footer, headerAD(packFooterADLabel, header))
+	if err != nil {
+		return nil, openRefusal(footerAt, err)
+	}
+	return decodePackFooter(plain, footerAt-ObjectHeaderSize)
+}
+
+// OpenPackFooterTail is OpenPackFooter for a pack of size bytes of which the
+// caller kept only the first bytes and the last, as when it streams the
+// pack through SHA-256 to check it against its name and never holds it
+// whole (F-096; the M2 slice 5 plan's S5-7). head is the pack's first 42
+// bytes, or all of a pack shorter than that; tail is its last len(tail)
+// bytes, and holds at least the trailer and the sealed footer. Given those,
+// it gives the header, entries and refusal that OpenPackFooter gives the
+// whole pack, by the same checks in the same order, with the same classes
+// and offsets. A tail that does not reach back to the start of the trailer,
+// or of the footer the trailer names, is refused as malformed with
+// wire.ErrEndOfInput, and a head, tail and size that cannot be one pack's
+// (a size below either slice's length, or a head longer than 42 bytes) as
+// malformed too. It checks every length and offset against size and
+// len(tail) before it slices, so no input makes it panic.
+func OpenPackFooterTail(head []byte, tail []byte, size int64, vaultKey *seal.Key) (ObjectHeader, []PackEntry, error) {
+	switch {
+	case size > PackMaxSize:
+		return ObjectHeader{}, nil, refusal(wire.TooLarge, PackMaxSize, wire.ErrOverCap)
+	case size < 0 || len(head) > ObjectHeaderSize || int64(len(head)) > size || int64(len(tail)) > size:
+		return ObjectHeader{}, nil, refusal(wire.Malformed, -1, errPackTailArgs)
+	}
+	h, err := decodeObjectHeader(head, packMagic)
+	if err != nil {
+		return ObjectHeader{}, nil, err
+	}
+	// The header decoded, so head is its 42 bytes; size, at most 32 MiB
+	// and not below them, fits an int.
+	end := int(size)
+	avail := end - ObjectHeaderSize - packTrailerSize
+	if avail < 0 {
+		return ObjectHeader{}, nil, refusal(wire.Malformed, ObjectHeaderSize, errPackShort)
+	}
+	trailerAt := end - packTrailerSize
+	if len(tail) < packTrailerSize {
+		return ObjectHeader{}, nil, refusal(wire.Malformed, trailerAt, wire.ErrEndOfInput)
+	}
+	n, err := wire.NewReaderAt(tail[len(tail)-packTrailerSize:], trailerAt).U32()
+	if err != nil {
+		return ObjectHeader{}, nil, err
+	}
+	switch {
+	case n < packMinFooter:
+		return ObjectHeader{}, nil, refusal(wire.Malformed, trailerAt, errPackFooterShort)
+	case n > packMaxFooter:
+		return ObjectHeader{}, nil, refusal(wire.TooLarge, trailerAt, wire.ErrOverCap)
+	case int64(avail)-int64(n) < packMinFrame:
+		return ObjectHeader{}, nil, refusal(wire.Malformed, trailerAt, errPackNoFrames)
+	}
+	// n is at most the largest footer, and the frames take at least one
+	// frame's bytes before it, so footerAt is above 42 and below trailerAt.
+	footerAt := trailerAt - int(n)
+	if len(tail) < packTrailerSize+int(n) {
+		return ObjectHeader{}, nil, refusal(wire.Malformed, footerAt, wire.ErrEndOfInput)
+	}
+	footer := tail[len(tail)-packTrailerSize-int(n) : len(tail)-packTrailerSize]
+	entries, err := openPackFooter(vaultKey, h, head, footer, footerAt)
+	if err != nil {
+		return ObjectHeader{}, nil, err
+	}
+	return h, entries, nil
 }
 
 // OpenPackFrame opens one frame read by its offset and sealed length,

@@ -103,6 +103,15 @@ func FuzzPack(f *testing.F) {
 	})
 }
 
+// packFuzzTails returns the tail lengths FuzzPackFooter gives
+// OpenPackFooterTail for a pack of size bytes whose trailer and sealed
+// footer take least: the shortest tail that holds them, a byte more, one
+// halfway to the whole pack and the whole pack; then shorter ones, a byte
+// short, half of least, the trailer alone, part of it and none.
+func packFuzzTails(least, size int) [9]int {
+	return [9]int{least, least + 1, (least + size) / 2, size, least - 1, least / 2, packTrailerSize, packTrailerSize - 1, 0}
+}
+
 // packFuzzFrameRefusal reports whether err, OpenPack's refusal of a pack
 // whose footer starts at footerAt, is a frame's: a frame that does not
 // authenticate, refused at its offset (F-048), or one whose plaintext does
@@ -122,10 +131,17 @@ func packFuzzFrameRefusal(err error, footerAt int) bool {
 // and that memory stays within a bound of the input. It also seals data as
 // the footer of a pack whose frames take framesLen bytes, up to 64 KiB, and
 // checks that OpenPackFooter, which opens no frame, accepts that pack, with
-// the same entries, exactly when the footer decodes.
+// the same entries, exactly when the footer decodes. It then gives
+// OpenPackFooterTail the pack's first 42 bytes, its size and tails of
+// several lengths (packFuzzTails), and checks that it never panics, that a
+// refusal is typed and comes with no entries, that memory stays within a
+// bound of the tails, that a tail at least the trailer and footer long gets
+// OpenPackFooter's header, entries and refusal, of the same class and
+// text, and that a shorter tail is refused.
 // Rules: F-006, F-010, F-048, F-089, F-090, F-091, F-092, F-159, F-160, F-178.
 // Break it by: in decodePackFooter, drop the final check that the entries
-// end where the frames end.
+// end where the frames end; or, in OpenPackFooterTail, take the footer's
+// length from the tail's length instead of the trailer.
 func FuzzPackFooter(f *testing.F) {
 	a := packTestFrameOf(f, []byte("first"))
 	b := packTestFrameOf(f, []byte("second!"))
@@ -171,6 +187,47 @@ func FuzzPackFooter(f *testing.F) {
 			}
 			if (ferr == nil) != (err == nil) || (ferr == nil && (h != ph || !slices.Equal(got, entries))) {
 				t.Fatalf("OpenPackFooter of the sealed footer: %d entries, %v; decodePackFooter: %d entries, %v", len(got), ferr, len(entries), err)
+			}
+			least := len(sealed) + packTrailerSize
+			tails := packFuzzTails(least, len(file))
+			var opened [len(tails)]struct {
+				h   ObjectHeader
+				e   []PackEntry
+				err error
+			}
+			var tailBytes uint64
+			for _, tn := range tails {
+				tailBytes += uint64(tn)
+			}
+			// One count for all the calls: reading the count stops the
+			// world, and a count per call made the target two to four
+			// times slower over 20,000 inputs.
+			n = allocatedBy(func() {
+				for i, tn := range tails {
+					o := &opened[i]
+					o.h, o.e, o.err = OpenPackFooterTail(file[:ObjectHeaderSize], file[len(file)-tn:], int64(len(file)), vk)
+				}
+			})
+			if n > 4*tailBytes+fuzzAllocSlack {
+				t.Fatalf("OpenPackFooterTail allocated %d bytes for tails of %d bytes in all", n, tailBytes)
+			}
+			for i, tn := range tails {
+				th, te, terr := opened[i].h, opened[i].e, opened[i].err
+				if terr != nil {
+					wantDecoderRefusal(t, terr)
+					if te != nil {
+						t.Fatalf("OpenPackFooterTail refused a tail of %d bytes with %d entries", tn, len(te))
+					}
+				}
+				switch {
+				case tn < least:
+					if terr == nil {
+						t.Fatalf("OpenPackFooterTail accepted a tail of %d bytes, short of the trailer and footer's %d", tn, least)
+					}
+				case (terr == nil) != (ferr == nil) || (terr != nil && (wire.ClassOf(terr) != wire.ClassOf(ferr) || terr.Error() != ferr.Error())) ||
+					th != h || !slices.Equal(te, got):
+					t.Fatalf("OpenPackFooterTail given a tail of %d bytes: %+v, %d entries, %v; OpenPackFooter: %+v, %d entries, %v", tn, th, len(te), terr, h, len(got), ferr)
+				}
 			}
 		}
 		if err != nil {
