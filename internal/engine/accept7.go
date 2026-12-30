@@ -510,18 +510,10 @@ func (v *Vault) rebuildOwn(d *stateDamage) error {
 		}
 		slices.SortFunc(old, func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) })
 	}
-	// A source that gives zero or an old tag eight times running is broken
-	// [judgement: 128 random bits].
-	var fresh [16]byte
-	for try := 0; fresh == ([16]byte{}) || slices.Contains(old, fresh); try++ {
-		if try == 8 {
-			return errors.New("engine: drawing a fresh device tag: the random source gives only tags in use")
-		}
-		id, err := v.o.Source.ID()
-		if err != nil {
-			return err
-		}
-		fresh = id
+	// The draw that the fork rule shares (freshTag; the slice 5 plan's S5-3).
+	fresh, err := freshTag(v.o.Source, old)
+	if err != nil {
+		return err
 	}
 	if err := v.ss.dir.SaveOwnChain(&state.OwnChain{Tag: fresh, NextSeq: 1, OldTags: old}); err != nil {
 		return failed(fmt.Errorf("engine: saving own/chain: %w", err), false)
