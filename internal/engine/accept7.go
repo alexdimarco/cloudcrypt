@@ -543,8 +543,8 @@ func (v *Vault) rebuildOwn(d *stateDamage) error {
 	}
 	v.ss.own = own
 	v.ss.own.drawn(chain)
-	// The record replaced, nothing of the old one waits (Status.Waiting.Own;
-	// the slice 5 plan's S5-33).
+	// The record replaced, only its written segments still wait
+	// (Status.Waiting.Own; the slice 5 plan's S5-33).
 	v.publishOwnWaits()
 	for _, n := range d.ownShards {
 		tag, k, _ := parseOwnShardName(n)

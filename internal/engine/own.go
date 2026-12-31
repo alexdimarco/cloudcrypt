@@ -41,10 +41,10 @@ import (
 // when that is another file, as at sequence 1 or just past a multiple of
 // 256, such as 257, only while the manifest loaded whole (loadState; the
 // main Claude session's decision J93), and keeps what loads whole. An
-// acceptance that rebuilds own replaces the record with what it saved
-// (rebuildOwn). Commit reads it and keeps it as it saves own/chain and the
-// lines of its segments (commitTag, nextShard), the record holding what
-// was saved.
+// acceptance that rebuilds own replaces the record with what it saved,
+// keeping only the segments of written (rebuildOwn; the plan's S5-24).
+// Commit reads it and keeps it as it saves own/chain and the lines of its
+// segments (commitTag, nextShard), the record holding what was saved.
 //
 // A shard the record holds is loaded, empty or not (shard); one it does
 // not hold is not loaded, never taken for empty (decision J94 of the main

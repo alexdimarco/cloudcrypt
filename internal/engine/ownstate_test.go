@@ -363,8 +363,12 @@ func ownListed(p AcceptPlan) []string {
 // and with the manifest whole, a next shard that the manifest names
 // written and that is lost in both copies is noted damaged, so that a line
 // of a number that reached disk is not taken for one never written
-// (F-228). Accepting under the damaged manifest draws a fresh tag, at 1
-// with an all-zero previous hash (F-102, F-104), and the session holds the
+// (F-228), and so it is while S4-7 holds from another durable file,
+// refused damaged in both copies, when Open's resolution and its repair
+// of own/chain, which would load that shard too, do not run
+// (resolveAtOpen), so that only this load notes it. Accepting under the
+// damaged manifest draws a fresh tag, at 1 with an all-zero previous hash
+// (F-102, F-104), and the session holds the
 // fresh tag's shard 0 as loaded empty, since no file can exist under a tag
 // just drawn: the next commit, while every load of an own shard fails,
 // seals under it at 1 (point 3); so does a first commit whose fresh tag

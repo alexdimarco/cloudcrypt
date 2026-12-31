@@ -253,7 +253,9 @@ func (x *crashFixture) wantInView(t *testing.T, when string, n byte) {
 // load finds damaged after the segment's PutNew, is sub-step 4's.
 // That a commit writes nothing while S4-7 holds is no rule's (design 6.1;
 // the slice 4 plan's decision Q15), and neither is how the orphan clock
-// shows a root (F-210 brings it home), nor that a commit waits.
+// shows a root (F-210 brings it home), nor that a commit waits, nor the
+// stop that a write failing for lack of space sets, and its time (design
+// 5.8 and 7.5; the slice 5 plan's S5-18).
 //
 // Rules: F-228, F-103, F-104.
 // Break it by: reuse a pending line's number without listing its shard;
