@@ -249,7 +249,9 @@ func TestCommitSavesOwnMarksFirst(t *testing.T) {
 //     of accepting the folder, Close saves no own line and no own/chain,
 //     the line staying pending on disk;
 //   - the published line's save failing at Close, Close records the failed
-//     save at its time and goes on, closing the state folder.
+//     save at its time and goes on, closing the state folder, and the error
+//     it returns holds that failure, as it holds a failed cache write's
+//     (decision C8; the main Claude session's decision J97 of 2026-12-31).
 //
 // That Close saves, and what it records, are no rule's; F-228 is the rule
 // its first case checks, the number of a segment that reached the folder
@@ -258,7 +260,8 @@ func TestCommitSavesOwnMarksFirst(t *testing.T) {
 // Rules: F-228.
 // Break it by: save nothing at Close (the first case); or save at Close
 // while S4-7 holds (the case of S4-7); or let Close return, or record
-// nothing, once that save fails (the last case).
+// nothing, once that save fails, or leave that failure out of the error
+// Close returns (the last case).
 func TestCloseSavesOwnMarks(t *testing.T) {
 	t.Run("every refresh failing until Close", func(t *testing.T) {
 		x, line := unsavedMarks(t, "refresh failing")
@@ -311,8 +314,11 @@ func TestCloseSavesOwnMarks(t *testing.T) {
 		x.clock.Advance(time.Minute)
 		at := x.clock.Now()
 		calls := len(x.fd.Calls())
-		x.v.Close()
+		cerr := x.v.Close()
 		got := x.fd.Calls()[calls:]
+		if !errors.Is(cerr, errInjected) {
+			t.Errorf("Close gives %v; want an error that holds the failed save, as a failed cache write's (decisions C8 and J97)", cerr)
+		}
 		tried, closed := slices.Index(got, "SaveOwnTag"), slices.Index(got, "Close")
 		if tried < 0 || closed < tried || countOf(got, "SaveOwnChain") > 0 {
 			t.Errorf("Close made the calls %v; want the published line's save tried, own/chain not saved after it failed, and the state folder then closed, Close going on (decision J96)", got)

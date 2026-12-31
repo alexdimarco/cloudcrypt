@@ -626,9 +626,13 @@ func (v *Vault) Close() error {
 	// it holds unsaved, and a later Open would then give up the number of
 	// a segment that reached the folder, if the segment left the folder
 	// before that Open (decision J96, point 1, on finding J95-3 of the
-	// adversarial check of decision J95).
+	// adversarial check of decision J95). A failed save is recorded, Close
+	// goes on, and its error holds the failure, as it holds a failed cache
+	// write's (decisions C8 and J97).
+	var oerr error
 	if v.stateHeld() == nil {
-		v.noteFailure(v.saveOwn(false))
+		oerr = v.saveOwn(false)
+		v.noteFailure(oerr)
 	}
 	var cerr error
 	if now := v.o.Clock.Now(); v.cacheDue(now, true) {
@@ -642,7 +646,7 @@ func (v *Vault) Close() error {
 	// Only a failed read of the generation the cache on disk names asks for
 	// the removal (decisions G24, G31 and J52).
 	drop := v.cache.onDisk != nil && v.cache.onDisk.readFailed.Load()
-	errs := []error{cerr}
+	errs := []error{oerr, cerr}
 	for _, h := range stores {
 		errs = append(errs, h.close())
 	}
