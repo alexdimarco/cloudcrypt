@@ -105,8 +105,9 @@ func (v *Vault) Commit(ctx context.Context, b *Batch, planned *Snapshot) (rc Rec
 	// only and nothing to the vault folder, before S5-24's two waits and
 	// every refusal that the plan's sub-step 4 adds to its step 3, so that
 	// no refused commit leaves it unsaved, for a later Open to give its
-	// number up (saveOwn; S5-11, S5-28; the main Claude session's decision
-	// J96, point 1, on finding B2-2 of pass (B) of sub-step 3).
+	// number up if the segment then leaves the folder (saveOwn; S5-11,
+	// S5-28; the main Claude session's decision J96, point 1, on finding
+	// B2-2 of pass (B) of sub-step 3).
 	saved := v.saveOwn(false)
 	// The store calls run on a context that ends with the session too.
 	ctx, stop := v.living(ctx)

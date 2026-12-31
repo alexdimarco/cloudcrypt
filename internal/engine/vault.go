@@ -624,8 +624,9 @@ func (v *Vault) Close() error {
 	// A refusal before a commit's first point, as a refresh that keeps
 	// failing, may have kept every commit of the session from saving what
 	// it holds unsaved, and a later Open would then give up the number of
-	// a segment that reached the folder (decision J96, point 1, on finding
-	// J95-3 of the adversarial check of decision J95).
+	// a segment that reached the folder, if the segment left the folder
+	// before that Open (decision J96, point 1, on finding J95-3 of the
+	// adversarial check of decision J95).
 	if v.stateHeld() == nil {
 		v.noteFailure(v.saveOwn(false))
 	}
