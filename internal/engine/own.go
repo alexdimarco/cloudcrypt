@@ -59,12 +59,14 @@ import (
 // lines, published or abandoned, at Open and in each commit's step 6, and
 // own/chain as repaired from the latest published line (resolveAtOpen,
 // resolveLines; the plan's S5-5 and S5-12): a shard or own/chain that it
-// holds so and whose save failed is marked unsaved, and the next commit's
-// step 6 saves it again before it writes anything (saveOwn; S5-28). It
-// also holds the marks that a listing's passOver gives a pending line of
-// the current tag whose segment's file it passed over past S4-10's share,
-// kept until the next full listing, as rowOver is kept for a seen row
-// (over; the plan's S5-5, finding C5-1 of the check of its draft 5).
+// holds so and whose save failed is marked unsaved, and the next commit
+// saves it again first, after its check of S4-7 and before its waits and
+// anything it writes, and so does Close (saveOwn; S5-28; the main Claude
+// session's decision J96, point 1). It also holds the marks that a
+// listing's passOver gives a pending line of the current tag whose
+// segment's file it passed over past S4-10's share, kept until the next
+// full listing, as rowOver is kept for a seen row (over; the plan's S5-5,
+// finding C5-1 of the check of its draft 5).
 //
 // Once a commit's segment is in the folder, its PutNew having succeeded,
 // the record holds its line as published and own/chain at the next
@@ -481,29 +483,29 @@ func freshTag(src *seal.Source, inUse [][16]byte) ([16]byte, error) {
 
 // resolveAtOpen resolves the current tag's pending own lines once Open's
 // listing of log/ has ended, and repairs own/chain, before Open publishes
-// (the slice 5 plan's 3.6, first paragraph; S5-5, S5-12 and S5-28),
-// facts being the key-file pass's: nothing while S4-7 holds (the plan's
-// 2.4), nor while own/chain holds no tag. Until the owner answers the
-// plan's question P-35 a line is resolved on F-228 as written (the main
-// Claude session's decision J90): published only when a listing found a
-// file with its object id (foundBySession), or its correct name read
-// again now holds it (deliveredBytes); the fourth look-up of presentNow,
-// a file at its correct name that arrives, does not count (the check of
-// the plan's draft 5, C5-5). It is abandoned, its number given up, only
-// when its shard folder of log/ was listed whole, the listing can be
-// taken for the real folder (listingDoubtful) and no place that could
-// hold its segment by the sentinel's rule D1 remains (linePlace), Open's
-// own listing having applied S4-10's share, past which passOver marks the
-// line (markOver); otherwise it stays pending, with no time limit, and
-// waits from Open's time (waitSince; Status.Waiting.Own, S5-33). A line
-// published whose segment the view does not hold joins the session's
-// written segments, which Commit waits for (S5-24). Then own/chain is
-// repaired from the latest published line, read forward (repairChain).
-// What it resolved or repaired is saved, each shard and then own/chain
-// (saveOwn): a save that fails is recorded (Status.LastStateWriteFailure)
-// and Open goes on, the record holding it as resolved, so that the next
-// commit's step 6 saves it again before it writes anything (S5-28; the
-// plan's question P-27). A load that fails stops Open, as loadState's
+// (the slice 5 plan's 3.6, first paragraph; S5-5, S5-12 and S5-28), facts
+// being the key-file pass's: nothing while S4-7 holds (the plan's 2.4), nor
+// while own/chain holds no tag. Until the owner answers the plan's question
+// P-35 a line is resolved on F-228 as written (the main Claude session's
+// decision J90): published only when a listing found a file with its object
+// id (foundBySession), or its correct name read again now holds it
+// (deliveredBytes); the fourth look-up of presentNow, a file at its correct
+// name that arrives, does not count (the check of the plan's draft 5,
+// C5-5). It is abandoned, its number given up, only when its shard folder
+// of log/ was listed whole, the listing can be taken for the real folder
+// (listingDoubtful) and no place that could hold its segment by the
+// sentinel's rule D1 remains (linePlace), Open's own listing having applied
+// S4-10's share, past which passOver marks the line (markOver); otherwise
+// it stays pending, with no time limit, and waits from Open's time
+// (waitSince; Status.Waiting.Own, S5-33). A line published whose segment
+// the view does not hold joins the session's written segments, which Commit
+// waits for (S5-24). Then own/chain is repaired from the latest published
+// line, read forward (repairChain). What it resolved or repaired is saved,
+// each shard and then own/chain (saveOwn): a save that fails is recorded
+// (Status.LastStateWriteFailure) and Open goes on, the record holding it as
+// resolved, so that the next commit saves it again first, before it waits
+// or writes anything, or Close does (S5-28; the plan's question P-27;
+// decision J96, point 1). A load that fails stops Open, as loadState's
 // loads do (design 6.3), and one that finds S4-7 ends the resolution with
 // nothing saved, Open going on read-only and report-only (S4-7).
 func (v *Vault) resolveAtOpen(ctx context.Context, facts *keyFacts) error {
@@ -574,7 +576,7 @@ func (v *Vault) resolveAtOpen(ctx context.Context, facts *keyFacts) error {
 // failure of the history file, neither resolved nor repaired, and what
 // changed is saved, each shard and then own/chain (saveOwn): a save that
 // fails fails the commit, writing nothing, the record holding it as
-// resolved for the next commit's step 6.
+// resolved for the next commit to save first, or Close.
 func (v *Vault) resolveLines(ctx context.Context) error {
 	own := v.ss.own
 	if own == nil || own.chain == nil || own.chain.Tag == ([16]byte{}) {
@@ -822,14 +824,17 @@ func (v *Vault) repairChain(atOpen bool) error {
 // saveOwn saves what the record holds and has not saved (ownSession): each
 // unsaved own shard, in ascending order, then own/chain, only once every
 // shard is saved, so the published line is on disk before own/chain (the
-// slice 5 plan's S5-12 and 3.5). At Open (atOpen) a failed save is
-// recorded (Status.LastStateWriteFailure) and Open goes on, the record
-// keeping it unsaved (S5-28); in a commit's step 6 it fails the commit,
-// writing nothing, and the next commit tries it again (step 6). Each
-// unsaved shard is saved under own/chain's tag as held: every change of
-// that tag goes through ownSession.drawn, which drops what is unsaved, so
-// a later draw of a fresh tag that did not would write a shard of the old
-// tag under the new tag's name.
+// slice 5 plan's S5-12 and 3.5). At Open (atOpen) a failed save is recorded
+// (Status.LastStateWriteFailure) and Open goes on, the record keeping it
+// unsaved (S5-28); in a commit, which makes it first, after its check of
+// S4-7 and before its waits, and again after each step that changes the
+// record, it fails the commit, writing nothing more, and the next commit
+// tries it again; Close makes it too, and records a failure (the main
+// Claude session's decision J96, point 1). Each unsaved shard is saved
+// under own/chain's tag as held: every change of that tag goes through
+// ownSession.drawn, which drops what is unsaved, so a later draw of a fresh
+// tag that did not would write a shard of the old tag under the new tag's
+// name.
 func (v *Vault) saveOwn(atOpen bool) error {
 	own := v.ss.own
 	if own == nil || own.chain == nil {

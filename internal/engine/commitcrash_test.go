@@ -133,7 +133,8 @@ func newCrashFixture(t *testing.T, name string) *crashFixture {
 // then disarms every failure and closes the session, as a crash there
 // leaves the state folder and the vault folder: a commit saves no cache
 // and no timers (the plan's 3.5), and Close writes only the cache, which a
-// row that needs the cache left behind fails too.
+// row that needs the cache left behind fails too, its saves of own state
+// failing (closeAsCrash).
 func (x *crashFixture) crash(t *testing.T) {
 	t.Helper()
 	r, err := commitNow(t, x.v, x.clock, &Batch{Ops: []Op{crashOp(2)}})
@@ -143,7 +144,23 @@ func (x *crashFixture) crash(t *testing.T) {
 	if !errors.Is(err, errInjected) || r.Segment != (wire.ObjectID{}) {
 		t.Fatalf("the crashing commit gives %+v, %v; want the injected failure and no receipt (S5-11)", tagSeq{r.Tag, r.Seq}, err)
 	}
+	x.closeAsCrash()
+}
+
+// closeAsCrash closes the session as a crash at that point leaves this
+// device's state: Close saves the own lines and own/chain that the session
+// holds as resolved and unsaved (the main Claude session's decision J96,
+// point 1), which a crash does not, so those saves fail while it closes;
+// every other call of the state folder goes through.
+func (x *crashFixture) closeAsCrash() {
+	x.fd.failCalls(func(call string) error {
+		if call == "SaveOwnTag" || call == "SaveOwnChain" {
+			return fmt.Errorf("%w: the process is gone, so %s is not made", errInjected, call)
+		}
+		return nil
+	})
 	x.v.Close()
+	x.fd.failCalls(nil)
 }
 
 // reopen opens the vault again, its state reached through a new faultDir.
@@ -237,9 +254,10 @@ func (x *crashFixture) wantInView(t *testing.T, when string, n byte) {
 //     own/chain's: in the session the number is kept, and while the view
 //     does not hold the segment, its shard folder of log/ unlistable,
 //     Commit refuses with an error of class wire.Waiting, writing nothing
-//     (S5-11, S5-24); once the folder lists again, the next commit's
-//     refresh admits and merges the segment, and the commit takes the next
-//     number;
+//     but own/chain, which it saves again first (S5-11, S5-24; the main
+//     Claude session's decision J96, point 1); once the folder lists again,
+//     the next commit's refresh admits and merges the segment, and the
+//     commit takes the next number;
 //   - a re-seal after a name already taken (F-156), the re-sealed
 //     segment's PutNew failing before it wrote: the first line abandoned,
 //     the second pending, both hashes own; Open's listing finds no file
@@ -458,7 +476,7 @@ func TestCommitCrashTable(t *testing.T) {
 		if !errors.Is(err, errInjected) || r.Segment != (wire.ObjectID{}) {
 			t.Fatalf("the commit at 256 whose own/chain save fails gives %v, %v; want that failure and no receipt", tagSeq{r.Tag, r.Seq}, err)
 		}
-		x.v.Close()
+		x.closeAsCrash()
 		line := ownLineRead(t, a.o.StateRoot, a.tv.ID, x.r1.Tag, 256)
 		if line.State != state.OwnPublished {
 			t.Fatalf("after the crash, the line at 256 is in state %d; want published", line.State)
@@ -618,7 +636,7 @@ func TestCommitCrashTable(t *testing.T) {
 		failNth(x.fd, "SaveOwnChain", 1)
 		line, at := x.failedAfterSegment(t, StateWriteFailed)
 		x.unlistable(wire.ObjectID(line.ObjectID()).Shard())
-		x.wantWrittenWait(t, "in the session, the view not holding the segment", line, at)
+		x.wantWrittenWait(t, "in the session, the view not holding the segment", line, at, "SaveOwnChain")
 		x.s.failCalls(nil)
 		// A full listing, due once Limits.FullListing has passed, lists the
 		// folder whatever its tries before.

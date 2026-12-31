@@ -592,6 +592,12 @@ func (v *Vault) NewNodeID() (format.NodeID, error) {
 // cache [judgement]. Read, Content and MatchContent, which never take the
 // gate, give ErrClosed from the moment Close begins. A second Close does
 // nothing.
+//
+// Before the cache, Close saves the own lines and own/chain that the
+// session holds as resolved and has not saved, own state only, not while
+// S4-7 holds, a failed save recorded as Status.LastStateWriteFailure and
+// Close going on (saveOwn; the slice 5 plan's S5-11 and S5-28; the main
+// Claude session's decision J96 of 2026-12-30, point 1).
 func (v *Vault) Close() error {
 	v.shut.Store(true)
 	if v.end != nil {
@@ -614,6 +620,14 @@ func (v *Vault) Close() error {
 	v.keychain.Store(nil)
 	if v.ss == nil {
 		return nil
+	}
+	// A refusal before a commit's first point, as a refresh that keeps
+	// failing, may have kept every commit of the session from saving what
+	// it holds unsaved, and a later Open would then give up the number of
+	// a segment that reached the folder (decision J96, point 1, on finding
+	// J95-3 of the adversarial check of decision J95).
+	if v.stateHeld() == nil {
+		v.noteFailure(v.saveOwn(false))
 	}
 	var cerr error
 	if now := v.o.Clock.Now(); v.cacheDue(now, true) {

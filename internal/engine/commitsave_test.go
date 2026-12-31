@@ -66,18 +66,25 @@ func (x *crashFixture) failedAfterSegment(t *testing.T, class StateFailureClass)
 
 // wantWrittenWait commits the batch of the node {0x0c, 3} while the view
 // does not hold the segment of line, written at since, and wants Commit
-// to refuse with an error of class wire.Waiting, saving no facts file, no
-// own line and no own/chain and making no PutNew, and Status.Waiting.Own
-// to count that one segment from since (S5-24, S5-33).
-func (x *crashFixture) wantWrittenWait(t *testing.T, when string, line state.OwnLine, since time.Time) {
+// to refuse with an error of class wire.Waiting, making no PutNew and
+// saving no facts file, its only own saves those of saves, the marks the
+// session held resolved and unsaved before that commit (the published
+// line's save, SaveOwnTag, and own/chain's, SaveOwnChain), each once,
+// which every commit makes first, and the line then published on disk
+// (the main Claude session's decision J96, point 1), and
+// Status.Waiting.Own to count that one segment from since (S5-24, S5-33).
+func (x *crashFixture) wantWrittenWait(t *testing.T, when string, line state.OwnLine, since time.Time, saves ...string) {
 	t.Helper()
 	calls, puts := len(x.fd.Calls()), x.puts()
 	r, err := commitNow(t, x.v, x.clock, &Batch{Ops: []Op{crashOp(3)}})
 	if !errors.Is(err, wire.Waiting) || r.Segment != (wire.ObjectID{}) {
 		t.Errorf("%s, Commit gives %v, %v; want an error of class wire.Waiting, the segment at 2 in the folder and not in the view (S5-24)", when, tagSeq{r.Tag, r.Seq}, err)
 	}
-	if got := ownWrites(x.fd.Calls()[calls:]); len(got) > 0 || x.puts() != puts {
-		t.Errorf("%s, Commit saved %v and made %d PutNew; want nothing written while it waits (S5-24)", when, got, x.puts()-puts)
+	if got := ownWrites(x.fd.Calls()[calls:]); !slices.Equal(got, saves) || x.puts() != puts {
+		t.Errorf("%s, Commit saved %v and made %d PutNew; want no PutNew, no facts file and, of own state, the saves %v of the marks held unsaved before it, each once, while it waits (S5-24; decision J96)", when, got, x.puts()-puts, saves)
+	}
+	if got := ownLineRead(t, x.o.StateRoot, x.tv.ID, x.r1.Tag, 2); got.State != state.OwnPublished || got.SHA256 != line.SHA256 {
+		t.Errorf("%s, after that commit, the line at 2 is %x in state %d on disk; want %x published (S5-11; decision J96)", when, got.SHA256[:4], got.State, line.SHA256[:4])
 	}
 	if own := x.v.Status().Waiting.Own; own.Count != 1 || !own.Oldest.Equal(since) || own.PastGrace != 0 {
 		t.Errorf("%s, Status.Waiting.Own is %+v; want the one segment written at %v, counted from then (S5-33)", when, own, since)
@@ -130,27 +137,29 @@ func (x *crashFixture) wantNextAfter(t *testing.T, when string, line state.OwnLi
 
 // TestCommitSaveFailureAfterSegment checks what a commit keeps and refuses
 // when a save or its merge fails once its segment's PutNew has succeeded
-// (the slice 5 plan's S5-11, S5-22, S5-24 and S5-33; its 3.7 and the
-// row of its 3.5 table of such a failure with no crash; design 4.9 step 4
-// and 6.3): Commit returns that failure and no receipt, and
-// Status.LastStateWriteFailure records it, though it stopped nothing
-// before it acted; the session holds the segment's line as published and
-// own/chain at the next number at once, whatever the saves give, tries a
-// failed save again at the next commit's step 6 before it writes anything,
-// and never seals at that number again (F-228: only a pending segment that
-// never reached the folder gives its number up again); and until the view
-// holds the segment Commit refuses with an error of class wire.Waiting,
-// writing nothing, for at most Limits.Grace, Status.Waiting.Own counting
-// the segment from the time it was written. Each case's session commits
-// once, at sequence 1, then the batch of the node {0x0c, 2} with a failure
-// after its segment's PutNew:
+// (the slice 5 plan's S5-11, S5-22, S5-24 and S5-33; its 3.7 and the row of
+// its 3.5 table of such a failure with no crash; design 4.9 step 4 and
+// 6.3): Commit returns that failure and no receipt, and
+// Status.LastStateWriteFailure records it, though it stopped nothing before
+// it acted; the session holds the segment's line as published and own/chain
+// at the next number at once, whatever the saves give, tries a failed save
+// again first in the next commit, before it waits or writes anything (the
+// main Claude session's decision J96, point 1), and never seals at that
+// number again (F-228: only a pending segment that never reached the folder
+// gives its number up again); and until the view holds the segment Commit
+// refuses with an error of class wire.Waiting, writing nothing but those
+// saves, for at most Limits.Grace, Status.Waiting.Own counting the segment
+// from the time it was written. Each case's session commits once, at
+// sequence 1, then the batch of the node {0x0c, 2} with a failure after its
+// segment's PutNew:
 //   - in turn the published line's save, own/chain's save, the seen
 //     shard's save and seen/tags' save: with the segment's shard folder of
 //     log/ unlistable, so that no refresh can admit it, the next commit is
-//     refused; once the folder lists again, a refresh admits and merges the
-//     segment, the view holding node 2 (row 17) and Status.Waiting.Own
-//     counting nothing, and the next commit takes 3 after that segment's
-//     SHA-256, any failed save of its line or own/chain made again first;
+//     refused, having saved again the line or own/chain whose save failed,
+//     each once, and nothing else (decision J96); once the folder lists
+//     again, a refresh admits and merges the segment, the view holding node
+//     2 (row 17) and Status.Waiting.Own counting nothing, and the next
+//     commit takes 3 after that segment's SHA-256;
 //     after a reopen in place of the refused commit, the same holds, Open's
 //     listing admitting the segment, which TestCommitCrashTable's rows of
 //     these four failures check;
@@ -221,16 +230,21 @@ func (x *crashFixture) wantNextAfter(t *testing.T, when string, line state.OwnLi
 // at its correct name or in another folder, or on a listing that cannot
 // be taken for the real folder (from the plan's sub-step 4 with step 3's
 // refusal skipped too); or let an acceptance that rebuilds own drop the
-// segments of the session that the view does not hold.
+// segments of the session that the view does not hold; or let a refused
+// commit leave a line or own/chain unsaved that the session held so (the
+// cases of the published line's and own/chain's saves; decision J96).
 func TestCommitSaveFailureAfterSegment(t *testing.T) {
 	saves := []struct {
 		name string
 		arm  func(x *crashFixture)
+		// unsaved are the saves of the marks the failure leaves unsaved,
+		// which the next commit makes first (decision J96, point 1).
+		unsaved []string
 	}{
-		{"the published line's save", func(x *crashFixture) { failNth(x.fd, "SaveOwnTag", 2) }},
-		{"own/chain's save", func(x *crashFixture) { failNth(x.fd, "SaveOwnChain", 1) }},
-		{"the seen shard's save", func(x *crashFixture) { x.failAfterPut("SaveSeenShard") }},
-		{"seen/tags' save", func(x *crashFixture) { x.failAfterPut("SaveSeenTags") }},
+		{"the published line's save", func(x *crashFixture) { failNth(x.fd, "SaveOwnTag", 2) }, []string{"SaveOwnTag", "SaveOwnChain"}},
+		{"own/chain's save", func(x *crashFixture) { failNth(x.fd, "SaveOwnChain", 1) }, []string{"SaveOwnChain"}},
+		{"the seen shard's save", func(x *crashFixture) { x.failAfterPut("SaveSeenShard") }, nil},
+		{"seen/tags' save", func(x *crashFixture) { x.failAfterPut("SaveSeenTags") }, nil},
 	}
 	for _, c := range saves {
 		t.Run(c.name, func(t *testing.T) {
@@ -239,7 +253,7 @@ func TestCommitSaveFailureAfterSegment(t *testing.T) {
 			line, at := x.failedAfterSegment(t, StateWriteFailed)
 			id := wire.ObjectID(line.ObjectID())
 			x.unlistable(id.Shard())
-			x.wantWrittenWait(t, "its shard folder unlistable", line, at)
+			x.wantWrittenWait(t, "its shard folder unlistable", line, at, c.unsaved...)
 			x.s.failCalls(nil)
 			x.wantNextAfter(t, "once the folder lists again", line)
 			if got := ownLineRead(t, x.o.StateRoot, x.tv.ID, x.r1.Tag, 2); got.State != state.OwnPublished || got.SHA256 != line.SHA256 {

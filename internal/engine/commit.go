@@ -52,9 +52,10 @@ import (
 // the checks of each op (its 3.1 step 0), the refresh under Commit's hold
 // of the gate (step 2; S5-21), nothing written while S4-7 holds, with an
 // error that is not yet the *WriteStop of sub-step 4's refusals
-// (stateHeld; the main Claude session's decision J94), the two waits of
-// S5-24 (ownWait), step 6: the own lines and own/chain the session holds
-// as resolved whose saves failed saved again (saveOwn; S5-11, S5-28), the
+// (stateHeld; the main Claude session's decision J94), then the own lines
+// and own/chain the session holds as resolved whose saves failed saved
+// again, before anything else, a refused commit included (saveOwn; S5-11,
+// S5-28; decision J96), the two waits of S5-24 (ownWait), step 6: the
 // current tag's pending lines resolved on F-228 as written, Commit waiting
 // while one cannot be (resolveLines; S5-5, decision J90), S5-24's wait for
 // a segment of the session checked again, and the ids of new nodes; the
@@ -99,12 +100,28 @@ func (v *Vault) Commit(ctx context.Context, b *Batch, planned *Snapshot) (rc Rec
 	if err := v.stateHeld(); err != nil {
 		return Receipt{}, err
 	}
+	// What the session holds as resolved and has not saved, a published
+	// line or own/chain whose save failed, is saved again first, own state
+	// only and nothing to the vault folder, before S5-24's two waits and
+	// every refusal that the plan's sub-step 4 adds to its step 3, so that
+	// no refused commit leaves it unsaved, for a later Open to give its
+	// number up (saveOwn; S5-11, S5-28; the main Claude session's decision
+	// J96, point 1, on finding B2-2 of pass (B) of sub-step 3).
+	saved := v.saveOwn(false)
 	// The store calls run on a context that ends with the session too.
 	ctx, stop := v.living(ctx)
 	defer stop()
-	// S5-24's two waits, before anything of the batch is read or written.
+	// S5-24's two waits, before anything of the batch is read or written. A
+	// refused commit whose save failed gives both errors, so that errors.Is
+	// finds each (decision J96).
 	if err := v.ownWait(ctx); err != nil {
+		if saved != nil {
+			err = errors.Join(err, saved)
+		}
 		return Receipt{}, err
+	}
+	if saved != nil {
+		return Receipt{}, saved
 	}
 	key := v.KeyForKeychain()
 	defer key.Key.Wipe()
@@ -116,13 +133,10 @@ func (v *Vault) Commit(ctx context.Context, b *Batch, planned *Snapshot) (rc Rec
 		return Receipt{}, fmt.Errorf("engine: committing: %w", err)
 	}
 	defer idk.Wipe()
-	// Step 6, its own lines first: what the session holds as resolved and
-	// has not saved is saved again, and the current tag's pending lines
-	// are resolved, before anything is written to the vault (the plan's
-	// 3.6; S5-5, S5-28).
-	if err := v.saveOwn(false); err != nil {
-		return Receipt{}, err
-	}
+	// Step 6, its own lines first, what the session held as resolved and
+	// had not saved being saved above: the current tag's pending lines are
+	// resolved, before anything is written to the vault (the plan's 3.6;
+	// S5-5).
 	if err := v.resolveLines(ctx); err != nil {
 		return Receipt{}, err
 	}
@@ -390,7 +404,8 @@ func baseOf(base []format.VersionID) []format.VersionID {
 }
 
 // newNodes is step 6 of the slice 5 plan's 3.1 after the own lines, which
-// Commit saves again and resolves first (saveOwn, resolveLines): it returns
+// Commit saves again and resolves first (saveOwn, before S5-24's waits by
+// the main Claude session's decision J96; resolveLines): it returns
 // each op's node, an op that creates a node with Node zero getting an id
 // from Options.Source, never all zero (F-125).
 func (v *Vault) newNodes(ops []Op) ([]format.NodeID, error) {
@@ -452,25 +467,26 @@ func records(ops []Op, nodes []format.NodeID, written int64, p *placements, list
 // at most reseals times, the receipt naming the sealing that reached the
 // folder (F-156; the plan's 3.1 step 11.5).
 //
-// Once the PutNew has succeeded, the session's own record holds the line
-// as published and own/chain at the next number at once, whatever their
-// saves then give, so that the session never seals at that number again,
-// even once a listing shows the segment absent, the number then a gap
-// (the plan's S5-11; F-228: "it marks the segment published once the
-// segment is in the folder"); the segment is among the session's written
-// segments until the view holds it (ownSession.written; S5-24). A save or
-// the merge that fails from then on returns its error and no receipt: a
-// failed save of the published line or own/chain stays unsaved in the
-// record, saved again by the next commit's step 6 before it writes
-// anything (saveOwn); a merge that recorded a failure of the history file
-// and left the segment unmerged, which slice 4's merge gives no error for
-// (decisions G4 and G25), returns that recorded failure, as failed classes
-// it, read from the segment's seen row (S5-22). Either way the segment
-// keeps Commit waiting until the view holds it, for at most Limits.Grace
-// (writtenWait), and Status.LastStateWriteFailure records the failure
-// (noteFailure). Not built yet, after its test in the plan's sub-step 4:
-// what a commit does when saveSeen finds a seen shard damaged or newer and
-// S4-7 starts, which it does not read here (S5-26).
+// Once the PutNew has succeeded, the session's own record holds the line as
+// published and own/chain at the next number at once, whatever their saves
+// then give, so that the session never seals at that number again, even
+// once a listing shows the segment absent, the number then a gap (the
+// plan's S5-11; F-228: "it marks the segment published once the segment is
+// in the folder"); the segment is among the session's written segments
+// until the view holds it (ownSession.written; S5-24). A save or the merge
+// that fails from then on returns its error and no receipt: a failed save
+// of the published line or own/chain stays unsaved in the record, saved
+// again by the next commit first, before its waits and anything it writes,
+// or by Close (saveOwn; the main Claude session's decision J96, point 1); a
+// merge that recorded a failure of the history file and left the segment
+// unmerged, which slice 4's merge gives no error for (decisions G4 and
+// G25), returns that recorded failure, as failed classes it, read from the
+// segment's seen row (S5-22). Either way the segment keeps Commit waiting
+// until the view holds it, for at most Limits.Grace (writtenWait), and
+// Status.LastStateWriteFailure records the failure (noteFailure). Not built
+// yet, after its test in the plan's sub-step 4: what a commit does when
+// saveSeen finds a seen shard damaged or newer and S4-7 starts, which it
+// does not read here (S5-26).
 func (v *Vault) writeSegment(ctx context.Context, sealed []byte, reseal func() ([]byte, error), rc *Receipt, facts *state.Facts, chain *state.OwnChain, k uint32, shard *state.OwnShard, key *seal.Key, now time.Time) error {
 	own := v.ss.own
 	if err := v.ss.dir.SaveFacts(rc.Segment, facts); err != nil {
@@ -513,7 +529,7 @@ func (v *Vault) writeSegment(ctx context.Context, sealed []byte, reseal func() (
 		// name, at most reseals times, with its facts file and a new pending
 		// line saved before its PutNew, the write-ahead (the plan's 3.1 step
 		// 11.5). A save of the record that fails leaves it unsaved, for the
-		// next commit's step 6 (saveOwn).
+		// next commit to save first, or Close (saveOwn).
 		line.State = state.OwnAbandoned
 		held = append(held, line)
 		abandon := func(err error) error {

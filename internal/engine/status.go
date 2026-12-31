@@ -100,19 +100,21 @@ type Status struct {
 	// again (the slice 4 plan's 3.5).
 	KeyFileCopiesMissing int
 	// LastStateWriteFailure is the last failure to read or write local
-	// state in this session that stopped an operation before it acted
-	// (6.3, M2R-55), or the last failed write of a rebuildable file that
-	// stops nothing, the tree's cache, which is tried again later (the
-	// main Claude session's decision C2 of 2026-12-14), or a failed save
-	// at Open of a pending own line that Open resolved or of own/chain's
-	// repair, which Open goes on past and the next commit saves again
-	// before it writes anything (the slice 5 plan's S5-28), or a failure
-	// once a commit's segment is in the vault folder, which stops nothing
-	// before it acted: a failed save of its published line, own/chain or
-	// seen row, or a merge's failure of the history file that left the
-	// segment unmerged, the commit then giving that error and no receipt
-	// (S5-11, S5-22), so M4 sees a failing disk either way; nil when there
-	// was none.
+	// state in this session that stopped an operation before it acted (6.3,
+	// M2R-55), or the last failed write of a rebuildable file that stops
+	// nothing, the tree's cache, which is tried again later (the main
+	// Claude session's decision C2 of 2026-12-14), or a failed save at Open
+	// of a pending own line that Open resolved or of own/chain's repair,
+	// which Open goes on past and the next commit saves again before it
+	// writes anything (the slice 5 plan's S5-28), or a failed save at Close
+	// of the own lines and own/chain the session held so, which Close goes
+	// on past (the main Claude session's decision J96 of 2026-12-30, point
+	// 1), or a failure once a commit's segment is in the vault folder,
+	// which stops nothing before it acted: a failed save of its published
+	// line, own/chain or seen row, or a merge's failure of the history file
+	// that left the segment unmerged, the commit then giving that error and
+	// no receipt (S5-11, S5-22), so M4 sees a failing disk either way; nil
+	// when there was none.
 	LastStateWriteFailure *StateWriteFailure
 	// Rebuilding is true while the tree is rebuilt in the session: the
 	// published snapshot is then a placeholder that is report-only (layout
@@ -371,10 +373,12 @@ type OverflowFacts struct {
 // an operation before it acted (6.3, M2R-55), or a failed write of the
 // tree's cache, which stops nothing, or a failed save at Open of an own
 // line it resolved or of own/chain's repair, which Open goes on past (the
-// slice 5 plan's S5-28), or a failed save or merge once a commit's segment
-// is in the vault folder, which stops nothing before it acted (S5-11,
-// S5-22) (Status.LastStateWriteFailure): when it happened, and its class.
-// It names no file.
+// slice 5 plan's S5-28), or a failed save at Close of what the session held
+// so, which Close goes on past (the main Claude session's decision J96,
+// point 1), or a failed save or merge once a commit's segment is in the
+// vault folder, which stops nothing before it acted (S5-11, S5-22)
+// (Status.LastStateWriteFailure): when it happened, and its class. It names
+// no file.
 type StateWriteFailure struct {
 	Time  time.Time
 	Class StateFailureClass
