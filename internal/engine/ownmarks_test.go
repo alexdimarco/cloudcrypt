@@ -106,6 +106,14 @@ func (x *crashFixture) wantNotSealedAgain(t *testing.T, when string, line state.
 //     Limits.FullListing (decisions G6 and G26), the next commit is
 //     refused the same way, with an error of class wire.Waiting, having
 //     made the same saves (finding J95-6 (b));
+//   - with no wait to refuse it, a refresh having merged the segment at
+//     2, the published line's save failing once more in the next commit,
+//     that commit gives that save's failure, not a wait, and writes
+//     nothing more: no own/chain, no PutNew and no facts file, the line at
+//     2 still pending on disk; the commit after it takes 3, the number 2
+//     never sealed again (the plan's 3.1 step 6: a failure of that save
+//     fails the commit, writing nothing; finding D-R-D5 of the reviews of
+//     decision J96's build);
 //   - while the published line's save keeps failing, the next commit,
 //     refused by S5-24's wait, gives that wait's error joined with the
 //     save's failure, so that errors.Is finds both, and
@@ -121,8 +129,10 @@ func (x *crashFixture) wantNotSealedAgain(t *testing.T, when string, line state.
 // Break it by: save those marks only after S5-24's waits, in step 6 as
 // before (the first two cases); or save them after the wait while the
 // session holds no tree, but before the wait for a segment of the session
-// (the case of no tree); or return the wait's error alone, or the save's
-// failure alone, when the save fails (the last case).
+// (the case of no tree); or go on past that save's failure when no wait
+// refuses, for step 6 to save again (the case of no wait); or return the
+// wait's error alone, or the save's failure alone, when the save fails
+// (the last case).
 func TestCommitSavesOwnMarksFirst(t *testing.T) {
 	t.Run("while a segment of the session waits", func(t *testing.T) {
 		x, line := unsavedMarks(t, "the wait")
@@ -157,6 +167,43 @@ func TestCommitSavesOwnMarksFirst(t *testing.T) {
 			t.Errorf("that commit made %d PutNew; want none", got)
 		}
 		x.wantMarksSaved(t, "that refused commit", x.fd.Calls()[calls:], line)
+	})
+	t.Run("no wait to refuse it, the published line's save failing once more", func(t *testing.T) {
+		x, line := unsavedMarks(t, "no wait")
+		// A refresh lists the segment's shard folder of log/ again (S5-23)
+		// and merges the segment at 2, so that no wait of S5-24 refuses the
+		// next commit; the first own save that commit makes fails.
+		mustRefresh(t, x.v)
+		if !inView(x.v, format.NodeID{0x0c, 2}) {
+			t.Fatalf("setup: after a refresh, the view does not hold node 2; want the segment at 2 merged, so that no wait refuses the next commit")
+		}
+		failNth(x.fd, "SaveOwnTag", 1)
+		calls, puts := len(x.fd.Calls()), x.puts()
+		r, err := commitNow(t, x.v, x.clock, &Batch{Ops: []Op{crashOp(3)}})
+		at := x.clock.Now()
+		x.fd.failCalls(nil)
+		if !errors.Is(err, errInjected) || errors.Is(err, wire.Waiting) || r.Segment != (wire.ObjectID{}) {
+			t.Errorf("the commit whose first own save fails, no wait refusing it, gives %v, %v; want that save's failure, not a wait, and no receipt (the plan's 3.1 step 6)", tagSeq{r.Tag, r.Seq}, err)
+		}
+		if got := ownWrites(x.fd.Calls()[calls:]); !slices.Equal(got, []string{"SaveOwnTag"}) || x.puts() != puts {
+			t.Errorf("that commit saved %v and made %d PutNew; want the published line's save tried once and nothing else written: no own/chain, no facts file, no PutNew (the plan's 3.1 step 6)", got, x.puts()-puts)
+		}
+		if got := ownLineRead(t, x.o.StateRoot, x.tv.ID, x.r1.Tag, 2); got.State != state.OwnPending || got.SHA256 != line.SHA256 {
+			t.Errorf("after that commit, the line at 2 is %x in state %d on disk; want %x still pending, its save having failed", got.SHA256[:4], got.State, line.SHA256[:4])
+		}
+		if f := x.v.Status().LastStateWriteFailure; f == nil || !f.Time.Equal(at) || f.Class != StateWriteFailed {
+			t.Errorf("after that commit, Status.LastStateWriteFailure is %+v; want the failed save at %v, of class %d", f, at, StateWriteFailed)
+		}
+		r, err = commitNow(t, x.v, x.clock, &Batch{Ops: []Op{crashOp(3)}})
+		if err != nil || r.Tag != x.r1.Tag || r.Seq != 3 {
+			t.Fatalf("the commit after it, the disk working again, gives %v, %v; want tag %x at 3, the number 2 never sealed again (F-228)", tagSeq{r.Tag, r.Seq}, err, x.r1.Tag[:2])
+		}
+		if _, seg := committedSegment(t, x.f, x.k1, r); seg.Prev != line.SHA256 {
+			t.Errorf("the commit at 3 follows %x; want the segment at 2, %x (F-103)", seg.Prev[:4], line.SHA256[:4])
+		}
+		if twice := usedTwice(segmentNumbers(t, x.acceptFixture)); len(twice) > 0 {
+			t.Errorf("two segments carry %v; want no number used twice (F-228)", twice)
+		}
 	})
 	t.Run("the published line's save failing again", func(t *testing.T) {
 		x, line := unsavedMarks(t, "the save failing again")

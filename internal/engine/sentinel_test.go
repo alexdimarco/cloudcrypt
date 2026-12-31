@@ -478,7 +478,12 @@ func sentinelIDs(n int) []wire.ObjectID {
 //     folder downloads, are report-only at once; and so are its two costs, a
 //     copy renamed by hand to a name without its object id while it
 //     downloads, and a seen segment whose only file sat in another shard's
-//     folder, that folder then renamed and unlistable;
+//     folder, that folder then renamed and unlistable; and so is the cost
+//     that decision E2 of 2026-12-14 adds, a seen segment's file replaced by
+//     a sync client's visible placeholder of its name that the listing
+//     refuses past S4-11's budget, which marks no seen row (the main Claude
+//     session's decision J96 of 2026-12-30, point 3; finding C-C-3 of the
+//     reviews of its build);
 //   - a segment admitted from a copy whose identification the listing
 //     keeps, the copy then removed, is report-only at once (the check's
 //     finding copy-admission-delays-deletion);
@@ -533,7 +538,9 @@ func sentinelIDs(n int) []wire.ObjectID {
 // sentinel's verdict holds the view report-only (every case that wants
 // report-only fails on Status.Stops); or list it from the judged verdict
 // alone, not the provisional one (the case of refreshes that stop between
-// the two fails).
+// the two fails); or let a placeholder that the listing refuses past S4-11's
+// budget mark the seen row of its name, as passOver marks one for a file it
+// passes over (the case of a placeholder past the budget fails).
 func TestSentinelMissingSeenSegment(t *testing.T) {
 	t.Run("removal, copies, return and an arrival", missingRemovalCopiesArrival)
 	for _, past := range []bool{false, true} {
@@ -559,6 +566,7 @@ func TestSentinelMissingSeenSegment(t *testing.T) {
 	t.Run("a deletion while another row's copy downloads", missingDeletionOtherCopyDownloading)
 	t.Run("a copy renamed without its object id (a cost)", missingCopyWithoutID)
 	t.Run("a file in another shard's folder, that folder renamed (a cost)", missingMisplacedInRenamedFolder)
+	t.Run("a placeholder of its name past S4-11's budget (a cost)", missingPlaceholderPastBudget)
 	t.Run("a segment admitted from a copy, the copy removed", missingAdmittedFromCopy)
 	t.Run("a segment admitted from a listing that failed part way, its file removed", missingAdmittedInPartialListing)
 	t.Run("a refresh whose listing of packs fails once the verdict is judged", func(t *testing.T) { missingVerdictBeforeFailure(t, false) })
@@ -1143,6 +1151,34 @@ func missingMisplacedInRenamedFolder(t *testing.T) {
 	event := x.clock.Now()
 	x.v = mustOpen(t, x.wrap(), x.lv.u, x.o)
 	x.outcome("a seen segment whose only file sat in another shard's folder, that folder renamed and unlistable", event, true, 4)
+}
+
+// missingPlaceholderPastBudget is the cost that the main Claude session's
+// decision E2 of 2026-12-14 adds to the narrow rule's: a sync client
+// replaces a seen segment's file with a visible placeholder of its name,
+// as in gracePlaceholder, while S4-11's budget of the rows of log/ has no
+// room (noRoom), so that the listing refuses the placeholder and keeps
+// nothing of it, and the segment is missing at once. For a placeholder it
+// refuses past the budget, the listing marks only a pending own line of
+// its name, never the seen row, where passOver marks the seen row of a
+// file it passes over past S4-10's share (the main Claude session's
+// decision J96 of 2026-12-30, point 3, and finding J95-9 of the
+// adversarial check of its decision J95).
+func missingPlaceholderPastBudget(t *testing.T) {
+	x := newSentFix(t, "placeholder past the budget", func(o *Options, _ string) { noRoom(o) })
+	removeFile(t, x.root, "log/"+x.file(0))
+	plantFile(t, x.root, "log/"+x.file(0)+".icloud", []byte("a placeholder's few bytes"))
+	x.bumpFolder(x.shard)
+	x.clock.Advance(time.Minute)
+	event := x.clock.Now()
+	mustRefresh(t, x.v)
+	x.v.gate.Lock()
+	rows := x.v.list.rows()
+	x.v.gate.Unlock()
+	if over := x.v.Status().Overflow.Segments; over == 0 || rows != 0 {
+		t.Fatalf("setup: the refresh counts %d files past S4-11's budget and keeps %d rows; want the placeholder past it, no row kept", over, rows)
+	}
+	x.outcome("a seen segment's file replaced by a placeholder of its name past S4-11's budget", event, true, 1)
 }
 
 // missingAdmittedFromCopy: a segment Y of another device arrives as a sync
