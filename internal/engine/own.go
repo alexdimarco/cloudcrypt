@@ -66,7 +66,9 @@ import (
 // listing's passOver gives a pending line of the current tag whose
 // segment's file it passed over past S4-10's share, kept until the next
 // full listing, as rowOver is kept for a seen row (over; the plan's S5-5,
-// finding C5-1 of the check of its draft 5).
+// finding C5-1 of the check of its draft 5), and those that a listing's
+// refuse gives such a line for a placeholder of its segment's name refused
+// past S4-11's budget (decision J96, point 3).
 //
 // Once a commit's segment is in the folder, its PutNew having succeeded,
 // the record holds its line as published and own/chain at the next
@@ -134,10 +136,11 @@ func (o *ownSession) wrote(id wire.ObjectID, tag [16]byte, seq uint64, now time.
 	o.written[id] = ownWritten{tag: tag, seq: seq, since: now}
 }
 
-// The marks of a pending own line that a listing passed over (markOver):
-// ownOver, since the last full listing; ownOverNow, this full listing,
-// which its end makes the new ownOver, as rowOver and rowOverNow are for a
-// seen row (lister.endCopies).
+// The marks of a pending own line that a listing passed over, or whose
+// placeholder it refused past S4-11's budget (markOver): ownOver, since the
+// last full listing; ownOverNow, this full listing, which its end makes the
+// new ownOver, as rowOver and rowOverNow are for a seen row
+// (lister.endCopies).
 const (
 	ownOver uint8 = 1 << iota
 	ownOverNow
@@ -268,11 +271,13 @@ func (o *ownSession) markUnsaved(k uint32) {
 
 // markOver marks, for a listing that passed over past S4-10's share a file
 // of log/ that could hold the segment of object id id (lister.passOver),
-// the pending line of the current tag of that object id, if the record
-// holds one, ownOver, and ownOverNow too at a full listing (full): its
-// segment has no seen row for rowOver to mark, so without it a whole
-// listing would give its number up while a copy of its segment stands in
-// the folder (the plan's S5-5; finding C5-1 of the check of its draft 5).
+// or refused past S4-11's budget a placeholder of that segment's name
+// (lister.refuse; the main Claude session's decision J96, point 3), the
+// pending line of the current tag of that object id, if the record holds
+// one, ownOver, and ownOverNow too at a full listing (full): its segment
+// has no seen row for rowOver to mark, so without it a whole listing would
+// give its number up while a copy of its segment stands in the folder (the
+// plan's S5-5; finding C5-1 of the check of its draft 5).
 func (o *ownSession) markOver(id wire.ObjectID, full bool) {
 	if !slices.ContainsFunc(o.pending(), func(p ownPending) bool { return p.id == id }) {
 		return
@@ -495,13 +500,14 @@ func freshTag(src *seal.Source, inUse [][16]byte) ([16]byte, error) {
 // of log/ was listed whole, the listing can be taken for the real folder
 // (listingDoubtful) and no place that could hold its segment by the
 // sentinel's rule D1 remains (linePlace), Open's own listing having applied
-// S4-10's share, past which passOver marks the line (markOver); otherwise
-// it stays pending, with no time limit, and waits from Open's time
-// (waitSince; Status.Waiting.Own, S5-33). A line published whose segment
-// the view does not hold joins the session's written segments, which Commit
-// waits for (S5-24). Then own/chain is repaired from the latest published
-// line, read forward (repairChain). What it resolved or repaired is saved,
-// each shard and then own/chain (saveOwn): a save that fails is recorded
+// S4-10's share and S4-11's budget, past which passOver, and refuse for a
+// placeholder of its name, mark the line (markOver); otherwise it stays
+// pending, with no time limit, and waits from Open's time (waitSince;
+// Status.Waiting.Own, S5-33). A line published whose segment the view does
+// not hold joins the session's written segments, which Commit waits for
+// (S5-24). Then own/chain is repaired from the latest published line, read
+// forward (repairChain). What it resolved or repaired is saved, each shard
+// and then own/chain (saveOwn): a save that fails is recorded
 // (Status.LastStateWriteFailure) and Open goes on, the record holding it as
 // resolved, so that the next commit saves it again first, before it waits
 // or writes anything, or Close does (S5-28; the plan's question P-27;
@@ -559,10 +565,12 @@ func (v *Vault) resolveAtOpen(ctx context.Context, facts *keyFacts) error {
 // A line is abandoned, its number given up, only when that listing ended
 // whole, held no file of it and no place that could hold it, no other
 // place that could hold it remains by the sentinel's rule D1 (linePlace),
-// a file passed over past S4-10's share in another shard folder among
-// them (markOver; C5-1), and the listing can be taken for the real folder
-// (listingDoubtful), which the plan's sub-step 4 makes sure of before this
-// step by its refusals (step 3). Otherwise the line stays pending, with no
+// a file passed over past S4-10's share in another shard folder, or a
+// placeholder of its name refused there past S4-11's budget, among them
+// (markOver; C5-1; the main Claude session's decision J96, point 3), and
+// the listing can be taken for the real folder (listingDoubtful), which
+// the plan's sub-step 4 makes sure of before this step by its refusals
+// (step 3). Otherwise the line stays pending, with no
 // time limit and no fresh tag, and Commit fails, writing nothing, with an
 // error of class wire.Waiting that names the line's tag and number and
 // wraps the listing's error when its shard folder could not be listed
@@ -676,16 +684,17 @@ func (v *Vault) foundBySession(id wire.ObjectID) bool {
 
 // linePlace reports whether a place that could hold the segment of object
 // id id remains by the sentinel's rule D1, as the session's listings left
-// what they know (lister.verdict's places): a file of log/ passed over
-// past S4-10's share that could hold it (markOver); a file under another
-// name, not ready, whose file name begins with its object id, or a visible
-// placeholder of its name, not ready or refused (places.named); or a shard
-// folder of log/ that cannot be listed now whose name begins with its
-// shard name and is not it (lister.foldersOut). With ownFolder, at Open,
-// the places in its own shard folder of log/ are taken from the session
-// too: its file at its correct name not delivered or not ready
-// (lister.ownArriving); without, in a commit's step 6, whose own listing
-// of that folder is newer, its entries in that folder are not read.
+// what they know (lister.verdict's places): a file of log/ passed over past
+// S4-10's share that could hold it, or a placeholder of its name refused
+// past S4-11's budget (markOver); a file under another name, not ready,
+// whose file name begins with its object id, or a visible placeholder of
+// its name, not ready or refused (places.named); or a shard folder of log/
+// that cannot be listed now whose name begins with its shard name and is
+// not it (lister.foldersOut). With ownFolder, at Open, the places in its
+// own shard folder of log/ are taken from the session too: its file at its
+// correct name not delivered or not ready (lister.ownArriving); without, in
+// a commit's step 6, whose own listing of that folder is newer, its entries
+// in that folder are not read.
 func (v *Vault) linePlace(id wire.ObjectID, ownFolder bool) bool {
 	if v.ss.own.over[id] != 0 {
 		return true

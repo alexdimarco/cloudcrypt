@@ -2843,7 +2843,9 @@ func (l *lister) passOver(rel string, claimed wire.ObjectID, fits bool) {
 // known (id), past it (F-162), for as long as the row by name is kept
 // (listSession.refer). A refusal that rests on the keys held
 // (segNotAuthentic) is read again once they change (M2-D52). Past the
-// budget of S4-11 it is kept nowhere, and counted (overflow).
+// budget of S4-11 it is kept nowhere, and counted (overflow); a misnamed
+// file that is then a placeholder of a pending own line's segment name
+// (placeholderOf) marks that line, as passOver marks one (markOver).
 func (l *lister) refuse(rel string, sig fileSig, claimed wire.ObjectID, fits bool, id *wire.ObjectID, c segClass) {
 	cur, keys := l.ls.epoch, l.ls.keys
 	l.ls.dropArriving(rel)
@@ -2860,6 +2862,23 @@ func (l *lister) refuse(rel string, sig fileSig, claimed wire.ObjectID, fits boo
 	}
 	if !l.ls.putMisRefused(rel, r) {
 		l.overflow(c, [16]byte{})
+		// Within the budget, the sentinel's rule D1 counts a refused file
+		// under another name as a place only when it is a placeholder of a
+		// segment's name (addRefused, namedOut). Past it, such a placeholder
+		// of a pending own line of the current tag marks that line until the
+		// next full listing, as passOver marks one for a file passed over
+		// past S4-10's share, so that no whole listing gives the line's
+		// number up while the placeholder stands (the slice 5 plan's S5-5,
+		// rule D1 as the main Claude session's decision J90 reads it). Never
+		// by the object id that begins the name (idPrefix), since a file that
+		// reads whole with other bytes is no place by that rule, and never a
+		// seen row's mark (rowOver), since a seen row's placeholder past the
+		// budget counts as missing (decision E2 of 2026-12-14) (decision J96
+		// of 2026-12-30, point 3, on finding B1-10 (1) of pass (B) of the
+		// plan's sub-step 3 and findings J95-2 and J95-9).
+		if held, ok := placeholderOf(rel); ok {
+			l.v.ss.own.markOver(held, l.full)
+		}
 		return
 	}
 	l.addRefused(rel)
