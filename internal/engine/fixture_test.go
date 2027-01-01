@@ -581,6 +581,7 @@ var _ interface {
 	store.LayoutChecker
 	store.ShardTimer
 	store.BatchLister
+	store.HiddenLister
 } = (*recordingFolder)(nil)
 
 func newRecordingFolder(f *store.Folder) *recordingFolder {
@@ -636,9 +637,7 @@ func (r *recordingFolder) ListEachHidden(ctx context.Context, kind store.Kind, s
 // listing that names hidden files too never goes past what the test store
 // does (decision J99, point 4; finding H-2).
 func innerListEach(ctx context.Context, s store.BatchLister, kind store.Kind, shard string, fn func([]store.Item) error, hidden func(string) error) error {
-	if h, ok := s.(interface {
-		ListEachHidden(context.Context, store.Kind, string, func([]store.Item) error, func(string) error) error
-	}); ok && hidden != nil {
+	if h, ok := s.(store.HiddenLister); ok && hidden != nil {
 		return h.ListEachHidden(ctx, kind, shard, fn, hidden)
 	}
 	return s.ListEach(ctx, kind, shard, fn)

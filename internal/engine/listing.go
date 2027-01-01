@@ -2057,6 +2057,21 @@ func (e *listFailure) Unwrap() error { return e.err }
 // files costs time, not memory (the plan's R8), and otherwise with List.
 // An error of fn comes back wrapped in a listFailure.
 func (l *lister) listEach(kind store.Kind, shard string, fn func(store.Item) error) error {
+	return l.listEachWith(kind, shard, fn, nil)
+}
+
+// listEachWith is listEach that also gives hidden, when it is set and the
+// store names hidden files (store.HiddenLister), the name, relative to the
+// kind's folder as an Item is named, of each regular file whose name begins
+// with "." that the listing meets, which no reader considers as a vault
+// object (F-016, F-017) and which the store neither opens nor sizes; a
+// store without it names none. The listings of log/'s segments and a
+// commit's own listing of a shard folder of log/ give it (hiddenOwn,
+// Vault.listLine), so that a hidden placeholder of one of this device's own
+// segments counts as a place that could hold it (the owner's answer to the
+// slice 5 plan's question P-35, its addition, decision J98; decision J99 of
+// 2026-12-31, point 3).
+func (l *lister) listEachWith(kind store.Kind, shard string, fn func(store.Item) error, hidden func(name string)) error {
 	each := func(items []store.Item) error {
 		for _, it := range items {
 			if err := fn(it); err != nil {
@@ -2064,6 +2079,12 @@ func (l *lister) listEach(kind store.Kind, shard string, fn func(store.Item) err
 			}
 		}
 		return nil
+	}
+	if hl, ok := l.s.(store.HiddenLister); ok && hidden != nil {
+		return hl.ListEachHidden(l.ctx, kind, shard, each, func(name string) error {
+			hidden(name)
+			return nil
+		})
 	}
 	if bl, ok := l.s.(store.BatchLister); ok {
 		return bl.ListEach(l.ctx, kind, shard, each)
@@ -2180,13 +2201,18 @@ func (l *lister) dropGone(surveyed func(shard string) bool) {
 // before the failure staying handled. When stick is set, what the folder's
 // last listing counted past that budget, the files that no row keeps are
 // left unread, a new one among them, and counted as stick counted them
-// (folderListing.stick; S4-11's rule as written).
+// (folderListing.stick; S4-11's rule as written). Of log/, the names of its
+// hidden files go to hiddenOwn as the store gives them (listEachWith),
+// never through handle, so that S4-10's share, S4-11's budget and stick do
+// not apply to them.
 func (l *lister) listShard(kind store.Kind, shard string, far bool, stick *shardOver) (failed, err error) {
 	handle := l.segment
+	var hidden func(string)
 	var before *shardOver
 	if kind == store.KindPack {
 		handle = l.pack
 	} else {
+		hidden = l.hiddenOwn
 		// What the last listing of this shard folder counted past the
 		// budget of S4-11 is counted again from its files, but for those
 		// left unread (stick); and its files are classed again, those of
@@ -2208,7 +2234,7 @@ func (l *lister) listShard(kind store.Kind, shard string, far bool, stick *shard
 			delete(l.ls.recheck, shard)
 		}
 	}
-	failed = l.listEach(kind, shard, handle)
+	failed = l.listEachWith(kind, shard, handle, hidden)
 	l.stick = false
 	var lf *listFailure
 	switch {
@@ -2962,6 +2988,28 @@ func (l *lister) refuse(rel string, sig fileSig, claimed wire.ObjectID, fits boo
 		return
 	}
 	l.addRefused(rel)
+}
+
+// hiddenOwn handles the name, relative to log/, of a regular file of log/
+// whose name begins with ".", which no reader considers (F-016, F-017) and
+// which the store names without reading it (store.HiddenLister): a hidden
+// placeholder of the segment name of one of this device's own segments, a
+// pending line of the current tag or a segment of ownSession.written,
+// ".<hash32>.ccj.icloud" as iCloud leaves a file it keeps only online
+// [recall, as docs/sync-root-markers.md marks it], marks that segment until
+// the next full listing that reads the folder whole (ownSession.markOver),
+// as a visible placeholder past S4-11's budget marks it (the owner's answer
+// to the slice 5 plan's question P-35, its addition, decision J98; the main
+// Claude session's decision J99 of 2026-12-31, point 3). It never marks by
+// the object id a hidden name begins with (idPrefix), never marks a seen
+// row, whose hidden stub counts as missing by decision E2 of 2026-12-14,
+// and keeps nothing of any other name, so a folder flooded with hidden
+// names costs a parse each and no memory.
+func (l *lister) hiddenOwn(name string) {
+	rel := "log/" + name
+	if id, ok := hiddenPlaceholderOf(rel); ok {
+		l.v.ss.own.markOver(id, l.full, shardOf(rel))
+	}
 }
 
 // markUnread marks, for the name rel of log/ that the listing leaves

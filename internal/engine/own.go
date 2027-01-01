@@ -69,9 +69,10 @@ import (
 // passes over past S4-10's share (the plan's S5-5, finding C5-1 of the
 // check of its draft 5), a placeholder of the segment's name it refuses
 // past S4-11's budget (decision J96, point 3), a name that a stuck folder
-// leaves unread, and a name too long to record, each kept until the next
-// full listing that reads its folder whole (the owner's answer to the
-// plan's question P-37, decision J98, as decision J99 builds it).
+// leaves unread, a name too long to record, and a hidden placeholder of
+// the segment's name, each kept until the next full listing that reads its
+// folder whole (the owner's answers to the plan's questions P-37 and P-35's
+// addition, decision J98, as decision J99 builds them).
 //
 // Once a commit's segment is in the folder, its PutNew having succeeded,
 // the record holds its line as published and own/chain at the next
@@ -366,9 +367,11 @@ func (o *ownSession) markUnsaved(k uint32) {
 // listing passes over past S4-10's share (lister.passOver; the plan's
 // S5-5, finding C5-1 of the check of its draft 5), for a placeholder of
 // that segment's name that it refuses past S4-11's budget (lister.refuse;
-// the main Claude session's decision J96, point 3), and for a name that it
+// the main Claude session's decision J96, point 3), for a name that it
 // leaves unread in a stuck folder or cannot record (lister.markUnread; the
-// owner's answer to the plan's question P-37, decision J98; decision J99).
+// owner's answer to the plan's question P-37, decision J98; decision J99),
+// and for a hidden placeholder of that segment's name, which the store
+// names to it (lister.hiddenOwn; the owner's answer to P-35's addition).
 // Such a segment has no seen row for rowOver to mark, so without it a
 // whole listing would give a pending line's number up while a copy of its
 // segment stands in the folder, and a wait for a written segment would end
@@ -847,7 +850,8 @@ func (v *Vault) foundBySession(id wire.ObjectID) bool {
 // of log/ that a listing left unread or unrecorded and that could hold it,
 // a file passed over past S4-10's share, a placeholder of its name refused
 // past S4-11's budget, a name a stuck folder left unread or one too long
-// to record (markOver; ownSession.marked); a shard folder of log/ past the
+// to record, or a hidden placeholder of its name (markOver;
+// ownSession.marked); a shard folder of log/ past the
 // budget of folders whose name begins with its shard name and that changed
 // since the last full listing, which no listing since has read
 // (listSession.farDoubt); a file under another name, not ready, whose file
@@ -897,12 +901,22 @@ func (v *Vault) linePlace(id wire.ObjectID, ownFolder bool) bool {
 // file of either kind that cannot be read now; and the store's error when
 // it could not list the folder whole. A file listed past the segment cap
 // is not read and is no place but as a placeholder (F-007); one gone since
-// the listing is none. The session's end, or ctx's, ends it between two
-// files with its error.
+// the listing is none. A hidden placeholder of the segment's name,
+// ".<name>.icloud" as iCloud leaves it, which the store names without
+// reading it (store.HiddenLister), is a place too (the owner's answer to the
+// plan's question P-35, its addition, decision J98; the main Claude
+// session's decision J99 of 2026-12-31, point 3); any other hidden name is
+// none. The session's end, or ctx's, ends it between two files with its
+// error.
 func (v *Vault) listLine(ctx context.Context, id wire.ObjectID) (found, place bool, err error) {
 	l := &lister{ctx: ctx, v: v, s: v.s}
 	correct, prefix := format.SegmentPath(id), id.String()
-	err = l.listEach(store.KindSegment, id.Shard(), func(it store.Item) error {
+	hidden := func(name string) {
+		if held, ok := hiddenPlaceholderOf("log/" + name); ok && held == id {
+			place = true
+		}
+	}
+	err = l.listEachWith(store.KindSegment, id.Shard(), func(it store.Item) error {
 		if err := v.ended(ctx); err != nil {
 			return err
 		}
@@ -940,7 +954,7 @@ func (v *Vault) listLine(ctx context.Context, id wire.ObjectID) (found, place bo
 			place = true
 		}
 		return nil
-	})
+	}, hidden)
 	var lf *listFailure
 	if errors.As(err, &lf) {
 		return false, false, lf.err

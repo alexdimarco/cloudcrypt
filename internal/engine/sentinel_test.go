@@ -515,7 +515,11 @@ func sentinelIDs(n int) []wire.ObjectID {
 //     a sync client's visible placeholder of its name that the listing
 //     refuses past S4-11's budget, which marks no seen row (the main Claude
 //     session's decision J96 of 2026-12-30, point 3; finding C-C-3 of the
-//     reviews of its build);
+//     reviews of its build); and so is a seen segment's file replaced by
+//     iCloud's hidden stub of its name, which the listing names
+//     (store.HiddenLister) and counts as a place of this device's own
+//     segments alone (decision E2, kept by the main Claude session's
+//     decision J99 of 2026-12-31, point 5);
 //   - a segment admitted from a copy whose identification the listing
 //     keeps, the copy then removed, is report-only at once (the check's
 //     finding copy-admission-delays-deletion);
@@ -575,7 +579,9 @@ func sentinelIDs(n int) []wire.ObjectID {
 // alone, not the provisional one (the case of refreshes that stop between
 // the two fails); or let a placeholder that the listing refuses past S4-11's
 // budget mark the seen row of its name, as passOver marks one for a file it
-// passes over (the case of a placeholder past the budget fails).
+// passes over (the case of a placeholder past the budget fails); or let a
+// hidden placeholder of a seen segment's name mark its row (the case of its
+// hidden stub fails).
 func TestSentinelMissingSeenSegment(t *testing.T) {
 	t.Run("removal, copies, return and an arrival", missingRemovalCopiesArrival)
 	for _, past := range []bool{false, true} {
@@ -602,6 +608,7 @@ func TestSentinelMissingSeenSegment(t *testing.T) {
 	t.Run("a copy renamed without its object id (a cost)", missingCopyWithoutID)
 	t.Run("a file in another shard's folder, that folder renamed (a cost)", missingMisplacedInRenamedFolder)
 	t.Run("a placeholder of its name past S4-11's budget (a cost)", missingPlaceholderPastBudget)
+	t.Run("its hidden stub, which marks no seen row (a cost)", missingHiddenStub)
 	t.Run("a segment admitted from a copy, the copy removed", missingAdmittedFromCopy)
 	t.Run("a segment admitted from a listing that failed part way, its file removed", missingAdmittedInPartialListing)
 	t.Run("a refresh whose listing of packs fails once the verdict is judged", func(t *testing.T) { missingVerdictBeforeFailure(t, false) })
@@ -1214,6 +1221,26 @@ func missingPlaceholderPastBudget(t *testing.T) {
 		t.Fatalf("setup: the refresh counts %d files past S4-11's budget and keeps %d rows; want the placeholder past it, no row kept", over, rows)
 	}
 	x.outcome("a seen segment's file replaced by a placeholder of its name past S4-11's budget", event, true, 1)
+}
+
+// missingHiddenStub is the case of a seen segment whose file is replaced
+// by iCloud's hidden stub of its name, ".<name>.icloud": the listing names
+// it (store.HiddenLister), but a hidden placeholder is a place only of this
+// device's own segments, a pending line or a segment of the session that
+// the view does not hold (the owner's answer to the slice 5 plan's question
+// P-35, its addition, decision J98), never of a seen row, so the segment is
+// missing at once, as decision E2 of 2026-12-14 reads it, which the main
+// Claude session's decision J99 of 2026-12-31, point 5, keeps (finding H-7
+// of the adversarial check of that answer).
+func missingHiddenStub(t *testing.T) {
+	x := newSentFix(t, "hidden stub", nil)
+	removeFile(t, x.root, "log/"+x.file(0))
+	plantFile(t, x.root, "log/"+x.shard+"/."+x.ids[0].String()+".ccj.icloud", []byte("iCloud's stub, a small property list"))
+	x.bumpFolder(x.shard)
+	x.clock.Advance(time.Minute)
+	event := x.clock.Now()
+	mustRefresh(t, x.v)
+	x.outcome("a seen segment's file replaced by its hidden stub", event, true, 1)
 }
 
 // missingAdmittedFromCopy: a segment Y of another device arrives as a sync

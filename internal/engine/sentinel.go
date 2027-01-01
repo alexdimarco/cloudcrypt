@@ -60,9 +60,14 @@ import (
 // The name hints only grant the wait, and fail closed: a copy renamed to a
 // name without its object id, a file moved into another shard's folder, a
 // placeholder past the budget of S4-11, and a placeholder whose name begins
-// with ".", which no listing gives the engine (F-017), iCloud's own stub
-// among them, count as missing (the dated notes beside F-222 and beside the
-// plan's sub-step 8; the main Claude session's decision E2 of 2026-12-14).
+// with ".", iCloud's own stub among them, count as missing (the dated notes
+// beside F-222 and beside the plan's sub-step 8; the main Claude session's
+// decision E2 of 2026-12-14). A listing now names a hidden file
+// (store.HiddenLister), but counts a hidden placeholder as a place only for
+// this device's own segments (lister.hiddenOwn; the owner's answer to the
+// slice 5 plan's question P-35, its addition, decision J98), so for a seen
+// row the residual stands by decision E2 alone, which the main Claude
+// session's decision J99 of 2026-12-31, point 5, keeps.
 //
 // While a listing goes, each shard folder of log/ that it lists whole, or
 // finds gone, is folded (lister.foldShard): a row of it that the same rule
@@ -932,10 +937,12 @@ func idPrefix(rel string) (wire.ObjectID, bool) {
 // that renames the file, "<name>.icloud", with or without a leading "."
 // (the main Claude session's decision D1). iCloud's own stub is the hidden
 // form (docs/sync-root-markers.md, iCloud Drive on macOS: "a hidden stub
-// whose name ends in .icloud" [recall, as that file marks it]), and a
-// listing never gives the engine a name that begins with "." (F-016, F-017;
-// store.Store.List), so only the visible form, which is not known to be
-// iCloud's, reaches it: a residual (decision E2 of 2026-12-14).
+// whose name ends in .icloud" [recall, as that file marks it]). The store
+// gives a listing no name that begins with "." as an Item (F-016, F-017;
+// store.Store.List), so a seen row is judged on the visible form alone,
+// which is not known to be iCloud's: a residual that decision E2 of
+// 2026-12-14 keeps. The hidden form reaches the engine only through
+// store.HiddenLister, for this device's own segments (hiddenPlaceholderOf).
 func placeholderOf(rel string) (wire.ObjectID, bool) {
 	base := rel[strings.LastIndexByte(rel, '/')+1:]
 	inner, ok := strings.CutSuffix(strings.TrimPrefix(base, "."), ".icloud")
@@ -947,4 +954,17 @@ func placeholderOf(rel string) (wire.ObjectID, bool) {
 		return wire.ObjectID{}, false
 	}
 	return wire.ParseHash32(hash)
+}
+
+// hiddenPlaceholderOf is placeholderOf for a hidden name alone: the object
+// id of the segment whose file name the file name of rel wraps as
+// ".<name>.icloud", iCloud's own stub of a file it keeps only online
+// [recall, as docs/sync-root-markers.md marks it], which a listing meets
+// only through store.HiddenLister (lister.hiddenOwn, Vault.listLine; the
+// owner's answer to the slice 5 plan's question P-35, its addition).
+func hiddenPlaceholderOf(rel string) (wire.ObjectID, bool) {
+	if !strings.HasPrefix(rel[strings.LastIndexByte(rel, '/')+1:], ".") {
+		return wire.ObjectID{}, false
+	}
+	return placeholderOf(rel)
 }
