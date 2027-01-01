@@ -55,7 +55,7 @@ func statusNormal(st Status) Status {
 		}
 	}
 	w := &st.Waiting
-	for _, c := range []*WaitCount{&w.NotDelivered, &w.ForKey, &w.RetiredKey, &w.Withheld, &w.DataMissing} {
+	for _, c := range []*WaitCount{&w.NotDelivered, &w.ForKey, &w.RetiredKey, &w.Withheld, &w.DataMissing, &w.Own} {
 		utc(&c.Oldest)
 	}
 	for i := range st.MissingData {
@@ -175,8 +175,14 @@ func stopReasons(st Status) []StopReason {
 // its first sight where a grace of 24 hours applies (Limits.Grace; F-188,
 // F-222, F-223, F-233, design 5.7): Locked, by its three reasons; ReportOnly
 // with its Segments, More and OtherVault; OlderVault; NeedsNewer by its
-// three states; NewerFiles, warn-only, with no stop; Stops; the five kinds
-// of Waiting; MissingData; SetAside; Conflicts and LosingFolders, which
+// three states; NewerFiles, warn-only, with no stop; Stops; the six kinds
+// of Waiting, Own among them, this device's own segments that Commit waits
+// for (the slice 5 plan's S5-33): a pending own line that no listing
+// resolves, counted from the commit that first found it so and past the
+// grace as well, since it waits with no time limit, and a segment of the
+// session in the vault folder that the view does not hold, counted until
+// the grace, when its wait ends; MissingData; SetAside; Conflicts and
+// LosingFolders, which
 // Status counts once for each published view, by the first Status that
 // reads it, through tree's count (Snapshot.ConflictCounts), a new view
 // counting again; OrphansReleasedUnread; SupersededKeyFiles;
@@ -223,7 +229,9 @@ func stopReasons(st Status) []StopReason {
 // each); or leave Merged as it was after a refresh, or a plan, that fails
 // before it lists log/ (the same case fails, in its sub-case of a failed
 // reading of keys/); or count a view's conflicts at each Status call (the
-// case of conflicts fails, at the same view's counts changed by hand).
+// case of conflicts fails, at the same view's counts changed by hand); or
+// count a segment of the session in Waiting.Own past Limits.Grace, when its
+// wait has ended (the case of own segments Commit waits for fails).
 func TestStatusFacts(t *testing.T) {
 	cases := []statusCase{
 		{"a vault merged whole", []string{"Merged"}, statusMergedWhole},
@@ -255,6 +263,7 @@ func TestStatusFacts(t *testing.T) {
 		{"a seen segment the tree does not hold", []string{"Merged", "ReportOnly.Segments"}, statusUnmergedRow},
 		{"keys/ or log/ stood in for", []string{"Merged", "Stops"}, statusStoodIn},
 		{"what else Merged counts as waiting", []string{"Merged"}, statusMergedWaiting},
+		{"own segments Commit waits for", []string{"Waiting.Own"}, statusOwnWaits},
 	}
 
 	facts := statusFacts()
@@ -1223,4 +1232,62 @@ func statusMergedWaiting(t *testing.T, seen *statusSeen) {
 		x.at(2 * x.o.Limits.FullListing)
 		wantStatus(t, "at a full listing that lists it", "Merged", seen.take(x.v).Merged, true)
 	})
+}
+
+// statusOwnWaits is the case of Waiting.Own, this device's own segments
+// that Commit waits for (the slice 5 plan's S5-33), each a session that
+// commits at sequence 1 and then the batch of the node {0x0c, 2} at 2, its
+// line's shard folder of log/ then unlistable, so that no listing settles
+// it: with that commit's PutNew failing before it wrote, its pending line,
+// which the next commit's step 6 cannot resolve (S5-5), is counted from
+// that commit, at 23 and at 24 hours too, past the grace, since it waits
+// with no time limit; and with that commit's seen save failing after its
+// PutNew, its segment, in the vault folder and not in the view (S5-24), is
+// counted from that commit until 24 hours, when its wait ends.
+func statusOwnWaits(t *testing.T, seen *statusSeen) {
+	for _, written := range []bool{false, true} {
+		x := newCrashFixture(t, fmt.Sprintf("status own waits, written %v", written))
+		seen.planted("keys/"+x.n1, format.SegmentPath(x.r1.Segment))
+		var since time.Time
+		if written {
+			x.failAfterPut("SaveSeenShard")
+			if _, err := commitNow(t, x.v, x.clock, &Batch{Ops: []Op{crashOp(2)}}); !errors.Is(err, errInjected) {
+				t.Fatalf("setup: the commit whose seen save fails gives %v", err)
+			}
+			since = x.clock.Now()
+			x.fd.failCalls(nil)
+			x.s.failAfterCalls(nil)
+		} else {
+			x.s.failCalls(func(c storeCall) error {
+				if c.Method == "PutNew" && c.Kind == store.KindSegment {
+					return errInjected
+				}
+				return nil
+			})
+			if _, err := commitNow(t, x.v, x.clock, &Batch{Ops: []Op{crashOp(2)}}); !errors.Is(err, errInjected) {
+				t.Fatalf("setup: the commit whose PutNew fails gives %v", err)
+			}
+		}
+		line := ownLineRead(t, x.o.StateRoot, x.tv.ID, x.r1.Tag, 2)
+		id := wire.ObjectID(line.ObjectID())
+		seen.planted(format.SegmentPath(id))
+		x.unlistable(id.Shard())
+		if _, err := commitNow(t, x.v, x.clock, &Batch{Ops: []Op{crashOp(3)}}); !errors.Is(err, wire.Waiting) {
+			t.Fatalf("setup: the commit with the shard folder unlistable gives %v; want an error of class wire.Waiting", err)
+		}
+		if !written {
+			since = x.clock.Now()
+		}
+		kind := map[bool]string{false: "a pending line", true: "a segment of the session"}[written]
+		wantStatus(t, kind+", at once", "Waiting.Own", seen.take(x.v).Waiting.Own, WaitCount{Count: 1, Oldest: since.UTC()})
+		x.clock.Set(since.Add(23 * time.Hour))
+		wantStatus(t, kind+", 23 hours on", "Waiting.Own", seen.take(x.v).Waiting.Own, WaitCount{Count: 1, Oldest: since.UTC()})
+		x.clock.Set(since.Add(24 * time.Hour))
+		want := WaitCount{Count: 1, Oldest: since.UTC(), PastGrace: 1}
+		if written {
+			want = WaitCount{}
+		}
+		wantStatus(t, kind+", 24 hours on", "Waiting.Own", seen.take(x.v).Waiting.Own, want)
+		x.s.failCalls(nil)
+	}
 }

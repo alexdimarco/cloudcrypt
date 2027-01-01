@@ -16,13 +16,15 @@
 // A pack (section 5) is written chunk by chunk by a PackBuilder and read
 // whole by OpenPack, or one chunk at a time by OpenPackFrame;
 // OpenPackFooter checks a whole pack but its frames, for verified dedup
-// (F-096). A segment (section 6) is written by EncodeSegment and read whole
-// by OpenSegment, all or nothing; OpenSegmentChain also gives the chain
-// fields of a segment held for an unknown must-understand item (F-036), for
-// the acceptance filter. Its records (section 7) are encoded by
-// EncodeRecord and read back through Segment.Records. ReadPackHeader and
-// ReadSegmentHeader read a pack's or a segment's header from its first 42
-// bytes.
+// (F-096), and OpenPackFooterTail makes the same checks given only a pack's
+// first 42 bytes, its size and its tail, for the check that streams the
+// pack and never holds it whole. A segment (section 6) is written by
+// EncodeSegment and read whole by OpenSegment, all or nothing;
+// OpenSegmentChain also gives the chain fields of a segment held for an
+// unknown must-understand item (F-036), for the acceptance filter. Its
+// records (section 7) are encoded by EncodeRecord and read back through
+// Segment.Records. ReadPackHeader and ReadSegmentHeader read a pack's or a
+// segment's header from its first 42 bytes.
 // IdentifyPack and IdentifySegment check a file against its name before it
 // is decoded (F-161); KeyFilePath and ParseKeyFilePath write and read a key
 // file's name (F-015), as PackPath and SegmentPath write a pack's and a

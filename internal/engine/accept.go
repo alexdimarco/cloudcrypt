@@ -1088,10 +1088,7 @@ var keyStateFiles = []string{"anchors", "keyfiles"}
 func (v *Vault) stateRefusal() error {
 	var newer []string
 	for _, n := range v.ss.newer {
-		// The rebuildable files: timers, sentinel/xx, and sub-step 9's cache
-		// and history file, which a session never writes while they are of
-		// a newer schema (loadCache, openHistory; ported onto sub-step 9).
-		if n != "timers" && !strings.HasPrefix(n, "sentinel/") && n != cacheFile && n != historyFile {
+		if !rebuildableState(n) {
 			newer = append(newer, n)
 		}
 	}
@@ -1102,6 +1099,14 @@ func (v *Vault) stateRefusal() error {
 		return fmt.Errorf("engine: accepting the folder cannot rebuild %s of this device's state: %w", strings.Join(d.unknown, ", "), state.ErrDamaged)
 	}
 	return nil
+}
+
+// rebuildableState reports whether the state file name is a rebuildable
+// one, which S4-7 does not guard: timers, sentinel/xx, and sub-step 9's
+// cache and history file, which a session never writes while they are of
+// a newer schema (loadCache, openHistory; ported onto sub-step 9).
+func rebuildableState(name string) bool {
+	return name == "timers" || strings.HasPrefix(name, "sentinel/") || name == cacheFile || name == historyFile
 }
 
 // AcceptFolder accepts the folder as plan p showed it (design 7.7; the

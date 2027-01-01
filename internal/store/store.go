@@ -158,6 +158,27 @@ type BatchLister interface {
 	ListEach(ctx context.Context, kind Kind, shard string, fn func([]Item) error) error
 }
 
+// HiddenLister is an optional interface of a Store, beside BatchLister,
+// for a reader that counts a sync client's hidden stub of one of its own
+// files as a place that could hold it: iCloud's ".<name>.icloud" stub of a
+// segment it keeps only online [recall, as docs/sync-root-markers.md marks
+// it]. No reader considers a file whose name begins with "." as a vault
+// object (F-016, F-017), so it is never handed over as an Item; this
+// listing only names it.
+type HiddenLister interface {
+	// ListEachHidden is ListEach, and it also calls hidden with the name,
+	// as an Item is named ("<shard>/<name>", or "<name>" in keys/), of each
+	// regular file it reads whose name begins with "." and is a valid name
+	// after that dot, as the folder's read gives it: it never opens, stats
+	// or sizes such a file, and never hands it to fn. Folders, links, "."
+	// and "..", and names that are not valid after their dot are never
+	// handed over. An error from hidden stops the listing at once, and
+	// ListEachHidden returns that error as it is, as one from fn. With
+	// hidden nil it is ListEach. List, ListEach and Get do not change: Get
+	// still refuses such a name (ErrBadName).
+	ListEachHidden(ctx context.Context, kind Kind, shard string, fn func([]Item) error, hidden func(name string) error) error
+}
+
 // Errors the store returns. Callers test them with errors.Is.
 var (
 	// ErrNameTaken says that a file of the name PutNew was asked to create
@@ -170,6 +191,21 @@ var (
 	// supports neither a create-only rename nor a hard link, so this build
 	// refuses to write to it; reading continues (F-157).
 	ErrCreateOnlyUnsupported = errors.New("This folder's file system cannot make create-only writes")
+
+	// ErrNoSpace says that PutNew failed because the system gave an error
+	// for lack of space: ENOSPC or EDQUOT on Linux, macOS and the other
+	// Unix systems, ERROR_DISK_FULL, ERROR_HANDLE_DISK_FULL or
+	// ERROR_DISK_QUOTA_EXCEEDED on Windows.
+	// Folder's PutNew gives it for such a failure in any of its steps: the
+	// temporary file's creation, write, flush or rename, a folder it makes
+	// or the flush of that folder's parent, and the flush of the final
+	// folder after the rename, in an error that wraps the system's too. The
+	// engine reads it as "provider full" (M2 design 7.5, M2-D67). After the
+	// rename, when only the folder's flush failed (F-182), the file may
+	// already be at its final name, whole, so a caller keeps a segment's
+	// line pending until a listing finds the file, as after any PutNew
+	// error but ErrNameTaken (F-228).
+	ErrNoSpace = errors.New("the vault folder's disk or quota is full")
 
 	// ErrNotDelivered says that a file is too short for the bytes asked
 	// of it: it is empty, truncated or still arriving, and is retried later

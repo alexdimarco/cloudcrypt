@@ -135,6 +135,15 @@ type Options struct {
 	// a test reaches it with a few versions; nil gives the default (the
 	// revision of sub-step 11).
 	acceptCaps *acceptedBudget
+	// packTarget, splitTarget, splitRecords, splitEntries, verifiedBytes,
+	// retryChunks, inlineSourceMax, seenListMax and baseIDsMax lower the
+	// bounds of a commit of the same names (commitBounds; the slice 5 plan's
+	// 2.1), so that a test reaches each with a few files; 0 gives the
+	// default, the specification's or the plan's number
+	// (defaultCommitBounds).
+	packTarget, splitTarget, splitRecords, splitEntries int
+	verifiedBytes, retryChunks, inlineSourceMax         int
+	seenListMax, baseIDsMax                             int
 }
 
 // unicodeTables returns what the cache key records of the Unicode tables
@@ -415,8 +424,16 @@ type Vault struct {
 	lfacts   atomic.Pointer[listFacts]
 	keychain atomic.Pointer[KeychainItem]
 	// layout is set while the last refresh found an entry standing in the
-	// place of keys/, packs/ or log/ (StopLayout; F-198).
+	// place of keys/, packs/ or log/ (StopLayout; F-198), or a write of the
+	// vault folder gave store.ErrLayout since (noteWriteStop). wstops holds
+	// the stops that only a failed write sets, replaced whole under the
+	// gate (writeStops; the slice 5 plan's S5-13 and S5-18).
 	layout atomic.Bool
+	wstops atomic.Pointer[writeStops]
+	// ownWaits is what the session waits for of its own segments, which
+	// Status gives as Waiting.Own, published whole under the gate
+	// (publishOwnWaits; the slice 5 plan's S5-33).
+	ownWaits atomic.Pointer[ownWaitFacts]
 	// merged is Status.Merged: set as each listing ends, with the merges
 	// that end it (refreshFolder), from what it left; cleared when it fails,
 	// when a refresh or an acceptance's plan fails before its listing ends
@@ -514,6 +531,24 @@ func (v *Vault) KeyForKeychain() KeychainItem {
 // what it holds in memory.
 func (v *Vault) Snapshot() *Snapshot { return v.snap.Load() }
 
+// NewNodeID draws a node id for a node a batch creates (F-125), from
+// Options.Source, under the gate, so that ops of one batch, and of the
+// parts SplitBatch makes, can name it as their parent (M2R-29; the slice 5
+// plan's S5-2): a Source from seal.TestOnlySource is not safe for
+// concurrent use, so no draw may run beside a Commit's. It waits while a
+// Commit holds the gate: draw a batch's ids before committing it. Never
+// call it from an Op's Stable or Content, nor while holding a lock that
+// either needs: Commit calls both under the gate, a sync.Mutex, which the
+// same caller cannot take twice, so such a call never returns (the plan's
+// question P-2, as the main Claude session's decision J89 of 2026-12-30
+// answered it).
+//
+// Not built yet: it draws nothing, takes no lock and gives an error that
+// says so (the plan's sub-step 2).
+func (v *Vault) NewNodeID() (format.NodeID, error) {
+	return format.NodeID{}, notBuilt("NewNodeID")
+}
+
 // Close ends the session: later calls of the methods that take the gate
 // return ErrClosed. It closes this device's state of the vault and wipes
 // the keys the session held (design 5.3, best effort). It ends the session
@@ -557,6 +592,12 @@ func (v *Vault) Snapshot() *Snapshot { return v.snap.Load() }
 // cache [judgement]. Read, Content and MatchContent, which never take the
 // gate, give ErrClosed from the moment Close begins. A second Close does
 // nothing.
+//
+// Before the cache, Close saves the own lines and own/chain that the
+// session holds as resolved and has not saved, own state only, not while
+// S4-7 holds, a failed save recorded as Status.LastStateWriteFailure and
+// Close going on (saveOwn; the slice 5 plan's S5-11 and S5-28; the main
+// Claude session's decision J96 of 2026-12-30, point 1).
 func (v *Vault) Close() error {
 	v.shut.Store(true)
 	if v.end != nil {
@@ -580,6 +621,19 @@ func (v *Vault) Close() error {
 	if v.ss == nil {
 		return nil
 	}
+	// A refusal before a commit's first point, as a refresh that keeps
+	// failing, may have kept every commit of the session from saving what
+	// it holds unsaved, and a later Open would then give up the number of
+	// a segment that reached the folder, if the segment left the folder
+	// before that Open (decision J96, point 1, on finding J95-3 of the
+	// adversarial check of decision J95). A failed save is recorded, Close
+	// goes on, and its error holds the failure, as it holds a failed cache
+	// write's (decisions C8 and J97).
+	var oerr error
+	if v.stateHeld() == nil {
+		oerr = v.saveOwn(false)
+		v.noteFailure(oerr)
+	}
 	var cerr error
 	if now := v.o.Clock.Now(); v.cacheDue(now, true) {
 		cerr = v.writeCache(now)
@@ -592,7 +646,7 @@ func (v *Vault) Close() error {
 	// Only a failed read of the generation the cache on disk names asks for
 	// the removal (decisions G24, G31 and J52).
 	drop := v.cache.onDisk != nil && v.cache.onDisk.readFailed.Load()
-	errs := []error{cerr}
+	errs := []error{oerr, cerr}
 	for _, h := range stores {
 		errs = append(errs, h.close())
 	}
@@ -722,18 +776,20 @@ func (v *Vault) viewReportOnly() bool {
 }
 
 // publishView publishes the view of the tree t, report-only as
-// viewReportOnly says now.
+// viewReportOnly says now, with its reference to the session (the slice 5
+// plan's S5-31).
 func (v *Vault) publishView(t *tree.Snapshot) {
-	v.publish(&Snapshot{Snapshot: t, reportOnly: v.viewReportOnly()})
+	v.publish(&Snapshot{Snapshot: t, session: v, reportOnly: v.viewReportOnly()})
 }
 
 // publishPlaceholder publishes the placeholder of a rebuild during the
 // session (layout LR-13; the plan's 3.4, "Unpublish first"): an empty tree
 // over a store that holds no block, Rebuilding and report-only, whose
 // Entry waits, so that the views of the old tree go once M3 lets go of
-// them, and only the Builder is alive.
+// them, and only the Builder is alive. It too refers to the session (the
+// slice 5 plan's S5-31).
 func (v *Vault) publishPlaceholder() {
-	v.publish(&Snapshot{Snapshot: tree.Empty(placeholderStore{}), reportOnly: true, rebuilding: true})
+	v.publish(&Snapshot{Snapshot: tree.Empty(placeholderStore{}), session: v, reportOnly: true, rebuilding: true})
 }
 
 // publish makes s the session's view, given to the tests' seam when set.

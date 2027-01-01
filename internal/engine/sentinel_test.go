@@ -131,12 +131,15 @@ type sentFix struct {
 	n        int
 	// rebuild makes each restart's Open rebuild the tree (forceRebuild).
 	rebuild bool
+	// reached counts, by shard folder, the listings that partialStore cut
+	// short since its partial listing was last ended (endPartial).
+	reached map[string]int
 }
 
 // newSentFix returns the fixture, its session opened; edit, when set, is
 // given the options and the shard's name before the first Open.
 func newSentFix(t *testing.T, name string, edit func(*Options, string)) *sentFix {
-	x := &sentFix{t: t, lv: newListingVault(t, name), offline: map[string]bool{}, closed: map[string]bool{}, partial: map[string]bool{}}
+	x := &sentFix{t: t, lv: newListingVault(t, name), offline: map[string]bool{}, closed: map[string]bool{}, partial: map[string]bool{}, reached: map[string]int{}}
 	x.o, x.clock = testOptions(t, name)
 	f := newVaultFolder(t)
 	x.root = f.Root()
@@ -191,18 +194,29 @@ func newSentFix(t *testing.T, name string, edit func(*Options, string)) *sentFix
 }
 
 // partialStore hands one file of a shard folder marked partial over and
-// then fails, as a store whose listing breaks part way does.
+// then fails, as a store whose listing breaks part way does, counting each
+// listing that does so (sentFix.reached). Its ListEach is its
+// ListEachHidden with no hidden, so that a listing that names hidden files
+// too does what ListEach does, the partial listing handing over no hidden
+// name (the main Claude session's decision J99, point 4).
 type partialStore struct {
 	*recordingFolder
 	x *sentFix
 }
 
 func (p *partialStore) ListEach(ctx context.Context, kind store.Kind, shard string, fn func([]store.Item) error) error {
+	return p.ListEachHidden(ctx, kind, shard, fn, nil)
+}
+
+func (p *partialStore) ListEachHidden(ctx context.Context, kind store.Kind, shard string, fn func([]store.Item) error, hidden func(string) error) error {
 	p.x.mu.Lock()
 	part := kind == store.KindSegment && p.x.partial[shard]
+	if part {
+		p.x.reached[shard]++
+	}
 	p.x.mu.Unlock()
 	if !part {
-		return p.recordingFolder.ListEach(ctx, kind, shard, fn)
+		return p.recordingFolder.ListEachHidden(ctx, kind, shard, fn, hidden)
 	}
 	var first []store.Item
 	_ = p.recordingFolder.folder.ListEach(ctx, kind, shard, func(items []store.Item) error {
@@ -225,6 +239,24 @@ func (x *sentFix) set(m map[string]bool, name string, on bool) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	m[name] = on
+}
+
+// endPartial ends the partial listing of the shard folder shard and wants
+// a listing to have reached it while it was set, partialStore having cut
+// that listing short, so that a case of a listing that fails part way
+// cannot pass without one, as when a store method that the engine calls
+// goes past partialStore's own (the main Claude session's decision J99 of
+// 2026-12-31, point 4, on finding H-2 of the adversarial check of the
+// owner's answer to the slice 5 plan's question P-35, its addition).
+func (x *sentFix) endPartial(shard string) {
+	x.t.Helper()
+	x.mu.Lock()
+	n := x.reached[shard]
+	x.partial[shard], x.reached[shard] = false, 0
+	x.mu.Unlock()
+	if n == 0 {
+		x.t.Errorf("setup: no listing of the shard folder %q was cut short while its partial listing was set; want the case's partial listing reached", shard)
+	}
 }
 
 // file returns the name, relative to log/, of segment i's file at its
@@ -478,14 +510,26 @@ func sentinelIDs(n int) []wire.ObjectID {
 //     folder downloads, are report-only at once; and so are its two costs, a
 //     copy renamed by hand to a name without its object id while it
 //     downloads, and a seen segment whose only file sat in another shard's
-//     folder, that folder then renamed and unlistable;
+//     folder, that folder then renamed and unlistable; and so is the cost
+//     that decision E2 of 2026-12-14 adds, a seen segment's file replaced by
+//     a sync client's visible placeholder of its name that the listing
+//     refuses past S4-11's budget, which marks no seen row (the main Claude
+//     session's decision J96 of 2026-12-30, point 3; finding C-C-3 of the
+//     reviews of its build); and so is a seen segment's file replaced by
+//     iCloud's hidden stub of its name, which the listing names
+//     (store.HiddenLister) and counts as a place of this device's own
+//     segments alone (decision E2, kept by the main Claude session's
+//     decision J99 of 2026-12-31, point 5);
 //   - a segment admitted from a copy whose identification the listing
 //     keeps, the copy then removed, is report-only at once (the check's
 //     finding copy-admission-delays-deletion);
 //   - a segment admitted from its shard folder's listing that handed its
 //     file over and then failed, its file then removed, is report-only at
 //     once when the folder is next listed whole: what a listing that failed
-//     part way found counts for no later listing;
+//     part way found counts for no later listing; the case wants that
+//     partial listing reached (sentFix.endPartial), so that it cannot pass
+//     through a store method that goes past partialStore's (the main
+//     Claude session's decision J99 of 2026-12-31, point 4);
 //   - a refresh that fails once the verdict is judged, packs/ being
 //     unlistable or the save of a sentinel/xx file failing, shows the
 //     verdict in its view and in Status at once, not one refresh late, and
@@ -533,7 +577,11 @@ func sentinelIDs(n int) []wire.ObjectID {
 // sentinel's verdict holds the view report-only (every case that wants
 // report-only fails on Status.Stops); or list it from the judged verdict
 // alone, not the provisional one (the case of refreshes that stop between
-// the two fails).
+// the two fails); or let a placeholder that the listing refuses past S4-11's
+// budget mark the seen row of its name, as passOver marks one for a file it
+// passes over (the case of a placeholder past the budget fails); or let a
+// hidden placeholder of a seen segment's name mark its row (the case of its
+// hidden stub fails).
 func TestSentinelMissingSeenSegment(t *testing.T) {
 	t.Run("removal, copies, return and an arrival", missingRemovalCopiesArrival)
 	for _, past := range []bool{false, true} {
@@ -559,6 +607,8 @@ func TestSentinelMissingSeenSegment(t *testing.T) {
 	t.Run("a deletion while another row's copy downloads", missingDeletionOtherCopyDownloading)
 	t.Run("a copy renamed without its object id (a cost)", missingCopyWithoutID)
 	t.Run("a file in another shard's folder, that folder renamed (a cost)", missingMisplacedInRenamedFolder)
+	t.Run("a placeholder of its name past S4-11's budget (a cost)", missingPlaceholderPastBudget)
+	t.Run("its hidden stub, which marks no seen row (a cost)", missingHiddenStub)
 	t.Run("a segment admitted from a copy, the copy removed", missingAdmittedFromCopy)
 	t.Run("a segment admitted from a listing that failed part way, its file removed", missingAdmittedInPartialListing)
 	t.Run("a refresh whose listing of packs fails once the verdict is judged", func(t *testing.T) { missingVerdictBeforeFailure(t, false) })
@@ -1145,6 +1195,54 @@ func missingMisplacedInRenamedFolder(t *testing.T) {
 	x.outcome("a seen segment whose only file sat in another shard's folder, that folder renamed and unlistable", event, true, 4)
 }
 
+// missingPlaceholderPastBudget is the cost that the main Claude session's
+// decision E2 of 2026-12-14 adds to the narrow rule's: a sync client
+// replaces a seen segment's file with a visible placeholder of its name,
+// as in gracePlaceholder, while S4-11's budget of the rows of log/ has no
+// room (noRoom), so that the listing refuses the placeholder and keeps
+// nothing of it, and the segment is missing at once. For a placeholder it
+// refuses past the budget, the listing marks only a pending own line of
+// its name, never the seen row, where passOver marks the seen row of a
+// file it passes over past S4-10's share (the main Claude session's
+// decision J96 of 2026-12-30, point 3, and finding J95-9 of the
+// adversarial check of its decision J95).
+func missingPlaceholderPastBudget(t *testing.T) {
+	x := newSentFix(t, "placeholder past the budget", func(o *Options, _ string) { noRoom(o) })
+	removeFile(t, x.root, "log/"+x.file(0))
+	plantFile(t, x.root, "log/"+x.file(0)+".icloud", []byte("a placeholder's few bytes"))
+	x.bumpFolder(x.shard)
+	x.clock.Advance(time.Minute)
+	event := x.clock.Now()
+	mustRefresh(t, x.v)
+	x.v.gate.Lock()
+	rows := x.v.list.rows()
+	x.v.gate.Unlock()
+	if over := x.v.Status().Overflow.Segments; over == 0 || rows != 0 {
+		t.Fatalf("setup: the refresh counts %d files past S4-11's budget and keeps %d rows; want the placeholder past it, no row kept", over, rows)
+	}
+	x.outcome("a seen segment's file replaced by a placeholder of its name past S4-11's budget", event, true, 1)
+}
+
+// missingHiddenStub is the case of a seen segment whose file is replaced
+// by iCloud's hidden stub of its name, ".<name>.icloud": the listing names
+// it (store.HiddenLister), but a hidden placeholder is a place only of this
+// device's own segments, a pending line or a segment of the session that
+// the view does not hold (the owner's answer to the slice 5 plan's question
+// P-35, its addition, decision J98), never of a seen row, so the segment is
+// missing at once, as decision E2 of 2026-12-14 reads it, which the main
+// Claude session's decision J99 of 2026-12-31, point 5, keeps (finding H-7
+// of the adversarial check of that answer).
+func missingHiddenStub(t *testing.T) {
+	x := newSentFix(t, "hidden stub", nil)
+	removeFile(t, x.root, "log/"+x.file(0))
+	plantFile(t, x.root, "log/"+x.shard+"/."+x.ids[0].String()+".ccj.icloud", []byte("iCloud's stub, a small property list"))
+	x.bumpFolder(x.shard)
+	x.clock.Advance(time.Minute)
+	event := x.clock.Now()
+	mustRefresh(t, x.v)
+	x.outcome("a seen segment's file replaced by its hidden stub", event, true, 1)
+}
+
 // missingAdmittedFromCopy: a segment Y of another device arrives as a sync
 // client's conflict copy only, in its shard folder, and the listing admits
 // it from that copy, whose identification it keeps; the copy is then
@@ -1185,7 +1283,7 @@ func missingAdmittedInPartialListing(t *testing.T) {
 		t.Fatal("setup: Y was not admitted from the listing that failed part way")
 	}
 	x.report("Y admitted, its folder's listing failed part way", false, 0)
-	x.set(x.partial, sh, false)
+	x.endPartial(sh)
 	removeFile(t, x.root, rel)
 	x.bumpFolder(sh)
 	x.clock.Advance(time.Minute)
@@ -1281,6 +1379,10 @@ func missingVerdictBeforeFailure(t *testing.T, save bool) {
 //     within the minute after such an Open;
 //   - a file first seen in a listing that failed part way, or at a restart's
 //     Open, that later counts as a seen segment's file;
+//   - each of the cases above of a listing that fails part way wants that
+//     partial listing reached (sentFix.endPartial), so that none can pass
+//     through a store method that goes past partialStore's (the main
+//     Claude session's decision J99 of 2026-12-31, point 4);
 //   - a folder that cannot be listed while its files can be read by name, a
 //     file then deleted: report-only 24 hours after the folder's first
 //     failed listing, a restart no longer starting the clock (the main
@@ -1854,7 +1956,7 @@ func graceCopyHandedOverAtOpen(t *testing.T) {
 	x.set(x.partial, x.shard, true)
 	x.clock.Set(t0.Add(20 * time.Hour))
 	x.restart()
-	x.set(x.partial, x.shard, false)
+	x.endPartial(x.shard)
 	x.at(t0, 21*time.Hour)
 	x.outcome("a seen segment's copy under another name in its shard folder, handed over by an Open's listing that fails", t0, false, 3)
 }
@@ -1877,7 +1979,7 @@ func graceRenamedFolderHandedOverAtOpen(t *testing.T) {
 	x.set(x.partial, renamed, true)
 	x.clock.Set(t0.Add(20 * time.Hour))
 	x.restart()
-	x.set(x.partial, renamed, false)
+	x.endPartial(renamed)
 	x.at(t0, 21*time.Hour)
 	x.outcome("its file in a renamed shard folder, handed over by an Open's listing that fails", t0, false, 3)
 }
@@ -1895,7 +1997,7 @@ func graceWholeListingBeforeRetry(t *testing.T) {
 	x.set(x.partial, x.shard, true)
 	x.clock.Set(t0.Add(20 * time.Hour))
 	x.restart()
-	x.set(x.partial, x.shard, false)
+	x.endPartial(x.shard)
 	x.bumpFolder(x.shard)
 	x.at(t0, 20*time.Hour+30*time.Second)
 	x.outcome("a whole listing within the minute after an Open whose listing handed a file over and failed", t0, false, 3)
@@ -1928,7 +2030,7 @@ func graceFirstSeenThenSeen(t *testing.T, atOpen bool) {
 		x.set(x.partial, sh, true)
 		x.bumpFolder(sh)
 		x.at(t0, 23*time.Hour)
-		x.set(x.partial, sh, false)
+		x.endPartial(sh)
 	}
 	if _, ok := firstSeenOf(loadTimers(t, x.o.StateRoot, x.lv.tv.ID), "log/"+yname); !ok {
 		t.Fatal("setup: Y's file has no first-seen time of its own")

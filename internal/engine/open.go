@@ -1177,6 +1177,9 @@ func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha
 	v.list = newListSession(ss.timers, op.o.tableCaps().segBytes, op.o.timerShares(), ss.keyUse)
 	v.list.startOrphans(op.now, op.o.Limits)
 	v.sent = newSentinel(op.o, ss)
+	// A failure of the history file that the steps below record and go on
+	// past keeps Open from resolving the pending own lines (resolveAtOpen).
+	failure := v.failure.Load()
 	if err := v.repairSeenTags(op.ctx); err != nil {
 		v.abandon()
 		return nil, err
@@ -1206,6 +1209,7 @@ func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha
 	// J82 of 2026-12-27); startFirst makes one for a first sync over a
 	// cache of no segment.
 	v.startFirst()
+	listed := true
 	if _, err := v.refreshFolder(op.ctx, op.now, true, nil); err != nil {
 		// A tree built in one pass over a seen set that held a row, which
 		// met a failure of the history file, fails Open, as a failed rebuild
@@ -1215,6 +1219,22 @@ func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha
 			return nil, err
 		}
 		v.noteFailure(err)
+		listed = false
+	}
+	// Once the listing of log/ has ended, the current tag's pending own
+	// lines are resolved and own/chain is repaired, before Open publishes
+	// (resolveAtOpen; the slice 5 plan's 3.6, S5-5, S5-12 and S5-28). When
+	// Open goes on past a failure of the history file, recorded by the
+	// catch-up's steps, the listing's merges or a first sync's build
+	// rather than returned (decisions G7 and J80), or returned by the
+	// listing, nothing is resolved: the lines stay pending for the first
+	// commit's step 6, as the plan's 3.6 says [judgement: from the cache
+	// to the listing's end, Open records no other failure and goes on].
+	if listed && v.failure.Load() == failure {
+		if err := v.resolveAtOpen(op.ctx, &res.facts); err != nil {
+			v.abandon()
+			return nil, err
+		}
 	}
 	// A failure of the history file that the catch-up's steps or the
 	// listing's merges met leaves the rebuild it asks for to the first
@@ -1252,6 +1272,9 @@ func (op *opener) start(ss *sessionState, opened *format.OpenedKeyFile, sum [sha
 	}
 	v.publishView(v.tree)
 	v.publishKeys(res)
+	// What the session waits for of its own segments, as Open's resolution
+	// left it (Status.Waiting.Own; the slice 5 plan's S5-33).
+	v.publishOwnWaits()
 	return v, nil
 }
 
@@ -1319,6 +1342,9 @@ type sessionState struct {
 	// loaded damaged or newer gives no row.
 	seen     *seenSet
 	seenTags *state.SeenTags
+	// own is this device's own record as loaded, never nil once loadState
+	// returns (ownSession; the slice 5 plan's S5-32).
+	own *ownSession
 	// sentinel holds, for each shard of the seen set that has rows, the
 	// first-missing times its sentinel/xx file held, until the sentinel
 	// takes them (newSentinel), and sentinelNewer the shards whose file is
@@ -1403,7 +1429,9 @@ func (ss *sessionState) reportOnly() bool { return len(ss.damaged) > 0 || len(ss
 
 // loadState loads the state files Open reads (the slice 4 plan's 3.1 step
 // 4): the manifest, anchors, keyfiles, the 256 seen shards, seen/tags,
-// own/chain with the own shard of its latest line, refused, timers and
+// own/chain with the own shard of its latest line and, while the manifest
+// loaded whole, the own shard of its next number when that is another
+// file (the main Claude session's decision J93), refused, timers and
 // accepted, and the sentinel/xx file of each shard of the seen set that has
 // rows (the first-missing times of sub-step 8's sentinel), a rebuildable
 // file that loads as empty but for one of a newer schema, as timers does.
@@ -1412,13 +1440,16 @@ func (ss *sessionState) reportOnly() bool { return len(ss.damaged) > 0 || len(ss
 // M2R-25, S4-7); any other error, such as a copy that cannot be read now,
 // stops Open (design 6.3). Own, refused and accepted are loaded so that a
 // damaged one stops the vault now; the parts of the session that use them
-// keep them. The seen set is kept as rows of the seenSet, one shard file
-// held at a time, each shard's rows and index sized from the entries of its
-// file (seenSet.reserve), and seen/tags as loaded.
+// keep them, own/chain and its own shards as they load whole (ownSession;
+// the slice 5 plan's S5-32). The seen set is kept as
+// rows of the seenSet, one shard file held at a time, each shard's rows and
+// index sized from the entries of its file (seenSet.reserve), and seen/tags
+// as loaded.
 func loadState(d stateDir) (*sessionState, error) {
 	ss := &sessionState{dir: d}
 	note := ss.note
 	_, err := d.LoadManifest()
+	manifestWhole := err == nil
 	if err := note("the manifest", true, err); err != nil {
 		return nil, err
 	}
@@ -1461,11 +1492,43 @@ func loadState(d stateDir) (*sessionState, error) {
 	if err := note("own/chain", true, err); err != nil {
 		return nil, err
 	}
+	// What loads whole of own is kept for the session, each file loaded
+	// once (ownSession; the slice 5 plan's S5-32).
+	ss.own = &ownSession{chain: chain}
+	latest, hasLatest := uint32(0), false
 	if chain != nil && chain.NextSeq > 1 {
 		if n, ok := state.OwnShardOf(chain.NextSeq - 1); ok {
-			_, err := d.LoadOwnTag(chain.Tag, n)
+			latest, hasLatest = n, true
+			sh, err := d.LoadOwnTag(chain.Tag, n)
 			if err := note(ownShardName(chain.Tag, n), true, err); err != nil {
 				return nil, err
+			}
+			if sh != nil {
+				ss.own.keep(n, sh)
+			}
+		}
+	}
+	// The shard of own/chain's next number, where the next pending line
+	// goes, when it is another file than the latest line's, at sequence 1
+	// or just past a multiple of 256: loaded only while the manifest loaded
+	// whole (the main Claude session's decision J93). Under a damaged or
+	// newer manifest a durable file missing in both copies loads damaged or
+	// newer whether or not it was ever written, so the load could only note
+	// a file that may never have existed; S4-7 holds already, and nothing
+	// resolves a pending line or writes while it does, so the shard stays
+	// not loaded (ownSession), as does any later shard S5-12's repair would
+	// read forward from it. With the manifest whole the load is exact: a
+	// file never written loads empty, and one the manifest names written
+	// but that is missing in both copies is noted damaged, as any own shard
+	// is.
+	if chain != nil && chain.Tag != ([16]byte{}) && manifestWhole {
+		if n, ok := state.OwnShardOf(chain.NextSeq); ok && (!hasLatest || n != latest) {
+			sh, err := d.LoadOwnTag(chain.Tag, n)
+			if err := note(ownShardName(chain.Tag, n), true, err); err != nil {
+				return nil, err
+			}
+			if sh != nil {
+				ss.own.keep(n, sh)
 			}
 		}
 	}

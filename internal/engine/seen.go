@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"hash/maphash"
 	"maps"
@@ -673,12 +674,20 @@ func (v *Vault) repairSeenTags(ctx context.Context) error {
 // failed save or a crash, leaves a facts file that no row names, which the
 // segment's next admission writes again if it is still in the folder. Own
 // facts files wait for slice 5's rule of a fresh tag [judgement, the plan's
-// 2.5]. Nothing is removed while S4-7 holds, when the seen set as loaded
+// 2.5]: one whose second copy is present is own by state.Dir.FactsIDs, and
+// one whose second copy a crash cut, or that was lost, is read and kept
+// when its first copy says Own, LoadFacts writing its second copy again
+// (the slice 5 plan's S5-19), so that an own segment's facts file, written
+// before its segment and named by its own line, is never removed before
+// the listing admits the segment; otherwise step 9's listing would write
+// another device's facts file, with no record's bytes, in its place.
+// Nothing is removed while S4-7 holds, when the seen set as loaded
 // lacks the rows of a shard file that loaded damaged or newer, whose
 // segments' facts accepting the folder reads (the plan's 4.8 step 5). A
-// listing of the facts files or a removal that fails now leaves the files
-// for the next Open, and stops nothing [judgement: a facts file no row names
-// changes no decision]; only the context's end is an error.
+// listing of the facts files, a load of one with no second copy or a
+// removal that fails now leaves the files for the next Open, and stops
+// nothing [judgement: a facts file no row names changes no decision]; only
+// the context's end is an error.
 func (v *Vault) cleanFacts(ctx context.Context) error {
 	if v.ss.durableBad {
 		return nil
@@ -702,6 +711,19 @@ func (v *Vault) cleanFacts(ctx context.Context) error {
 	for _, id := range drop {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		// A file with no second copy may be own, its second write cut by a
+		// crash (S5-19). One that cannot be read now, or whose second copy
+		// cannot be written again now, is kept for the next Open: only a
+		// file read whole that says it is another device's, or one that is
+		// damaged in every copy, missing or of a newer schema, as slice 4
+		// removed them, is removed.
+		f, err := v.ss.dir.LoadFacts(id)
+		switch {
+		case err == nil && f.Own:
+			continue
+		case err != nil && !errors.Is(err, state.ErrFactsDamaged) && !errors.Is(err, state.ErrFactsMissing) && !errors.Is(err, state.ErrNewer):
+			continue
 		}
 		_ = v.ss.dir.RemoveFacts(id)
 	}

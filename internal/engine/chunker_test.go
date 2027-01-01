@@ -14,6 +14,7 @@ import (
 	"errors"
 	"io"
 	"math/rand/v2"
+	"slices"
 	"testing"
 	"testing/iotest"
 )
@@ -265,9 +266,13 @@ func TestForEachChunkErrors(t *testing.T) {
 
 // FuzzForEachChunk splits arbitrary content under small sizes taken from the
 // input and checks that it never panics, that the chunks join back to the
-// content, and that every chunk is within the bounds.
+// content, and that every chunk is within the bounds; and that the engine's
+// chunker that lends each chunk to its callback (forEachChunkBorrowed; the
+// slice 5 plan's 4.1 and its 5.1, cut 1), fed the content one byte a read,
+// cuts the same chunks, each equal to the copy ForEachChunk hands out.
 // Rules: F-158, F-159.
-// Break it by: drop the "len(chunk) >= params.MaxSize" test in ForEachChunk.
+// Break it by: drop the "len(chunk) >= params.MaxSize" test in ForEachChunk;
+// or, for the lending chunker, the same test in forEachChunkBorrowed.
 func FuzzForEachChunk(f *testing.F) {
 	f.Add(uint8(4), uint8(2), uint8(3), []byte("hello, world"))
 	f.Add(uint8(1), uint8(0), uint8(0), []byte{})
@@ -290,6 +295,17 @@ func FuzzForEachChunk(f *testing.F) {
 			if len(c) < 1 || len(c) > p.MaxSize || (i < len(chunks)-1 && len(c) < p.MinSize) {
 				t.Fatalf("%+v: chunk %d of %d has %d bytes", p, i, len(chunks), len(c))
 			}
+		}
+		var lent [][]byte
+		err = forEachChunkBorrowed(iotest.OneByteReader(bytes.NewReader(data)), p, func(c []byte) error {
+			lent = append(lent, bytes.Clone(c))
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("forEachChunkBorrowed(%+v): %v", p, err)
+		}
+		if !slices.EqualFunc(lent, chunks, bytes.Equal) {
+			t.Fatalf("%+v: the lending chunker cuts %d chunks where ForEachChunk cuts %d, or other bytes", p, len(lent), len(chunks))
 		}
 	})
 }

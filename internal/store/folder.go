@@ -39,6 +39,7 @@ var (
 	_ ShardTimer    = (*Folder)(nil)
 	_ LayoutChecker = (*Folder)(nil)
 	_ BatchLister   = (*Folder)(nil)
+	_ HiddenLister  = (*Folder)(nil)
 )
 
 // OpenFolder returns the Store of the vault folder at root, which must
@@ -156,6 +157,21 @@ const listBatch = 1024
 // its read is read through once, as List reads it, a stated residual (M2
 // design 13.1).
 func (f *Folder) ListEach(ctx context.Context, kind Kind, shard string, fn func([]Item) error) error {
+	return f.ListEachHidden(ctx, kind, shard, fn, nil)
+}
+
+// ListEachHidden is ListEach that also names, to hidden, each regular file
+// of the folders it reads whose name begins with "." and is a valid part
+// after that dot (HiddenLister; hiddenPart), from the same reads of listBatch
+// entries and with the type those reads give, never opening, stat-ing or
+// sizing it, and never handing it to fn: so no reader considers it as a
+// vault object (F-016, F-017), and a device can count iCloud's hidden stub
+// of one of its own segments as a place that could hold it (the owner's
+// answer to the slice 5 plan's question P-35, its addition; the main Claude
+// session's decision J99 of 2026-12-31, point 3). Its shard folders are
+// List's, so a hidden shard folder is never read. With hidden nil it is
+// ListEach.
+func (f *Folder) ListEachHidden(ctx context.Context, kind Kind, shard string, fn func([]Item) error, hidden func(name string) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -175,7 +191,7 @@ func (f *Folder) ListEach(ctx context.Context, kind Kind, shard string, fn func(
 	case kindDir == "":
 		return nil
 	case !sharded:
-		return f.eachFile(ctx, kindDir, "", &batch, fn)
+		return f.eachFile(ctx, kindDir, "", &batch, fn, hidden)
 	case shard != "":
 		p := filepath.Join(kindDir, shard)
 		isShard, err := isShardDir(p)
@@ -185,14 +201,14 @@ func (f *Folder) ListEach(ctx context.Context, kind Kind, shard string, fn func(
 		if !isShard {
 			return nil
 		}
-		return f.eachFile(ctx, p, shard+"/", &batch, fn)
+		return f.eachFile(ctx, p, shard+"/", &batch, fn, hidden)
 	}
 	return f.eachEntry(ctx, kindDir, func(shards []os.DirEntry) error {
 		for _, e := range shards {
 			if !isShardEntry(e) {
 				continue
 			}
-			if err := f.eachFile(ctx, filepath.Join(kindDir, e.Name()), e.Name()+"/", &batch, fn); err != nil {
+			if err := f.eachFile(ctx, filepath.Join(kindDir, e.Name()), e.Name()+"/", &batch, fn, hidden); err != nil {
 				return err
 			}
 		}
@@ -203,11 +219,12 @@ func (f *Folder) ListEach(ctx context.Context, kind Kind, shard string, fn func(
 // eachFile reads the folder dir, keys/ or a shard folder, listBatch entries
 // at a time (eachEntry), and hands fn the files a reader considers among
 // each read (listFiles), each named prefix followed by the file's name,
-// when there are any. batch holds them, and is reused from one read to the
-// next.
-func (f *Folder) eachFile(ctx context.Context, dir, prefix string, batch *[]Item, fn func([]Item) error) error {
+// when there are any, and hidden, when set, the names of the hidden files
+// among them (listEntries). batch holds them, and is reused from one read to
+// the next.
+func (f *Folder) eachFile(ctx context.Context, dir, prefix string, batch *[]Item, fn func([]Item) error, hidden func(string) error) error {
 	return f.eachEntry(ctx, dir, func(entries []os.DirEntry) error {
-		items, err := listFiles(entries, prefix, (*batch)[:0])
+		items, err := listEntries(entries, prefix, (*batch)[:0], hidden)
 		if err != nil || len(items) == 0 {
 			return err
 		}
@@ -274,8 +291,26 @@ func (f *Folder) readFiles(dir, prefix string, items []Item) ([]Item, error) {
 // (F-236). List and ListEach both decide with it which files a reader
 // considers.
 func listFiles(entries []os.DirEntry, prefix string, items []Item) ([]Item, error) {
+	return listEntries(entries, prefix, items, nil)
+}
+
+// listEntries is listFiles that also calls hidden, when set, with the name,
+// named prefix followed by the file's name, of each regular file among
+// entries whose name begins with "." and is a valid part after it
+// (hiddenPart), as it meets it, with no call of the system for it:
+// ListEachHidden's names (HiddenLister). An error of hidden is returned as
+// it is.
+func listEntries(entries []os.DirEntry, prefix string, items []Item, hidden func(string) error) ([]Item, error) {
 	for _, e := range entries {
-		if !e.Type().IsRegular() || !validPart(e.Name()) || systemName(e.Name()) {
+		if !e.Type().IsRegular() || systemName(e.Name()) {
+			continue
+		}
+		if !validPart(e.Name()) {
+			if hidden != nil && hiddenPart(e.Name()) {
+				if err := hidden(prefix + e.Name()); err != nil {
+					return nil, err
+				}
+			}
 			continue
 		}
 		fi, err := e.Info()
@@ -883,6 +918,12 @@ func validPart(s string) bool {
 	}
 	return filepath.IsLocal(s)
 }
+
+// hiddenPart reports whether s, the name of an entry of a folder, begins
+// with "." and is a valid part after that dot (validPart): the names of
+// hidden files that ListEachHidden hands over, such as iCloud's
+// ".<name>.icloud" stub, never ".", "..", or "..x".
+func hiddenPart(s string) bool { return len(s) > 1 && s[0] == '.' && validPart(s[1:]) }
 
 // systemName reports whether name is one that macOS or Windows writes into
 // folders, so that a reader skips a file of that name in keys/, in every

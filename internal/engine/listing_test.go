@@ -1553,7 +1553,11 @@ func unlistableFolderNewFile(t *testing.T, lv *listingVault) {
 // shard of log/, while partial is set, hands over only the file named only
 // in it, when it is there, and then fails as a folder that cannot be listed
 // does, as a listing cut short by a folder whose permissions change during
-// it gives.
+// it gives. As every recording store, it can also hide one file from its
+// listings (recordingStore.hide; the slice 5 plan's 2.1). Its ListEach is
+// its ListEachHidden with no hidden, so that a listing that names hidden
+// files too does what ListEach does, the partial listing handing over no
+// hidden name (the main Claude session's decision J99, point 4).
 type partialFolder struct {
 	*recordingFolder
 	shard, only string
@@ -1561,8 +1565,12 @@ type partialFolder struct {
 }
 
 func (p *partialFolder) ListEach(ctx context.Context, kind store.Kind, shard string, fn func([]store.Item) error) error {
+	return p.ListEachHidden(ctx, kind, shard, fn, nil)
+}
+
+func (p *partialFolder) ListEachHidden(ctx context.Context, kind store.Kind, shard string, fn func([]store.Item) error, hidden func(string) error) error {
 	if !p.partial.Load() || kind != store.KindSegment || shard != p.shard {
-		return p.recordingFolder.ListEach(ctx, kind, shard, fn)
+		return p.recordingFolder.ListEachHidden(ctx, kind, shard, fn, hidden)
 	}
 	if err := p.recordingFolder.ListEach(ctx, kind, shard, func(items []store.Item) error {
 		for _, it := range items {
@@ -2249,23 +2257,31 @@ var (
 // the vault folder is then longer than the 1,024 bytes that this device's
 // state keeps of a name (state.MaxName). Each Get of a file of zz whose short
 // name offline holds fails with errOffline, as an online-only file's does.
+// after is how many bytes of each file name come before longPrefix: 0,
+// longPrefix first, or 32, after a name's hash32, so that the long name
+// still begins with the object id it names (TestOwnSegmentUnreadPlaces).
 type longPathStore struct {
 	*store.Folder
 	offline map[string]bool
+	after   int
 }
 
 // long returns the name, relative to log/, under which s presents the file
 // name of log/, and short the name it stands for.
 func (s *longPathStore) long(name string) string {
 	if rest, ok := strings.CutPrefix(name, "zz/"); ok {
-		return longShard + "/" + longPrefix + rest
+		n := min(s.after, len(rest))
+		return longShard + "/" + rest[:n] + longPrefix + rest[n:]
 	}
 	return name
 }
 
 func (s *longPathStore) short(name string) string {
-	if rest, ok := strings.CutPrefix(name, longShard+"/"+longPrefix); ok {
-		return "zz/" + rest
+	if rest, ok := strings.CutPrefix(name, longShard+"/"); ok {
+		n := min(s.after, len(rest))
+		if tail, ok := strings.CutPrefix(rest[n:], longPrefix); ok {
+			return "zz/" + rest[:n] + tail
+		}
 	}
 	return name
 }
@@ -2288,14 +2304,30 @@ func (s *longPathStore) List(ctx context.Context, kind store.Kind, shard string)
 }
 
 func (s *longPathStore) ListEach(ctx context.Context, kind store.Kind, shard string, fn func([]store.Item) error) error {
-	return s.Folder.ListEach(ctx, kind, s.shard(kind, shard), func(items []store.Item) error {
+	return s.ListEachHidden(ctx, kind, shard, fn, nil)
+}
+
+// ListEachHidden is what ListEach does, the names of hidden files
+// presented as the files' are (the main Claude session's decision J99,
+// point 4).
+func (s *longPathStore) ListEachHidden(ctx context.Context, kind store.Kind, shard string, fn func([]store.Item) error, hidden func(string) error) error {
+	var named func(string) error
+	if hidden != nil {
+		named = func(name string) error {
+			if kind == store.KindSegment {
+				name = s.long(name)
+			}
+			return hidden(name)
+		}
+	}
+	return innerListEach(ctx, s.Folder, kind, s.shard(kind, shard), func(items []store.Item) error {
 		for i := range items {
 			if kind == store.KindSegment {
 				items[i].Name = s.long(items[i].Name)
 			}
 		}
 		return fn(items)
-	})
+	}, named)
 }
 
 func (s *longPathStore) ShardTimes(ctx context.Context, kind store.Kind) (map[string]time.Time, error) {
@@ -2743,14 +2775,20 @@ func (l *lastKeyFolder) Get(ctx context.Context, kind store.Kind, name string) (
 }
 
 func (l *lastKeyFolder) ListEach(ctx context.Context, kind store.Kind, shard string, fn func([]store.Item) error) error {
+	return l.ListEachHidden(ctx, kind, shard, fn, nil)
+}
+
+// ListEachHidden is what ListEach does, for a listing that names hidden
+// files too (the main Claude session's decision J99, point 4).
+func (l *lastKeyFolder) ListEachHidden(ctx context.Context, kind store.Kind, shard string, fn func([]store.Item) error, hidden func(string) error) error {
 	if kind != store.KindKey {
-		return l.recordingFolder.ListEach(ctx, kind, shard, fn)
+		return l.recordingFolder.ListEachHidden(ctx, kind, shard, fn, hidden)
 	}
 	var all []store.Item
-	if err := l.recordingFolder.ListEach(ctx, kind, shard, func(items []store.Item) error {
+	if err := l.recordingFolder.ListEachHidden(ctx, kind, shard, func(items []store.Item) error {
 		all = append(all, items...)
 		return nil
-	}); err != nil {
+	}, hidden); err != nil {
 		return err
 	}
 	slices.SortStableFunc(all, func(a, b store.Item) int {
@@ -2950,13 +2988,16 @@ func holdCall(ctx context.Context) bool {
 // ended or heldCallFallback has passed (holdCall), and then lets it go on:
 // started is closed as the hold begins, and released then gives whether the
 // end of the call's context let it go. hold is set while no call is in
-// flight.
+// flight. It also holds a PutNew until the test releases it (holdPutNew;
+// the slice 5 plan's 2.1), which no test that sets only hold sees.
 type holdFolder struct {
 	*recordingFolder
 	hold     func(storeCall) bool
 	started  chan struct{}
 	released chan bool
 	once     sync.Once
+	// put is the hold of a PutNew that holdPutNew armed, nil for none.
+	put atomic.Pointer[putHold]
 }
 
 var _ interface {
@@ -3007,8 +3048,81 @@ func (h *holdFolder) Get(ctx context.Context, kind store.Kind, name string) (io.
 }
 
 func (h *holdFolder) ListEach(ctx context.Context, kind store.Kind, shard string, fn func([]store.Item) error) error {
+	return h.ListEachHidden(ctx, kind, shard, fn, nil)
+}
+
+// ListEachHidden is held as ListEach is, under that method's name (the
+// main Claude session's decision J99, point 4).
+func (h *holdFolder) ListEachHidden(ctx context.Context, kind store.Kind, shard string, fn func([]store.Item) error, hidden func(string) error) error {
 	h.wait(ctx, storeCall{Method: "ListEach", Kind: kind, Name: shard})
-	return h.recordingFolder.ListEach(ctx, kind, shard, fn)
+	return h.recordingFolder.ListEachHidden(ctx, kind, shard, fn, hidden)
+}
+
+// putHold is a hold of one PutNew of a holdFolder that the test releases
+// (holdPutNew; the slice 5 plan's 2.1): the first PutNew that match accepts
+// waits, before the wrapped call or, with after set, once it has returned,
+// until release is called or heldCallFallback has passed, and then goes
+// on, giving what the wrapped call gave. started is closed as the hold
+// begins, and released then gives whether release, not the fallback, let
+// it go. store.Folder's PutNew checks its context just before its rename,
+// so a test of what Close does once a segment is in the folder holds after
+// (the plan's S5-25; TestCommitCloseAfterSegment).
+type putHold struct {
+	match    func(storeCall) bool
+	after    bool
+	started  chan struct{}
+	released chan bool
+	free     chan struct{}
+	take     sync.Once
+	let      sync.Once
+}
+
+// release lets the held PutNew go on, or the one the hold takes later pass
+// at once; a second call does nothing.
+func (p *putHold) release() { p.let.Do(func() { close(p.free) }) }
+
+// wait holds c, a PutNew, when it is the first that p accepts.
+func (p *putHold) wait(c storeCall) {
+	if !p.match(c) {
+		return
+	}
+	p.take.Do(func() {
+		close(p.started)
+		fallback := time.NewTimer(heldCallFallback)
+		defer fallback.Stop()
+		select {
+		case <-p.free:
+			p.released <- true
+		case <-fallback.C:
+			p.released <- false
+		}
+	})
+}
+
+// holdPutNew arms h to hold the first PutNew that match accepts, once the
+// wrapped call has returned when after is set, and before it otherwise,
+// and returns the hold; tb's cleanup releases it, so that a test that fails
+// never leaves the call held. It is called while no call of the session is
+// in flight, as hold is set.
+func (h *holdFolder) holdPutNew(tb testing.TB, match func(storeCall) bool, after bool) *putHold {
+	tb.Helper()
+	p := &putHold{match: match, after: after, started: make(chan struct{}), released: make(chan bool, 1), free: make(chan struct{})}
+	h.put.Store(p)
+	tb.Cleanup(p.release)
+	return p
+}
+
+func (h *holdFolder) PutNew(ctx context.Context, kind store.Kind, name string, rd io.Reader) error {
+	c := storeCall{Method: "PutNew", Kind: kind, Name: name}
+	p := h.put.Load()
+	if p != nil && !p.after {
+		p.wait(c)
+	}
+	err := h.recordingFolder.PutNew(ctx, kind, name, rd)
+	if p != nil && p.after {
+		p.wait(c)
+	}
+	return err
 }
 
 // keyedState is what an Unlock that Close or its context cut short leaves

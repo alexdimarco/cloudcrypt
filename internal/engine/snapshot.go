@@ -7,9 +7,11 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"sync"
 
+	"github.com/alexdimarco/cloudcrypt/internal/format"
 	"github.com/alexdimarco/cloudcrypt/internal/tree"
 )
 
@@ -18,6 +20,19 @@ import (
 // concurrent use.
 type Snapshot struct {
 	*tree.Snapshot
+	// session is the session that published the view (publishView,
+	// publishPlaceholder; the slice 5 plan's S5-31): SealedByThisDevice reads
+	// this device's state and sees Close through it, and Commit's stale
+	// check compares it with its own, a view of another session being
+	// stale (the plan's 3.3). A view's tree reaches the session already,
+	// through its history store (sessionStore, whose heldDir holds the
+	// Vault), so in a view the reference keeps nothing more alive. The
+	// placeholder's tree, over a store that holds no block, reaches
+	// nothing, so through this field the placeholder now reaches the
+	// session too, as S5-31 asks: a placeholder held past Close keeps the
+	// closed Vault and what it holds in memory, as a view held past Close
+	// already does.
+	session                *Vault
 	reportOnly, rebuilding bool
 	// counts guards conflicts and losingFolders, which the first call of
 	// conflictCounts counts for the view, once.
@@ -56,6 +71,34 @@ func (s *Snapshot) ReportOnly() bool { return s.reportOnly }
 // it holds of the old tree and waits for the rebuilt view, which the
 // rebuild publishes next. Status.Rebuilding says the same.
 func (s *Snapshot) Rebuilding() bool { return s.rebuilding }
+
+// SealedByThisDevice reports whether version v of node n is in a segment
+// this device sealed (R7-13; F-228's "own"), from that segment's facts
+// file, read by state's read that never repairs, so it writes nothing (the
+// slice 5 plan's S5-4 and question P-4). It never takes the gate; it finds
+// the version as Entry does, so it waits while the engine holds the bound
+// of history queries (the main Claude session's decision J26 of
+// 2026-12-15). It answers false when no facts file exists; a damaged or
+// unreadable facts file gives an error, the placeholder of a rebuild an
+// error of class wire.Waiting, and a call after Close ErrClosed (S5-4).
+//
+// Not built yet: it reads nothing and gives an error that says so (the
+// plan's sub-step 2).
+func (s *Snapshot) SealedByThisDevice(n format.NodeID, v format.VersionID) (bool, error) {
+	return s.SealedByThisDeviceContext(context.Background(), n, v)
+}
+
+// SealedByThisDeviceContext is SealedByThisDevice, but its wait for the
+// bound of history queries ends when ctx ends, with ctx's error, wrapped
+// (the main Claude session's decision H1, as for EntryContext; the slice 5
+// plan's S5-4).
+//
+// Not built yet: it reads nothing and gives an error that says so (the
+// plan's sub-step 2). Until then both forms give one text, which names
+// Snapshot.SealedByThisDevice.
+func (s *Snapshot) SealedByThisDeviceContext(ctx context.Context, n format.NodeID, v format.VersionID) (bool, error) {
+	return false, notBuilt("Snapshot.SealedByThisDevice")
+}
 
 // errNoHistory: a session that appended nothing has no history file, so
 // no block to read (sessionStore).
