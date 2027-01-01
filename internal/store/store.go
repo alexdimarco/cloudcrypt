@@ -158,6 +158,27 @@ type BatchLister interface {
 	ListEach(ctx context.Context, kind Kind, shard string, fn func([]Item) error) error
 }
 
+// HiddenLister is an optional interface of a Store, beside BatchLister,
+// for a reader that counts a sync client's hidden stub of one of its own
+// files as a place that could hold it: iCloud's ".<name>.icloud" stub of a
+// segment it keeps only online [recall, as docs/sync-root-markers.md marks
+// it]. No reader considers a file whose name begins with "." as a vault
+// object (F-016, F-017), so it is never handed over as an Item; this
+// listing only names it.
+type HiddenLister interface {
+	// ListEachHidden is ListEach, and it also calls hidden with the name,
+	// as an Item is named ("<shard>/<name>", or "<name>" in keys/), of each
+	// regular file it reads whose name begins with "." and is a valid name
+	// after that dot, as the folder's read gives it: it never opens, stats
+	// or sizes such a file, and never hands it to fn. Folders, links, "."
+	// and "..", and names that are not valid after their dot are never
+	// handed over. An error from hidden stops the listing at once, and
+	// ListEachHidden returns that error as it is, as one from fn. With
+	// hidden nil it is ListEach. List, ListEach and Get do not change: Get
+	// still refuses such a name (ErrBadName).
+	ListEachHidden(ctx context.Context, kind Kind, shard string, fn func([]Item) error, hidden func(name string) error) error
+}
+
 // Errors the store returns. Callers test them with errors.Is.
 var (
 	// ErrNameTaken says that a file of the name PutNew was asked to create
