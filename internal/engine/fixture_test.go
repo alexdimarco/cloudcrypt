@@ -609,10 +609,39 @@ func (r *recordingFolder) ShardTimesEach(ctx context.Context, kind store.Kind, f
 }
 
 func (r *recordingFolder) ListEach(ctx context.Context, kind store.Kind, shard string, fn func([]store.Item) error) error {
+	return r.ListEachHidden(ctx, kind, shard, fn, nil)
+}
+
+// ListEachHidden is ListEach that also names the folder's hidden files to
+// hidden, as store.HiddenLister gives it. It is recorded and failed under
+// the method name "ListEach", so that a test's failures of ListEach, and
+// its counts of them, still apply to a listing that names hidden files too
+// (the main Claude session's decision J99 of 2026-12-31, point 4, on
+// finding H-2 of the adversarial check of the owner's answer to the slice
+// 5 plan's question P-35, its addition).
+func (r *recordingFolder) ListEachHidden(ctx context.Context, kind store.Kind, shard string, fn func([]store.Item) error, hidden func(string) error) error {
 	if err := r.record(storeCall{Method: "ListEach", Kind: kind, Name: shard}); err != nil {
 		return err
 	}
-	return r.folder.ListEach(ctx, kind, shard, r.shown(kind, fn))
+	return innerListEach(ctx, r.folder, kind, shard, r.shown(kind, fn), hidden)
+}
+
+// innerListEach lists the shard folder shard of kind of s, the store that
+// a test store wraps, handing fn its files a batch at a time: through s's
+// ListEachHidden when hidden is set and s has that method
+// (store.HiddenLister), which also hands hidden the name of each hidden
+// file, and otherwise through s's ListEach, hidden handed nothing. Each
+// test store that changes what ListEach gives lists through it in both
+// methods, its ListEach being its ListEachHidden with no hidden, so that a
+// listing that names hidden files too never goes past what the test store
+// does (decision J99, point 4; finding H-2).
+func innerListEach(ctx context.Context, s store.BatchLister, kind store.Kind, shard string, fn func([]store.Item) error, hidden func(string) error) error {
+	if h, ok := s.(interface {
+		ListEachHidden(context.Context, store.Kind, string, func([]store.Item) error, func(string) error) error
+	}); ok && hidden != nil {
+		return h.ListEachHidden(ctx, kind, shard, fn, hidden)
+	}
+	return s.ListEach(ctx, kind, shard, fn)
 }
 
 // shardStore is a recordingStore over a *store.Folder that also has the

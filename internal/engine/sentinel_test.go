@@ -131,12 +131,15 @@ type sentFix struct {
 	n        int
 	// rebuild makes each restart's Open rebuild the tree (forceRebuild).
 	rebuild bool
+	// reached counts, by shard folder, the listings that partialStore cut
+	// short since its partial listing was last ended (endPartial).
+	reached map[string]int
 }
 
 // newSentFix returns the fixture, its session opened; edit, when set, is
 // given the options and the shard's name before the first Open.
 func newSentFix(t *testing.T, name string, edit func(*Options, string)) *sentFix {
-	x := &sentFix{t: t, lv: newListingVault(t, name), offline: map[string]bool{}, closed: map[string]bool{}, partial: map[string]bool{}}
+	x := &sentFix{t: t, lv: newListingVault(t, name), offline: map[string]bool{}, closed: map[string]bool{}, partial: map[string]bool{}, reached: map[string]int{}}
 	x.o, x.clock = testOptions(t, name)
 	f := newVaultFolder(t)
 	x.root = f.Root()
@@ -191,18 +194,29 @@ func newSentFix(t *testing.T, name string, edit func(*Options, string)) *sentFix
 }
 
 // partialStore hands one file of a shard folder marked partial over and
-// then fails, as a store whose listing breaks part way does.
+// then fails, as a store whose listing breaks part way does, counting each
+// listing that does so (sentFix.reached). Its ListEach is its
+// ListEachHidden with no hidden, so that a listing that names hidden files
+// too does what ListEach does, the partial listing handing over no hidden
+// name (the main Claude session's decision J99, point 4).
 type partialStore struct {
 	*recordingFolder
 	x *sentFix
 }
 
 func (p *partialStore) ListEach(ctx context.Context, kind store.Kind, shard string, fn func([]store.Item) error) error {
+	return p.ListEachHidden(ctx, kind, shard, fn, nil)
+}
+
+func (p *partialStore) ListEachHidden(ctx context.Context, kind store.Kind, shard string, fn func([]store.Item) error, hidden func(string) error) error {
 	p.x.mu.Lock()
 	part := kind == store.KindSegment && p.x.partial[shard]
+	if part {
+		p.x.reached[shard]++
+	}
 	p.x.mu.Unlock()
 	if !part {
-		return p.recordingFolder.ListEach(ctx, kind, shard, fn)
+		return p.recordingFolder.ListEachHidden(ctx, kind, shard, fn, hidden)
 	}
 	var first []store.Item
 	_ = p.recordingFolder.folder.ListEach(ctx, kind, shard, func(items []store.Item) error {
@@ -225,6 +239,24 @@ func (x *sentFix) set(m map[string]bool, name string, on bool) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	m[name] = on
+}
+
+// endPartial ends the partial listing of the shard folder shard and wants
+// a listing to have reached it while it was set, partialStore having cut
+// that listing short, so that a case of a listing that fails part way
+// cannot pass without one, as when a store method that the engine calls
+// goes past partialStore's own (the main Claude session's decision J99 of
+// 2026-12-31, point 4, on finding H-2 of the adversarial check of the
+// owner's answer to the slice 5 plan's question P-35, its addition).
+func (x *sentFix) endPartial(shard string) {
+	x.t.Helper()
+	x.mu.Lock()
+	n := x.reached[shard]
+	x.partial[shard], x.reached[shard] = false, 0
+	x.mu.Unlock()
+	if n == 0 {
+		x.t.Errorf("setup: no listing of the shard folder %q was cut short while its partial listing was set; want the case's partial listing reached", shard)
+	}
 }
 
 // file returns the name, relative to log/, of segment i's file at its
@@ -490,7 +522,10 @@ func sentinelIDs(n int) []wire.ObjectID {
 //   - a segment admitted from its shard folder's listing that handed its
 //     file over and then failed, its file then removed, is report-only at
 //     once when the folder is next listed whole: what a listing that failed
-//     part way found counts for no later listing;
+//     part way found counts for no later listing; the case wants that
+//     partial listing reached (sentFix.endPartial), so that it cannot pass
+//     through a store method that goes past partialStore's (the main
+//     Claude session's decision J99 of 2026-12-31, point 4);
 //   - a refresh that fails once the verdict is judged, packs/ being
 //     unlistable or the save of a sentinel/xx file failing, shows the
 //     verdict in its view and in Status at once, not one refresh late, and
@@ -1221,7 +1256,7 @@ func missingAdmittedInPartialListing(t *testing.T) {
 		t.Fatal("setup: Y was not admitted from the listing that failed part way")
 	}
 	x.report("Y admitted, its folder's listing failed part way", false, 0)
-	x.set(x.partial, sh, false)
+	x.endPartial(sh)
 	removeFile(t, x.root, rel)
 	x.bumpFolder(sh)
 	x.clock.Advance(time.Minute)
@@ -1317,6 +1352,10 @@ func missingVerdictBeforeFailure(t *testing.T, save bool) {
 //     within the minute after such an Open;
 //   - a file first seen in a listing that failed part way, or at a restart's
 //     Open, that later counts as a seen segment's file;
+//   - each of the cases above of a listing that fails part way wants that
+//     partial listing reached (sentFix.endPartial), so that none can pass
+//     through a store method that goes past partialStore's (the main
+//     Claude session's decision J99 of 2026-12-31, point 4);
 //   - a folder that cannot be listed while its files can be read by name, a
 //     file then deleted: report-only 24 hours after the folder's first
 //     failed listing, a restart no longer starting the clock (the main
@@ -1890,7 +1929,7 @@ func graceCopyHandedOverAtOpen(t *testing.T) {
 	x.set(x.partial, x.shard, true)
 	x.clock.Set(t0.Add(20 * time.Hour))
 	x.restart()
-	x.set(x.partial, x.shard, false)
+	x.endPartial(x.shard)
 	x.at(t0, 21*time.Hour)
 	x.outcome("a seen segment's copy under another name in its shard folder, handed over by an Open's listing that fails", t0, false, 3)
 }
@@ -1913,7 +1952,7 @@ func graceRenamedFolderHandedOverAtOpen(t *testing.T) {
 	x.set(x.partial, renamed, true)
 	x.clock.Set(t0.Add(20 * time.Hour))
 	x.restart()
-	x.set(x.partial, renamed, false)
+	x.endPartial(renamed)
 	x.at(t0, 21*time.Hour)
 	x.outcome("its file in a renamed shard folder, handed over by an Open's listing that fails", t0, false, 3)
 }
@@ -1931,7 +1970,7 @@ func graceWholeListingBeforeRetry(t *testing.T) {
 	x.set(x.partial, x.shard, true)
 	x.clock.Set(t0.Add(20 * time.Hour))
 	x.restart()
-	x.set(x.partial, x.shard, false)
+	x.endPartial(x.shard)
 	x.bumpFolder(x.shard)
 	x.at(t0, 20*time.Hour+30*time.Second)
 	x.outcome("a whole listing within the minute after an Open whose listing handed a file over and failed", t0, false, 3)
@@ -1964,7 +2003,7 @@ func graceFirstSeenThenSeen(t *testing.T, atOpen bool) {
 		x.set(x.partial, sh, true)
 		x.bumpFolder(sh)
 		x.at(t0, 23*time.Hour)
-		x.set(x.partial, sh, false)
+		x.endPartial(sh)
 	}
 	if _, ok := firstSeenOf(loadTimers(t, x.o.StateRoot, x.lv.tv.ID), "log/"+yname); !ok {
 		t.Fatal("setup: Y's file has no first-seen time of its own")

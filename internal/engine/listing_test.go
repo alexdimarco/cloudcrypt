@@ -1554,7 +1554,10 @@ func unlistableFolderNewFile(t *testing.T, lv *listingVault) {
 // in it, when it is there, and then fails as a folder that cannot be listed
 // does, as a listing cut short by a folder whose permissions change during
 // it gives. As every recording store, it can also hide one file from its
-// listings (recordingStore.hide; the slice 5 plan's 2.1).
+// listings (recordingStore.hide; the slice 5 plan's 2.1). Its ListEach is
+// its ListEachHidden with no hidden, so that a listing that names hidden
+// files too does what ListEach does, the partial listing handing over no
+// hidden name (the main Claude session's decision J99, point 4).
 type partialFolder struct {
 	*recordingFolder
 	shard, only string
@@ -1562,8 +1565,12 @@ type partialFolder struct {
 }
 
 func (p *partialFolder) ListEach(ctx context.Context, kind store.Kind, shard string, fn func([]store.Item) error) error {
+	return p.ListEachHidden(ctx, kind, shard, fn, nil)
+}
+
+func (p *partialFolder) ListEachHidden(ctx context.Context, kind store.Kind, shard string, fn func([]store.Item) error, hidden func(string) error) error {
 	if !p.partial.Load() || kind != store.KindSegment || shard != p.shard {
-		return p.recordingFolder.ListEach(ctx, kind, shard, fn)
+		return p.recordingFolder.ListEachHidden(ctx, kind, shard, fn, hidden)
 	}
 	if err := p.recordingFolder.ListEach(ctx, kind, shard, func(items []store.Item) error {
 		for _, it := range items {
@@ -2289,14 +2296,30 @@ func (s *longPathStore) List(ctx context.Context, kind store.Kind, shard string)
 }
 
 func (s *longPathStore) ListEach(ctx context.Context, kind store.Kind, shard string, fn func([]store.Item) error) error {
-	return s.Folder.ListEach(ctx, kind, s.shard(kind, shard), func(items []store.Item) error {
+	return s.ListEachHidden(ctx, kind, shard, fn, nil)
+}
+
+// ListEachHidden is what ListEach does, the names of hidden files
+// presented as the files' are (the main Claude session's decision J99,
+// point 4).
+func (s *longPathStore) ListEachHidden(ctx context.Context, kind store.Kind, shard string, fn func([]store.Item) error, hidden func(string) error) error {
+	var named func(string) error
+	if hidden != nil {
+		named = func(name string) error {
+			if kind == store.KindSegment {
+				name = s.long(name)
+			}
+			return hidden(name)
+		}
+	}
+	return innerListEach(ctx, s.Folder, kind, s.shard(kind, shard), func(items []store.Item) error {
 		for i := range items {
 			if kind == store.KindSegment {
 				items[i].Name = s.long(items[i].Name)
 			}
 		}
 		return fn(items)
-	})
+	}, named)
 }
 
 func (s *longPathStore) ShardTimes(ctx context.Context, kind store.Kind) (map[string]time.Time, error) {
@@ -2744,14 +2767,20 @@ func (l *lastKeyFolder) Get(ctx context.Context, kind store.Kind, name string) (
 }
 
 func (l *lastKeyFolder) ListEach(ctx context.Context, kind store.Kind, shard string, fn func([]store.Item) error) error {
+	return l.ListEachHidden(ctx, kind, shard, fn, nil)
+}
+
+// ListEachHidden is what ListEach does, for a listing that names hidden
+// files too (the main Claude session's decision J99, point 4).
+func (l *lastKeyFolder) ListEachHidden(ctx context.Context, kind store.Kind, shard string, fn func([]store.Item) error, hidden func(string) error) error {
 	if kind != store.KindKey {
-		return l.recordingFolder.ListEach(ctx, kind, shard, fn)
+		return l.recordingFolder.ListEachHidden(ctx, kind, shard, fn, hidden)
 	}
 	var all []store.Item
-	if err := l.recordingFolder.ListEach(ctx, kind, shard, func(items []store.Item) error {
+	if err := l.recordingFolder.ListEachHidden(ctx, kind, shard, func(items []store.Item) error {
 		all = append(all, items...)
 		return nil
-	}); err != nil {
+	}, hidden); err != nil {
 		return err
 	}
 	slices.SortStableFunc(all, func(a, b store.Item) int {
@@ -3011,8 +3040,14 @@ func (h *holdFolder) Get(ctx context.Context, kind store.Kind, name string) (io.
 }
 
 func (h *holdFolder) ListEach(ctx context.Context, kind store.Kind, shard string, fn func([]store.Item) error) error {
+	return h.ListEachHidden(ctx, kind, shard, fn, nil)
+}
+
+// ListEachHidden is held as ListEach is, under that method's name (the
+// main Claude session's decision J99, point 4).
+func (h *holdFolder) ListEachHidden(ctx context.Context, kind store.Kind, shard string, fn func([]store.Item) error, hidden func(string) error) error {
 	h.wait(ctx, storeCall{Method: "ListEach", Kind: kind, Name: shard})
-	return h.recordingFolder.ListEach(ctx, kind, shard, fn)
+	return h.recordingFolder.ListEachHidden(ctx, kind, shard, fn, hidden)
 }
 
 // putHold is a hold of one PutNew of a holdFolder that the test releases
