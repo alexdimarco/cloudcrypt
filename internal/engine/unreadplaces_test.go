@@ -18,6 +18,7 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -257,6 +258,23 @@ func TestOwnSegmentUnreadPlaces(t *testing.T) {
 	})
 }
 
+// wantLineWaits commits op and wants Commit to wait for the pending own
+// line at seq, writing nothing to the vault folder: an error of class
+// wire.Waiting naming that number (S5-5; decision J90), no PutNew, and the
+// line still pending; else its number is given up while a place that
+// could hold its segment stands (P-37).
+func wantLineWaits(t *testing.T, x *crashFixture, when string, op Op, seq uint64) {
+	t.Helper()
+	puts := x.puts()
+	r, err := commitNow(t, x.v, x.clock, &Batch{Ops: []Op{op}})
+	if !errors.Is(err, wire.Waiting) || !strings.Contains(fmt.Sprint(err), fmt.Sprintf("sequence %d ", seq)) || x.puts() != puts {
+		t.Errorf("%s, Commit gives %v, %v and makes %d PutNew; want it to wait for the pending line at %d, an error of class wire.Waiting, and no PutNew, so that its number is not used twice (S5-5; P-37)", when, tagSeq{r.Tag, r.Seq}, err, x.puts()-puts, seq)
+	}
+	if got := ownLineRead(t, x.o.StateRoot, x.tv.ID, x.r1.Tag, seq); got.State != state.OwnPending {
+		t.Errorf("%s, the last line at %d is in state %d; want it still pending (S5-5)", when, seq, got.State)
+	}
+}
+
 // TestOwnMarkKeptWhileFolderUnlisted checks how long a listing's mark of
 // an own segment lasts (the main Claude session's decision J99, points 2
 // and 5, on findings P37-2, P37-5, H-3 and H-9 of the adversarial checks of
@@ -276,8 +294,21 @@ func TestOwnSegmentUnreadPlaces(t *testing.T) {
 // out of its folder, the next commit still waits, the copy standing; the
 // next full listing cannot list the copy's folder, and the commit waits; and
 // once that folder lists whole without the copy, the commit after a full
-// listing takes the next number, the number 2 kept. That a commit waits is
-// no rule's; F-228 is the rule its cases check.
+// listing takes the next number, 3, the number 2 kept.
+//
+// The session then goes on, in the orders of the reviews of the rule's
+// build (findings D-P37R-2, D-P37R-4, C-RC-1 and C-RC-2): a commit at 4
+// whose PutNew fails after the rename leaves a pending line at 4, added
+// after the marks above built the set of pending ids (P37-7), and a sync
+// client moves its segment out of its folder as copies not ready in five
+// other shard folders, which a refresh passes over, so that its mark
+// records four folders and, past them, a flag: the commit waits; once the
+// copies in the four folders it records are gone, a full listing that
+// cannot list the fifth copy's folder keeps the flag, and the commit waits;
+// and once the fifth is gone too and a full listing has listed every
+// folder of log/ whole, the line at 4 is abandoned and the commit takes the
+// number 4 again. That a commit waits is no rule's; F-228 is the rule its
+// cases check.
 //
 // Rules: F-228.
 // Break it by: drop a pending line's mark when step 6 publishes the line
@@ -285,7 +316,14 @@ func TestOwnSegmentUnreadPlaces(t *testing.T) {
 // listing's end, every own mark that listing did not give again, whatever
 // folder of log/ it could not list (the commit at the full listing that
 // cannot list the copy's folder fails); or keep a mark past a full listing
-// that read its folder whole (the last commit fails).
+// that read its folder whole (the commit that takes the number 3 fails); or
+// let a change of the record's lines leave the set of pending ids as it was
+// (the first commit that waits for the line at 4 fails); or record nothing
+// of a mark past its fourth folder, or drop that record at a full
+// listing's end while a folder of log/ was not listed whole (the commit at
+// the full listing that cannot list the fifth copy's folder fails); or keep
+// that record past a full listing that listed every folder of log/ whole
+// (the last commit fails).
 func TestOwnMarkKeptWhileFolderUnlisted(t *testing.T) {
 	x := newPendingFixture(t, "mark kept while its folder is unlisted", true, shareNone)
 	root, shard := x.f.Root(), x.shard()
@@ -319,6 +357,50 @@ func TestOwnMarkKeptWhileFolderUnlisted(t *testing.T) {
 		t.Fatalf("once a full listing read the copy's folder whole without it, the commit gives %v; want it sealed at 3", err)
 	}
 	wantChainAfter(t, x.acceptFixture, r, x.r1.Tag, 3, x.sha, x.seg)
+
+	// A pending line at 4, its segment moved out of its folder as copies not
+	// ready in five other shard folders, in name order so that the fifth is
+	// the one its mark records only by the flag.
+	x.s.failAfterCalls(func(c storeCall) error {
+		if c.Method == "PutNew" && c.Kind == store.KindSegment {
+			return storePutErr(c, errInjected)
+		}
+		return nil
+	})
+	_, err = commitNow(t, x.v, x.clock, &Batch{Ops: []Op{crashOp(4)}})
+	x.s.failAfterCalls(nil)
+	if !errors.Is(err, errInjected) {
+		t.Fatalf("setup: the commit at 4 whose PutNew fails after the rename gives %v; want that failure", err)
+	}
+	id := wire.ObjectID(ownLineRead(t, x.o.StateRoot, x.tv.ID, x.r1.Tag, 4).ObjectID())
+	seg := readFile(t, root, format.SegmentPath(id))
+	removeLogFile(t, root, format.SegmentPath(id))
+	var folders, names []string
+	for i := byte(1); i <= 5; i++ {
+		folders = append(folders, wire.ObjectID{id[0] + i}.Shard())
+	}
+	slices.Sort(folders)
+	for _, f := range folders {
+		names = append(names, f+"/"+id.String()+".ccj")
+		plantFile(t, root, "log/"+names[len(names)-1], seg)
+	}
+	x.s.failCalls(getFails(names))
+	x.clock.Advance(time.Minute)
+	wantLineWaits(t, x.crashFixture, "the line at 4, added since the set of pending ids was built, its copies not ready in five other shard folders", crashOp(4), 4)
+	for _, n := range names[:4] {
+		removeLogFile(t, root, "log/"+n)
+	}
+	x.clock.Advance(x.o.Limits.FullListing)
+	x.s.failCalls(getFails(names[4:], folders[4]))
+	wantLineWaits(t, x.crashFixture, "the copies in the four folders its mark records gone, a full listing that cannot list the fifth copy's folder", crashOp(4), 4)
+	x.s.failCalls(nil)
+	removeLogFile(t, root, "log/"+names[4])
+	x.clock.Advance(x.o.Limits.FullListing)
+	r4, err := commitNow(t, x.v, x.clock, &Batch{Ops: []Op{crashOp(4)}})
+	if err != nil {
+		t.Fatalf("once every copy is gone and a full listing listed every folder of log/ whole, the commit gives %v; want it sealed at 4 again, the line abandoned", err)
+	}
+	wantChainAfter(t, x.acceptFixture, r4, x.r1.Tag, 4, r.SHA256, x.seg)
 }
 
 // TestOwnSegmentFarFolder checks the folder-level place of the rule that
@@ -343,15 +425,26 @@ func TestOwnMarkKeptWhileFolderUnlisted(t *testing.T) {
 //   - then a segment of the session whose records the view does not hold,
 //     its seen shard's save failing after its PutNew, moved as a visible
 //     placeholder of its name into such a folder: a retry of its batch
-//     waits, with no PutNew.
+//     waits, with no PutNew;
+//   - then that placeholder gone and the segment's hidden stub in a folder
+//     past the budget of folders whose name begins with another shard's
+//     name, "<yy> (1)", which a full listing reads, marking the segment,
+//     and the next full listing cannot list: the retry still waits, since
+//     the mark is kept while a folder it records cannot be listed (decision
+//     J99, point 2), and neither the far doubt nor a folder whose name
+//     begins with the segment's shard name holds it there (findings
+//     D-P37R-3 and C-RC-3 of the reviews of the rule's build).
 //
 // That a commit waits is no rule's; F-228 is the rule its cases check.
 //
 // Rules: F-228.
 // Break it by: count no folder past the budget of folders whose
 // fingerprint changed since the last full listing (the first commit and
-// the retry fail); or keep that doubt past a full listing that listed the
-// folder whole (the commit once the placeholder is gone fails).
+// the first retry fail); or keep that doubt past a full listing that
+// listed the folder whole (the commit once the placeholder is gone fails);
+// or leave the folders that own marks record out of those a listing keeps
+// track of (the last retry, at the full listing that cannot list the
+// stub's folder, fails).
 func TestOwnSegmentFarFolder(t *testing.T) {
 	x := newPendingFixture(t, "far folder", true, noFolderRoom)
 	root := x.f.Root()
@@ -369,6 +462,17 @@ func TestOwnSegmentFarFolder(t *testing.T) {
 	x.wantReused(t, "the placeholder gone, a full listing since")
 
 	id, _ := keptOut(t, x.crashFixture, crashOp(4), 3)
-	plantFile(t, root, "log/"+id.Shard()+" (2)/"+id.String()+".ccj.icloud", stubBytes)
+	placeholder := "log/" + id.Shard() + " (2)/" + id.String() + ".ccj.icloud"
+	plantFile(t, root, placeholder, stubBytes)
 	wantRetryWaits(t, x.crashFixture, "a segment of the session, a placeholder of its name in a folder past the budget of folders", crashOp(4), 3)
+
+	removeLogFile(t, root, placeholder)
+	far := wire.ObjectID{id[0] + 1}.Shard() + " (1)"
+	plantFile(t, root, hiddenStubOf(id, far), stubBytes)
+	x.clock.Advance(x.o.Limits.FullListing)
+	wantRetryWaits(t, x.crashFixture, "its hidden stub in a folder past the budget of folders of another shard's name, at a full listing", crashOp(4), 3)
+	x.clock.Advance(x.o.Limits.FullListing)
+	x.s.failCalls(getFails(nil, far))
+	wantRetryWaits(t, x.crashFixture, "a full listing that cannot list the stub's folder", crashOp(4), 3)
+	x.s.failCalls(nil)
 }

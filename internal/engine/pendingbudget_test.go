@@ -61,9 +61,9 @@ func noRoom(o *Options) {
 // segment of ownSession.written's, which TestOwnSegmentUnreadPlaces checks:
 // a seen row's placeholder past the budget counts as missing still
 // (decision E2 of 2026-12-14), as TestSentinelMissingSeenSegment's case of
-// a placeholder past S4-11's budget checks. That a commit waits is no rule's; F-228 is the rule its
-// cases check, a number given up only by a pending segment that never
-// reached the folder.
+// a placeholder past S4-11's budget checks. That a commit waits is no
+// rule's; F-228 is the rule its cases check, a number given up only by a
+// pending segment that never reached the folder.
 //
 // Rules: F-228.
 // Break it by: mark nothing for a placeholder refused past S4-11's budget
