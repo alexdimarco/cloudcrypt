@@ -63,12 +63,15 @@ import (
 // saves it again first, after its check of S4-7 and before its waits and
 // anything it writes, and so does Close (saveOwn; S5-28; the main Claude
 // session's decision J96, point 1). It also holds the marks that a
-// listing's passOver gives a pending line of the current tag whose
-// segment's file it passed over past S4-10's share, kept until the next
-// full listing, as rowOver is kept for a seen row (over; the plan's S5-5,
-// finding C5-1 of the check of its draft 5), and those that a listing's
-// refuse gives such a line for a placeholder of its segment's name refused
-// past S4-11's budget (decision J96, point 3).
+// listing gives this device's own segments, a pending line of the current
+// tag or a segment of written, for each name it leaves unread or
+// unrecorded that could hold the segment (markOver; ownMark): a file it
+// passes over past S4-10's share (the plan's S5-5, finding C5-1 of the
+// check of its draft 5), a placeholder of the segment's name it refuses
+// past S4-11's budget (decision J96, point 3), a name that a stuck folder
+// leaves unread, and a name too long to record, each kept until the next
+// full listing that reads its folder whole (the owner's answer to the
+// plan's question P-37, decision J98, as decision J99 builds it).
 //
 // Once a commit's segment is in the folder, its PutNew having succeeded,
 // the record holds its line as published and own/chain at the next
@@ -88,9 +91,15 @@ type ownSession struct {
 	// chainUnsaved says own/chain as held is not saved (saveOwn).
 	unsaved      map[uint32]bool
 	chainUnsaved bool
-	// over holds, by object id, the marks ownOver and ownOverNow of the
-	// pending lines of the current tag (markOver).
-	over map[wire.ObjectID]uint8
+	// over holds, by object id, the marks of the pending lines of the
+	// current tag (markOver); a segment of written holds its own
+	// (ownWritten.mark). pendingIDs holds the object ids of those lines,
+	// built when a mark first needs it after the record's lines changed (nil
+	// then: keep, drawn), so that each mark is a look-up, not a walk of the
+	// lines (isPending; finding P37-7 of the adversarial check of the
+	// owner's answer to the slice 5 plan's question P-37).
+	over       map[wire.ObjectID]*ownMark
+	pendingIDs map[wire.ObjectID]bool
 	// waits holds, by object id, the first time the session found each
 	// pending line of the current tag that no listing resolves (waitSince).
 	waits map[wire.ObjectID]time.Time
@@ -101,13 +110,96 @@ type ownSession struct {
 }
 
 // ownWritten is a segment of ownSession.written: its device tag and
-// sequence number, and the first time the session found it in the folder
-// and not in the view, from which its wait lasts at most Limits.Grace (the
-// slice 5 plan's S5-24).
+// sequence number, the first time the session found it in the folder and
+// not in the view, from which its wait lasts at most Limits.Grace (the
+// slice 5 plan's S5-24), and the listings' mark of it, nil for none
+// (markOver): held with the segment, so that a draw of a fresh tag and an
+// acceptance that rebuilds own, which keep written, keep it too, and it
+// goes with the segment when the wait ends (findings P37-5 and H-9 of the
+// adversarial checks of the owner's answers to the plan's questions P-37
+// and P-35's addition; the main Claude session's decision J99, point 5).
 type ownWritten struct {
 	tag   [16]byte
 	seq   uint64
 	since time.Time
+	mark  *ownMark
+}
+
+// ownMarkFolders is the most folders of log/ that an own mark records, past
+// which it records only that it was given in more (the main Claude
+// session's decision J99, point 2 [judgement, the decision's: 4]).
+const ownMarkFolders = 4
+
+// ownMark is what the listings keep of the names they left unread or
+// unrecorded that could hold one of this device's own segments, a pending
+// line of the current tag or a segment of ownSession.written (markOver;
+// the owner's answer to the slice 5 plan's question P-37, decision J98): the
+// folders of log/ the names were given in, at most ownMarkFolders, each
+// with whether the full listing under way gave it (now, a bit for each),
+// and past that many, that it was given in more (many), by the full listing
+// under way too (manyNow). A full listing's end keeps a folder that listing
+// gave the mark in again, or did not list whole, and drops the others, and
+// keeps many while that listing gave it in more again, or did not list
+// every folder of log/ whole; the mark goes once it records nothing, so it
+// lasts until the next full listing that reads its folder whole and finds
+// the name no more (endFull; decision J99, point 2, in the precise form of
+// finding H-3 of the adversarial check of the owner's answer to P-35's
+// addition). A listing that stops or fails part way keeps what it gave so
+// far, and the next listing is full, lastFull not having moved.
+type ownMark struct {
+	folders       []string
+	now           uint8
+	many, manyNow bool
+}
+
+// add records that a listing, a full one when full, gave the mark m in
+// folder, a shard folder of log/, and returns it, a new mark when m is nil.
+func (m *ownMark) add(folder string, full bool) *ownMark {
+	if m == nil {
+		m = &ownMark{}
+	}
+	if i := slices.Index(m.folders, folder); i >= 0 {
+		if full {
+			m.now |= 1 << i
+		}
+		return m
+	}
+	if len(m.folders) == ownMarkFolders {
+		m.many = m.many || !full
+		m.manyNow = m.manyNow || full
+		return m
+	}
+	if full {
+		m.now |= 1 << len(m.folders)
+	}
+	m.folders = append(m.folders, strings.Clone(folder))
+	return m
+}
+
+// startFull makes what the mark m records the last full listing's, as a
+// full listing of log/ begins: none of it given by this listing yet.
+func (m *ownMark) startFull() {
+	if m == nil {
+		return
+	}
+	m.now, m.many, m.manyNow = 0, m.many || m.manyNow, false
+}
+
+// endFull keeps, at the end of a full listing of log/, what of the mark m
+// still stands (ownMark): whole says whether that listing listed a shard
+// folder of log/ whole, or found it gone, and all whether it listed every
+// folder of log/ whole. It reports whether the mark holds anything still.
+func (m *ownMark) endFull(whole func(folder string) bool, all bool) bool {
+	kept := m.folders[:0]
+	for i, f := range m.folders {
+		if m.now&(1<<i) != 0 || !whole(f) {
+			kept = append(kept, f)
+		}
+	}
+	clear(m.folders[len(kept):])
+	m.folders, m.now = kept, 0
+	m.many, m.manyNow = m.manyNow || m.many && !all, false
+	return len(m.folders) > 0 || m.many
 }
 
 // waitSince records that no listing resolved the pending line of object
@@ -124,39 +216,33 @@ func (o *ownSession) waitSince(id wire.ObjectID, now time.Time) {
 }
 
 // wrote records that the segment of object id id, of tag at seq, reached
-// the vault folder at now and that the view does not hold it yet, unless
-// the record holds it already (the slice 5 plan's S5-24).
-func (o *ownSession) wrote(id wire.ObjectID, tag [16]byte, seq uint64, now time.Time) {
+// the vault folder at now and that the view does not hold it yet, with the
+// listings' mark m that its pending line held, nil for none, unless the
+// record holds it already (the slice 5 plan's S5-24): a line that Open or
+// a commit's step 6 publishes passes its mark on to its segment, so that
+// the wait for the segment lasts while the name that held the line stands
+// (findings P37-5 and H-9; the main Claude session's decision J99, point 5).
+func (o *ownSession) wrote(id wire.ObjectID, tag [16]byte, seq uint64, now time.Time, m *ownMark) {
 	if _, ok := o.written[id]; ok {
 		return
 	}
 	if o.written == nil {
 		o.written = map[wire.ObjectID]ownWritten{}
 	}
-	o.written[id] = ownWritten{tag: tag, seq: seq, since: now}
+	o.written[id] = ownWritten{tag: tag, seq: seq, since: now, mark: m}
 }
-
-// The marks of a pending own line that a listing passed over, or whose
-// placeholder it refused past S4-11's budget (markOver): ownOver, since the
-// last full listing; ownOverNow, this full listing, which its end makes the
-// new ownOver, as rowOver and rowOverNow are for a seen row
-// (lister.endCopies).
-const (
-	ownOver uint8 = 1 << iota
-	ownOverNow
-)
 
 // drawn records that own/chain was saved as chain, with a tag just drawn:
 // its shard 0 is held as loaded empty, since no file can exist under that
 // tag, and no other shard (decision J94 of the main Claude session, point
 // 3); nothing of an earlier tag is left unsaved or marked, and no pending
 // line of an earlier tag waits, since its number can no longer be used
-// again (the slice 5 plan's S5-5). The segments of written are kept: a
-// segment of an earlier tag that the view does not hold still makes a
-// retry of its batch write the change twice (S5-24).
+// again (the slice 5 plan's S5-5). The segments of written are kept, with
+// their marks: a segment of an earlier tag that the view does not hold
+// still makes a retry of its batch write the change twice (S5-24).
 func (o *ownSession) drawn(chain *state.OwnChain) {
 	o.chain, o.shards = chain, map[uint32]*state.OwnShard{0: {}}
-	o.unsaved, o.chainUnsaved, o.over, o.waits = nil, false, nil, nil
+	o.unsaved, o.chainUnsaved, o.over, o.pendingIDs, o.waits = nil, false, nil, nil, nil
 }
 
 // viewHolds reports whether the published view holds the records of the
@@ -245,8 +331,9 @@ func (o *ownSession) pending() []ownPending {
 
 // resolve records the pending line p as published or abandoned (st): a new
 // shard in the record, marked unsaved until saveOwn saves it. The line no
-// longer waits.
-func (o *ownSession) resolve(p ownPending, st state.OwnState) {
+// longer waits, and its mark is returned, nil for none, for a line
+// published whose segment the view does not hold to pass on (wrote).
+func (o *ownSession) resolve(p ownPending, st state.OwnState) *ownMark {
 	s := o.shards[p.k]
 	lines := slices.Clone(s.Lines)
 	for i := range lines {
@@ -256,8 +343,10 @@ func (o *ownSession) resolve(p ownPending, st state.OwnState) {
 	}
 	o.keep(p.k, &state.OwnShard{Lines: lines})
 	o.markUnsaved(p.k)
+	m := o.over[p.id]
 	delete(o.over, p.id)
 	delete(o.waits, p.id)
+	return m
 }
 
 // markUnsaved records that the record holds the own shard k as it must be
@@ -269,52 +358,115 @@ func (o *ownSession) markUnsaved(k uint32) {
 	o.unsaved[k] = true
 }
 
-// markOver marks, for a listing that passed over past S4-10's share a file
-// of log/ that could hold the segment of object id id (lister.passOver),
-// or refused past S4-11's budget a placeholder of that segment's name
-// (lister.refuse; the main Claude session's decision J96, point 3), the
-// pending line of the current tag of that object id, if the record holds
-// one, ownOver, and ownOverNow too at a full listing (full): its segment
-// has no seen row for rowOver to mark, so without it a whole listing would
-// give its number up while a copy of its segment stands in the folder (the
-// plan's S5-5; finding C5-1 of the check of its draft 5).
-func (o *ownSession) markOver(id wire.ObjectID, full bool) {
-	if !slices.ContainsFunc(o.pending(), func(p ownPending) bool { return p.id == id }) {
+// markOver marks, for a listing, a full one when full, that left unread or
+// unrecorded a name of log/ in folder, one of its shard folders, that could
+// hold the segment of object id id, this device's own segment of that
+// object id, if the record holds one: a pending line of the current tag,
+// or a segment of written (ownMark). It is called for a file that the
+// listing passes over past S4-10's share (lister.passOver; the plan's
+// S5-5, finding C5-1 of the check of its draft 5), for a placeholder of
+// that segment's name that it refuses past S4-11's budget (lister.refuse;
+// the main Claude session's decision J96, point 3), and for a name that it
+// leaves unread in a stuck folder or cannot record (lister.markUnread; the
+// owner's answer to the plan's question P-37, decision J98; decision J99).
+// Such a segment has no seen row for rowOver to mark, so without it a
+// whole listing would give a pending line's number up while a copy of its
+// segment stands in the folder, and a wait for a written segment would end
+// while one does, a retry of its batch writing the change twice (S5-24;
+// findings D-R-D1, D-R-D2 and C-C-2 of the reviews of decision J96's
+// build). No other id is kept, so the marks are bounded by what this
+// device wrote; each is two look-ups (isPending).
+func (o *ownSession) markOver(id wire.ObjectID, full bool, folder string) {
+	if o == nil {
+		return
+	}
+	if w, ok := o.written[id]; ok {
+		w.mark = w.mark.add(folder, full)
+		o.written[id] = w
+	}
+	if !o.isPending(id) {
 		return
 	}
 	if o.over == nil {
-		o.over = map[wire.ObjectID]uint8{}
+		o.over = map[wire.ObjectID]*ownMark{}
 	}
-	m := ownOver
-	if full {
-		m |= ownOverNow
-	}
-	o.over[id] |= m
+	o.over[id] = o.over[id].add(folder, full)
 }
 
-// startFull clears, as a full listing of log/ begins, the marks of the
-// last full listing's own (ownOverNow), as listFolder clears rowOverNow.
+// isPending reports whether the record holds a pending line of the current
+// tag of object id id, from pendingIDs, built again once the record's
+// lines changed.
+func (o *ownSession) isPending(id wire.ObjectID) bool {
+	if o.pendingIDs == nil {
+		o.pendingIDs = map[wire.ObjectID]bool{}
+		for _, p := range o.pending() {
+			o.pendingIDs[p.id] = true
+		}
+	}
+	return o.pendingIDs[id]
+}
+
+// marked reports whether a listing's mark of the own segment of object id
+// id stands (markOver): a pending line's or a written segment's.
+func (o *ownSession) marked(id wire.ObjectID) bool {
+	return o != nil && (o.over[id] != nil || o.written[id].mark != nil)
+}
+
+// markFolders calls fn with each shard folder of log/ that an own mark
+// records, so that a listing keeps track of it as of a folder the session
+// keeps anything of (lister.newFolderListing): whether it is there and
+// whether a full listing could list it.
+func (o *ownSession) markFolders(fn func(folder string)) {
+	if o == nil {
+		return
+	}
+	for _, m := range o.over {
+		for _, f := range m.folders {
+			fn(f)
+		}
+	}
+	for _, w := range o.written {
+		if w.mark != nil {
+			for _, f := range w.mark.folders {
+				fn(f)
+			}
+		}
+	}
+}
+
+// startFull makes, as a full listing of log/ begins, what each own mark
+// records the last full listing's (ownMark.startFull), as listFolder
+// clears rowOverNow.
 func (o *ownSession) startFull() {
 	if o == nil {
 		return
 	}
-	for id, m := range o.over {
-		o.over[id] = m &^ ownOverNow
+	for _, m := range o.over {
+		m.startFull()
+	}
+	for _, w := range o.written {
+		w.mark.startFull()
 	}
 }
 
-// endFull makes, at the end of a full listing of log/, the marks it gave
-// (ownOverNow) the ones that hold until the next (ownOver), and drops the
-// others, as lister.endCopies does for rowOver.
-func (o *ownSession) endFull() {
+// endFull keeps, at the end of a full listing of log/, the own marks that
+// still stand and drops the others (ownMark.endFull), as lister.endCopies
+// does for rowOver: whole says whether that listing listed a shard folder
+// of log/ whole, or found it gone, and all whether it listed every folder
+// of log/ whole.
+func (o *ownSession) endFull(whole func(folder string) bool, all bool) {
 	if o == nil {
 		return
 	}
 	for id, m := range o.over {
-		if m&ownOverNow != 0 {
-			o.over[id] = ownOver
-		} else {
+		if !m.endFull(whole, all) {
 			delete(o.over, id)
+		}
+	}
+	for id, w := range o.written {
+		if w.mark != nil && !w.mark.endFull(whole, all) {
+			w.mark = nil
+			o.written[id] = w
 		}
 	}
 }
@@ -334,6 +486,7 @@ func (o *ownSession) keep(k uint32, s *state.OwnShard) {
 		o.shards = map[uint32]*state.OwnShard{}
 	}
 	o.shards[k] = s
+	o.pendingIDs = nil
 }
 
 // commitTag is step 9 of the slice 5 plan's 3.1 (F-228; design 4.8, "Lost
@@ -501,7 +654,9 @@ func freshTag(src *seal.Source, inUse [][16]byte) ([16]byte, error) {
 // (listingDoubtful) and no place that could hold its segment by the
 // sentinel's rule D1 remains (linePlace), Open's own listing having applied
 // S4-10's share and S4-11's budget, past which passOver, and refuse for a
-// placeholder of its name, mark the line (markOver); otherwise it stays
+// placeholder of its name, mark the line, as a name too long to record
+// does (markOver; the owner's answer to the plan's question P-37, decision
+// J98; decision J99); otherwise it stays
 // pending, with no time limit, and waits from Open's time (waitSince;
 // Status.Waiting.Own, S5-33). A line published whose segment the view does
 // not hold joins the session's written segments, which Commit waits for
@@ -531,9 +686,9 @@ func (v *Vault) resolveAtOpen(ctx context.Context, facts *keyFacts) error {
 		}
 		switch {
 		case found:
-			own.resolve(p, state.OwnPublished)
+			m := own.resolve(p, state.OwnPublished)
 			if !v.viewHolds(p.id) {
-				own.wrote(p.id, own.chain.Tag, p.seq, now)
+				own.wrote(p.id, own.chain.Tag, p.seq, now, m)
 			}
 		case !doubtful && v.list.unlisted[logFolders[p.id[0]]] == nil && !v.linePlace(p.id, true):
 			own.resolve(p, state.OwnAbandoned)
@@ -568,6 +723,10 @@ func (v *Vault) resolveAtOpen(ctx context.Context, facts *keyFacts) error {
 // a file passed over past S4-10's share in another shard folder, or a
 // placeholder of its name refused there past S4-11's budget, among them
 // (markOver; C5-1; the main Claude session's decision J96, point 3), and
+// a name that a stuck folder left unread, one too long to record, or a
+// folder past the budget of folders that changed since the last full
+// listing (the owner's answer to the plan's question P-37, decision J98, as
+// decision J99 builds it), and
 // the listing can be taken for the real folder (listingDoubtful), which
 // the plan's sub-step 4 makes sure of before this step by its refusals
 // (step 3). Otherwise the line stays pending, with no
@@ -603,9 +762,9 @@ func (v *Vault) resolveLines(ctx context.Context) error {
 		}
 		switch {
 		case found:
-			own.resolve(p, state.OwnPublished)
+			m := own.resolve(p, state.OwnPublished)
 			if !v.viewHolds(p.id) {
-				own.wrote(p.id, own.chain.Tag, p.seq, now)
+				own.wrote(p.id, own.chain.Tag, p.seq, now, m)
 			}
 		case listErr == nil && !place && !doubtful && !v.linePlace(p.id, false):
 			own.resolve(p, state.OwnAbandoned)
@@ -683,20 +842,28 @@ func (v *Vault) foundBySession(id wire.ObjectID) bool {
 }
 
 // linePlace reports whether a place that could hold the segment of object
-// id id remains by the sentinel's rule D1, as the session's listings left
-// what they know (lister.verdict's places): a file of log/ passed over past
-// S4-10's share that could hold it, or a placeholder of its name refused
-// past S4-11's budget (markOver); a file under another name, not ready,
-// whose file name begins with its object id, or a visible placeholder of
-// its name, not ready or refused (places.named); or a shard folder of log/
-// that cannot be listed now whose name begins with its shard name and is
-// not it (lister.foldersOut). With ownFolder, at Open, the places in its
-// own shard folder of log/ are taken from the session too: its file at its
-// correct name not delivered or not ready (lister.ownArriving); without, in
-// a commit's step 6, whose own listing of that folder is newer, its entries
-// in that folder are not read.
+// id id, this device's own, remains by the sentinel's rule D1, as the
+// session's listings left what they know (lister.verdict's places): a name
+// of log/ that a listing left unread or unrecorded and that could hold it,
+// a file passed over past S4-10's share, a placeholder of its name refused
+// past S4-11's budget, a name a stuck folder left unread or one too long
+// to record (markOver; ownSession.marked); a shard folder of log/ past the
+// budget of folders whose name begins with its shard name and that changed
+// since the last full listing, which no listing since has read
+// (listSession.farDoubt); a file under another name, not ready, whose file
+// name begins with its object id, or a visible placeholder of its name,
+// not ready or refused (places.named); or a shard folder of log/ that
+// cannot be listed now whose name begins with its shard name and is not it
+// (lister.foldersOut). The marks and the doubt are the owner's answer to
+// the slice 5 plan's question P-37 (decision J98), as the main Claude
+// session's decision J99 builds it, for a pending line of the current tag
+// and for a segment of ownSession.written alike. With ownFolder, at Open,
+// the places in its own shard folder of log/ are taken from the session
+// too: its file at its correct name not delivered or not ready
+// (lister.ownArriving); without, in a commit's step 6, whose own listing of
+// that folder is newer, its entries in that folder are not read.
 func (v *Vault) linePlace(id wire.ObjectID, ownFolder bool) bool {
-	if v.ss.own.over[id] != 0 {
+	if v.ss.own.marked(id) || v.list.farDoubt[id[0]] {
 		return true
 	}
 	l := &lister{v: v, ls: v.list, set: v.seen}

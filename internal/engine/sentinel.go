@@ -632,10 +632,17 @@ func (l *lister) admitted(p *pendingSeg) uint16 {
 // endCopies makes, at the end of a full listing of log/, the copies past the
 // budget of S4-11 that it identified (rowCopyNow) the ones that count until
 // the next (rowCopy), and so the files past S4-10's share of unknown names
-// that it passed over (rowOverNow, rowOver), for the seen rows and for this
-// device's pending own lines (ownSession.endFull).
+// that it passed over (rowOverNow, rowOver), for the seen rows. This
+// device's own marks keep what this listing gave again, or what stands in a
+// folder it did not list whole, and drop the rest (ownSession.endFull;
+// ownWhole, logWhole): a mark lasts until the next full listing that reads
+// its folder whole (the main Claude session's decision J99 of 2026-12-31,
+// point 2, on findings P37-2 and H-3 of the adversarial checks of the
+// owner's answers to the slice 5 plan's questions P-37 and P-35's
+// addition); a seen row's rowOver and rowCopy still last only to the next
+// full listing, as slice 4 built them.
 func (l *lister) endCopies() {
-	l.v.ss.own.endFull()
+	l.v.ss.own.endFull(l.ownWhole, l.logWhole())
 	l.set.each(func(r *seenRow) {
 		f := r.flags &^ (rowCopy | rowCopyNow | rowOver | rowOverNow)
 		if r.flags&rowCopyNow != 0 {
@@ -646,6 +653,35 @@ func (l *lister) endCopies() {
 		}
 		r.flags = f
 	})
+}
+
+// ownWhole reports whether this full listing listed the shard folder shard
+// of log/ whole or found it gone, so that nothing in it that an own mark
+// records stands unread: every shard at once (listWhole), or by the test by
+// which list sweeps a folder's entries, which also tells a folder past the
+// budget of folders that this listing could not list, since the own marks'
+// folders are among those it keeps track of (newFolderListing).
+func (l *lister) ownWhole(shard string) bool {
+	return l.allWhole || l.markWhole != nil && l.markWhole(shard)
+}
+
+// logWhole reports whether this full listing listed every shard folder of
+// log/ whole: at once (listWhole), or with no folder of log/ left not ready
+// (listSession.unlisted), which every folder it could not list is now, and
+// none past the budget of folders that it could not list (farUnread).
+func (l *lister) logWhole() bool {
+	if l.allWhole {
+		return true
+	}
+	if l.farUnread {
+		return false
+	}
+	for name := range l.ls.unlisted {
+		if strings.HasPrefix(name, "log/") {
+			return false
+		}
+	}
+	return true
 }
 
 // pick is a seen segment behind report-only with its first-missing time.

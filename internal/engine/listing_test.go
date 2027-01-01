@@ -2257,23 +2257,31 @@ var (
 // the vault folder is then longer than the 1,024 bytes that this device's
 // state keeps of a name (state.MaxName). Each Get of a file of zz whose short
 // name offline holds fails with errOffline, as an online-only file's does.
+// after is how many bytes of each file name come before longPrefix: 0,
+// longPrefix first, or 32, after a name's hash32, so that the long name
+// still begins with the object id it names (TestOwnSegmentUnreadPlaces).
 type longPathStore struct {
 	*store.Folder
 	offline map[string]bool
+	after   int
 }
 
 // long returns the name, relative to log/, under which s presents the file
 // name of log/, and short the name it stands for.
 func (s *longPathStore) long(name string) string {
 	if rest, ok := strings.CutPrefix(name, "zz/"); ok {
-		return longShard + "/" + longPrefix + rest
+		n := min(s.after, len(rest))
+		return longShard + "/" + rest[:n] + longPrefix + rest[n:]
 	}
 	return name
 }
 
 func (s *longPathStore) short(name string) string {
-	if rest, ok := strings.CutPrefix(name, longShard+"/"+longPrefix); ok {
-		return "zz/" + rest
+	if rest, ok := strings.CutPrefix(name, longShard+"/"); ok {
+		n := min(s.after, len(rest))
+		if tail, ok := strings.CutPrefix(rest[n:], longPrefix); ok {
+			return "zz/" + rest[:n] + tail
+		}
 	}
 	return name
 }

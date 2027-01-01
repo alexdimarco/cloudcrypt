@@ -233,6 +233,20 @@ type listSession struct {
 	// lister.foldersOut).
 	farFailed       map[string]bool
 	farFailedPrefix [256]bool
+	// farPrefixAtFull holds, for each first byte of an object id, the
+	// fingerprint (sigPrint of each name and time) of the shard folders of
+	// log/ past the budget of folders whose names begin with that byte's
+	// shard name and are not it, as the last full listing found them; and
+	// farDoubt marks each first byte whose fingerprint a listing since, not
+	// full, found changed, so that such a folder, which only full listings
+	// list, may hold a file that no listing has named: a place that could
+	// hold each of this device's own segments of that byte, until the next
+	// full listing that lists every such folder of the byte whole
+	// (Vault.linePlace; the owner's answer to the slice 5 plan's question
+	// P-37, as the main Claude session's decision J99 of 2026-12-31, point
+	// 1, takes finding P37-1 of its adversarial check).
+	farPrefixAtFull [256]uint64
+	farDoubt        [256]bool
 	// farUnlisted: the last full listing could not list a shard folder of
 	// log/ past the budget of folders, whatever the session keeps of it
 	// (Status.Merged; listSession.merged).
@@ -745,7 +759,8 @@ func (v *Vault) listFolder(ctx context.Context, now time.Time, atOpen bool, asid
 	marks := rowHere
 	if full {
 		marks |= rowCopyNow | rowOverNow
-		// So for the marks of this device's pending own lines (markOver).
+		// So for the marks of this device's own segments (markOver): what
+		// each records is the last full listing's from now.
 		v.ss.own.startFull()
 	}
 	v.seen.each(func(r *seenRow) { r.flags &^= marks })
@@ -1241,6 +1256,11 @@ type lister struct {
 	// the budget of folders, so it is not whole for the orphan clock
 	// (countListing).
 	farUnread bool
+	// markWhole says, once a full listing of log/ through store.ShardTimer
+	// has listed every shard folder, whether it listed a shard folder of
+	// log/ whole or found it gone, for the own marks (ownWhole): the test by
+	// which the listing sweeps a folder's entries (list).
+	markWhole func(shard string) bool
 	// needs is what the listing of packs/ checks of the packs kept heads
 	// name (packNeeds), taken once it is first needed; segFound marks each
 	// segment of listSession.segNeeds that the listing of log/ found at its
@@ -1390,6 +1410,20 @@ func (l *lister) list(kind store.Kind) error {
 		return fmt.Errorf("engine: listing %v/: %w", kind, err)
 	}
 	fl.settle()
+	// A listing that is not full lists no folder past the budget of folders,
+	// so one of log/ whose name begins with a shard name that changed since
+	// the last full listing may hold a file no listing has named: each own
+	// segment of that byte counts such a folder as a place until the next
+	// full listing (farDoubt; decision J99 of 2026-12-31, point 1). Set
+	// before any folder is listed, so a listing that stops part way sets it
+	// too.
+	if kind == store.KindSegment && !l.full {
+		for b, p := range fl.farPrefixPrint {
+			if p != ls.farPrefixAtFull[b] {
+				ls.farDoubt[b] = true
+			}
+		}
+	}
 	// What the session kept of the shard folders that have gone, as while
 	// the device was off, goes; the packs of those of packs/ are checked as
 	// missing (endPacks).
@@ -1497,9 +1531,22 @@ func (l *lister) list(kind store.Kind) error {
 	}
 	if kind == store.KindSegment {
 		// What a full listing found of the folders past the budget of
-		// folders is the sentinel's from now, the late folds below included.
+		// folders is the sentinel's from now, the late folds below included;
+		// and which folders it listed whole, or found gone, is the own marks'
+		// (endCopies).
 		if l.full {
 			ls.farFailed, ls.farFailedPrefix, ls.farUnlisted = fl.farFailed, fl.farFailedPrefix, fl.farAny
+			l.markWhole = func(shard string) bool { return fl.listedWhole(shard) || !fl.there(shard) }
+			// This full listing listed the folders past the budget of
+			// folders: their fingerprints are the ones later listings compare
+			// with, and a byte's doubt ends where it listed each of that
+			// byte's folders whole (farDoubt; decision J99, points 1 and 2).
+			ls.farPrefixAtFull = fl.farPrefixPrint
+			for b := range ls.farDoubt {
+				if !fl.farFailedPrefix[b] {
+					ls.farDoubt[b] = false
+				}
+			}
 		}
 		// A shard folder of log/ that has gone holds no segment waiting for
 		// a key (lister.waitForKeys), nor any segment of a location-0x03
@@ -1698,6 +1745,10 @@ type folderListing struct {
 	// farAny: this listing could not list a folder past the budget of
 	// folders, whatever the session keeps of it.
 	farAny bool
+	// farPrefixPrint holds, of log/, for each first byte, the fingerprint
+	// of the folders past the budget of folders whose names begin with its
+	// shard name (past; listSession.farPrefixAtFull).
+	farPrefixPrint [256]uint64
 }
 
 // newFolderListing returns the folder listing of kind, the times the
@@ -1731,6 +1782,10 @@ func (l *lister) newFolderListing(kind store.Kind, last map[string]int64) *folde
 		for rel := range ls.arriving {
 			fl.refs[shardOf(rel)] = true
 		}
+		// The folders the own marks record, so that a full listing can tell
+		// one it could not list, past the budget of folders too, from one
+		// listed whole or gone (lister.markWhole).
+		l.v.ss.own.markFolders(func(f string) { fl.refs[f] = true })
 	}
 	return fl
 }
@@ -1792,11 +1847,17 @@ func (fl *folderListing) trim(room int) {
 }
 
 // past counts the shard folder shard, of time t, past the budget of
-// folders, in far and farPrint, and notes that it is there when the session
+// folders, in far and farPrint, and of log/, when its name begins with a
+// shard name, which it is not, a folder past the budget never being one, in
+// that byte's farPrefixPrint; and notes that it is there when the session
 // keeps anything of it (refs).
 func (fl *folderListing) past(shard string, t time.Time) {
 	fl.far++
-	fl.farPrint ^= sigPrint(shard, 0, t.UnixNano())
+	p := sigPrint(shard, 0, t.UnixNano())
+	fl.farPrint ^= p
+	if b, ok := shardPrefix(shard); ok && fl.kind == store.KindSegment {
+		fl.farPrefixPrint[b] ^= p
+	}
 	if fl.refs[shard] {
 		fl.present[shard] = true
 	}
@@ -2383,6 +2444,11 @@ func (l *lister) handle(it store.Item) error {
 			if fits && r != nil {
 				r.here()
 			}
+			// A name left unread that could hold one of this device's own
+			// segments marks it until the next full listing that reads the
+			// folder whole (markUnread; the owner's answer to the slice 5
+			// plan's question P-37).
+			l.markUnread(rel, id, fits)
 			return nil
 		}
 		l.exempt = true
@@ -2756,11 +2822,15 @@ func (l *lister) keep(p *pendingSeg, seg *format.Segment, size int) {
 // timers (state.MaxName), which only a misnamed file's can be, is kept
 // nowhere and counted past the budget of S4-11 (overflow), as a file that
 // no row can keep is (finding long-misnamed-path-over-state-name-cap of the
-// review of slice 4's part B1).
+// review of slice 4's part B1); recorded nowhere, it marks this device's
+// own segment it could hold, by idPrefix or placeholderOf, as a name a stuck
+// folder leaves unread does (markUnread; finding P37-4 of the adversarial
+// check of the owner's answer to the slice 5 plan's question P-37).
 func (l *lister) arrive(rel string, sig fileSig, claimed wire.ObjectID, fits bool) {
 	if len(rel) > state.MaxName {
 		l.ls.forget(rel, claimed, fits)
 		l.overflow(segUnclassified, [16]byte{})
+		l.markUnread(rel, claimed, fits)
 		return
 	}
 	a := l.ls.arriving[rel]
@@ -2808,10 +2878,14 @@ func (l *lister) arrive(rel string, sig fileSig, claimed wire.ObjectID, fits boo
 // (rowCopy); no other row is held back by it, so junk elsewhere never
 // delays a deletion's report (finding timers-overflow-global-unknown-place
 // of the check of the design of the plan's sub-step 8). It marks the same
-// way this device's pending own line of the current tag of that object id,
-// whose segment has no seen row, so that no whole listing gives the line's
-// number up while that file stands (ownSession.markOver; the slice 5 plan's
-// S5-5, finding C5-1 of the check of its draft 5).
+// way this device's own segment of that object id, a pending line of the
+// current tag or a segment of ownSession.written, which has no seen row,
+// so that no whole listing gives the line's number up, and no wait for the
+// written segment ends, while that file stands (ownSession.markOver; the
+// slice 5 plan's S5-5, finding C5-1 of the check of its draft 5), the mark
+// lasting until the next full listing that reads this folder whole (the
+// owner's answer to the plan's question P-37; the main Claude session's
+// decision J99 of 2026-12-31, point 2).
 func (l *lister) passOver(rel string, claimed wire.ObjectID, fits bool) {
 	l.ls.forget(rel, claimed, fits)
 	l.overflowTimers()
@@ -2825,10 +2899,11 @@ func (l *lister) passOver(rel string, claimed wire.ObjectID, fits bool) {
 	if !ok {
 		return
 	}
-	// A pending own line of the current tag of that object id, whose
-	// segment has no seen row, is marked the same way (the slice 5 plan's
-	// S5-5; finding C5-1 of the check of its draft 5).
-	l.v.ss.own.markOver(id, l.full)
+	// This device's own segment of that object id, a pending line of the
+	// current tag or a segment of written, which has no seen row, is marked
+	// the same way (the slice 5 plan's S5-5; finding C5-1 of the check of
+	// its draft 5; P-37).
+	l.v.ss.own.markOver(id, l.full, shardOf(rel))
 	if r := l.set.row(id); r != nil && r.flags&rowGone == 0 {
 		r.flags |= rowOver
 		if l.full {
@@ -2844,8 +2919,10 @@ func (l *lister) passOver(rel string, claimed wire.ObjectID, fits bool) {
 // (listSession.refer). A refusal that rests on the keys held
 // (segNotAuthentic) is read again once they change (M2-D52). Past the
 // budget of S4-11 it is kept nowhere, and counted (overflow); a misnamed
-// file that is then a placeholder of a pending own line's segment name
-// (placeholderOf) marks that line, as passOver marks one (markOver).
+// file that is then a placeholder of the segment name of one of this
+// device's own segments, a pending line of the current tag or a segment of
+// ownSession.written (placeholderOf), marks that segment, as passOver marks
+// one (markOver).
 func (l *lister) refuse(rel string, sig fileSig, claimed wire.ObjectID, fits bool, id *wire.ObjectID, c segClass) {
 	cur, keys := l.ls.epoch, l.ls.keys
 	l.ls.dropArriving(rel)
@@ -2865,11 +2942,14 @@ func (l *lister) refuse(rel string, sig fileSig, claimed wire.ObjectID, fits boo
 		// Within the budget, the sentinel's rule D1 counts a refused file
 		// under another name as a place only when it is a placeholder of a
 		// segment's name (addRefused, namedOut). Past it, such a placeholder
-		// of a pending own line of the current tag marks that line until the
-		// next full listing, as passOver marks one for a file passed over
-		// past S4-10's share, so that no whole listing gives the line's
-		// number up while the placeholder stands (the slice 5 plan's S5-5,
-		// rule D1 as the main Claude session's decision J90 reads it). Never
+		// of one of this device's own segments, a pending line of the
+		// current tag or a segment of written, marks that segment until the
+		// next full listing that reads this folder whole, as passOver marks
+		// one for a file passed over past S4-10's share, so that no whole
+		// listing gives the line's number up, and no wait for the written
+		// segment ends, while the placeholder stands (the slice 5 plan's
+		// S5-5, rule D1 as the main Claude session's decision J90 reads it;
+		// P-37, decision J98). Never
 		// by the object id that begins the name (idPrefix), since a file that
 		// reads whole with other bytes is no place by that rule, and never a
 		// seen row's mark (rowOver), since a seen row's placeholder past the
@@ -2877,11 +2957,43 @@ func (l *lister) refuse(rel string, sig fileSig, claimed wire.ObjectID, fits boo
 		// of 2026-12-30, point 3, on finding B1-10 (1) of pass (B) of the
 		// plan's sub-step 3 and findings J95-2 and J95-9).
 		if held, ok := placeholderOf(rel); ok {
-			l.v.ss.own.markOver(held, l.full)
+			l.v.ss.own.markOver(held, l.full, shardOf(rel))
 		}
 		return
 	}
 	l.addRefused(rel)
+}
+
+// markUnread marks, for the name rel of log/ that the listing leaves
+// unread or unrecorded, this device's own segment, a pending line of the
+// current tag or a segment of ownSession.written, that the name could hold
+// (ownSession.markOver): the one of the object id its name claims when the
+// name fits F-014, a correctly named file being no other segment's
+// (F-018); otherwise the one whose object id its file name begins with, or
+// whose file name it wraps as a sync client's placeholder (idPrefix,
+// placeholderOf), as passOver finds one. Nothing is read, and no seen row is
+// marked, so decision E2 of 2026-12-14 stands for seen rows. It is the rule
+// that the owner answered yes to on the slice 5 plan's question P-37
+// (decision J98), for a name that a stuck folder leaves unread between full
+// listings (handle; folderListing.stick) and one too long for this
+// device's state to record (arrive), as the main Claude session's decision
+// J99 of 2026-12-31 builds it; passOver and refuse mark through markOver
+// directly. Its cost is the owner's answer's: a file that a writer who knows
+// the segment's object id plants in a stuck folder under such a name holds
+// the segment until the next full listing that reads it, a readable file of
+// other bytes included, which rule D1 counts as no place (finding P37-6 of
+// the rule's adversarial check).
+func (l *lister) markUnread(rel string, claimed wire.ObjectID, fits bool) {
+	id, ok := claimed, fits
+	if !ok {
+		id, ok = idPrefix(rel)
+	}
+	if !ok {
+		id, ok = placeholderOf(rel)
+	}
+	if ok {
+		l.v.ss.own.markOver(id, l.full, shardOf(rel))
+	}
 }
 
 // forget drops what the listing keeps of the file rel, gone from log/.

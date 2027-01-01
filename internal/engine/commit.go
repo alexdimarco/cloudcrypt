@@ -259,7 +259,11 @@ func (v *Vault) ownWait(ctx context.Context) error {
 // of its shard folder of log/, which can be taken for the real folder,
 // finds neither a file with its object id nor another place that could
 // hold it by the sentinel's rule D1, the listing Commit's step 6 makes for
-// a pending line (listLine, linePlace, listingDoubtful); or once
+// a pending line (listLine, linePlace, listingDoubtful), the marks that
+// listings give the segment for names they left unread or unrecorded that
+// could hold it, and the doubt of a folder past the budget of folders,
+// among those places (the owner's answer to the plan's question P-37,
+// decision J98, as the main Claude session's decision J99 builds it); or once
 // Limits.Grace has passed since the session first found it so, whatever
 // keeps it out of the view, so that a retry past the grace writes the
 // change again while it stays out (S5-24's stated repeat; the check of the
@@ -563,7 +567,7 @@ func (v *Vault) writeSegment(ctx context.Context, sealed []byte, reseal func() (
 	own.markUnsaved(k)
 	own.chain = &state.OwnChain{Tag: chain.Tag, NextSeq: chain.NextSeq + 1, Prev: rc.SHA256, OldTags: slices.Clone(chain.OldTags)}
 	own.chainUnsaved = true
-	own.wrote(rc.Segment, chain.Tag, chain.NextSeq, v.o.Clock.Now())
+	own.wrote(rc.Segment, chain.Tag, chain.NextSeq, v.o.Clock.Now(), nil)
 	if err := v.saveOwn(false); err != nil {
 		return err
 	}
