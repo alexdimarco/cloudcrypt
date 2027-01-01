@@ -72,7 +72,13 @@ import (
 // leaves unread, a name too long to record, and a hidden placeholder of
 // the segment's name, each kept until the next full listing that reads its
 // folder whole (the owner's answers to the plan's questions P-37 and P-35's
-// addition, decision J98, as decision J99 builds them).
+// addition, decision J98, as decision J99 builds them). The marks are the
+// session's alone and never saved, so a restart drops them: a pending line
+// whose segment stands under a marked name in a folder that the next Open
+// cannot list, that folder's name not beginning with the segment's shard
+// name, is abandoned at that Open, a residual that the plan's note of
+// 2027-01-01 beside S5-5 leaves to the owner (finding D-P37R-1 of the
+// reviews of their build).
 //
 // Once a commit's segment is in the folder, its PutNew having succeeded,
 // the record holds its line as published and own/chain at the next
